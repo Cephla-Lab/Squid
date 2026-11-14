@@ -58,6 +58,7 @@ from control.core.plate_transform import has_well_grid, plate_transform_for, Pla
 import control._def  # Import module for runtime access to MCP-modifiable settings
 from squid.abc import AbstractStage, AbstractCamera, AbstractFilterWheelController, CameraError
 from squid.stage.prior import PriorStage
+from squid.stage.reservation import StageMotionHold, StageMotionRefused, StageMotionReservation
 from squid.stage.utils import (
     is_at_loading_xy,
     move_to_loading_position,
@@ -3299,13 +3300,31 @@ class StageUtils(QDialog):
     signal_position_move_finished = Signal(int, bool, str)
     signal_home_stage_requested = Signal()  # the Home Stage button: the main window runs it (Microscope.home_stage)
 
-    def __init__(self, stage: AbstractStage, live_controller: LiveController, is_wellplate: bool, parent=None):
+    # What the loading position holds the stage-motion reservation as, from leaving the scanning position until back
+    # at it: the move there, the stay there while a sample is loaded, the move back.
+    MOVING_TO_LOADING = "a move to the loading position is running"
+    AT_LOADING = "the stage is at the loading position (return from it first)"
+    MOVING_BACK_FROM_LOADING = "a move back from the loading position is running"
+
+    def __init__(
+        self,
+        stage: AbstractStage,
+        live_controller: LiveController,
+        is_wellplate: bool,
+        stage_motion: StageMotionReservation,
+        parent=None,
+    ):
         super().__init__(parent)
         self.log = squid.logging.get_logger(self.__class__.__name__)
         self.stage = stage
         self.live_controller = live_controller
         self.is_wellplate = is_wellplate
         self.slide_position = None
+        # The Microscope's stage-motion reservation (Microscope.stage_motion), held from leaving the scanning position
+        # until back at it, so nothing else (an acquisition, a control-server move, a home) drives the stage meanwhile
+        self._stage_motion = stage_motion
+        self._loading_hold: Optional[StageMotionHold] = None
+        self._loading_hold_reason = self.MOVING_TO_LOADING
         # On a Z lift system, the lift's LiftMotionGuard (control/widgets_z_lift.py): the loading toggle is refused,
         # and its button disabled, while a lift move or an objective swap holds it. See set_lift_motion_guard().
         self.lift_motion_guard = None
@@ -3527,8 +3546,9 @@ class StageUtils(QDialog):
         if refusal:
             self.log.info(f"Loading position move refused: {refusal}")
             return
+        at_loading = self.slide_position == "loading"
         restore_z = True
-        if self.slide_position == "loading" and self.ask_objective_return:
+        if at_loading and self.ask_objective_return:
             self._asking_objective_return = True
             try:
                 restore_z = self._ask_objective_return()
@@ -3541,14 +3561,19 @@ class StageUtils(QDialog):
             if refusal:
                 self.log.warning(f"Loading position move refused: {refusal}")
                 return
-        self._start_position_move(restore_z, warn_on_failure=True)
+        try:
+            self._start_position_move(restore_z, warn_on_failure=True)
+        except StageMotionRefused as e:
+            self.log.info(f"Loading / scanning position refused: {e.reason}")
+            QMessageBox.information(self, "Loading Position", f"{e}.")
 
     @Slot(bool, int, result=str)
     def start_unattended_position_move(self, to_loading: bool, move_id: int) -> str:
         """Automation (the control server): start the button's move to the loading position (to_loading) or back
         from it, with no dialog: the objective comes back down, a failure is only reported. Returns "" when it
         started (signal_position_move_finished follows), UNATTENDED_MOVE_ALREADY_THERE when the stage is already
-        there, else why it was refused. Runs on the GUI thread (a BlockingQueuedConnection from the server)."""
+        there, else why it was refused (what holds the stage, when something else does: an acquisition, a
+        control-server move, a home). Runs on the GUI thread (a BlockingQueuedConnection from the server)."""
         try:
             refusal = self._position_move_refusal()
             if refusal:
@@ -3563,6 +3588,8 @@ class StageUtils(QDialog):
                 return UNATTENDED_MOVE_ALREADY_THERE
             self._start_position_move(restore_z=True, warn_on_failure=False, move_id=move_id)
             return ""
+        except StageMotionRefused as e:
+            return e.reason
         except Exception as e:  # Qt drops an exception raised in a slot called across threads
             self.log.exception("Could not start the loading position move")
             return f"could not start: {e}"
@@ -3579,20 +3606,34 @@ class StageUtils(QDialog):
         return ""
 
     def _start_position_move(self, restore_z: bool, warn_on_failure: bool, move_id: int = 0):
-        if not (self.keep_live_off_at_loading and self.slide_position == "loading"):
-            # (leaving a loading position where live was kept off: _was_live still holds what it was before)
-            self._was_live = self.live_controller.is_live
-        if self.live_controller.is_live:
-            self.live_controller.stop_live()
+        """Start the move to the loading position, or back from it (the button's and the control server's). Raises
+        StageMotionRefused, with nothing changed, while something else holds the stage."""
+        at_loading = self.slide_position == "loading"
+        # First, before live stops: an acquisition starting meanwhile (from the control server, say) is refused
+        self._loading_hold_reason = self.MOVING_BACK_FROM_LOADING if at_loading else self.MOVING_TO_LOADING
+        self._hold_stage_for_loading()
+        try:
+            if not (self.keep_live_off_at_loading and at_loading):
+                # (leaving a loading position where live was kept off: _was_live still holds what it was before)
+                self._was_live = self.live_controller.is_live
+            if self.live_controller.is_live:
+                self.live_controller.stop_live()
+        except BaseException:
+            # Nothing has moved: the stage is still where it was, and held only if that is the loading position
+            if at_loading:
+                self._loading_hold_reason = self.AT_LOADING
+            else:
+                self._release_loading_hold()
+            raise
         self._position_move_running = True
         self._position_move_id, self._position_move_warns = move_id, warn_on_failure
         self.signal_threaded_stage_move_started.emit()
         self.btn_load_slide.setEnabled(False)
-        if self.slide_position != "loading":
-            move, reached, kwargs = move_to_loading_position, self._callback_loading_position_reached, {}
-        else:
+        if at_loading:
             move, reached = move_to_scanning_position, self._callback_scanning_position_reached
             kwargs = {"restore_z": restore_z}
+        else:
+            move, reached, kwargs = move_to_loading_position, self._callback_loading_position_reached, {}
         try:
             move(
                 self.stage,
@@ -3602,10 +3643,34 @@ class StageUtils(QDialog):
                 **kwargs,
             )
         except Exception as e:
-            # The thread did not start: the same report as a move that failed in it, which releases what the
-            # start took (this flag, the Z lift guard, the GUI's stage lock) and restarts live
+            # The move's thread did not start: reported as a move that failed in it (the stage is treated as at the
+            # loading position, still held, and the move back is offered), which also clears the running flag,
+            # releases the Z lift guard and the GUI's stage lock taken by the started signal, and restarts live
             self.log.exception("Could not start the loading position move")
             reached(False, f"Could not start the move: {e}")
+
+    def enter_restored_loading_position(self):
+        """Squid was closed at the loading position and starts there again: the stay holds the stage as it does after a
+        move there. A startup home still holding the stage (it does until the stage reports stopped) leaves the stay
+        unheld, which is logged; the move back takes it then."""
+        self._loading_hold_reason = self.AT_LOADING
+        try:
+            self._hold_stage_for_loading()
+        except StageMotionRefused as e:
+            self.log.error(f"Restarted at the loading position while the stage is held ({e.reason}): not held there")
+        self._was_live = False
+        self._callback_loading_position_reached(True, None)
+
+    def _hold_stage_for_loading(self):
+        """Hold the stage-motion reservation, if not held already (it is from leaving the scanning position until
+        back at it). Raises StageMotionRefused, with nothing held, while something else holds it."""
+        if self._loading_hold is None:
+            self._loading_hold = self._stage_motion.take(lambda: self._loading_hold_reason)
+
+    def _release_loading_hold(self):
+        hold, self._loading_hold = self._loading_hold, None
+        if hold is not None:
+            hold.release()
 
     def _ask_objective_return(self) -> Optional[bool]:
         """Leaving the loading position: True to lower the objective back to its Z after the lift rises, False to
@@ -3631,6 +3696,7 @@ class StageUtils(QDialog):
         self._position_move_running = False
         self._loading_position_reached = success
         self.slide_position = "loading"
+        self._loading_hold_reason = self.AT_LOADING  # held until the stage is back at the scanning position
         theme.set_role(self.btn_load_slide, "action", on=True)
         self.btn_load_slide.setText("Return from Loading Position")
         self.btn_load_slide.setEnabled(True)
@@ -3656,6 +3722,7 @@ class StageUtils(QDialog):
         self._position_move_running = False
         self._loading_position_reached = False
         self.slide_position = "scanning"
+        self._release_loading_hold()
         theme.set_role(self.btn_load_slide, "action")
         self.btn_load_slide.setText("Move to Loading Position")
         self.btn_load_slide.setEnabled(True)

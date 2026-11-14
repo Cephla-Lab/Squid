@@ -14,6 +14,7 @@ import control._def as _def
 from control.widgets import UNATTENDED_MOVE_ALREADY_THERE, StageUtils
 from control.widgets_z_lift import LiftMotionGuard
 from squid.abc import Pos
+from squid.stage.reservation import StageMotionReservation
 
 
 def _stage(x_mm=47.5, y_mm=31.25, move_s=0.0):
@@ -37,7 +38,7 @@ def _stage(x_mm=47.5, y_mm=31.25, move_s=0.0):
 def _stage_utils(qtbot, stage=None):
     live = MagicMock()
     live.is_live = False
-    dialog = StageUtils(stage or _stage(), live, is_wellplate=False)
+    dialog = StageUtils(stage or _stage(), live, is_wellplate=False, stage_motion=StageMotionReservation())
     qtbot.addWidget(dialog)
     return dialog
 
@@ -217,7 +218,7 @@ def test_a_failed_button_move_is_reported_before_its_warning_opens(qtbot):
 # --- control server commands --------------------------------------------------------------------------------------
 
 
-def _server(stage_utils, acquisition_running=False, gui=True):
+def _server(stage_utils, gui=True):
     from control.microscope_control_server import MicroscopeControlServer
 
     with patch.object(MicroscopeControlServer, "__init__", lambda self: None):
@@ -226,7 +227,6 @@ def _server(stage_utils, acquisition_running=False, gui=True):
     server.microscope = MagicMock()
     server.microscope.stage = stage_utils.stage
     server.multipoint_controller = MagicMock()
-    server.multipoint_controller.acquisition_in_progress.return_value = acquisition_running
     server.gui = SimpleNamespace(stageUtils=stage_utils) if gui else None
     return server
 
@@ -294,13 +294,41 @@ def test_a_command_to_where_the_stage_already_is_replies_without_moving(qtbot):
     stage.move_x_to.assert_not_called()
 
 
-def test_the_commands_are_refused_while_an_acquisition_runs(qtbot):
+def _holders():
+    from control.core.multi_point_controller import ACQUISITION_RUNNING
+    from control.microscope import STAGE_HOMING
+    from control.microscope_control_server import TCP_STAGE_MOVE
+
+    return [ACQUISITION_RUNNING, TCP_STAGE_MOVE, STAGE_HOMING]
+
+
+@pytest.mark.parametrize("holder", _holders())
+def test_the_commands_are_refused_while_something_else_holds_the_stage(qtbot, holder):
+    # Decided on the GUI thread, where the move starts (the stage-motion reservation): checked on the server's
+    # thread before, an acquisition could start between the check and the move
     stage = _stage()
     dialog = _stage_utils(qtbot, stage)
-    with pytest.raises(RuntimeError, match="acquisition"):
-        _call(qtbot, _server(dialog, acquisition_running=True)._cmd_move_to_loading_position)
+    dialog._stage_motion.take(holder)
+    with pytest.raises(RuntimeError, match=f"Refused: {holder}"):
+        _call(qtbot, _server(dialog)._cmd_move_to_loading_position)
     stage.move_x_to.assert_not_called()
     assert dialog.slide_position is None
+
+
+def test_a_robot_move_holds_the_stage_from_its_start_until_back_at_scanning(qtbot):
+    # So an acquisition, a control-server move or a home starting meanwhile is refused
+    dialog = _stage_utils(qtbot)
+    reservation = dialog._stage_motion
+    with patch("control.widgets.move_to_loading_position"):  # starts, never reports back
+        assert dialog.start_unattended_position_move(True, 1) == ""
+    assert reservation.holder == StageUtils.MOVING_TO_LOADING
+    dialog._callback_loading_position_reached(True, None)
+    assert reservation.holder == StageUtils.AT_LOADING
+    with patch("control.widgets.move_to_scanning_position"):
+        assert dialog.start_unattended_position_move(False, 2) == ""
+    assert reservation.holder == StageUtils.MOVING_BACK_FROM_LOADING
+    dialog._callback_scanning_position_reached(True, None)
+    assert reservation.holder is None
 
 
 def test_a_refusal_from_stage_utils_is_the_error(qtbot):
