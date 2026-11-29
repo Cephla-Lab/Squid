@@ -375,10 +375,7 @@
   "F401 `math` imported but unused"
  ],
  "tests/control/test_acquisition_duty_cycle.py": [
-  "F401 `tests.control.test_MultiPointController.add_some_coordinates` imported but unused",
-  "F811 Redefinition of unused `aion_scope` from line N: `aion_scope` redefined here",
-  "F811 Redefinition of unused `aion_scope` from line N: `aion_scope` redefined here",
-  "F811 Redefinition of unused `aion_scope` from line N: `aion_scope` redefined here"
+  "F401 `tests.control.test_MultiPointController.add_some_coordinates` imported but unused"
  ],
  "tests/control/test_filter_wheel_stack_audit.py": [
   "F401 `time` imported but unused"
@@ -393,52 +390,6 @@
   "F541 f-string without any placeholders",
   "F541 f-string without any placeholders",
   "F541 f-string without any placeholders"
- ],
- "tests/control/test_gallery_import.py": [
-  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
-  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
-  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
-  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
-  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
-  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
-  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
-  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
-  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
-  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
-  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
-  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
-  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
-  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
-  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
-  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
-  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
-  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
-  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
-  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
-  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
-  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
-  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
-  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
-  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here"
- ],
- "tests/control/test_gallery_previews.py": [
-  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
-  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
-  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
-  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
-  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
-  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
-  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
-  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
-  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
-  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
-  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
-  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
-  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
-  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
-  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
-  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
-  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here"
  ],
  "tests/control/test_gui_config_editors.py": [
   "F401 `pytest` imported but unused",
@@ -474,21 +425,7 @@
   "F401 `qtpy.QtWidgets.QTableWidget` imported but unused"
  ],
  "tests/control/test_widgets.py": [
-  "F401 `os` imported but unused",
-  "F811 Redefinition of unused `Mock` from line N: `Mock` redefined here"
- ],
- "tests/control/test_widgets_gallery.py": [
-  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
-  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
-  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
-  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
-  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
-  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
-  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
-  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
-  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
-  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
-  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here"
+  "F401 `os` imported but unused"
  ],
  "tests/squid/test_acquisition_state.py": [
   "F401 `json` imported but unused"

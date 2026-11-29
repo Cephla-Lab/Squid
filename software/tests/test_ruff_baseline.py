@@ -6,6 +6,7 @@ run the tool for real are skipped and the rest still run.
 
 import importlib.util
 import json
+import os
 import re
 import shlex
 import subprocess
@@ -49,6 +50,10 @@ def _ruff(file: str, code: str, message: str, row: int, column: int = 8) -> dict
     }
 
 
+def _summary(new: list) -> list:
+    return [(item.file, item.key, item.extra, [finding.where for finding in item.found]) for item in new]
+
+
 def test_a_new_finding_in_a_file_that_already_has_findings_is_reported(tool):
     baseline = {"control/widgets.py": [OS_UNUSED]}
     now = tool.findings(
@@ -61,7 +66,7 @@ def test_a_new_finding_in_a_file_that_already_has_findings_is_reported(tool):
 
     new, fixed = tool.compare(baseline, now)
 
-    assert new == [("control/widgets.py", JSON_UNUSED, 1, ["4:8"])]
+    assert _summary(new) == [("control/widgets.py", JSON_UNUSED, 1, ["4:8"])]
     assert fixed == {}
 
 
@@ -76,6 +81,15 @@ def test_a_finding_that_only_moved_to_other_lines_is_not_new(tool):
     assert tool.compare(baseline, moved) == ([], {})
 
 
+def test_the_report_gives_the_line_numbers_ruff_gave(tool):
+    message = "Redefinition of unused `microcontroller` from line 110: `microcontroller` redefined here"
+    now = tool.findings([_ruff("control/gui_hcs.py", "F811", message, row=240, column=9)], ROOT)
+
+    new, fixed = tool.compare({}, now)
+
+    assert f"control/gui_hcs.py:240:9: F811 {message}" in tool.report(new, fixed, "python tools/ruff_baseline.py")
+
+
 def test_one_more_of_a_finding_the_file_already_repeats_is_reported(tool):
     message = "f-string without any placeholders"
     baseline = {"tools/stitcher.py": [f"F541 {message}", f"F541 {message}"]}
@@ -83,7 +97,7 @@ def test_one_more_of_a_finding_the_file_already_repeats_is_reported(tool):
 
     new, fixed = tool.compare(baseline, now)
 
-    assert new == [("tools/stitcher.py", f"F541 {message}", 1, ["3:11", "8:11", "12:11"])]
+    assert _summary(new) == [("tools/stitcher.py", f"F541 {message}", 1, ["3:11", "8:11", "12:11"])]
     assert fixed == {}
 
 
@@ -185,13 +199,13 @@ class Tree:
     def baseline(self) -> dict:
         return json.loads((self.root / "ruff_baseline.json").read_text(encoding="utf-8"))
 
-    def run(self, *args: str) -> subprocess.CompletedProcess:
-        return subprocess.run(
-            [sys.executable, str(TOOL), "--root", str(self.root), *args], capture_output=True, text=True
-        )
+    def run(self, *args: str, cwd: Path = None, env: dict = None) -> subprocess.CompletedProcess:
+        command = [sys.executable, str(TOOL), "--root", str(self.root), *args]
+        return subprocess.run(command, cwd=cwd, env=env, capture_output=True, encoding="utf-8")
 
     def git(self, *args: str) -> None:
-        subprocess.run(["git", *args], cwd=self.root, check=True, capture_output=True)
+        identity = ["-c", "user.name=test", "-c", "user.email=test@example.invalid", "-c", "core.hooksPath=/dev/null"]
+        subprocess.run(["git", *identity, *args], cwd=self.root, check=True, capture_output=True)
 
 
 @pytest.fixture
@@ -326,3 +340,116 @@ def test_inside_a_commit_hook_the_check_answers_as_it_does_outside(tmp_path, che
     commit = git(work, "commit", "-q", "-m", "second", hooks_path=hooks)
 
     assert commit.returncode == 0, commit.stdout + commit.stderr
+
+
+@needs_ruff
+def test_a_tracked_file_that_gitignore_matches_is_still_checked(tree):
+    tree.write_module("x = 1\n")
+    (tree.root / ".gitignore").write_text("cache/\n", encoding="utf-8")
+    (tree.root / "cache").mkdir()
+    (tree.root / "cache" / "helper.py").write_text("import os\n", encoding="utf-8")
+    tree.git("init", "-q")
+    tree.git("add", "mod.py", "pyproject.toml", "ruff_baseline.json", ".gitignore")
+    tree.git("add", "-f", "cache/helper.py")
+
+    result = tree.run()
+
+    assert result.returncode == 1
+    assert "cache/helper.py:1:8: F401 `os` imported but unused" in result.stdout
+
+
+@pytest.fixture
+def sparse_tree(tree):
+    """mod.py and hidden.py each have a finding in the baseline; a sparse checkout leaves hidden.py out."""
+    (tree.root / "hidden.py").write_text("import sys\n", encoding="utf-8")
+    tree.write_baseline({"hidden.py": [SYS_UNUSED], "mod.py": [OS_UNUSED]})
+    tree.git("init", "-q")
+    tree.git("add", ".")
+    tree.git("commit", "-q", "-m", "first")
+    tree.git("sparse-checkout", "set", "--no-cone", "/*", "!/hidden.py")
+    assert not (tree.root / "hidden.py").exists()
+    return tree
+
+
+@needs_ruff
+def test_a_file_that_a_sparse_checkout_hides_does_not_count_as_fixed(sparse_tree):
+    result = sparse_tree.run()
+
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@needs_ruff
+def test_pruning_keeps_the_findings_of_a_file_that_a_sparse_checkout_hides(sparse_tree):
+    sparse_tree.write_module("x = 1\n")
+
+    result = sparse_tree.run("--prune")
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert sparse_tree.baseline() == {"hidden.py": [SYS_UNUSED]}
+
+
+@needs_ruff
+def test_rewriting_keeps_the_findings_of_a_file_that_a_sparse_checkout_hides(sparse_tree):
+    sparse_tree.write_module("import json\n")
+
+    result = sparse_tree.run("--rewrite")
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert sparse_tree.baseline() == {"hidden.py": [SYS_UNUSED], "mod.py": [JSON_UNUSED]}
+
+
+@needs_ruff
+def test_outside_a_git_repository_the_tool_says_that_it_checks_every_file(tree):
+    result = tree.run()
+
+    assert "every file" in result.stderr
+
+
+@needs_ruff
+def test_a_file_name_outside_ascii_is_matched_whatever_the_locale(tree):
+    name = "\u9855\u5fae\u93e1.py"
+    (tree.root / name).write_text("import os\n", encoding="utf-8")
+    (tree.root / "ruff_baseline.json").write_text(json.dumps({name: [OS_UNUSED]}), encoding="utf-8")
+    tree.git("init", "-q")
+    tree.git("add", ".")
+    ascii_locale = {**os.environ, "LC_ALL": "C", "LANG": "C", "PYTHONUTF8": "0", "PYTHONCOERCECLOCALE": "0"}
+
+    result = tree.run(env=ascii_locale)
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "mod.py:1:8: F401 `os` imported but unused" in result.stdout
+    assert "Fixed findings" not in result.stdout
+
+
+@needs_ruff
+@pytest.mark.parametrize(
+    "cwd, command",
+    [(REPO, "python software/tools/ruff_baseline.py --prune"), (SOFTWARE, "python tools/ruff_baseline.py --prune")],
+)
+def test_the_prune_hint_names_the_tool_from_the_folder_it_was_run_in(tree, cwd, command):
+    tree.write_baseline({"mod.py": [OS_UNUSED]})
+    tree.write_module("x = 1\n")
+
+    result = tree.run(cwd=cwd)
+
+    assert command.replace("/", os.sep) in result.stdout
+
+
+@needs_ruff
+def test_a_vendor_file_named_on_the_command_line_is_still_skipped():
+    # black skips these through extend-exclude; ruff has to skip them too when a path names them directly.
+    vendor = [
+        name
+        for name in ("control/toupcam.py", "control/dcam.py", "control/gxipy/gxiapi.py")
+        if (SOFTWARE / name).exists()
+    ]
+    assert vendor
+
+    result = subprocess.run(
+        [sys.executable, "-m", "ruff", "check", "--no-cache", "--output-format", "concise", *vendor],
+        cwd=SOFTWARE,
+        capture_output=True,
+        encoding="utf-8",
+    )
+
+    assert result.returncode == 0, result.stdout
