@@ -165,6 +165,16 @@ def test_pre_commit_formats_with_the_black_version_ci_checks_with():
     assert formatted_with == checked_with
 
 
+def test_the_pre_commit_hook_runs_on_every_commit():
+    # pre-commit skips a hook chosen by `files:` when a commit only deletes files, and deleting a file is
+    # one way baseline findings become fixed. `pass_filenames: false` does not make a hook run.
+    pre_commit = (REPO / ".pre-commit-config.yaml").read_text(encoding="utf-8")
+    hook = pre_commit[pre_commit.index("- id: ruff-baseline") :]
+
+    assert re.search(r"^\s+always_run: true$", hook, re.M)
+    assert not re.search(r"^\s+files:", hook, re.M)
+
+
 # --- The tool run for real, on a small tree --------------------------------------------------------------
 
 

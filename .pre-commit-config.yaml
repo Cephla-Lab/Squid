@@ -14,4 +14,6 @@ repos:
         language: python
         additional_dependencies: ["ruff==0.15.20"]
         pass_filenames: false
-        files: ^software/
+        # Every commit, not only those that pre-commit sees files for: a commit that only deletes files
+        # would skip a hook chosen by `files:`, and a deleted file leaves fixed findings in the baseline.
+        always_run: true
