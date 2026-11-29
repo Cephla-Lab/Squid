@@ -22,7 +22,7 @@ from control.microcontroller import (
     SimSerial,
 )
 
-from tests.control.test_sequencer_program import golden_program, minimal_program
+from tests.control.test_sequencer_program import flat_program, golden_program, minimal_program
 
 
 def status_as_theta(state: sp.SeqState, error: sp.SeqError, detail: int = 0, frames_fired: int = 0) -> int:
@@ -484,3 +484,30 @@ class TestSequencerFailureReporting:
 
         assert "BAD_PROGRAM" in str(exc.value)
         assert exc.value.recoverable  # refused before acting: safe to resend
+
+    def test_a_flat_program_refused_with_bad_stack_axis_names_the_firmware_as_the_remedy(self, mcu_and_serial):
+        """Sequencer firmware from before StackAxisType.NONE answers BAD_STACK_AXIS to every flat program, which
+        the host's own validate() admitted. The refusal alone does not say why; the host adds the remedy."""
+        mcu, serial = mcu_and_serial
+        serial.theta = status_as_theta(sp.SeqState.IDLE, sp.SeqError.BAD_STACK_AXIS)
+        serial.status = CMD_EXECUTION_STATUS.CMD_EXECUTION_ERROR
+
+        with pytest.raises(CommandAborted) as exc:
+            mcu.seq_upload(flat_program())
+
+        assert "BAD_STACK_AXIS" in str(exc.value)
+        assert "predates the flat (NONE) stack axis" in str(exc.value) and "flash" in str(exc.value)
+        assert exc.value.recoverable and exc.value.seq_status.error == sp.SeqError.BAD_STACK_AXIS
+        with pytest.raises(CommandAborted, match="predates"):  # a later wait tells the same story
+            mcu.wait_till_operation_is_completed()
+
+    def test_a_piezo_program_refused_with_bad_stack_axis_gets_no_firmware_hint(self, mcu_and_serial):
+        """The hint is for the one refusal the program cannot explain; a piezo program's BAD_STACK_AXIS is its own."""
+        mcu, serial = mcu_and_serial
+        serial.theta = status_as_theta(sp.SeqState.IDLE, sp.SeqError.BAD_STACK_AXIS)
+        serial.status = CMD_EXECUTION_STATUS.CMD_EXECUTION_ERROR
+
+        with pytest.raises(CommandAborted) as exc:
+            mcu.seq_upload(golden_program())
+
+        assert "BAD_STACK_AXIS" in str(exc.value) and "predates" not in str(exc.value)

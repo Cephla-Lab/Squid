@@ -25,7 +25,7 @@ because that is what the v1 protocol does everywhere else.
 import dataclasses
 import struct
 from enum import IntEnum
-from typing import List, Sequence, Tuple, Union
+from typing import List, Optional, Sequence, Tuple, Union
 
 # --- opcodes (seq_wire.h kOpSeq*, constants_protocol.h SEQ_*) ------------------------------
 
@@ -747,3 +747,22 @@ class SequencerStatus:
 
     def __str__(self) -> str:
         return f"{self.state.name}/{self.error_name} detail={self.detail} frames_fired={self.frames_fired}"
+
+
+def refusal_hint(program: SequencerProgram, status: Optional[SequencerStatus]) -> Optional[str]:
+    """The remedy for a refusal the program itself cannot explain, or None.
+
+    BAD_STACK_AXIS against a flat (NONE) program: the host's validate() admitted it, so the controller runs
+    sequencer firmware from before StackAxisType.NONE (added within wire version 2, so the version check
+    cannot catch it). Every other refusal names its own cause in the status.
+    """
+    if (
+        status is not None
+        and status.error == SeqError.BAD_STACK_AXIS
+        and program.loop.stack_axis_type == StackAxisType.NONE
+    ):
+        return (
+            "the controller's sequencer firmware predates the flat (NONE) stack axis; flash the firmware from "
+            "this tree to run a single plane hardware-sequenced"
+        )
+    return None

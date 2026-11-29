@@ -17,7 +17,8 @@
 namespace seq {
 namespace wire {
 
-constexpr uint8_t kWireVersion = 2;  // v2: SeqChannel grew illum_lead_us + reserved (20 -> 24 bytes)
+constexpr uint8_t kWireVersion = 2;  // v2: SeqChannel grew illum_lead_us + reserved (20 -> 24 bytes); v2 also admits
+                                     // StackAxisType::None (same layout; older v2 firmware answers BadStackAxis)
 
 // v1 opcodes. 44-50 belong to PR #645 — do not use.
 constexpr uint8_t kOpSeqWrite = 60;   // [2] word index, [3..6] 4 data bytes
