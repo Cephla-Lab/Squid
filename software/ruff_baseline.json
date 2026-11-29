@@ -3,15 +3,49 @@
   "F841 Local variable `ret` is assigned to but never used"
  ],
  "control/NL5Widget.py": [
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
   "F401 `qtpy.QtCore.Qt` imported but unused",
   "F401 `qtpy.QtWidgets.QCheckBox` imported but unused"
  ],
  "control/Xeryon.py": [
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
   "F401 `re` imported but unused",
   "F841 Local variable `com_port` is assigned to but never used"
  ],
  "control/_def.py": [
-  "F401 `enum.auto` imported but unused"
+  "E722 Do not use bare `except`",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "F401 `enum.auto` imported but unused",
+  "S112 `try`-`except`-`continue` detected, consider logging the exception"
+ ],
+ "control/camera.py": [
+  "E722 Do not use bare `except`",
+  "E722 Do not use bare `except`",
+  "ERA001 Found commented-out code"
  ],
  "control/camera_TIS.py": [
   "F401 `cv2` imported but unused",
@@ -26,6 +60,22 @@
   "F841 Local variable `e` is assigned to but never used"
  ],
  "control/camera_flir.py": [
+  "E722 Do not use bare `except`",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
   "F401 `argparse` imported but unused",
   "F401 `cv2` imported but unused",
   "F401 `numpy` imported but unused",
@@ -34,21 +84,31 @@
   "F841 Local variable `result` is assigned to but never used"
  ],
  "control/camera_hamamatsu.py": [
+  "ERA001 Found commented-out code",
   "F403 `from control.dcamapi4 import *` used; unable to detect undefined names",
   "F541 f-string without any placeholders",
   "F541 f-string without any placeholders",
   "F841 Local variable `e` is assigned to but never used"
  ],
  "control/camera_ids.py": [
+  "ERA001 Found commented-out code",
   "F403 `from control._def import *` used; unable to detect undefined names",
   "F541 f-string without any placeholders",
-  "F841 Local variable `e` is assigned to but never used"
+  "F841 Local variable `e` is assigned to but never used",
+  "S110 `try`-`except`-`pass` detected, consider logging the exception"
  ],
  "control/camera_photometrics.py": [
   "F401 `numpy` imported but unused",
   "F403 `from control._def import *` used; unable to detect undefined names"
  ],
  "control/camera_toupcam.py": [
+  "E722 Do not use bare `except`",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
   "F403 `from control._def import *` used; unable to detect undefined names",
   "F541 f-string without any placeholders",
   "F841 Local variable `ex` is assigned to but never used"
@@ -58,6 +118,9 @@
   "F403 `from control._def import *` used; unable to detect undefined names",
   "F403 `from ctypes import *` used; unable to detect undefined names",
   "F541 f-string without any placeholders"
+ ],
+ "control/celesta.py": [
+  "E722 Do not use bare `except`"
  ],
  "control/console.py": [
   "F401 `qtpy.QtCore.QMetaObject` imported but unused",
@@ -70,6 +133,19 @@
   "F401 `traceback` imported but unused"
  ],
  "control/core/core.py": [
+  "E722 Do not use bare `except`",
+  "E722 Do not use bare `except`",
+  "E722 Do not use bare `except`",
+  "E722 Do not use bare `except`",
+  "E722 Do not use bare `except`",
+  "E722 Do not use bare `except`",
+  "E722 Do not use bare `except`",
+  "E722 Do not use bare `except`",
+  "E722 Do not use bare `except`",
+  "E722 Do not use bare `except`",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
   "F401 `control.core.contrast_manager.ContrastManager` imported but unused",
   "F401 `control.core.job_processing` imported but unused",
   "F401 `control.core.multi_point_worker.MultiPointWorker` imported but unused",
@@ -90,7 +166,14 @@
   "F403 `from qtpy.QtCore import *` used; unable to detect undefined names",
   "F403 `from qtpy.QtGui import *` used; unable to detect undefined names",
   "F403 `from qtpy.QtWidgets import *` used; unable to detect undefined names",
-  "F841 Local variable `t0` is assigned to but never used"
+  "F841 Local variable `t0` is assigned to but never used",
+  "S110 `try`-`except`-`pass` detected, consider logging the exception",
+  "S110 `try`-`except`-`pass` detected, consider logging the exception",
+  "S110 `try`-`except`-`pass` detected, consider logging the exception",
+  "S110 `try`-`except`-`pass` detected, consider logging the exception"
+ ],
+ "control/core/fluidics_protocol/manifest.py": [
+  "S112 `try`-`except`-`continue` detected, consider logging the exception"
  ],
  "control/core/job_processing.py": [
   "F401 `control._def.DownsamplingMethod` imported but unused",
@@ -108,6 +191,7 @@
   "F403 `from control._def import *` used; unable to detect undefined names"
  ],
  "control/core/memory_profiler.py": [
+  "ERA001 Found commented-out code",
   "F541 f-string without any placeholders",
   "F541 f-string without any placeholders"
  ],
@@ -121,29 +205,43 @@
   "F821 Undefined name `JobRunner`",
   "F821 Undefined name `JobRunner`",
   "F821 Undefined name `JobRunner`",
-  "F841 Local variable `saved_image` is assigned to but never used"
+  "F841 Local variable `saved_image` is assigned to but never used",
+  "S110 `try`-`except`-`pass` detected, consider logging the exception"
  ],
  "control/core/multi_point_utils.py": [
+  "ERA001 Found commented-out code",
   "F821 Undefined name `np`"
  ],
  "control/core/multi_point_worker.py": [
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
   "F403 `from control._def import *` used; unable to detect undefined names",
   "F541 f-string without any placeholders",
   "F841 Local variable `result` is assigned to but never used",
   "F841 Local variable `stack_start` is assigned to but never used"
  ],
  "control/core/scan_coordinates.py": [
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
   "F841 Local variable `actual_scan_height_mm` is assigned to but never used",
   "F841 Local variable `actual_scan_width_mm` is assigned to but never used"
  ],
  "control/core/utils_ome_tiff_writer.py": [
-  "F401 `tifffile` imported but unused"
+  "F401 `tifffile` imported but unused",
+  "S110 `try`-`except`-`pass` detected, consider logging the exception",
+  "S110 `try`-`except`-`pass` detected, consider logging the exception"
  ],
  "control/core_PDAF.py": [
+  "E722 Do not use bare `except`",
   "F401 `squid.camera.utils` imported but unused",
   "F403 `from control._def import *` used; unable to detect undefined names",
   "F403 `from qtpy.QtCore import *` used; unable to detect undefined names",
-  "F403 `from qtpy.QtWidgets import *` used; unable to detect undefined names"
+  "F403 `from qtpy.QtWidgets import *` used; unable to detect undefined names",
+  "S110 `try`-`except`-`pass` detected, consider logging the exception"
  ],
  "control/core_displacement_measurement.py": [
   "F401 `control.utils` imported but unused",
@@ -154,6 +252,9 @@
   "F403 `from qtpy.QtWidgets import *` used; unable to detect undefined names"
  ],
  "control/core_usbspectrometer.py": [
+  "E722 Do not use bare `except`",
+  "E722 Do not use bare `except`",
+  "E722 Do not use bare `except`",
   "F401 `control.tracking` imported but unused",
   "F401 `cv2` imported but unused",
   "F401 `json` imported but unused",
@@ -167,9 +268,12 @@
   "F403 `from control._def import *` used; unable to detect undefined names",
   "F403 `from qtpy.QtCore import *` used; unable to detect undefined names",
   "F403 `from qtpy.QtGui import *` used; unable to detect undefined names",
-  "F403 `from qtpy.QtWidgets import *` used; unable to detect undefined names"
+  "F403 `from qtpy.QtWidgets import *` used; unable to detect undefined names",
+  "S110 `try`-`except`-`pass` detected, consider logging the exception",
+  "S110 `try`-`except`-`pass` detected, consider logging the exception"
  ],
  "control/core_volumetric_imaging.py": [
+  "ERA001 Found commented-out code",
   "F401 `control.tracking` imported but unused",
   "F401 `datetime.datetime` imported but unused",
   "F401 `lxml.etree` imported but unused",
@@ -192,6 +296,10 @@
  "control/gallery_import.py": [
   "F401 `typing.Dict` imported but unused"
  ],
+ "control/gallery_previews.py": [
+  "S110 `try`-`except`-`pass` detected, consider logging the exception",
+  "S110 `try`-`except`-`pass` detected, consider logging the exception"
+ ],
  "control/gui_hcs.py": [
   "F401 `control.lighting.IlluminationController` imported but unused",
   "F401 `control.lighting.IntensityControlMode` imported but unused",
@@ -209,6 +317,9 @@
   "F811 Redefinition of unused `IntensityControlMode` from line N: `IntensityControlMode` redefined here",
   "F811 Redefinition of unused `microcontroller` from line N: `microcontroller` redefined here"
  ],
+ "control/lighting.py": [
+  "ERA001 Found commented-out code"
+ ],
  "control/microcontroller.py": [
   "F403 `from control._def import *` used; unable to detect undefined names",
   "F841 Local variable `bytes_avail` is assigned to but never used",
@@ -220,8 +331,29 @@
  "control/microscope.py": [
   "F811 Redefinition of unused `squid.stage.utils` from line N: `squid.stage.utils` redefined here"
  ],
+ "control/microscope_control_server.py": [
+  "S110 `try`-`except`-`pass` detected, consider logging the exception",
+  "S110 `try`-`except`-`pass` detected, consider logging the exception"
+ ],
+ "control/modbus_rtu.py": [
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code"
+ ],
+ "control/models/__init__.py": [
+  "ERA001 Found commented-out code"
+ ],
+ "control/models/acquisition_config.py": [
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code"
+ ],
  "control/models/fluidics_protocol.py": [
   "F402 Import `field` from line N shadowed by loop variable"
+ ],
+ "control/models/fluidics_run.py": [
+  "ERA001 Found commented-out code"
  ],
  "control/objective_changer_2_pos_controller.py": [
   "F401 `os` imported but unused",
@@ -237,6 +369,14 @@
   "F401 `pandas` imported but unused"
  ],
  "control/serial_peripherals.py": [
+  "E722 Do not use bare `except`",
+  "E722 Do not use bare `except`",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
   "F401 `abc` imported but unused",
   "F401 `control.lighting.LightSourceType` imported but unused",
   "F403 `from control._def import *` used; unable to detect undefined names",
@@ -249,24 +389,81 @@
   "F841 Local variable `state` is assigned to but never used"
  ],
  "control/spectrometer_oceanoptics.py": [
+  "E722 Do not use bare `except`",
   "F401 `argparse` imported but unused",
   "F401 `cv2` imported but unused",
   "F403 `from control._def import *` used; unable to detect undefined names"
  ],
+ "control/squid_laser_engine.py": [
+  "ERA001 Found commented-out code"
+ ],
+ "control/theme.py": [
+  "S110 `try`-`except`-`pass` detected, consider logging the exception"
+ ],
  "control/tracking.py": [
+  "E722 Do not use bare `except`",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
   "F401 `control.DaSiamRPN.code.utils.get_axis_aligned_bbox` imported but unused",
   "F401 `control.DaSiamRPN.code.vot` imported but unused"
  ],
  "control/utils.py": [
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
   "F541 f-string without any placeholders",
   "F841 Local variable `file` is assigned to but never used"
  ],
  "control/utils_/image_processing.py": [
+  "ERA001 Found commented-out code",
   "F401 `numpy.std` imported but unused",
   "F401 `scipy.ndimage.filters.laplace` imported but unused",
   "F841 Local variable `rect` is assigned to but never used"
  ],
  "control/widgets.py": [
+  "E722 Do not use bare `except`",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
   "F401 `control.core.mosaic_utils.format_well_id` imported but unused",
   "F401 `control.microcontroller.Microcontroller` imported but unused",
   "F401 `control.models.AcquisitionChannel` imported but unused",
@@ -285,13 +482,24 @@
  "control/widgets_fluidics/dialogs.py": [
   "F401 `qtpy.QtCore.Qt` imported but unused"
  ],
+ "control/widgets_fluidics/protocol_tab.py": [
+  "S110 `try`-`except`-`pass` detected, consider logging the exception"
+ ],
+ "control/widgets_fluidics/system_panel.py": [
+  "S110 `try`-`except`-`pass` detected, consider logging the exception"
+ ],
  "control/widgets_gallery.py": [
   "F401 `qtpy.QtGui.QFontMetrics` imported but unused"
  ],
  "control/widgets_gallery_details.py": [
   "F402 Import `squid` from line N shadowed by loop variable"
  ],
+ "control/widgets_mosaic.py": [
+  "S110 `try`-`except`-`pass` detected, consider logging the exception"
+ ],
  "control/widgets_usbspectrometer.py": [
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
   "F401 `datetime.datetime` imported but unused",
   "F401 `qtpy` imported but unused",
   "F403 `from control._def import *` used; unable to detect undefined names",
@@ -325,6 +533,7 @@
   "F401 `typing.Callable` imported but unused"
  ],
  "squid/stage/prior.py": [
+  "ERA001 Found commented-out code",
   "F541 f-string without any placeholders",
   "F541 f-string without any placeholders"
  ],
@@ -349,6 +558,10 @@
   "F401 `squid.stage` imported but unused",
   "F401 `tests.control.gui_test_stubs` imported but unused"
  ],
+ "tests/control/core/test_zarr_writer.py": [
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code"
+ ],
  "tests/control/models/test_confocal_models.py": [
   "F401 `control.models.confocal_models.ConfocalModelDef` imported but unused"
  ],
@@ -368,6 +581,10 @@
  "tests/control/test_MultiPointWorker_offsets.py": [
   "F401 `math` imported but unused"
  ],
+ "tests/control/test_acquisition_config_models.py": [
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code"
+ ],
  "tests/control/test_acquisition_duty_cycle.py": [
   "F401 `tests.control.test_MultiPointController.add_some_coordinates` imported but unused"
  ],
@@ -378,6 +595,8 @@
   "F401 `control.microcontroller` imported but unused"
  ],
  "tests/control/test_firmware_protocol.py": [
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
   "F541 f-string without any placeholders",
   "F541 f-string without any placeholders",
   "F541 f-string without any placeholders",
@@ -419,6 +638,7 @@
   "F401 `qtpy.QtWidgets.QTableWidget` imported but unused"
  ],
  "tests/control/test_widgets.py": [
+  "ERA001 Found commented-out code",
   "F401 `os` imported but unused"
  ],
  "tests/squid/test_acquisition_state.py": [
@@ -426,6 +646,9 @@
  ],
  "tests/squid/test_camera.py": [
   "F841 Local variable `sim_cam` is assigned to but never used"
+ ],
+ "tests/squid/test_logging.py": [
+  "ERA001 Found commented-out code"
  ],
  "tests/squid/test_prior_stage.py": [
   "F401 `serial.tools.list_ports` imported but unused"
@@ -436,10 +659,24 @@
  "tests/squid/test_stage.py": [
   "F841 Local variable `cephla_stage` is assigned to but never used"
  ],
+ "tests/test_multiport_illumination.py": [
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code"
+ ],
  "tests/test_multiport_illumination_bugs.py": [
-  "F401 `math` imported but unused"
+  "F401 `math` imported but unused",
+  "S110 `try`-`except`-`pass` detected, consider logging the exception"
  ],
  "tools/analyze_acquisition_logs.py": [
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
   "F541 f-string without any placeholders",
   "F541 f-string without any placeholders",
   "F541 f-string without any placeholders",
@@ -463,13 +700,28 @@
  "tools/list_cameras.py": [
   "F632 Use `==` to compare constant literals"
  ],
+ "tools/microcontroller_stress_test.py": [
+  "ERA001 Found commented-out code"
+ ],
+ "tools/microcontroller_triggering_stress_test.py": [
+  "ERA001 Found commented-out code",
+  "S110 `try`-`except`-`pass` detected, consider logging the exception",
+  "S110 `try`-`except`-`pass` detected, consider logging the exception"
+ ],
  "tools/microscope_stress_test.py": [
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
   "F841 Local variable `focus_frame` is assigned to but never used",
   "F841 Local variable `frame` is assigned to but never used"
  ],
  "tools/migrate_acquisition_configs.py": [
   "F401 `control.models.ConfocalSettings` imported but unused",
   "F841 Local variable `has_confocal` is assigned to but never used"
+ ],
+ "tools/script_create_configurations_xml.py": [
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code"
  ],
  "tools/script_create_desktop_shortcut.py": [
   "F541 f-string without any placeholders",
@@ -479,6 +731,10 @@
   "F401 `re` imported but unused"
  ],
  "tools/stitcher.py": [
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
+  "ERA001 Found commented-out code",
   "F401 `shutil` imported but unused",
   "F841 Local variable `tile_downsampled_height` is assigned to but never used",
   "F841 Local variable `tile_downsampled_width` is assigned to but never used"
