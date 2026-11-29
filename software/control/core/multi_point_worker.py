@@ -1714,7 +1714,8 @@ class MultiPointWorker:
             try:
                 frames, reason = self._run_sequenced_burst(captures(), stack_start)
             except ControllerDidNotStop as e:
-                # The controller may still be running the stack: the piezo is its, and so is the camera.
+                # The controller may still be running the program: the camera is its, and so is the piezo
+                # when the program drives it.
                 self._ask_user_to_intervene(
                     intervention_message(region_id=region_id, fov=fov, attempts=attempt, last_reason=str(e))
                 )
@@ -1724,7 +1725,8 @@ class MultiPointWorker:
             # A failed run leaves the piezo where the controller stopped it (the engine's fail() does not
             # return to the start; Done and a cancel do) while the cache still says the stack start. Put it
             # back before anything else, an abort included: the next acquisition starts where the cache says.
-            if start_um is not None:
+            # A flat program never drove it, so there is nothing to put back.
+            if self._stack_plan.drives_piezo:
                 self.piezo.move_to(start_um)
             if self.abort_requested_fn():
                 break
@@ -1746,11 +1748,11 @@ class MultiPointWorker:
         self._burst_dispatcher.submit((frames, fov * self.NZ * len(configs)))
 
         for z_level in range(self.NZ):
-            if start_um is not None:
+            if self._stack_plan.drives_piezo:
                 self.z_piezo_um = start_um + z_level * dz_um  # the coordinates table records the piezo z per level
             self.update_coordinates_dataframe(region_id, z_level, acquire_pos, fov)
             self.af_fov_count = self.af_fov_count + 1
-        if start_um is not None:
+        if self._stack_plan.drives_piezo:
             self.z_piezo_um = start_um  # the controller returned the piezo to the start of the stack
         self.callbacks.signal_current_fov(acquire_pos.x_mm, acquire_pos.y_mm)
 

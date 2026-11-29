@@ -2011,6 +2011,7 @@ class Microcontroller:
     def seq_run(self, stack_start: int) -> None:
         """Start the committed program from this stack-axis position (usteps, or DAC LSB).
 
+        A flat (StackAxisType.NONE) program has no stack axis and ignores it; the worker sends 0.
         Non-blocking, like every other command here: SEQ_RUN stays IN_PROGRESS until the
         engine is terminal, so the caller waits with
         wait_till_operation_is_completed(timeout) sized for the whole burst.

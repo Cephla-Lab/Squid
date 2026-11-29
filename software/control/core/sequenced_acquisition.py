@@ -147,17 +147,23 @@ class StackPlan:
     """
 
     axis: StackAxisType  # StackAxisType.NONE or StackAxisType.PIEZO
-    piezo_range_um: Optional[float]
+    piezo_range_um: Optional[float]  # None: no piezo on the system (a NONE plan reads it for its settle)
     piezo_flip: bool
+
+    def __post_init__(self) -> None:
+        if self.axis is StackAxisType.PIEZO and self.piezo_range_um is None:
+            raise ValueError("a piezo stack plan needs the piezo range")
 
     @classmethod
     def for_acquisition(cls, *, nz: int, piezo_range_um: Optional[float], piezo_flip: bool) -> "StackPlan":
         """NONE when nz == 1 (with or without a piezo); PIEZO otherwise, which needs the piezo range."""
-        if nz == 1:
-            return cls(StackAxisType.NONE, piezo_range_um, piezo_flip)
-        if piezo_range_um is None:
-            raise ValueError("a z-stack needs the piezo range")
-        return cls(StackAxisType.PIEZO, piezo_range_um, piezo_flip)
+        return cls(StackAxisType.NONE if nz == 1 else StackAxisType.PIEZO, piezo_range_um, piezo_flip)
+
+    @property
+    def drives_piezo(self) -> bool:
+        """True when the program moves the piezo, so the host's piezo record follows the program and a failed
+        burst puts the piezo back. A flat program never touches it, with or without a piezo on the system."""
+        return self.axis is StackAxisType.PIEZO
 
     def start_dac(self, start_um: Optional[float]) -> int:
         """SEQ_RUN's stack start: 0 for NONE (the firmware ignores it), the piezo DAC code for PIEZO."""

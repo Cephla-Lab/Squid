@@ -216,6 +216,19 @@ def test_stack_plan_is_flat_for_a_single_plane_with_or_without_a_piezo():
         StackPlan.for_acquisition(nz=3, piezo_range_um=None, piezo_flip=False)
 
 
+def test_only_a_piezo_stack_drives_the_piezo():
+    """The burst path asks the plan, not the piezo's presence: a flat program on a piezo system leaves it alone."""
+    assert not StackPlan.for_acquisition(nz=1, piezo_range_um=None, piezo_flip=False).drives_piezo
+    assert not StackPlan.for_acquisition(nz=1, piezo_range_um=300, piezo_flip=False).drives_piezo
+    assert StackPlan.for_acquisition(nz=3, piezo_range_um=300, piezo_flip=False).drives_piezo
+
+
+def test_a_hand_built_piezo_plan_needs_the_piezo_range():
+    with pytest.raises(ValueError, match="piezo range"):
+        StackPlan(StackAxisType.PIEZO, None, False)
+    assert StackPlan(StackAxisType.NONE, None, False).piezo_range_um is None  # a flat plan without a piezo is fine
+
+
 def test_flat_stack_start_is_zero_and_a_piezo_start_converts():
     flat = StackPlan.for_acquisition(nz=1, piezo_range_um=None, piezo_flip=False)
     assert flat.start_dac(None) == 0 and flat.start_dac(12.0) == 0
