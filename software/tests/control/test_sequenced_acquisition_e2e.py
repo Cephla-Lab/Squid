@@ -18,7 +18,7 @@ import squid.filter_wheel_controller.utils
 import tests.control.test_stubs as ts
 from control.core.multi_point_utils import MultiPointControllerFunctions
 from control.piezo import PiezoStage
-from control.sequencer_program import SeqError, SeqState
+from control.sequencer_program import SeqError, SeqState, StackAxisType
 from squid.config import FilterWheelConfig, FilterWheelControllerVariant
 
 FLUORESCENCE = ["Fluorescence 405 nm Ex", "Fluorescence 488 nm Ex"]
@@ -67,11 +67,18 @@ def simulated_emission_wheel(monkeypatch):
 
 
 def saved_files(mpc) -> list:
-    """Every file the acquisition wrote, relative to its experiment folder, sorted."""
+    """Every data file the acquisition wrote, relative to its experiment folder, sorted.
+
+    The per-acquisition warning log is left out: it comes into being with the first warning the run
+    happens to log (a job-runner warm-up, the sequencer upload's probe), so whether it exists when the
+    folder is listed depends on timing, not on what the acquisition produced.
+    """
     root = os.path.join(mpc.base_path, mpc.experiment_ID)
     found = []
     for directory, _, names in os.walk(root):
-        found.extend(os.path.relpath(os.path.join(directory, name), root) for name in names)
+        found.extend(
+            os.path.relpath(os.path.join(directory, name), root) for name in names if not name.endswith(".log")
+        )
     return sorted(found)
 
 
@@ -90,21 +97,26 @@ def run_acquisition(
     exposures_ms=None,
     contrast_af=False,
     on_controller=None,
+    piezo: bool = True,
 ):
+    """Run one acquisition in simulation; returns (tracker, sequencer status, piezo position or None without a piezo)."""
     monkeypatch.setattr(control._def, "USE_HARDWARE_SEQUENCED_ACQUISITION", sequenced)
     scope = control.microscope.Microscope.build_from_global_config(True)
     try:
         mcu = scope.low_level_drivers.microcontroller
-        scope.addons.piezo_stage = PiezoStage(
-            mcu,
-            {
-                "OBJECTIVE_PIEZO_HOME_UM": 20,
-                "OBJECTIVE_PIEZO_RANGE_UM": control._def.OBJECTIVE_PIEZO_RANGE_UM,
-                "OBJECTIVE_PIEZO_CONTROL_VOLTAGE_RANGE": 5,
-                "OBJECTIVE_PIEZO_FLIP_DIR": False,
-            },
-        )
-        scope.addons.piezo_stage.home()
+        if piezo:
+            scope.addons.piezo_stage = PiezoStage(
+                mcu,
+                {
+                    "OBJECTIVE_PIEZO_HOME_UM": 20,
+                    "OBJECTIVE_PIEZO_RANGE_UM": control._def.OBJECTIVE_PIEZO_RANGE_UM,
+                    "OBJECTIVE_PIEZO_CONTROL_VOLTAGE_RANGE": 5,
+                    "OBJECTIVE_PIEZO_FLIP_DIR": False,
+                },
+            )
+            scope.addons.piezo_stage.home()
+        else:
+            scope.addons.piezo_stage = None  # a system without a piezo
         tracker = Tracker()
         mpc = ts.get_test_multi_point_controller(microscope=scope, callbacks=tracker.callbacks())
         mpc.liveController.set_trigger_mode(control._def.TriggerMode.HARDWARE)
@@ -127,7 +139,7 @@ def run_acquisition(
         mpc.set_af_flag(contrast_af)
         if on_controller is not None:
             on_controller(mpc)
-        mpc.set_use_piezo(True)
+        mpc.set_use_piezo(piezo)
         mpc.set_NZ(nz)
         mpc.set_deltaZ(DZ_UM)
         mpc.set_Nt(nt)
@@ -138,9 +150,21 @@ def run_acquisition(
         mpc.run_acquisition()
         assert tracker.finished.wait(300), "acquisition did not finish"
         tracker.files = saved_files(mpc)
-        return tracker, mcu.seq_status, scope.addons.piezo_stage.position
+        return tracker, mcu.seq_status, scope.addons.piezo_stage.position if piezo else None
     finally:
         scope.close()
+
+
+def _capture_uploads(monkeypatch):
+    """Every program the worker uploads, in order; the upload still reaches the controller."""
+    from control.microcontroller import Microcontroller
+
+    uploaded = []
+    original_upload = Microcontroller.seq_upload
+    monkeypatch.setattr(
+        Microcontroller, "seq_upload", lambda self, program: (uploaded.append(program), original_upload(self, program))
+    )
+    return uploaded
 
 
 def test_sequenced_and_software_sequenced_deliver_the_same_image_set(sequencing_setup, monkeypatch):
@@ -166,13 +190,7 @@ def test_sequenced_and_software_sequenced_deliver_the_same_image_set(sequencing_
 
 
 def test_the_illumination_lead_setting_reaches_the_controller(sequencing_setup, monkeypatch):
-    from control.microcontroller import Microcontroller
-
-    uploaded = []
-    original_upload = Microcontroller.seq_upload
-    monkeypatch.setattr(
-        Microcontroller, "seq_upload", lambda self, program: (uploaded.append(program), original_upload(self, program))
-    )
+    uploaded = _capture_uploads(monkeypatch)
     monkeypatch.setattr(control._def, "SEQUENCER_ILLUMINATION_LEAD_US", 100)
 
     tracker, status, _ = run_acquisition(FLUORESCENCE, sequenced=True, monkeypatch=monkeypatch)
@@ -187,13 +205,8 @@ def test_a_from_top_stack_steps_the_piezo_down_in_the_program_as_in_the_metadata
     but the program is built once per acquisition, before any time point: built from the unresolved
     delta, it would step the piezo UP while every CaptureInfo says the next plane is below."""
     from control.core.sequenced_acquisition import piezo_step_lsb
-    from control.microcontroller import Microcontroller
 
-    uploaded = []
-    original_upload = Microcontroller.seq_upload
-    monkeypatch.setattr(
-        Microcontroller, "seq_upload", lambda self, program: (uploaded.append(program), original_upload(self, program))
-    )
+    uploaded = _capture_uploads(monkeypatch)
 
     tracker, status, _ = run_acquisition(
         FLUORESCENCE, sequenced=True, monkeypatch=monkeypatch, z_stacking_config="FROM TOP"
@@ -567,3 +580,39 @@ def test_many_positions_and_time_points_pair_every_frame_and_write_the_same_file
 
     assert len(software.files) > 0
     assert sequenced.files == software.files
+
+
+def test_a_single_plane_acquisition_without_a_piezo_runs_one_flat_burst_per_fov(sequencing_setup, monkeypatch):
+    software, software_status, _ = run_acquisition(
+        FLUORESCENCE, sequenced=False, monkeypatch=monkeypatch, nz=1, n_regions=2, piezo=False
+    )
+    uploaded = _capture_uploads(monkeypatch)
+    sequenced, status, piezo_um = run_acquisition(
+        FLUORESCENCE, sequenced=True, monkeypatch=monkeypatch, nz=1, n_regions=2, piezo=False
+    )
+
+    [program] = uploaded
+    assert program.loop.stack_axis_type == StackAxisType.NONE
+    assert (program.loop.n_layers, program.loop.dz, program.loop.return_to_start) == (1, 0, False)
+    assert status.state == SeqState.DONE and status.error == SeqError.NONE
+    assert status.frames_fired == len(FLUORESCENCE)  # the last FOV's burst
+    assert len(sequenced.images) == 2 * len(FLUORESCENCE)
+    assert [z_um for _, _, _, z_um in sequenced.images] == [None] * (2 * len(FLUORESCENCE))
+    assert [(z, name, file_id) for z, name, file_id, _ in sequenced.images] == [
+        (z, name, file_id) for z, name, file_id, _ in software.images
+    ]
+    assert sequenced.files == software.files
+    assert piezo_um is None and software_status is None
+
+
+def test_a_single_plane_acquisition_on_a_piezo_system_is_flat_and_keeps_the_piezo_metadata(
+    sequencing_setup, monkeypatch
+):
+    uploaded = _capture_uploads(monkeypatch)
+    tracker, status, piezo_um = run_acquisition(FLUORESCENCE, sequenced=True, monkeypatch=monkeypatch, nz=1)
+
+    [program] = uploaded
+    assert program.loop.stack_axis_type == StackAxisType.NONE
+    assert status.state == SeqState.DONE and status.frames_fired == len(FLUORESCENCE)
+    assert [z_um for _, _, _, z_um in tracker.images] == pytest.approx([20.0] * len(FLUORESCENCE))  # the piezo's home
+    assert piezo_um == pytest.approx(20.0)  # the controller never moved it

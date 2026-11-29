@@ -42,15 +42,15 @@ from control.core.sequenced_acquisition import (
     BurstOutcome,
     ChannelPlan,
     ControllerDidNotStop,
+    StackPlan,
     build_program,
     burst_failure_reason,
     camera_record,
     ineligibility_reason,
     intervention_message,
     outcome_after_failed_burst,
-    piezo_um_to_dac,
 )
-from control.sequencer_program import SequencerProgram
+from control.sequencer_program import SequencerProgram, StackAxisType
 from control.core.job_processing import ZarrWriteResult
 from control.core.job_processing import (
     CaptureInfo,
@@ -244,6 +244,7 @@ class MultiPointWorker:
         # The uploaded MCU program when this acquisition is hardware-sequenced, else None.
         # Decided once, in _prepare_sequenced_acquisition().
         self._sequenced_program: Optional[SequencerProgram] = None
+        self._stack_plan: Optional[StackPlan] = None  # how the burst drives z: the piezo, or nothing (flat)
         # Hands validated bursts to the save jobs while the worker moves on (see burst_dispatcher.py).
         self._burst_dispatcher: Optional[BurstDispatcher] = None
         # This is only touched via the image callback path.  Don't touch it outside of there!
@@ -1434,6 +1435,11 @@ class MultiPointWorker:
 
         self._set_up_for_bursts()
 
+        self._stack_plan = StackPlan.for_acquisition(
+            nz=self.NZ,
+            piezo_range_um=self.piezo.range_um if (self.use_piezo and self.piezo is not None) else None,
+            piezo_flip=control._def.OBJECTIVE_PIEZO_FLIP_DIR,
+        )
         camera_spec = camera_record(
             use_ready_line=control._def.SEQUENCER_USE_CAMERA_READY_LINE,
             strobe_delay_ms=self.camera.get_strobe_time(),
@@ -1443,8 +1449,7 @@ class MultiPointWorker:
             plans,
             n_layers=self.NZ,
             dz_um=self.deltaZ * 1000,
-            piezo_range_um=self.piezo.range_um,
-            piezo_flip=control._def.OBJECTIVE_PIEZO_FLIP_DIR,
+            stack=self._stack_plan,
             z_settle_ms=control._def.MULTIPOINT_PIEZO_DELAY_MS,
             intensity_factor=control._def.ILLUMINATION_INTENSITY_FACTOR,
             camera=camera_spec,
@@ -1456,8 +1461,9 @@ class MultiPointWorker:
         self._sequenced_program = program
         self._burst_dispatcher = BurstDispatcher(self._dispatch_burst, on_error=lambda e: self._abort_due_to_error())
         self._burst_dispatcher.start()
+        stack_text = "flat (no stack axis)" if self._stack_plan.axis is StackAxisType.NONE else f"{self.NZ} layers"
         self._log.info(
-            f"Hardware-sequenced acquisition: {self.NZ} layers x {len(plans)} channels per position "
+            f"Hardware-sequenced acquisition: {stack_text} x {len(plans)} channels per position "
             f"({len(program.pack())} byte program uploaded)."
         )
 
@@ -1674,9 +1680,9 @@ class MultiPointWorker:
         if self._applied_config is not None:  # a channel was selected at this position (contrast autofocus)
             self._set_up_for_bursts()
         configs = self.selected_configurations
-        start_um = self.z_piezo_um
+        start_um = self.z_piezo_um if self.use_piezo else None  # the software path's idiom; None: no piezo
         dz_um = self.deltaZ * 1000
-        stack_start = piezo_um_to_dac(start_um, self.piezo.range_um, control._def.OBJECTIVE_PIEZO_FLIP_DIR)
+        stack_start = self._stack_plan.start_dac(start_um)  # 0 for a flat program: the controller ignores it
         acquire_pos = self.stage.get_pos()
         if (self.do_reflection_af or self.do_autofocus) and self.Nt > 1:
             self._last_time_point_z_pos[(region_id, fov)] = acquire_pos.z_mm
@@ -1687,7 +1693,7 @@ class MultiPointWorker:
                     position=acquire_pos,
                     z_index=z_level,
                     capture_time=time.time(),
-                    z_piezo_um=start_um + z_level * dz_um,
+                    z_piezo_um=None if start_um is None else start_um + z_level * dz_um,
                     configuration=config,
                     save_directory=current_path,
                     file_id=f"{region_id}_{fov:0{FILE_ID_PADDING}}_{z_level:0{FILE_ID_PADDING}}",
@@ -1718,7 +1724,8 @@ class MultiPointWorker:
             # A failed run leaves the piezo where the controller stopped it (the engine's fail() does not
             # return to the start; Done and a cancel do) while the cache still says the stack start. Put it
             # back before anything else, an abort included: the next acquisition starts where the cache says.
-            self.piezo.move_to(start_um)
+            if start_um is not None:
+                self.piezo.move_to(start_um)
             if self.abort_requested_fn():
                 break
             # O1 (Hongquan, 2026-09-20): retry, retry again, then ask the user to intervene.
@@ -1739,10 +1746,12 @@ class MultiPointWorker:
         self._burst_dispatcher.submit((frames, fov * self.NZ * len(configs)))
 
         for z_level in range(self.NZ):
-            self.z_piezo_um = start_um + z_level * dz_um  # the coordinates table records the piezo z per level
+            if start_um is not None:
+                self.z_piezo_um = start_um + z_level * dz_um  # the coordinates table records the piezo z per level
             self.update_coordinates_dataframe(region_id, z_level, acquire_pos, fov)
             self.af_fov_count = self.af_fov_count + 1
-        self.z_piezo_um = start_um  # the controller returned the piezo to the start of the stack
+        if start_um is not None:
+            self.z_piezo_um = start_um  # the controller returned the piezo to the start of the stack
         self.callbacks.signal_current_fov(acquire_pos.x_mm, acquire_pos.y_mm)
 
         if self.abort_requested_fn():

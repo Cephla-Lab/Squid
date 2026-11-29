@@ -25,7 +25,7 @@ import pytest
 from control.core.multi_point_utils import CaptureInfo
 from control.core.multi_point_worker import MultiPointWorker
 from control.core.pending_captures import PendingCaptures
-from control.core.sequenced_acquisition import ControllerDidNotStop
+from control.core.sequenced_acquisition import ControllerDidNotStop, StackPlan
 from control.sequencer_program import SeqError, SeqState, SequencerStatus
 
 
@@ -257,6 +257,8 @@ def _stack_worker():
     w.do_reflection_af = w.do_autofocus = False
     w.piezo = MagicMock()
     w.piezo.range_um = 300
+    w.use_piezo = True
+    w._stack_plan = StackPlan.for_acquisition(nz=w.NZ, piezo_range_um=300, piezo_flip=False)
     w.stage = MagicMock()
     w._ask_user_to_intervene = MagicMock()
     w.handle_acquisition_abort = MagicMock()
@@ -303,6 +305,8 @@ def test_a_failed_burst_puts_the_piezo_back_at_the_stack_start():
     w.do_reflection_af = w.do_autofocus = False
     w.piezo = MagicMock()
     w.piezo.range_um = 300
+    w.use_piezo = True
+    w._stack_plan = StackPlan.for_acquisition(nz=w.NZ, piezo_range_um=300, piezo_flip=False)
     w.stage = MagicMock()
     w._run_sequenced_burst = MagicMock(return_value=(None, "the controller reported an error"))
     w._ask_user_to_intervene = MagicMock()
