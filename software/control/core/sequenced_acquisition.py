@@ -167,6 +167,13 @@ class StackPlan:
             raise ValueError("a piezo stack needs its start position")
         return piezo_um_to_dac(start_um, self.piezo_range_um, self.piezo_flip)
 
+    def settle_us(self, z_settle_ms: float) -> int:
+        """The program's settle: before every layer for PIEZO; for NONE, once before the first exposure when a
+        piezo exists (laser AF may have just moved it, open loop), 0 without one (nothing can have moved)."""
+        if self.axis is StackAxisType.NONE and self.piezo_range_um is None:
+            return 0
+        return round(z_settle_ms * 1000)
+
     def dz_lsb(self, dz_um: float) -> int:
         """The program's layer step: 0 for NONE, DAC counts for PIEZO."""
         if self.axis is StackAxisType.NONE:
@@ -248,7 +255,7 @@ def build_program(
             dz=stack.dz_lsb(dz_um),
             n_layers=n_layers,
             order=Order.CHANNELS_INNER,
-            z_settle_us=round(z_settle_ms * 1000),
+            z_settle_us=stack.settle_us(z_settle_ms),
             return_to_start=stack.axis is StackAxisType.PIEZO,
         ),
         channels=channel_specs,

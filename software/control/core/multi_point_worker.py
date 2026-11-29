@@ -1437,7 +1437,7 @@ class MultiPointWorker:
 
         self._stack_plan = StackPlan.for_acquisition(
             nz=self.NZ,
-            piezo_range_um=self.piezo.range_um if (self.use_piezo and self.piezo is not None) else None,
+            piezo_range_um=self.piezo.range_um if self.use_piezo else None,
             piezo_flip=control._def.OBJECTIVE_PIEZO_FLIP_DIR,
         )
         camera_spec = camera_record(

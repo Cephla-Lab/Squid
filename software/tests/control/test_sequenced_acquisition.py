@@ -225,12 +225,20 @@ def test_flat_stack_start_is_zero_and_a_piezo_start_converts():
         stack.start_dac(None)
 
 
-def test_build_program_emits_a_flat_none_loop_for_a_single_plane():
+@pytest.mark.parametrize(
+    "piezo_range_um, z_settle_us",
+    [(None, 0), (300, 20_000)],
+    ids=[
+        "no piezo: nothing to settle",
+        "piezo present: its settle before the first exposure (laser AF may have moved it)",
+    ],
+)
+def test_build_program_emits_a_flat_none_loop_for_a_single_plane(piezo_range_um, z_settle_us):
     program = build_program(
         [plan(source_code=11), plan(source_code=12)],
         n_layers=1,
         dz_um=0,
-        stack=StackPlan.for_acquisition(nz=1, piezo_range_um=None, piezo_flip=False),
+        stack=StackPlan.for_acquisition(nz=1, piezo_range_um=piezo_range_um, piezo_flip=False),
         z_settle_ms=20,
         intensity_factor=1.0,
         camera=CAMERA,
@@ -242,7 +250,7 @@ def test_build_program_emits_a_flat_none_loop_for_a_single_plane():
         dz=0,
         n_layers=1,
         order=Order.CHANNELS_INNER,
-        z_settle_us=20_000,
+        z_settle_us=z_settle_us,
         return_to_start=False,
     )
     assert [c.z_offset for c in program.channels] == [0, 0]

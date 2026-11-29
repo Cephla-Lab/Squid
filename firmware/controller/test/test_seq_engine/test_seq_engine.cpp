@@ -1129,8 +1129,9 @@ void test_ttl_only_program_never_touches_the_led_matrix(void) {
     TEST_ASSERT_FALSE(saw(hal, "led"));
 }
 
-// None stack axis: a flat program. Nothing moves, no settle, the stack_start is ignored (even
-// a value no piezo could reach), and the first exposure is scheduled on the first tick.
+// None stack axis: a flat program. Nothing moves, the stack_start is ignored (even a value no
+// piezo could reach), and z_settle_us is honoured once as the wait before the first exposure (a
+// laser-AF move may have just happened on the host's side; the host sends 0 without a piezo).
 void test_none_axis_program_fires_without_touching_any_axis(void) {
     FakeHal hal;
     SeqEngine e(hal);
@@ -1139,7 +1140,7 @@ void test_none_axis_program_fires_without_touching_any_axis(void) {
     l.stack_axis_id = kNone;
     l.dz = 0;
     l.n_layers = 1;
-    l.z_settle_us = 0;
+    l.z_settle_us = 50000;
     l.return_to_start = 0;
     l.n_channels = 2;
     SeqChannel ch[2] = {good_channel(), good_channel()};
@@ -1153,7 +1154,8 @@ void test_none_axis_program_fires_without_touching_any_axis(void) {
     TEST_ASSERT_FALSE(saw(hal, "dac"));
     TEST_ASSERT_FALSE(saw(hal, "move"));
     TEST_ASSERT_EQUAL(2, (int)hal.plans.size());
-    TEST_ASSERT_TRUE(hal.plans[0].t_assert_us <= 200);  // no settle wait: first tick (100 us quantum)
+    TEST_ASSERT_TRUE(hal.plans[0].t_assert_us >= 50000);  // the settle, once, before the first exposure
+    TEST_ASSERT_TRUE(hal.plans[0].t_assert_us <= 50200);  // and nothing else: no move to wait for (100 us quantum)
 }
 
 // The stack_start is ignored for None: a value no axis could reach never refuses the run.
@@ -1174,10 +1176,12 @@ void test_none_axis_program_runs_again_from_any_stack_start(void) {
     TEST_ASSERT_EQUAL_UINT8((uint8_t)SeqError::None, (uint8_t)e.load(l, ch, cams, 1).error);
     const int32_t starts[2] = {-5, INT32_MAX};
     for (int i = 0; i < 2; i++) {
+        const uint32_t t0 = hal.now_us;
         TEST_ASSERT_TRUE(e.start(hal.now_us, 5000000, starts[i]));
         run_until(e, hal, hal.now_us + 1000000);
         TEST_ASSERT_EQUAL_UINT8((uint8_t)SeqState::Done, (uint8_t)e.state());
         TEST_ASSERT_EQUAL_UINT32(1, e.progress().frames_fired);
+        TEST_ASSERT_TRUE(hal.plans[i].t_assert_us - t0 <= 200);  // z_settle_us 0: the first tick (100 us quantum)
     }
     TEST_ASSERT_FALSE(saw(hal, "dac"));
     TEST_ASSERT_FALSE(saw(hal, "move"));

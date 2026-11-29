@@ -594,6 +594,7 @@ def test_a_single_plane_acquisition_without_a_piezo_runs_one_flat_burst_per_fov(
     [program] = uploaded
     assert program.loop.stack_axis_type == StackAxisType.NONE
     assert (program.loop.n_layers, program.loop.dz, program.loop.return_to_start) == (1, 0, False)
+    assert program.loop.z_settle_us == 0  # nothing can have moved before the burst: no wait
     assert status.state == SeqState.DONE and status.error == SeqError.NONE
     assert status.frames_fired == len(FLUORESCENCE)  # the last FOV's burst
     assert len(sequenced.images) == 2 * len(FLUORESCENCE)
@@ -613,6 +614,8 @@ def test_a_single_plane_acquisition_on_a_piezo_system_is_flat_and_keeps_the_piez
 
     [program] = uploaded
     assert program.loop.stack_axis_type == StackAxisType.NONE
+    # the piezo settle stays as the wait before the first exposure: laser AF may have just moved the piezo
+    assert program.loop.z_settle_us == round(control._def.MULTIPOINT_PIEZO_DELAY_MS * 1000)
     assert status.state == SeqState.DONE and status.frames_fired == len(FLUORESCENCE)
     assert [z_um for _, _, _, z_um in tracker.images] == pytest.approx([20.0] * len(FLUORESCENCE))  # the piezo's home
-    assert piezo_um == pytest.approx(20.0)  # the controller never moved it
+    assert piezo_um == pytest.approx(20.0)  # the host's piezo record is untouched by a flat run
