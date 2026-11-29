@@ -314,42 +314,99 @@ def test_a_finding_in_a_newly_staged_file_fails(tree):
     assert "scratch.py:1:8: F401 `os` imported but unused" in result.stdout
 
 
+class HookedCheckout:
+    """A repository whose software/ folder is checked by this tool in a pre-commit hook, as a main checkout or
+    as a linked worktree. mod.py has one finding, and the baseline lists it."""
+
+    def __init__(self, tmp_path: Path, linked: bool):
+        self.tmp = tmp_path
+        self.hooks = tmp_path / "hooks"
+        self.no_hooks = tmp_path / "no_hooks"
+        self.hooks.mkdir()
+        self.no_hooks.mkdir()
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        Tree(repo / "software").write_baseline({"mod.py": [OS_UNUSED]})
+        (repo / "software" / "other.py").write_text("y = 1\n", encoding="utf-8")
+        self.work = repo
+        for args in (["init", "-q"], ["add", "software"], ["commit", "-q", "-m", "first"]):
+            assert self.git(*args).returncode == 0
+        if linked:
+            self.work = tmp_path / "linked"
+            assert self.git("worktree", "add", "-q", str(self.work), cwd=repo).returncode == 0
+        hook = self.hooks / "pre-commit"
+        command = f"exec {shlex.quote(sys.executable)} {shlex.quote(str(TOOL))} --root software"
+        hook.write_text(f"#!/bin/sh\n{command}\n", encoding="utf-8")
+        hook.chmod(0o755)
+
+    def git(self, *args: str, hooks: bool = False, cwd: Path = None, env: dict = None) -> subprocess.CompletedProcess:
+        identity = ["-c", "user.name=test", "-c", "user.email=test@example.invalid"]
+        command = ["git", "-c", f"core.hooksPath={self.hooks if hooks else self.no_hooks}", *identity, *args]
+        return subprocess.run(command, cwd=cwd or self.work, env=env, capture_output=True, text=True)
+
+    def write(self, name: str, source: str) -> None:
+        (self.work / "software" / name).write_text(source, encoding="utf-8")
+
+
+@pytest.fixture(params=["main", "linked"])
+def hooked(request, tmp_path):
+    return HookedCheckout(tmp_path, linked=request.param == "linked")
+
+
 @needs_ruff
-@pytest.mark.parametrize("checkout", ["main", "linked"])
-def test_inside_a_commit_hook_the_check_answers_as_it_does_outside(tmp_path, checkout):
+def test_inside_a_commit_hook_the_check_answers_as_it_does_outside(hooked):
     # git gives a hook GIT_DIR and GIT_INDEX_FILE. From a subfolder they make a git command fail (main
     # checkout) or list paths from the top of the repository (linked worktree).
-    hooks = tmp_path / "hooks"
-    hooks.mkdir()
-    no_hooks = tmp_path / "no_hooks"
-    no_hooks.mkdir()
-    identity = ["-c", "user.name=test", "-c", "user.email=test@example.invalid"]
+    hooked.write("scratch.py", "import os\n")  # untracked, with a finding
+    hooked.write("other.py", "y = 2\n")
+    assert hooked.git("add", "software/other.py").returncode == 0
 
-    def git(cwd: Path, *args: str, hooks_path: Path = no_hooks) -> subprocess.CompletedProcess:
-        command = ["git", "-c", f"core.hooksPath={hooks_path}", *identity, *args]
-        return subprocess.run(command, cwd=cwd, capture_output=True, text=True)
-
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    Tree(repo / "software").write_baseline({"mod.py": [OS_UNUSED]})
-    for args in (["init", "-q"], ["add", "software"], ["commit", "-q", "-m", "first"]):
-        assert git(repo, *args).returncode == 0
-    work = repo
-    if checkout == "linked":
-        work = tmp_path / "linked"
-        assert git(repo, "worktree", "add", "-q", str(work)).returncode == 0
-    hook = hooks / "pre-commit"
-    hook.write_text(
-        f"#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(TOOL))} --root software\n", encoding="utf-8"
-    )
-    hook.chmod(0o755)
-    (work / "software" / "scratch.py").write_text("import os\n", encoding="utf-8")  # untracked, with a finding
-    (work / "software" / "other.py").write_text("y = 2\n", encoding="utf-8")
-    assert git(work, "add", "software/other.py").returncode == 0
-
-    commit = git(work, "commit", "-q", "-m", "second", hooks_path=hooks)
+    commit = hooked.git("commit", "-q", "-m", "second", hooks=True)
 
     assert commit.returncode == 0, commit.stdout + commit.stderr
+
+
+@needs_ruff
+def test_a_commit_of_named_files_is_not_stopped_by_another_staged_file(hooked):
+    # `git commit <path>` commits from a temporary index that holds only the named paths.
+    hooked.write("staged_for_later.py", "import sys\n")
+    assert hooked.git("add", "software/staged_for_later.py").returncode == 0
+    hooked.write("other.py", "y = 2\n")
+
+    commit = hooked.git("commit", "-q", "-m", "only other.py", "software/other.py", hooks=True)
+
+    assert commit.returncode == 0, commit.stdout + commit.stderr
+
+
+@needs_ruff
+def test_a_new_finding_staged_in_another_index_stops_the_commit(hooked):
+    index = hooked.tmp / "another_index"
+    git_dir = hooked.git("rev-parse", "--absolute-git-dir").stdout.strip()
+    index.write_bytes((Path(git_dir) / "index").read_bytes())
+    other_index = {**os.environ, "GIT_INDEX_FILE": str(index)}
+    hooked.write("new.py", "import json\n")
+    assert hooked.git("add", "software/new.py", env=other_index).returncode == 0
+
+    commit = hooked.git("commit", "-q", "-m", "new.py", hooks=True, env=other_index)
+
+    assert commit.returncode != 0
+    assert "new.py:1:8: F401 `json` imported but unused" in commit.stdout + commit.stderr
+
+
+@needs_ruff
+def test_the_index_of_another_repository_is_not_used(tree, tmp_path_factory):
+    # Run from inside repository A with A's index in the environment, on a root that is in repository B.
+    tree.write_baseline({"mod.py": [OS_UNUSED]})
+    tree.git("init", "-q")
+    tree.git("add", ".")
+    elsewhere = Tree(tmp_path_factory.mktemp("elsewhere"))
+    elsewhere.git("init", "-q")
+    elsewhere.git("add", "pyproject.toml")
+    environment = {**os.environ, "GIT_INDEX_FILE": str(elsewhere.root / ".git" / "index")}
+
+    result = tree.run(cwd=elsewhere.root, env=environment)
+
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 @needs_ruff
@@ -433,16 +490,45 @@ def test_a_file_name_outside_ascii_is_matched_whatever_the_locale(tree):
 
 @needs_ruff
 @pytest.mark.parametrize(
-    "cwd, command",
-    [(REPO, "python software/tools/ruff_baseline.py --prune"), (SOFTWARE, "python tools/ruff_baseline.py --prune")],
+    "cwd, tool_path", [(REPO, "software/tools/ruff_baseline.py"), (SOFTWARE, "tools/ruff_baseline.py")]
 )
-def test_the_prune_hint_names_the_tool_from_the_folder_it_was_run_in(tree, cwd, command):
+def test_the_prune_hint_is_the_command_for_this_folder_and_this_root(tmp_path, cwd, tool_path):
+    tree = Tree(tmp_path / "a tree")  # a space: the hint has to quote it
     tree.write_baseline({"mod.py": [OS_UNUSED]})
     tree.write_module("x = 1\n")
 
     result = tree.run(cwd=cwd)
 
-    assert command.replace("/", os.sep) in result.stdout
+    hint = f"python {tool_path.replace('/', os.sep)} --root {shlex.quote(str(tree.root))} --prune"
+    assert hint in result.stdout
+
+
+def test_the_prune_hint_names_no_root_for_the_repository_itself(tool):
+    assert "--root" not in tool.this_tool(tool.SOFTWARE)
+
+
+@needs_ruff
+def test_a_broken_config_in_an_untracked_folder_does_not_stop_the_check(tree):
+    tree.write_baseline({"mod.py": [OS_UNUSED]})
+    (tree.root / "scratch").mkdir()
+    (tree.root / "scratch" / "pyproject.toml").write_text("this is [not toml\n", encoding="utf-8")
+
+    result = tree.run()
+
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@needs_ruff
+def test_a_config_in_a_subfolder_does_not_change_the_rules_there(tree):
+    tree.write_module("x = 1\n")
+    (tree.root / "sub").mkdir()
+    (tree.root / "sub" / "ruff.toml").write_text('[lint]\nselect = ["E"]\n', encoding="utf-8")
+    (tree.root / "sub" / "inner.py").write_text("import os\n", encoding="utf-8")
+
+    result = tree.run()
+
+    assert result.returncode == 1
+    assert "sub/inner.py:1:8: F401 `os` imported but unused" in result.stdout
 
 
 @needs_ruff

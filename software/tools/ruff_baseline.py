@@ -16,6 +16,7 @@ import argparse
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 from collections import Counter
@@ -121,7 +122,7 @@ def fails(new: List[New], fixed: Baseline) -> bool:
 
 
 def report(new: List[New], fixed: Baseline, tool: str) -> str:
-    """What to tell the developer. `tool` is the command that runs this file from where they are."""
+    """What to tell the developer. `tool` is the command that runs this file from where they are (this_tool)."""
     lines = []
     if new:
         lines.append(f"New ruff findings (not in {BASELINE_NAME}):")
@@ -157,10 +158,26 @@ def run_ruff(root: Path) -> List[dict]:
     problem = version_problem(version.stdout)
     if problem:
         raise SystemExit(problem)
+    # --config: the root's pyproject.toml alone decides the rules. Left to look for itself, ruff also reads
+    # every config file in the folders below: one in a subfolder changes the rules there, and a broken one
+    # in a scratch folder stops the run. With --config, the paths in that file are taken from the current
+    # folder, hence cwd=root.
     # --no-respect-gitignore: ruff would skip a tracked file that a .gitignore pattern matches. Which files
     # count is decided from git's own list (git_files), not from ignore patterns.
+    config = ["--config", str(root / "pyproject.toml")]
     check = subprocess.run(
-        [*ruff, "check", str(root), "--output-format", "json", "--exit-zero", "--no-cache", "--no-respect-gitignore"],
+        [
+            *ruff,
+            "check",
+            ".",
+            *config,
+            "--output-format",
+            "json",
+            "--exit-zero",
+            "--no-cache",
+            "--no-respect-gitignore",
+        ],
+        cwd=root,
         capture_output=True,
         encoding="utf-8",
     )
@@ -169,11 +186,35 @@ def run_ruff(root: Path) -> List[dict]:
     return json.loads(check.stdout)
 
 
+def _git_dir(cwd: Optional[Path], env: Optional[Dict[str, str]]) -> Optional[str]:
+    try:
+        found = subprocess.run(
+            ["git", "rev-parse", "--absolute-git-dir"], cwd=cwd, env=env, capture_output=True, encoding="utf-8"
+        )
+    except OSError:
+        return None
+    return found.stdout.strip() if found.returncode == 0 else None
+
+
+def git_environment(root: Path) -> Dict[str, str]:
+    """The environment for a git command about `root`, also when this tool runs inside a git hook."""
+    # A git hook runs with GIT_DIR and GIT_INDEX_FILE set, and with GIT_DIR git answers for another folder
+    # than `root`. Without the GIT_ variables it finds the repository from `root` itself.
+    env = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
+    # The index is the exception. `git commit <path>` and `git commit -a` commit from a temporary index, and
+    # that is the one to list: it holds what this commit will contain. It is kept when the hook's
+    # repository is the one `root` is in. A relative path is relative to the hook's folder.
+    index = os.environ.get("GIT_INDEX_FILE")
+    if index:
+        hooks_repository = _git_dir(None, None)
+        if hooks_repository is not None and hooks_repository == _git_dir(root, env):
+            env["GIT_INDEX_FILE"] = os.path.abspath(index)
+    return env
+
+
 def git_files(root: Path) -> Optional[GitFiles]:
     """The files under root that git tracks, staged ones included; None when git cannot list them."""
-    # A git hook runs with GIT_DIR and GIT_INDEX_FILE set, and with those git answers for another folder
-    # than `root`. Without them it finds the repository from `root` itself.
-    env = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
+    env = git_environment(root)
     try:
         listing = subprocess.run(
             ["git", "ls-files", "-z", "-t"], cwd=root, env=env, capture_output=True, encoding="utf-8"
@@ -193,12 +234,13 @@ def git_files(root: Path) -> Optional[GitFiles]:
     return None
 
 
-def _this_tool() -> str:
-    """The command that runs this file from the current folder."""
+def this_tool(root: Path) -> str:
+    """The command that runs this file on `root` from the current folder."""
     try:
-        return f"python {os.path.relpath(__file__)}"
+        command = f"python {os.path.relpath(__file__)}"
     except ValueError:  # Windows: this file is on another drive than the current folder
-        return f"python {Path(__file__).resolve()}"
+        command = f"python {Path(__file__).resolve()}"
+    return command if root == SOFTWARE else f"{command} --root {shlex.quote(str(root))}"
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -239,7 +281,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     new, fixed = compare(baseline, now)
     if new or fixed:
-        print(report(new, fixed, _this_tool()))
+        print(report(new, fixed, this_tool(root)))
     if fails(new, fixed):
         return 1
     print(f"ruff: nothing new ({len(now)} findings, all in {BASELINE_NAME}).")
