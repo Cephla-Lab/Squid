@@ -133,14 +133,21 @@ def _beyond_the_baseline(new: List[New]) -> Dict[str, List[str]]:
 def _pairs(left: List[str], arrived: List[str]) -> List[Tuple[str, str]]:
     """Each finding of `arrived` with the finding of `left` it is; a finding of `left` is used once."""
     waiting = Counter(left)
-    pairs = []
+    pairs, reworded = [], []
+    # The same words first, for every finding: a reworded pair must not use up an entry that another
+    # finding matches word for word.
     for key in sorted(arrived):
-        candidates = [key] + sorted(waiting)  # the same words first
-        match = next((old for old in candidates if waiting[old] > 0 and same_finding(old, key)), None)
+        if waiting[key] > 0:
+            waiting[key] -= 1
+            pairs.append((key, key))
+        else:
+            reworded.append(key)
+    for key in reworded:
+        match = next((old for old in sorted(waiting) if waiting[old] > 0 and same_finding(old, key)), None)
         if match is not None:
             waiting[match] -= 1
             pairs.append((match, key))
-    return pairs
+    return sorted(pairs, key=lambda pair: pair[1])
 
 
 def moved(baseline: Baseline, now: List[Finding], old: str, new: str) -> Tuple[Baseline, List[Tuple[str, str]]]:
@@ -375,7 +382,11 @@ def main(argv: Optional[List[str]] = None) -> int:
             # Stop here. The usual report would say to prune the old file's findings, and that loses them.
             print(f"Nothing to move: no finding left {old} and entered {new_file}.")
             print(f"Name both files as {BASELINE_NAME} does: from {root}, with forward slashes.")
-            if tracked is not None and new_file not in tracked.present:
+            left_out = [name for name in (old, new_file) if name in hidden]
+            if left_out:
+                print(f"The sparse checkout leaves {' and '.join(left_out)} out, so the move cannot be checked here.")
+                print("Run it in a checkout that has both files.")
+            elif tracked is not None and new_file not in tracked.present:
                 print(f"git does not track {new_file}, and only tracked files are checked. Stage a new file first:")
                 print(f"  git add {shlex.quote(new_file)}")
             return 1

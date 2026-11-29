@@ -221,6 +221,28 @@ def test_a_moved_finding_may_gain_the_advice_ruff_adds_in_the_new_file(tool):
     assert tool.compare(after, now) == ([], {})
 
 
+def test_a_reworded_move_does_not_use_up_an_entry_that_another_finding_matches_word_for_word(tool):
+    # One import three ways in a package file: at the top (package advice), in a function (no advice), in a
+    # try block (availability advice). The plain finding must take the try-block entry and leave the
+    # package-advice entry to the finding with the same words.
+    plain = "F401 `control.utils` imported but unused"
+    in_a_try = plain + "; consider using `importlib.util.find_spec` to test for availability"
+    baseline = {"old/__init__.py": [plain + IN_A_PACKAGE, in_a_try]}
+    now = tool.findings(
+        [
+            _ruff("new/__init__.py", "F401", "`control.utils` imported but unused", row=5),
+            _ruff("new/__init__.py", "F401", f"`control.utils` imported but unused{IN_A_PACKAGE}", row=1),
+        ],
+        ROOT,
+    )
+
+    after, moves = tool.moved(baseline, now, "old/__init__.py", "new/__init__.py")
+
+    assert after == {"new/__init__.py": [plain, plain + IN_A_PACKAGE]}
+    assert set(moves) == {(in_a_try, plain), (plain + IN_A_PACKAGE, plain + IN_A_PACKAGE)}
+    assert tool.compare(after, now) == ([], {})
+
+
 @pytest.mark.parametrize(
     "one, other, same",
     [
@@ -686,6 +708,19 @@ def test_rewriting_keeps_the_findings_of_a_file_that_a_sparse_checkout_hides(spa
 
     assert result.returncode == 0, result.stdout + result.stderr
     assert sparse_tree.baseline() == {"hidden.py": [SYS_UNUSED], "mod.py": [JSON_UNUSED]}
+
+
+@needs_ruff
+def test_moving_to_a_file_that_a_sparse_checkout_hides_says_so(sparse_tree):
+    # git tracks hidden.py, so "git add" would be the wrong advice.
+    (sparse_tree.root / "mod.py").unlink()
+
+    result = sparse_tree.run("--move", "mod.py", "hidden.py")
+
+    assert result.returncode == 1
+    assert "sparse checkout leaves hidden.py out" in result.stdout
+    assert "git add" not in result.stdout
+    assert sparse_tree.baseline() == {"hidden.py": [SYS_UNUSED], "mod.py": [OS_UNUSED]}
 
 
 @needs_ruff
