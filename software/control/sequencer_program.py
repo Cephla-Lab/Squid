@@ -51,7 +51,7 @@ STATUS_BYTE_FRAMES_LO = 17
 
 # --- limits (seq_types.h) ------------------------------------------------------------------
 
-WIRE_VERSION = 2  # v2: SeqChannel grew illum_lead_us + reserved (20 -> 24 bytes)
+WIRE_VERSION = 2  # v2: SeqChannel grew illum_lead_us + reserved (20 -> 24 bytes); v2 also admits StackAxisType.NONE (same layout; older firmware answers BadStackAxis)
 WORD_BYTES = 4
 MAX_CHANNELS = 16
 MAX_CAMERAS = 8
@@ -106,6 +106,7 @@ def program_bytes(n_channels: int, n_cameras: int) -> int:
 class StackAxisType(IntEnum):
     STEPPER = 0
     PIEZO = 1
+    NONE = 2  # a flat program: n_layers 1, dz 0, no return, stack_axis_id ignored (NONE_ID)
 
 
 class Order(IntEnum):
@@ -258,7 +259,7 @@ class SeqLoopSpec(_Replaceable):
     """seq_types.h SeqLoop, minus n_channels (derived from SequencerProgram.channels)."""
 
     stack_axis_type: StackAxisType
-    stack_axis_id: int  # stepper axis id, or DAC id when PIEZO
+    stack_axis_id: int  # stepper axis id, DAC id when PIEZO, NONE_ID when NONE
     dz: int  # usteps (stepper) or DAC LSB (piezo) per layer, signed
     n_layers: int  # >= 1
     order: Order
@@ -459,6 +460,8 @@ class SequencerProgram(_Replaceable):
         move rather than discovering the problem part-way through.  detail is the offending
         channel index, or 0xFF for the start position (which is also the return target).
         """
+        if self.loop.stack_axis_type == StackAxisType.NONE:
+            return  # nothing moves: there is no range the start could leave, and SEQ_RUN's start is ignored
         if self.loop.stack_axis_type == StackAxisType.PIEZO:
             low, high = PIEZO_DAC_MIN, PIEZO_DAC_MAX  # a piezo target is a u16 DAC code
         else:
@@ -505,15 +508,27 @@ class SequencerProgram(_Replaceable):
                 f"but frames_fired is a u16 (max {MAX_FRAMES})",
             )
 
-        axis_limit = {StackAxisType.STEPPER: N_AXES, StackAxisType.PIEZO: N_DACS}.get(self.loop.stack_axis_type)
-        if axis_limit is None:
-            raise ProgramValidationError(
-                SeqError.BAD_STACK_AXIS, 0, f"unknown stack_axis_type {self.loop.stack_axis_type!r}"
-            )
-        if not 0 <= self.loop.stack_axis_id < axis_limit:
-            raise ProgramValidationError(
-                SeqError.BAD_STACK_AXIS, 0, f"stack_axis_id {self.loop.stack_axis_id} must be 0..{axis_limit - 1}"
-            )
+        if self.loop.stack_axis_type == StackAxisType.NONE:
+            # A flat program: nothing moves, so exactly one layer, no step and no return move; the axis id
+            # is ignored (seq::validate() applies the same three rules).
+            if self.loop.n_layers != 1:
+                raise ProgramValidationError(SeqError.BAD_STACK_AXIS, 0, "a NONE stack axis needs n_layers == 1")
+            if self.loop.dz != 0:
+                raise ProgramValidationError(SeqError.BAD_STACK_AXIS, 0, "a NONE stack axis needs dz == 0")
+            if self.loop.return_to_start:
+                raise ProgramValidationError(
+                    SeqError.BAD_STACK_AXIS, 0, "a NONE stack axis needs return_to_start == False"
+                )
+        else:
+            axis_limit = {StackAxisType.STEPPER: N_AXES, StackAxisType.PIEZO: N_DACS}.get(self.loop.stack_axis_type)
+            if axis_limit is None:
+                raise ProgramValidationError(
+                    SeqError.BAD_STACK_AXIS, 0, f"unknown stack_axis_type {self.loop.stack_axis_type!r}"
+                )
+            if not 0 <= self.loop.stack_axis_id < axis_limit:
+                raise ProgramValidationError(
+                    SeqError.BAD_STACK_AXIS, 0, f"stack_axis_id {self.loop.stack_axis_id} must be 0..{axis_limit - 1}"
+                )
 
         self._check_duration("wait_timeout_us", self.wait_timeout_us, 0)
         self._check_duration("z_settle_us", self.loop.z_settle_us, 0)
@@ -575,6 +590,8 @@ class SequencerProgram(_Replaceable):
                 raise ProgramValidationError(
                     SeqError.BAD_CHANNEL, i, f"intensity_dac {channel.intensity_dac} must be 0..{N_DACS - 1} or NONE_ID"
                 )
+            if self.loop.stack_axis_type == StackAxisType.NONE and channel.z_offset != 0:
+                raise ProgramValidationError(SeqError.BAD_CHANNEL, i, "channel z_offset needs a stack axis")
             # A piezo stack lives on a DAC too, and the firmware's PREP writes the stack target before the
             # intensity pre-arm: on the same DAC the intensity would replace the layer's position.
             if (
