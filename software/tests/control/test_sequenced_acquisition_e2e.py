@@ -5,6 +5,7 @@ real MultiPointWorker, the simulated controller's sequencer and the simulated ca
 import os
 import threading
 
+import pandas as pd
 import pytest
 
 import control._def
@@ -32,6 +33,7 @@ class Tracker:
         self.images = []  # (z_index, channel name, file_id, z_piezo_um), in arrival order
         self.full = []  # (time_point, region, fov, z_index, channel name), in arrival order
         self.interventions = []  # messages asking the user to step in
+        self.root = None  # the experiment folder, once the run has finished
 
     def callbacks(self) -> MultiPointControllerFunctions:
         return MultiPointControllerFunctions(
@@ -80,6 +82,12 @@ def saved_files(mpc) -> list:
             os.path.relpath(os.path.join(directory, name), root) for name in names if not name.endswith(".log")
         )
     return sorted(found)
+
+
+def coordinates_table(tracker, time_point: int = 0) -> pd.DataFrame:
+    """The coordinates.csv the acquisition wrote for one time point: a row per FOV and z level."""
+    folder = f"{time_point:0{multi_point_worker.FILE_ID_PADDING}}"
+    return pd.read_csv(os.path.join(tracker.root, folder, "coordinates.csv"))
 
 
 def run_acquisition(
@@ -150,6 +158,7 @@ def run_acquisition(
         mpc.run_acquisition()
         assert tracker.finished.wait(300), "acquisition did not finish"
         tracker.files = saved_files(mpc)
+        tracker.root = os.path.join(mpc.base_path, mpc.experiment_ID)
         return tracker, mcu.seq_status, scope.addons.piezo_stage.position if piezo else None
     finally:
         scope.close()
@@ -604,6 +613,9 @@ def test_a_single_plane_acquisition_without_a_piezo_runs_one_flat_burst_per_fov(
     ]
     assert sequenced.files == software.files
     assert piezo_um is None and software_status is None
+    table = coordinates_table(sequenced)
+    assert "z_piezo (um)" not in table.columns  # no piezo on the system: no piezo column (design 6.3)
+    assert list(table.columns) == list(coordinates_table(software).columns) and len(table) == 2
 
 
 def test_a_single_plane_acquisition_on_a_piezo_system_is_flat_and_keeps_the_piezo_metadata(
@@ -619,3 +631,4 @@ def test_a_single_plane_acquisition_on_a_piezo_system_is_flat_and_keeps_the_piez
     assert status.state == SeqState.DONE and status.frames_fired == len(FLUORESCENCE)
     assert [z_um for _, _, _, z_um in tracker.images] == pytest.approx([20.0] * len(FLUORESCENCE))  # the piezo's home
     assert piezo_um == pytest.approx(20.0)  # the host's piezo record is untouched by a flat run
+    assert list(coordinates_table(tracker)["z_piezo (um)"]) == pytest.approx([20.0])  # one FOV, one plane
