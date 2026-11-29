@@ -264,11 +264,6 @@
  "control/utils_/image_processing.py": [
   "F401 `numpy.std` imported but unused",
   "F401 `scipy.ndimage.filters.laplace` imported but unused",
-  "F821 Undefined name `ImW`",
-  "F821 Undefined name `ImW`",
-  "F821 Undefined name `imH`",
-  "F821 Undefined name `imW`",
-  "F841 Local variable `ImWs` is assigned to but never used",
   "F841 Local variable `rect` is assigned to but never used"
  ],
  "control/widgets.py": [
@@ -284,7 +279,6 @@
   "F403 `from qtpy.QtCore import *` used; unable to detect undefined names",
   "F403 `from qtpy.QtGui import *` used; unable to detect undefined names",
   "F403 `from qtpy.QtWidgets import *` used; unable to detect undefined names",
-  "F811 Redefinition of unused `update_pixel_size` from line N: `update_pixel_size` redefined here",
   "F841 Local variable `positions` is assigned to but never used",
   "F841 Local variable `retval` is assigned to but never used"
  ],
@@ -482,8 +476,7 @@
   "F541 f-string without any placeholders"
  ],
  "tools/script_create_zarr_from_acquisition.py": [
-  "F401 `re` imported but unused",
-  "F821 Undefined name `Nt_overide`"
+  "F401 `re` imported but unused"
  ],
  "tools/stitcher.py": [
   "F401 `shutil` imported but unused",
