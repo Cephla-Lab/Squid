@@ -15,6 +15,30 @@ extend-exclude = '''
 | ^/fluidics_v2/
 )'''
 
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+# The same vendor and submodule code that black leaves alone.
+extend-exclude = [
+    "drivers and libraries",
+    "control/gxipy",
+    "control/RCM_API.py",
+    "control/TUCam.py",
+    "control/dcam.py",
+    "control/dcamapi4.py",
+    "control/toupcam.py",
+    "control/toupcam_exceptions.py",
+    "control/ndviewer_light",
+    "fluidics_v2",
+]
+
+[tool.ruff.lint]
+# Pyflakes: undefined names, unused imports and variables, redefinitions, star imports.
+# CI holds the findings to ruff_baseline.json (tools/ruff_baseline.py): none may be added.
+select = ["F"]
+# F405 (a name that may come from a star import) repeats F403 (the star import itself) at every use.
+ignore = ["F405"]
+
 [tool.pytest.ini_options]
 # The two submodules carry their own test suites (and the fluidics one patches time.sleep in its
 # conftest); never collect them from software/. The rest is pytest's default list.

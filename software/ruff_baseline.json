@@ -1,0 +1,559 @@
+{
+ "control/NL5.py": [
+  "F841 Local variable `ret` is assigned to but never used"
+ ],
+ "control/NL5Widget.py": [
+  "F401 `qtpy.QtCore.Qt` imported but unused",
+  "F401 `qtpy.QtWidgets.QCheckBox` imported but unused"
+ ],
+ "control/Xeryon.py": [
+  "F401 `re` imported but unused",
+  "F841 Local variable `com_port` is assigned to but never used"
+ ],
+ "control/_def.py": [
+  "F401 `enum.auto` imported but unused"
+ ],
+ "control/camera_TIS.py": [
+  "F401 `cv2` imported but unused",
+  "F401 `gi.repository.Tcam` imported but unused; consider using `importlib.util.find_spec` to test for availability",
+  "F401 `numpy` imported but unused",
+  "F401 `scipy.misc` imported but unused",
+  "F401 `time.sleep` imported but unused",
+  "F541 f-string without any placeholders"
+ ],
+ "control/camera_andor.py": [
+  "F401 `control.utils` imported but unused",
+  "F841 Local variable `e` is assigned to but never used"
+ ],
+ "control/camera_flir.py": [
+  "F401 `argparse` imported but unused",
+  "F401 `cv2` imported but unused",
+  "F401 `numpy` imported but unused",
+  "F403 `from control._def import *` used; unable to detect undefined names",
+  "F841 Local variable `ex` is assigned to but never used",
+  "F841 Local variable `result` is assigned to but never used"
+ ],
+ "control/camera_hamamatsu.py": [
+  "F403 `from control.dcamapi4 import *` used; unable to detect undefined names",
+  "F541 f-string without any placeholders",
+  "F541 f-string without any placeholders",
+  "F841 Local variable `e` is assigned to but never used"
+ ],
+ "control/camera_ids.py": [
+  "F403 `from control._def import *` used; unable to detect undefined names",
+  "F541 f-string without any placeholders",
+  "F841 Local variable `e` is assigned to but never used"
+ ],
+ "control/camera_photometrics.py": [
+  "F401 `numpy` imported but unused",
+  "F403 `from control._def import *` used; unable to detect undefined names"
+ ],
+ "control/camera_toupcam.py": [
+  "F403 `from control._def import *` used; unable to detect undefined names",
+  "F541 f-string without any placeholders",
+  "F841 Local variable `ex` is assigned to but never used"
+ ],
+ "control/camera_tucsen.py": [
+  "F403 `from control.TUCam import *` used; unable to detect undefined names",
+  "F403 `from control._def import *` used; unable to detect undefined names",
+  "F403 `from ctypes import *` used; unable to detect undefined names",
+  "F541 f-string without any placeholders"
+ ],
+ "control/console.py": [
+  "F401 `qtpy.QtCore.QMetaObject` imported but unused",
+  "F401 `qtpy.QtCore.Qt` imported but unused",
+  "F401 `qtpy.QtWidgets.QLabel` imported but unused",
+  "F401 `qtpy.QtWidgets.QMainWindow` imported but unused",
+  "F401 `qtpy.QtWidgets.QPushButton` imported but unused",
+  "F401 `qtpy` imported but unused",
+  "F401 `rlcompleter` imported but unused",
+  "F401 `traceback` imported but unused"
+ ],
+ "control/core/core.py": [
+  "F401 `control.core.contrast_manager.ContrastManager` imported but unused",
+  "F401 `control.core.job_processing` imported but unused",
+  "F401 `control.core.multi_point_worker.MultiPointWorker` imported but unused",
+  "F401 `control.core.objective_store.ObjectiveStore` imported but unused",
+  "F401 `control.piezo.PiezoStage` imported but unused",
+  "F401 `control.serial_peripherals` imported but unused",
+  "F401 `control.utils_channel` imported but unused",
+  "F401 `enum.Enum` imported but unused",
+  "F401 `itertools` imported but unused",
+  "F401 `json` imported but unused",
+  "F401 `pandas` imported but unused",
+  "F401 `pathlib.Path` imported but unused",
+  "F401 `qtpy` imported but unused",
+  "F401 `squid.abc.CameraAcquisitionMode` imported but unused",
+  "F401 `sys` imported but unused",
+  "F401 `tempfile` imported but unused",
+  "F403 `from control._def import *` used; unable to detect undefined names",
+  "F403 `from qtpy.QtCore import *` used; unable to detect undefined names",
+  "F403 `from qtpy.QtGui import *` used; unable to detect undefined names",
+  "F403 `from qtpy.QtWidgets import *` used; unable to detect undefined names",
+  "F841 Local variable `t0` is assigned to but never used"
+ ],
+ "control/core/job_processing.py": [
+  "F401 `control._def.DownsamplingMethod` imported but unused",
+  "F401 `control._def.ZProjectionMode` imported but unused",
+  "F401 `control._def` imported but unused",
+  "F401 `imageio` imported but unused",
+  "F401 `typing.Union` imported but unused",
+  "F821 Undefined name `ZarrWriter`",
+  "F841 Local variable `saved_image` is assigned to but never used"
+ ],
+ "control/core/laser_auto_focus_controller.py": [
+  "F541 f-string without any placeholders"
+ ],
+ "control/core/live_controller.py": [
+  "F403 `from control._def import *` used; unable to detect undefined names"
+ ],
+ "control/core/memory_profiler.py": [
+  "F541 f-string without any placeholders",
+  "F541 f-string without any placeholders"
+ ],
+ "control/core/multi_point_controller.py": [
+  "F401 `enum.Enum` imported but unused",
+  "F401 `squid.abc.CameraFrame` imported but unused",
+  "F401 `typing.Any` imported but unused",
+  "F821 Undefined name `BackpressureController`",
+  "F821 Undefined name `BackpressureValues`",
+  "F821 Undefined name `BackpressureValues`",
+  "F821 Undefined name `JobRunner`",
+  "F821 Undefined name `JobRunner`",
+  "F821 Undefined name `JobRunner`",
+  "F841 Local variable `saved_image` is assigned to but never used"
+ ],
+ "control/core/multi_point_utils.py": [
+  "F821 Undefined name `np`"
+ ],
+ "control/core/multi_point_worker.py": [
+  "F403 `from control._def import *` used; unable to detect undefined names",
+  "F541 f-string without any placeholders",
+  "F841 Local variable `result` is assigned to but never used",
+  "F841 Local variable `stack_start` is assigned to but never used"
+ ],
+ "control/core/scan_coordinates.py": [
+  "F841 Local variable `actual_scan_height_mm` is assigned to but never used",
+  "F841 Local variable `actual_scan_width_mm` is assigned to but never used"
+ ],
+ "control/core/utils_ome_tiff_writer.py": [
+  "F401 `tifffile` imported but unused"
+ ],
+ "control/core_PDAF.py": [
+  "F401 `squid.camera.utils` imported but unused",
+  "F403 `from control._def import *` used; unable to detect undefined names",
+  "F403 `from qtpy.QtCore import *` used; unable to detect undefined names",
+  "F403 `from qtpy.QtWidgets import *` used; unable to detect undefined names"
+ ],
+ "control/core_displacement_measurement.py": [
+  "F401 `control.utils` imported but unused",
+  "F401 `qtpy` imported but unused",
+  "F403 `from control._def import *` used; unable to detect undefined names",
+  "F403 `from qtpy.QtCore import *` used; unable to detect undefined names",
+  "F403 `from qtpy.QtGui import *` used; unable to detect undefined names",
+  "F403 `from qtpy.QtWidgets import *` used; unable to detect undefined names"
+ ],
+ "control/core_usbspectrometer.py": [
+  "F401 `control.tracking` imported but unused",
+  "F401 `cv2` imported but unused",
+  "F401 `json` imported but unused",
+  "F401 `lxml.etree` imported but unused",
+  "F401 `math` imported but unused",
+  "F401 `pandas` imported but unused",
+  "F401 `pathlib.Path` imported but unused",
+  "F401 `pyqtgraph` imported but unused",
+  "F401 `qtpy` imported but unused",
+  "F401 `threading.Lock` imported but unused",
+  "F403 `from control._def import *` used; unable to detect undefined names",
+  "F403 `from qtpy.QtCore import *` used; unable to detect undefined names",
+  "F403 `from qtpy.QtGui import *` used; unable to detect undefined names",
+  "F403 `from qtpy.QtWidgets import *` used; unable to detect undefined names"
+ ],
+ "control/core_volumetric_imaging.py": [
+  "F401 `control.tracking` imported but unused",
+  "F401 `datetime.datetime` imported but unused",
+  "F401 `lxml.etree` imported but unused",
+  "F401 `pathlib.Path` imported but unused",
+  "F401 `qtpy` imported but unused",
+  "F401 `queue.Queue` imported but unused",
+  "F401 `threading.Lock` imported but unused",
+  "F401 `threading.Thread` imported but unused",
+  "F403 `from control._def import *` used; unable to detect undefined names",
+  "F403 `from qtpy.QtCore import *` used; unable to detect undefined names",
+  "F403 `from qtpy.QtGui import *` used; unable to detect undefined names",
+  "F403 `from qtpy.QtWidgets import *` used; unable to detect undefined names"
+ ],
+ "control/custom_multipoint_widget.py": [
+  "F401 `time` imported but unused",
+  "F403 `from qtpy.QtCore import *` used; unable to detect undefined names",
+  "F403 `from qtpy.QtGui import *` used; unable to detect undefined names",
+  "F403 `from qtpy.QtWidgets import *` used; unable to detect undefined names"
+ ],
+ "control/gallery_import.py": [
+  "F401 `typing.Dict` imported but unused"
+ ],
+ "control/gui_hcs.py": [
+  "F401 `control.lighting.IlluminationController` imported but unused",
+  "F401 `control.lighting.IntensityControlMode` imported but unused",
+  "F401 `control.lighting.ShutterControlMode` imported but unused",
+  "F401 `control.microcontroller` imported but unused",
+  "F401 `control.objective_changer_2_pos_controller.ObjectiveChanger2PosController_Simulation` imported but unused",
+  "F401 `control.objective_changer_2_pos_controller.ObjectiveChanger2PosController` imported but unused",
+  "F401 `control.workflow_runner.WorkflowRunner` imported but unused",
+  "F401 `serial` imported but unused",
+  "F401 `squid.abc.AbstractFilterWheelController` imported but unused",
+  "F403 `from control._def import *` used; unable to detect undefined names",
+  "F403 `from qtpy.QtCore import *` used; unable to detect undefined names",
+  "F403 `from qtpy.QtGui import *` used; unable to detect undefined names",
+  "F403 `from qtpy.QtWidgets import *` used; unable to detect undefined names",
+  "F811 Redefinition of unused `IntensityControlMode` from line N: `IntensityControlMode` redefined here",
+  "F811 Redefinition of unused `microcontroller` from line N: `microcontroller` redefined here"
+ ],
+ "control/microcontroller.py": [
+  "F403 `from control._def import *` used; unable to detect undefined names",
+  "F841 Local variable `bytes_avail` is assigned to but never used",
+  "F841 Local variable `e` is assigned to but never used",
+  "F841 Local variable `e` is assigned to but never used",
+  "F841 Local variable `e` is assigned to but never used",
+  "F841 Local variable `e` is assigned to but never used"
+ ],
+ "control/microscope.py": [
+  "F811 Redefinition of unused `squid.stage.utils` from line N: `squid.stage.utils` redefined here"
+ ],
+ "control/models/fluidics_protocol.py": [
+  "F402 Import `field` from line N shadowed by loop variable"
+ ],
+ "control/objective_changer_2_pos_controller.py": [
+  "F401 `os` imported but unused",
+  "F401 `sys` imported but unused",
+  "F401 `time` imported but unused",
+  "F403 `from control._def import *` used; unable to detect undefined names"
+ ],
+ "control/piezo.py": [
+  "F401 `typing.Optional` imported but unused"
+ ],
+ "control/processing_handler.py": [
+  "F401 `control.utils` imported but unused",
+  "F401 `pandas` imported but unused"
+ ],
+ "control/serial_peripherals.py": [
+  "F401 `abc` imported but unused",
+  "F401 `control.lighting.LightSourceType` imported but unused",
+  "F403 `from control._def import *` used; unable to detect undefined names",
+  "F541 f-string without any placeholders",
+  "F541 f-string without any placeholders",
+  "F541 f-string without any placeholders",
+  "F841 Local variable `b` is assigned to but never used",
+  "F841 Local variable `g` is assigned to but never used",
+  "F841 Local variable `r` is assigned to but never used",
+  "F841 Local variable `state` is assigned to but never used"
+ ],
+ "control/spectrometer_oceanoptics.py": [
+  "F401 `argparse` imported but unused",
+  "F401 `cv2` imported but unused",
+  "F403 `from control._def import *` used; unable to detect undefined names"
+ ],
+ "control/tracking.py": [
+  "F401 `control.DaSiamRPN.code.utils.get_axis_aligned_bbox` imported but unused",
+  "F401 `control.DaSiamRPN.code.vot` imported but unused"
+ ],
+ "control/utils.py": [
+  "F541 f-string without any placeholders",
+  "F841 Local variable `file` is assigned to but never used"
+ ],
+ "control/utils_/image_processing.py": [
+  "F401 `numpy.std` imported but unused",
+  "F401 `scipy.ndimage.filters.laplace` imported but unused",
+  "F821 Undefined name `ImW`",
+  "F821 Undefined name `ImW`",
+  "F821 Undefined name `imH`",
+  "F821 Undefined name `imW`",
+  "F841 Local variable `ImWs` is assigned to but never used",
+  "F841 Local variable `rect` is assigned to but never used"
+ ],
+ "control/widgets.py": [
+  "F401 `control.core.mosaic_utils.format_well_id` imported but unused",
+  "F401 `control.microcontroller.Microcontroller` imported but unused",
+  "F401 `control.models.AcquisitionChannel` imported but unused",
+  "F401 `control.models.GeneralChannelConfig` imported but unused",
+  "F401 `gc` imported but unused",
+  "F401 `qtpy` imported but unused",
+  "F401 `scipy.spatial.Delaunay` imported but unused",
+  "F401 `shutil` imported but unused",
+  "F403 `from control._def import *` used; unable to detect undefined names",
+  "F403 `from qtpy.QtCore import *` used; unable to detect undefined names",
+  "F403 `from qtpy.QtGui import *` used; unable to detect undefined names",
+  "F403 `from qtpy.QtWidgets import *` used; unable to detect undefined names",
+  "F811 Redefinition of unused `update_pixel_size` from line N: `update_pixel_size` redefined here",
+  "F841 Local variable `positions` is assigned to but never used",
+  "F841 Local variable `retval` is assigned to but never used"
+ ],
+ "control/widgets_fluidics/dialogs.py": [
+  "F401 `qtpy.QtCore.Qt` imported but unused"
+ ],
+ "control/widgets_gallery.py": [
+  "F401 `qtpy.QtGui.QFontMetrics` imported but unused"
+ ],
+ "control/widgets_gallery_details.py": [
+  "F402 Import `squid` from line N shadowed by loop variable"
+ ],
+ "control/widgets_usbspectrometer.py": [
+  "F401 `datetime.datetime` imported but unused",
+  "F401 `qtpy` imported but unused",
+  "F403 `from control._def import *` used; unable to detect undefined names",
+  "F403 `from qtpy.QtCore import *` used; unable to detect undefined names",
+  "F403 `from qtpy.QtGui import *` used; unable to detect undefined names",
+  "F403 `from qtpy.QtWidgets import *` used; unable to detect undefined names"
+ ],
+ "control/workflow_runner.py": [
+  "F402 Import `field` from line N shadowed by loop variable"
+ ],
+ "main_hcs.py": [
+  "F403 `from qtpy.QtGui import *` used; unable to detect undefined names",
+  "F403 `from qtpy.QtWidgets import *` used; unable to detect undefined names"
+ ],
+ "squid/abc.py": [
+  "F401 `dataclasses` imported but unused",
+  "F401 `squid.config.AxisConfig` imported but unused"
+ ],
+ "squid/filter_wheel_controller/cephla.py": [
+  "F403 `from control._def import *` used; unable to detect undefined names",
+  "F841 Local variable `config` is assigned to but never used"
+ ],
+ "squid/filter_wheel_controller/zaber.py": [
+  "F401 `threading` imported but unused"
+ ],
+ "squid/filter_wheel_tuning.py": [
+  "F841 Local variable `slot` is assigned to but never used"
+ ],
+ "squid/stage/cephla.py": [
+  "F401 `control.utils` imported but unused",
+  "F401 `typing.Callable` imported but unused"
+ ],
+ "squid/stage/prior.py": [
+  "F541 f-string without any placeholders",
+  "F541 f-string without any placeholders"
+ ],
+ "squid/stage/utils.py": [
+  "F541 f-string without any placeholders",
+  "F541 f-string without any placeholders"
+ ],
+ "tests/control/core/test_job_runner_pending.py": [
+  "F401 `control.core.job_processing.JobResult` imported but unused"
+ ],
+ "tests/control/core/test_job_runner_shutdown.py": [
+  "F401 `multiprocessing` imported but unused"
+ ],
+ "tests/control/core/test_memory_profiler.py": [
+  "F401 `gc` imported but unused",
+  "F401 `unittest.mock.MagicMock` imported but unused"
+ ],
+ "tests/control/core/test_plate_geometry_oracle.py": [
+  "F401 `control.utils` imported but unused"
+ ],
+ "tests/control/core/test_scan_coordinates.py": [
+  "F401 `squid.stage` imported but unused",
+  "F401 `tests.control.gui_test_stubs` imported but unused"
+ ],
+ "tests/control/models/test_confocal_models.py": [
+  "F401 `control.models.confocal_models.ConfocalModelDef` imported but unused"
+ ],
+ "tests/control/test_LiveControlWidget_offset.py": [
+  "F401 `math` imported but unused",
+  "F841 Local variable `expected_deltas` is assigned to but never used"
+ ],
+ "tests/control/test_MultiPointController.py": [
+  "F841 Local variable `all_config_count` is assigned to but never used",
+  "F841 Local variable `final_number_of_fov` is assigned to but never used"
+ ],
+ "tests/control/test_MultiPointWorker.py": [
+  "F841 Local variable `USE_NAPARI_FOR_MULTIPOINT` is assigned to but never used",
+  "F841 Local variable `napari_layer_for_false` is assigned to but never used",
+  "F841 Local variable `napari_layer_for_true` is assigned to but never used"
+ ],
+ "tests/control/test_MultiPointWorker_offsets.py": [
+  "F401 `math` imported but unused"
+ ],
+ "tests/control/test_acquisition_duty_cycle.py": [
+  "F401 `tests.control.test_MultiPointController.add_some_coordinates` imported but unused",
+  "F811 Redefinition of unused `aion_scope` from line N: `aion_scope` redefined here",
+  "F811 Redefinition of unused `aion_scope` from line N: `aion_scope` redefined here",
+  "F811 Redefinition of unused `aion_scope` from line N: `aion_scope` redefined here"
+ ],
+ "tests/control/test_filter_wheel_stack_audit.py": [
+  "F401 `time` imported but unused"
+ ],
+ "tests/control/test_filter_wheel_stack_review.py": [
+  "F401 `control.microcontroller` imported but unused"
+ ],
+ "tests/control/test_firmware_protocol.py": [
+  "F541 f-string without any placeholders",
+  "F541 f-string without any placeholders",
+  "F541 f-string without any placeholders",
+  "F541 f-string without any placeholders",
+  "F541 f-string without any placeholders",
+  "F541 f-string without any placeholders"
+ ],
+ "tests/control/test_gallery_import.py": [
+  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
+  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
+  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
+  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
+  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
+  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
+  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
+  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
+  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
+  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
+  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
+  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
+  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
+  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
+  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
+  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
+  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
+  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
+  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
+  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
+  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
+  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
+  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
+  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
+  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here"
+ ],
+ "tests/control/test_gallery_previews.py": [
+  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
+  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
+  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
+  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
+  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
+  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
+  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
+  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
+  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
+  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
+  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
+  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
+  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
+  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
+  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
+  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
+  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here"
+ ],
+ "tests/control/test_gui_config_editors.py": [
+  "F401 `pytest` imported but unused",
+  "F401 `tests.control.gui_test_stubs` imported but unused"
+ ],
+ "tests/control/test_holder_alignment_dialog.py": [
+  "F841 Local variable `session` is assigned to but never used"
+ ],
+ "tests/control/test_microcontroller.py": [
+  "F841 Local variable `micro` is assigned to but never used"
+ ],
+ "tests/control/test_microscope.py": [
+  "F401 `control.microcontroller.Microcontroller` imported but unused",
+  "F401 `control.microcontroller.SimSerial` imported but unused",
+  "F401 `squid.config` imported but unused",
+  "F401 `tests.control.test_microcontroller.get_test_micro` imported but unused"
+ ],
+ "tests/control/test_migration_script.py": [
+  "F401 `json` imported but unused"
+ ],
+ "tests/control/test_navigation_viewer_rotation.py": [
+  "F401 `control._def` imported but unused",
+  "F401 `math` imported but unused"
+ ],
+ "tests/control/test_sample_format_cache.py": [
+  "F401 `shutil` imported but unused"
+ ],
+ "tests/control/test_squid_laser_engine.py": [
+  "F841 Local variable `NUM_LASER_CH` is assigned to but never used"
+ ],
+ "tests/control/test_theme_brushes.py": [
+  "F401 `qtpy.QtWidgets.QTableWidgetItem` imported but unused",
+  "F401 `qtpy.QtWidgets.QTableWidget` imported but unused"
+ ],
+ "tests/control/test_widgets.py": [
+  "F401 `os` imported but unused",
+  "F811 Redefinition of unused `Mock` from line N: `Mock` redefined here"
+ ],
+ "tests/control/test_widgets_gallery.py": [
+  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
+  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
+  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
+  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
+  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
+  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
+  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
+  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
+  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
+  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here",
+  "F811 Redefinition of unused `saving_root` from line N: `saving_root` redefined here"
+ ],
+ "tests/squid/test_acquisition_state.py": [
+  "F401 `json` imported but unused"
+ ],
+ "tests/squid/test_camera.py": [
+  "F841 Local variable `sim_cam` is assigned to but never used"
+ ],
+ "tests/squid/test_prior_stage.py": [
+  "F401 `serial.tools.list_ports` imported but unused"
+ ],
+ "tests/squid/test_slack.py": [
+  "F401 `unittest.mock.MagicMock` imported but unused"
+ ],
+ "tests/squid/test_stage.py": [
+  "F841 Local variable `cephla_stage` is assigned to but never used"
+ ],
+ "tests/test_multiport_illumination_bugs.py": [
+  "F401 `math` imported but unused"
+ ],
+ "tools/analyze_acquisition_logs.py": [
+  "F541 f-string without any placeholders",
+  "F541 f-string without any placeholders",
+  "F541 f-string without any placeholders",
+  "F541 f-string without any placeholders",
+  "F541 f-string without any placeholders",
+  "F541 f-string without any placeholders",
+  "F541 f-string without any placeholders"
+ ],
+ "tools/benchmark_plate_view.py": [
+  "F541 f-string without any placeholders",
+  "F541 f-string without any placeholders",
+  "F541 f-string without any placeholders",
+  "F541 f-string without any placeholders",
+  "F541 f-string without any placeholders",
+  "F541 f-string without any placeholders",
+  "F541 f-string without any placeholders"
+ ],
+ "tools/camera_stress_test.py": [
+  "F841 Local variable `callback_id` is assigned to but never used"
+ ],
+ "tools/list_cameras.py": [
+  "F632 Use `==` to compare constant literals"
+ ],
+ "tools/microscope_stress_test.py": [
+  "F841 Local variable `focus_frame` is assigned to but never used",
+  "F841 Local variable `frame` is assigned to but never used"
+ ],
+ "tools/migrate_acquisition_configs.py": [
+  "F401 `control.models.ConfocalSettings` imported but unused",
+  "F841 Local variable `has_confocal` is assigned to but never used"
+ ],
+ "tools/script_create_desktop_shortcut.py": [
+  "F541 f-string without any placeholders",
+  "F541 f-string without any placeholders"
+ ],
+ "tools/script_create_zarr_from_acquisition.py": [
+  "F401 `re` imported but unused",
+  "F821 Undefined name `Nt_overide`"
+ ],
+ "tools/stitcher.py": [
+  "F401 `shutil` imported but unused",
+  "F841 Local variable `tile_downsampled_height` is assigned to but never used",
+  "F841 Local variable `tile_downsampled_width` is assigned to but never used"
+ ],
+ "tools/test_filter_wheel_w2.py": [
+  "F403 `from control._def import *` used; unable to detect undefined names"
+ ]
+}
