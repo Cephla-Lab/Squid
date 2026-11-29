@@ -49,10 +49,13 @@ int32_t SeqEngine::stack_target_for(uint16_t layer, uint8_t ch) const {
 }
 
 bool SeqEngine::stack_range_ok(int32_t start, uint8_t* bad_channel) const {
+    *bad_channel = 0xFF;
+    // A flat program (None) moves nothing: there is no range the start could leave, and
+    // SEQ_RUN's stack_start is ignored (validate() already pinned n_layers 1 and dz 0).
+    if (loop_.stack_axis_type == (uint8_t)StackAxisType::None) return true;
     const bool piezo = loop_.stack_axis_type == (uint8_t)StackAxisType::Piezo;
     const int64_t lo = piezo ? 0 : (int64_t)INT32_MIN;  // piezo target is a u16 DAC code
     const int64_t hi = piezo ? 65535 : (int64_t)INT32_MAX;
-    *bad_channel = 0xFF;
     if (start < lo || start > hi) return false;
     // Targets are linear in the layer index, so checking both ends covers every layer.
     const int64_t span = (int64_t)(loop_.n_layers - 1) * loop_.dz;
@@ -112,6 +115,14 @@ void SeqEngine::abort(SeqError e, uint32_t now_us) {
 }
 
 bool SeqEngine::command_stack(int32_t target, uint32_t now_us) {
+    if (loop_.stack_axis_type == (uint8_t)StackAxisType::None) {
+        // Nothing to move and nothing to settle: the gate is armed as already elapsed, so
+        // stack_settled() is true on the first tick and no HAL call is made.
+        (void)target;
+        settle_armed_ = true;
+        settle_done_us_ = now_us;
+        return true;
+    }
     if (loop_.stack_axis_type == (uint8_t)StackAxisType::Piezo) {
         hal_.set_dac(loop_.stack_axis_id, (uint16_t)target);  // range proven by stack_range_ok()
         settle_armed_ = true;
