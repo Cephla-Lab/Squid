@@ -515,3 +515,18 @@ def test_relative_z_goes_through_the_microscope():
     server._cmd_move_relative(dx_mm=0, dy_mm=0, dz_mm=0.1, blocking=True)
     server.microscope.move_z.assert_called_once_with(0.1, blocking=True)
     server.microscope.stage.move_z.assert_not_called()
+
+
+def test_abort_acquisition_asks_the_controller_to_abort():
+    from unittest.mock import create_autospec
+
+    from control.core.multi_point_controller import MultiPointController
+
+    server = create_mock_server()
+    # autospec: the stand-in has only what MultiPointController has, so a method name that is not there fails.
+    server.multipoint_controller = create_autospec(MultiPointController, instance=True)
+    server.multipoint_controller.acquisition_in_progress.return_value = True
+
+    assert server._cmd_abort_acquisition() == {"aborted": True}
+
+    server.multipoint_controller.request_abort_acquisition.assert_called_once_with()

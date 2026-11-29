@@ -579,7 +579,7 @@ def test_saving_settings_changed_after_startup_apply_to_the_next_acquisition(tmp
 def test_user_abort_reports_user_abort():
     scope, tt, mpc = _controller_with_tracker()
     mpc.run_acquisition()
-    mpc.request_abort_aquisition()
+    mpc.request_abort_acquisition()
     assert tt.finished_event.wait(30)
     mpc.thread.join(10)
 

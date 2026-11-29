@@ -897,12 +897,7 @@ class MicroscopeControlServer:
         if not self.multipoint_controller.acquisition_in_progress():
             raise RuntimeError("No acquisition in progress")
 
-        # Use the controller's abort mechanism (handle both spellings for compatibility)
-        if hasattr(self.multipoint_controller, "request_abort_acquisition"):
-            self.multipoint_controller.request_abort_acquisition()
-        else:
-            # Legacy misspelled method name
-            self.multipoint_controller.request_abort_aquisition()
+        self.multipoint_controller.request_abort_acquisition()
         return {"aborted": True}
 
     def _get_widget_for_type(self, widget_type: str):

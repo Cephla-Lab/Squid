@@ -40,7 +40,7 @@ class QtImagingHandle:
 
     def abort(self) -> None:
         try:
-            self._controller.request_abort_aquisition()
+            self._controller.request_abort_acquisition()
         except Exception:
             squid.logging.get_logger(__name__).exception("Failed to request acquisition abort")
 

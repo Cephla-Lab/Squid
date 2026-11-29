@@ -1109,7 +1109,7 @@ class MultiPointController:
                     acquisition_parameters=acquisition_params,
                     callbacks=updated_callbacks,
                     abort_requested_fn=lambda: self.abort_acqusition_requested,
-                    request_abort_fn=self.request_abort_aquisition,
+                    request_abort_fn=self.request_abort_acquisition,
                     extra_job_classes=[],
                     alignment_widget=self._alignment_widget,
                     slack_notifier=self._slack_notifier,
@@ -1355,8 +1355,17 @@ class MultiPointController:
         ending_pos = self.stage.get_pos()
         self.callbacks.signal_current_fov(ending_pos.x_mm, ending_pos.y_mm)
 
-    def request_abort_aquisition(self):
+    def request_abort_acquisition(self):
         self.abort_acqusition_requested = True
+
+    def request_abort_aquisition(self):
+        """The old, misspelled name of request_abort_acquisition.
+
+        It stays while open pull requests still call it: they merge without a conflict, and without this an
+        abort from their code would raise. tests/test_retired_names.py fails on every use, so each of them
+        is told to switch. Remove this method, and its entry there, when no open pull request uses the name.
+        """
+        self.request_abort_acquisition()
 
     def validate_acquisition_settings(self) -> bool:
         """Validate settings before starting acquisition"""
@@ -1435,7 +1444,7 @@ class MultiPointController:
         # Abort any running acquisition
         try:
             if self.acquisition_in_progress():
-                self.request_abort_aquisition()
+                self.request_abort_acquisition()
                 if self.thread is not None:
                     self.thread.join(timeout=timeout_s)
                     if self.thread.is_alive():
