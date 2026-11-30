@@ -39,42 +39,97 @@ def test_led_matrix_colour_factors_changed_while_running_reach_the_next_illumina
     assert sent == [pytest.approx((level * 0.25, level * 0.5, level * 0.75))]
 
 
-def _worker_stand_in():
-    """Enough of a MultiPointWorker for the two methods that choose the contrast autofocus channel."""
+def _controller_with_contrast_autofocus(monkeypatch):
+    """A simulated controller with contrast autofocus on, and the names of the channels autofocus asked for."""
+    import tests.control.test_stubs as ts
+    from tests.control.test_MultiPointController import CountingTracker, add_some_coordinates, select_some_configs
+
+    monkeypatch.setattr(control._def, "MERGE_CHANNELS", False)
+    scope = control.microscope.Microscope.build_from_global_config(True)
+    tracker = CountingTracker()
+    controller = ts.get_test_multi_point_controller(microscope=scope, callbacks=tracker.get_callbacks())
+    add_some_coordinates(controller)
+    select_some_configs(controller, scope.objective_store.current_objective)
+    controller.set_af_flag(True)
+    asked_for = []
+    real_lookup = controller.liveController.get_channel_by_name
+
+    def lookup(objective, name):
+        asked_for.append(name)
+        return real_lookup(objective, name)
+
+    monkeypatch.setattr(controller.liveController, "get_channel_by_name", lookup)
+    channels = [c.name for c in controller.liveController.get_channels(scope.objective_store.current_objective)]
+    return scope, tracker, controller, asked_for, channels
+
+
+def test_the_autofocus_channel_changed_in_preferences_is_the_one_the_next_acquisition_focuses_with(monkeypatch):
+    scope, tracker, controller, asked_for, channels = _controller_with_contrast_autofocus(monkeypatch)
+    other = next(name for name in channels if name != control._def.MULTIPOINT_AUTOFOCUS_CHANNEL)
+    # What saving the Preferences dialog does.
+    monkeypatch.setattr(control._def, "MULTIPOINT_AUTOFOCUS_CHANNEL", other)
+
+    controller.run_acquisition()
+    assert tracker.finished_event.wait(60)
+    controller.thread.join(10)
+    scope.close()
+
+    assert controller.last_end_reason == "completed"
+    assert asked_for and set(asked_for) == {other}
+
+
+def test_an_acquisition_keeps_the_autofocus_channel_it_started_with(monkeypatch):
+    # Preferences can be saved while a run is in progress, also with a name that is no channel.
+    scope, tracker, controller, asked_for, channels = _controller_with_contrast_autofocus(monkeypatch)
+    started_with = control._def.MULTIPOINT_AUTOFOCUS_CHANNEL
+    changed = []
+
+    def change_at_the_first_image(frame, info):
+        if not changed:
+            changed.append(True)
+            monkeypatch.setattr(control._def, "MULTIPOINT_AUTOFOCUS_CHANNEL", "no such channel")
+
+    import dataclasses
+
+    controller.callbacks = dataclasses.replace(controller.callbacks, signal_new_image=change_at_the_first_image)
+
+    controller.run_acquisition()
+    assert tracker.finished_event.wait(60)
+    controller.thread.join(10)
+    scope.close()
+
+    assert changed and controller.last_end_reason == "completed"
+    assert set(asked_for) == {started_with}
+
+
+def test_an_acquisition_with_an_autofocus_channel_that_does_not_exist_is_refused_at_the_start(monkeypatch):
+    scope, tracker, controller, asked_for, channels = _controller_with_contrast_autofocus(monkeypatch)
+    monkeypatch.setattr(control._def, "MULTIPOINT_AUTOFOCUS_CHANNEL", "no such channel")
+
+    controller.run_acquisition()
+    assert tracker.finished_event.wait(30)
+    scope.close()
+
+    assert controller.last_end_reason == "failed_to_start"
+    assert tracker.image_count == 0
+
+
+def test_the_autofocus_channel_counts_among_the_wavelengths_of_the_run():
     from unittest.mock import MagicMock
+
+    from control.core.multi_point_worker import MultiPointWorker
 
     worker = MagicMock()
     worker.do_autofocus = True
     worker.do_reflection_af = False
-    worker.NZ = 1
-    worker.af_fov_count = 0
     worker.selected_configurations = []
-    return worker
+    worker._autofocus_channel_name = "Fluorescence 561 nm Ex"
+    worker.liveController.get_channel_by_name.return_value.get_illumination_wavelength.return_value = 561
 
+    wavelengths = MultiPointWorker._compute_illumination_wavelengths(worker)
 
-def test_the_autofocus_channel_changed_while_running_is_the_one_the_next_acquisition_focuses_with(monkeypatch):
-    from control.core.multi_point_worker import MultiPointWorker
-
-    # What saving the Preferences dialog does.
-    monkeypatch.setattr(control._def, "MULTIPOINT_AUTOFOCUS_CHANNEL", "Fluorescence 561 nm Ex")
-    worker = _worker_stand_in()
-
-    MultiPointWorker.perform_autofocus(worker, "region_1", 0)
-
-    asked_for = [call.args[1] for call in worker.liveController.get_channel_by_name.call_args_list]
-    assert asked_for == ["Fluorescence 561 nm Ex"]
-
-
-def test_the_autofocus_channel_changed_while_running_counts_among_the_wavelengths_of_the_run(monkeypatch):
-    from control.core.multi_point_worker import MultiPointWorker
-
-    monkeypatch.setattr(control._def, "MULTIPOINT_AUTOFOCUS_CHANNEL", "Fluorescence 561 nm Ex")
-    worker = _worker_stand_in()
-
-    MultiPointWorker._compute_illumination_wavelengths(worker)
-
-    asked_for = [call.args[1] for call in worker.liveController.get_channel_by_name.call_args_list]
-    assert asked_for == ["Fluorescence 561 nm Ex"]
+    assert wavelengths == [561]
+    assert worker.liveController.get_channel_by_name.call_args.args[1] == "Fluorescence 561 nm Ex"
 
 
 def test_the_default_saving_path_changed_while_running_is_offered_when_no_path_was_used_before(tmp_path, monkeypatch):

@@ -178,6 +178,12 @@ def check_ram_available_with_error_dialog(
     return True
 
 
+# The largest LED matrix colour factor Preferences accepts. A factor above 1 raises one colour at low
+# intensities (a shipped configuration uses 1.8); the level sent to the controller is capped at full scale.
+# A control limited to 1.0 showed such a factor as 1.0, and any Save then wrote 1.0.
+LED_MATRIX_FACTOR_MAX = 10.0
+
+
 def get_last_used_saving_path() -> str:
     """Get the last used saving path from cache file, or return the default."""
     cache_file = "cache/last_saving_path.txt"
@@ -1810,19 +1816,19 @@ class PreferencesDialog(QDialog):
         hw_layout.addRow("Filter Wheel Completion Window *:", self.wheel_window_spinbox)
 
         self.led_r_factor = QDoubleSpinBox()
-        self.led_r_factor.setRange(0.0, 1.0)
+        self.led_r_factor.setRange(0.0, LED_MATRIX_FACTOR_MAX)
         self.led_r_factor.setSingleStep(0.1)
         self.led_r_factor.setValue(self._get_config_float("GENERAL", "led_matrix_r_factor", 1.0))
         hw_layout.addRow("LED Matrix R Factor:", self.led_r_factor)
 
         self.led_g_factor = QDoubleSpinBox()
-        self.led_g_factor.setRange(0.0, 1.0)
+        self.led_g_factor.setRange(0.0, LED_MATRIX_FACTOR_MAX)
         self.led_g_factor.setSingleStep(0.1)
         self.led_g_factor.setValue(self._get_config_float("GENERAL", "led_matrix_g_factor", 1.0))
         hw_layout.addRow("LED Matrix G Factor:", self.led_g_factor)
 
         self.led_b_factor = QDoubleSpinBox()
-        self.led_b_factor.setRange(0.0, 1.0)
+        self.led_b_factor.setRange(0.0, LED_MATRIX_FACTOR_MAX)
         self.led_b_factor.setSingleStep(0.1)
         self.led_b_factor.setValue(self._get_config_float("GENERAL", "led_matrix_b_factor", 1.0))
         hw_layout.addRow("LED Matrix B Factor:", self.led_b_factor)

@@ -366,6 +366,21 @@ class TestChangeDetection:
 
         assert needs_restart == {"Enable Flexible Multipoint *": True, "Enable Tracking *": True}
 
+    def test_an_led_factor_above_one_in_the_config_is_kept_when_preferences_are_saved(
+        self, qtbot, sample_config, temp_config_file, sync_def_with_config, monkeypatch
+    ):
+        # configuration_squid_6060.ini ships a red factor of 1.8. A control limited to 1.0 showed 1.0, and any
+        # Save then wrote 1.0.
+        sample_config.set("GENERAL", "led_matrix_r_factor", "1.8")
+        monkeypatch.setattr(control._def, "LED_MATRIX_R_FACTOR", 1.8)
+        dialog = control.widgets.PreferencesDialog(sample_config, temp_config_file)
+        qtbot.addWidget(dialog)
+
+        assert dialog.led_r_factor.value() == pytest.approx(1.8)
+        assert not [change for change in dialog._get_changes() if "LED Matrix" in change[0]]
+        dialog._apply_live_settings()
+        assert control._def.LED_MATRIX_R_FACTOR == pytest.approx(1.8)
+
     def test_every_tab_that_marks_a_setting_with_an_asterisk_says_what_it_means(self, preferences_dialog):
         from qtpy.QtWidgets import QLabel
 
