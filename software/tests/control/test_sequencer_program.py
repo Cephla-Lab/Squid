@@ -419,6 +419,24 @@ class TestValidate:
         )
         stepper.validate()
 
+    def test_rejects_a_filter_wheel_that_is_the_stepper_stack_axis(self):
+        """A stepper stack axis and a filter wheel are both motor axes, and the firmware's PREP commands the stack
+        move and then the filter move: on one axis the filter target would replace the layer's position (twin of
+        the firmware check)."""
+        channels = (SeqChannelSpec(exposure_us=100), SeqChannelSpec(exposure_us=100, filter_wheel=2, filter_target=50))
+        stepper = minimal_program(
+            loop=minimal_program().loop.replace(stack_axis_type=StackAxisType.STEPPER, stack_axis_id=2),
+            channels=channels,
+        )
+        with pytest.raises(ProgramValidationError) as exc:
+            stepper.validate()
+        assert (exc.value.error, exc.value.detail) == (SeqError.BAD_CHANNEL, 1)
+        # A piezo stack is on a DAC, not on a motor axis: the same id is a different thing there.
+        minimal_program(
+            loop=minimal_program().loop.replace(stack_axis_type=StackAxisType.PIEZO, stack_axis_id=2),
+            channels=channels,
+        ).validate()
+
     def test_reports_the_offending_channel_index_as_detail(self):
         channels = (SeqChannelSpec(exposure_us=100), SeqChannelSpec(exposure_us=0))
         with pytest.raises(ProgramValidationError) as exc:

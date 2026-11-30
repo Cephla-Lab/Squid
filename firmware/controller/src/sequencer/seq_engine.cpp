@@ -56,13 +56,20 @@ void SeqEngine::step_to_layer_channel(uint32_t k, uint16_t* layer, uint8_t* ch) 
 }
 
 int32_t SeqEngine::stack_target_for(uint16_t layer, uint8_t ch) const {
-    return stack_start_ + (int32_t)layer * loop_.dz + channels_[ch].z_offset;
+    // In 64 bits: layer * dz can leave int32 although the target does not. The narrowing is safe,
+    // stack_range_ok() has proven that every target of the run fits before anything moved.
+    return (int32_t)((int64_t)stack_start_ + (int64_t)layer * loop_.dz + channels_[ch].z_offset);
 }
 
 bool SeqEngine::stack_range_ok(int32_t start, uint8_t* bad_channel) const {
-    const bool piezo = loop_.stack_axis_type == (uint8_t)StackAxisType::Piezo;
-    const int64_t lo = piezo ? 0 : (int64_t)INT32_MIN;  // piezo target is a u16 DAC code
-    const int64_t hi = piezo ? 65535 : (int64_t)INT32_MAX;
+    int64_t lo = 0, hi = 65535;  // a piezo target is a u16 DAC code
+    if (loop_.stack_axis_type == (uint8_t)StackAxisType::Stepper) {
+        // A stepper refuses a move outside its travel limits, which would stop the run part-way.
+        int32_t axis_lo = INT32_MIN, axis_hi = INT32_MAX;
+        hal_.axis_limits(loop_.stack_axis_id, &axis_lo, &axis_hi);
+        lo = axis_lo;
+        hi = axis_hi;
+    }
     *bad_channel = 0xFF;
     if (start < lo || start > hi) return false;
     // Targets are linear in the layer index, so checking both ends covers every layer.

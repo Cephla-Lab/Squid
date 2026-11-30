@@ -585,6 +585,20 @@ class SequencerProgram(_Replaceable):
                 raise ProgramValidationError(
                     SeqError.BAD_CHANNEL, i, f"intensity_dac {channel.intensity_dac} must be 0..{N_DACS - 1} or NONE_ID"
                 )
+            # A stepper stack axis is a motor axis like a filter wheel, and the firmware's PREP commands the
+            # stack move and then the filter move: on the same axis the filter target would replace the
+            # layer's position.
+            if (
+                self.loop.stack_axis_type == StackAxisType.STEPPER
+                and channel.filter_wheel != NONE_ID
+                and channel.filter_wheel == self.loop.stack_axis_id
+            ):
+                raise ProgramValidationError(
+                    SeqError.BAD_CHANNEL,
+                    i,
+                    f"filter_wheel {channel.filter_wheel} is the stepper stack axis: the filter move would "
+                    "replace the layer's stack target",
+                )
             # A piezo stack lives on a DAC too, and the firmware's PREP writes the stack target before the
             # intensity pre-arm: on the same DAC the intensity would replace the layer's position.
             if (

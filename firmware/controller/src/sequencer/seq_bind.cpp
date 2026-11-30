@@ -35,6 +35,25 @@ class TeensySeqHal : public seq::SeqHal {
                !tmc4361A_isRunning(&tmc4361[a], stage_PID_enabled[a]);
     }
 
+    // What a move on this axis is held to: tmc4361A_moveTo() refuses a target outside the chip
+    // struct's xmin..xmax (a homing sweep can narrow them), and for Z do_focus_control() clamps
+    // the target to Z_NEG_LIMIT..Z_POS_LIMIT once the run has ended. The intersection, so a run
+    // that is accepted cannot be refused or pulled back part-way.
+    void axis_limits(uint8_t axis_id, int32_t* lo, int32_t* hi) override {
+        const uint8_t a = protocol_axis_to_internal(axis_id);
+        if (a == 0xFF) {  // not a motor axis: an empty range refuses every stack
+            *lo = 0;
+            *hi = -1;
+            return;
+        }
+        *lo = tmc4361[a].xmin;
+        *hi = tmc4361[a].xmax;
+        if (a == z) {
+            if (Z_NEG_LIMIT > *lo) *lo = (int32_t)Z_NEG_LIMIT;
+            if (Z_POS_LIMIT < *hi) *hi = (int32_t)Z_POS_LIMIT;
+        }
+    }
+
     // Loop-context SPI; the engine only calls this during PREP.
     void set_dac(uint8_t dac_id, uint16_t value) override { set_DAC8050x_output(dac_id, value); }
 

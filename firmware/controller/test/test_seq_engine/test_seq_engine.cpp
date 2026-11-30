@@ -977,6 +977,148 @@ void test_stack_range_accounts_for_channel_offsets_and_negative_dz(void) {
     }
 }
 
+// --- A stepper stack is checked against the travel limits the HAL answers for its axis ---------
+
+// Z stepper, 5 layers x 16 usteps (a span of 64), two channels, no return move.
+static SeqLoop stepper_loop() {
+    SeqLoop l = good_loop();
+    l.stack_axis_type = (uint8_t)StackAxisType::Stepper;
+    l.stack_axis_id = 2;  // Z
+    l.dz = 16;
+    l.n_layers = 5;
+    l.return_to_start = 0;
+    l.n_channels = 2;
+    return l;
+}
+
+void test_a_stepper_stack_one_ustep_past_the_high_limit_is_refused_before_anything_moves(void) {
+    FakeHal hal;
+    SeqEngine e(hal);
+    hal.axis_hi[2] = 1064;
+    SeqChannel ch[2] = {good_channel(), good_channel()};
+    ch[1].z_offset = 1;  // from 1000: channel 0 ends at 1064, channel 1 at 1065
+    SeqCameraConfig cams[1] = {cam_level()};
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)SeqError::None, (uint8_t)e.load(stepper_loop(), ch, cams, 1).error);
+    TEST_ASSERT_TRUE(e.start(hal.now_us, 5000000, 1000));
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)SeqState::Failed, (uint8_t)e.state());
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)SeqError::StackOutOfRange, e.progress().abort_error);
+    TEST_ASSERT_EQUAL_UINT8(1, e.progress().abort_detail);  // the offending channel
+    TEST_ASSERT_FALSE(saw(hal, "move"));
+    TEST_ASSERT_FALSE(saw(hal, "expose"));
+}
+
+void test_the_same_stepper_stack_one_ustep_lower_runs(void) {
+    FakeHal hal;
+    SeqEngine e(hal);
+    hal.axis_hi[2] = 1064;
+    SeqChannel ch[2] = {good_channel(), good_channel()};
+    ch[1].z_offset = 1;  // from 999: channel 1 ends exactly on the limit
+    SeqCameraConfig cams[1] = {cam_level()};
+    e.load(stepper_loop(), ch, cams, 1);
+    TEST_ASSERT_TRUE(e.start(hal.now_us, 5000000, 999));
+    run_until(e, hal, 2000000);
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)SeqState::Done, (uint8_t)e.state());
+    TEST_ASSERT_EQUAL_UINT32(10, e.progress().frames_fired);
+}
+
+// The start is the first plane and, with return_to_start, the return destination.
+void test_a_stepper_start_below_the_low_limit_names_the_start(void) {
+    FakeHal hal;
+    SeqEngine e(hal);
+    hal.axis_lo[2] = 1001;
+    SeqChannel ch[2] = {good_channel(), good_channel()};
+    SeqCameraConfig cams[1] = {cam_level()};
+    e.load(stepper_loop(), ch, cams, 1);
+    TEST_ASSERT_TRUE(e.start(hal.now_us, 5000000, 1000));
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)SeqState::Failed, (uint8_t)e.state());
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)SeqError::StackOutOfRange, e.progress().abort_error);
+    TEST_ASSERT_EQUAL_UINT8(0xFF, e.progress().abort_detail);
+    TEST_ASSERT_FALSE(saw(hal, "move"));
+}
+
+void test_a_downward_stepper_stack_is_checked_against_the_low_limit(void) {
+    FakeHal hal;
+    SeqEngine e(hal);
+    hal.axis_lo[2] = 1000 - 63;  // the last plane is 1000 - 64
+    SeqLoop l = stepper_loop();
+    l.dz = -16;
+    SeqChannel ch[2] = {good_channel(), good_channel()};
+    SeqCameraConfig cams[1] = {cam_level()};
+    e.load(l, ch, cams, 1);
+    TEST_ASSERT_TRUE(e.start(hal.now_us, 5000000, 1000));
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)SeqState::Failed, (uint8_t)e.state());
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)SeqError::StackOutOfRange, e.progress().abort_error);
+    TEST_ASSERT_EQUAL_UINT8(0, e.progress().abort_detail);
+    TEST_ASSERT_FALSE(saw(hal, "move"));
+}
+
+// The check is done in 64 bits: a span that leaves int32 is refused, not wrapped into range.
+void test_the_stepper_range_check_cannot_overflow(void) {
+    FakeHal hal;  // limits left at the whole int32 range
+    SeqEngine e(hal);
+    SeqLoop l = stepper_loop();
+    l.dz = 1000;
+    SeqChannel ch[2] = {good_channel(), good_channel()};
+    SeqCameraConfig cams[1] = {cam_level()};
+    e.load(l, ch, cams, 1);
+    TEST_ASSERT_TRUE(e.start(hal.now_us, 5000000, INT32_MAX - 10));
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)SeqState::Failed, (uint8_t)e.state());
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)SeqError::StackOutOfRange, e.progress().abort_error);
+    TEST_ASSERT_FALSE(saw(hal, "move"));
+}
+
+// SEQ_RUN with a channel selector visits that channel's planes only, on a stepper too.
+void test_on_a_stepper_only_the_selected_channel_is_range_checked(void) {
+    SeqChannel ch[2] = {good_channel(), good_channel()};
+    ch[1].z_offset = 1;  // from 1000: channel 1 would end one ustep past the limit
+    SeqCameraConfig cams[1] = {cam_level()};
+    {
+        FakeHal hal;
+        SeqEngine e(hal);
+        hal.axis_hi[2] = 1064;
+        e.load(stepper_loop(), ch, cams, 1);
+        TEST_ASSERT_TRUE(e.start(hal.now_us, 5000000, 1000, 0));
+        run_until(e, hal, 2000000);
+        TEST_ASSERT_EQUAL_UINT8((uint8_t)SeqState::Done, (uint8_t)e.state());
+        TEST_ASSERT_EQUAL_UINT32(5, e.progress().frames_fired);
+    }
+    {
+        FakeHal hal;
+        SeqEngine e(hal);
+        hal.axis_hi[2] = 1064;
+        e.load(stepper_loop(), ch, cams, 1);
+        TEST_ASSERT_TRUE(e.start(hal.now_us, 5000000, 1000, 1));
+        TEST_ASSERT_EQUAL_UINT8((uint8_t)SeqState::Failed, (uint8_t)e.state());
+        TEST_ASSERT_EQUAL_UINT8((uint8_t)SeqError::StackOutOfRange, e.progress().abort_error);
+        TEST_ASSERT_EQUAL_UINT8(1, e.progress().abort_detail);
+        TEST_ASSERT_FALSE(saw(hal, "move"));
+    }
+}
+
+// start + layer * dz is in range for every layer here, but 2 * INT32_MAX is not an int32: the
+// target is computed in 64 bits and narrowed once the range check has proven it fits.
+void test_stack_targets_are_computed_without_int32_overflow(void) {
+    FakeHal hal;
+    SeqEngine e(hal);
+    SeqLoop l = stepper_loop();
+    l.dz = INT32_MAX;
+    l.n_layers = 3;
+    l.n_channels = 1;
+    SeqChannel ch[1] = {good_channel()};
+    SeqCameraConfig cams[1] = {cam_level()};
+    e.load(l, ch, cams, 1);
+    TEST_ASSERT_TRUE(e.start(hal.now_us, 5000000, INT32_MIN));
+    run_until(e, hal, 2000000);
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)SeqState::Done, (uint8_t)e.state());
+    std::vector<long> targets;
+    for (size_t i = 0; i < hal.calls.size(); i++)
+        if (hal.calls[i].what == "move") targets.push_back(hal.calls[i].b);
+    TEST_ASSERT_EQUAL(3, (int)targets.size());
+    TEST_ASSERT_EQUAL_INT32(INT32_MIN, (int32_t)targets[0]);
+    TEST_ASSERT_EQUAL_INT32(-1, (int32_t)targets[1]);
+    TEST_ASSERT_EQUAL_INT32(INT32_MAX - 1, (int32_t)targets[2]);
+}
+
 // E4: an interlock / watchdog abort must go THROUGH the engine (so the run fails visibly
 // instead of silently producing dark frames), and any failure stops motion too.
 void test_abort_turns_everything_off_and_stops_motion(void) {
@@ -1240,6 +1382,13 @@ int main(int, char**) {
     RUN_TEST(test_durations_beyond_the_wrap_safe_range_are_rejected);
     RUN_TEST(test_stack_leaving_the_piezo_range_fails_before_anything_moves);
     RUN_TEST(test_stack_range_accounts_for_channel_offsets_and_negative_dz);
+    RUN_TEST(test_a_stepper_stack_one_ustep_past_the_high_limit_is_refused_before_anything_moves);
+    RUN_TEST(test_the_same_stepper_stack_one_ustep_lower_runs);
+    RUN_TEST(test_a_stepper_start_below_the_low_limit_names_the_start);
+    RUN_TEST(test_a_downward_stepper_stack_is_checked_against_the_low_limit);
+    RUN_TEST(test_the_stepper_range_check_cannot_overflow);
+    RUN_TEST(test_on_a_stepper_only_the_selected_channel_is_range_checked);
+    RUN_TEST(test_stack_targets_are_computed_without_int32_overflow);
     RUN_TEST(test_abort_turns_everything_off_and_stops_motion);
     RUN_TEST(test_abort_during_exposure_is_terminal_immediately);
     RUN_TEST(test_done_waits_for_the_stepper_return_move);

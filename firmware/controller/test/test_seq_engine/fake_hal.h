@@ -24,6 +24,9 @@ struct FakeHal : seq::SeqHal {
     // SeqCameraConfig.ready_line
     bool ready_lines[10] = {true, true, true, true, true, true, true, true, true, true};
     bool fail_next_move = false;
+    // Travel limits per axis; the whole int32 range unless a test narrows them.
+    int32_t axis_lo[8] = {INT32_MIN, INT32_MIN, INT32_MIN, INT32_MIN, INT32_MIN, INT32_MIN, INT32_MIN, INT32_MIN};
+    int32_t axis_hi[8] = {INT32_MAX, INT32_MAX, INT32_MAX, INT32_MAX, INT32_MAX, INT32_MAX, INT32_MAX, INT32_MAX};
 
     bool start_axis_move(uint8_t axis, int32_t target) override {
         calls.push_back({"move", now_us, axis, target});
@@ -38,6 +41,10 @@ struct FakeHal : seq::SeqHal {
     bool axis_in_position(uint8_t axis) override {
         if (moving[axis] && now_us >= move_done_at_us[axis]) moving[axis] = false;
         return !moving[axis];
+    }
+    void axis_limits(uint8_t axis, int32_t* lo, int32_t* hi) override {
+        *lo = axis_lo[axis];
+        *hi = axis_hi[axis];
     }
     void set_dac(uint8_t dac, uint16_t v) override { calls.push_back({"dac", now_us, dac, v}); }
     void set_led_pattern(uint8_t p) override { calls.push_back({"led", now_us, p, 0}); }
