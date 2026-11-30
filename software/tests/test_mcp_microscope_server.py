@@ -37,3 +37,22 @@ def test_a_tool_call_is_forwarded_as_its_command():
 
     assert send.call_args.args[:2] == ("move_to", {"x_mm": 1.0})
     assert json.loads(content[0].text) == {"moved_to": {"x_mm": 1.0}}
+
+
+def test_a_list_parameter_keeps_the_type_of_its_items():
+    # Some agent clients refuse a tool whose list parameter does not say what the list holds.
+    schema = {
+        "description": "Run an acquisition.",
+        "parameters": {
+            "channels": {"type": "array", "items": {"type": "string"}, "description": "Channel names"},
+            "wells": {"type": "string"},
+        },
+        "required": ["channels"],
+    }
+
+    tool = mcp_microscope_server.schema_to_mcp_tool("run_acquisition", schema)
+
+    assert tool.inputSchema["properties"] == {
+        "channels": {"type": "array", "items": {"type": "string"}, "description": "Channel names"},
+        "wells": {"type": "string"},
+    }
