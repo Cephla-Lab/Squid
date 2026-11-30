@@ -626,8 +626,8 @@ def test_a_single_plane_acquisition_on_a_piezo_system_is_flat_and_keeps_the_piez
 
     [program] = uploaded
     assert program.loop.stack_axis_type == StackAxisType.NONE
-    # the piezo settle stays as the wait before the first exposure: laser AF may have just moved the piezo
-    assert program.loop.z_settle_us == round(control._def.MULTIPOINT_PIEZO_DELAY_MS * 1000)
+    # no settle in the program: it moves nothing, and the worker settles the piezo after its own laser-AF move
+    assert program.loop.z_settle_us == 0
     assert status.state == SeqState.DONE and status.frames_fired == len(FLUORESCENCE)
     assert [z_um for _, _, _, z_um in tracker.images] == pytest.approx([20.0] * len(FLUORESCENCE))  # the piezo's home
     assert piezo_um == pytest.approx(20.0)  # the host's piezo record is untouched by a flat run

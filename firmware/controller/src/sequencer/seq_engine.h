@@ -64,7 +64,8 @@ class SeqEngine {
     void begin_prep(uint32_t k, uint32_t now_us);   // moves + DAC pre-arm + LED
     // Command the stack axis (piezo DAC write or stepper move) and arm the settle gate.
     // Shared by PREP and the return-to-start move. False = move rejected. A None program
-    // makes no HAL call and only arms the settle gate (its one wait, before the first exposure).
+    // makes no HAL call and only arms the settle gate, at every PREP like a piezo program (the
+    // host sends z_settle_us = 0 for it).
     bool command_stack(int32_t target, uint32_t now_us);
     bool stack_settled(uint32_t now_us);  // in position (stepper) and z_settle_us elapsed
     void finish(uint32_t now_us);         // end of run or cancel: return move, then Done

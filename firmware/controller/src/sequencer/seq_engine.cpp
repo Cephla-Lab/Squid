@@ -116,10 +116,10 @@ void SeqEngine::abort(SeqError e, uint32_t now_us) {
 
 bool SeqEngine::command_stack(int32_t target, uint32_t now_us) {
     if (loop_.stack_axis_type == (uint8_t)StackAxisType::None) {
-        // Nothing to move and no HAL call; z_settle_us is still honoured, once, as the wait before the
-        // first exposure: on a piezo system the host may have just moved the piezo (laser AF offset)
-        // and sends the piezo settle, on a system without a piezo it sends 0 and the first exposure
-        // is scheduled on the first tick.
+        // Nothing to move and no HAL call. z_settle_us is still honoured, armed at every PREP exactly
+        // as for a piezo program, so the field keeps one meaning for every axis type. The host sends 0
+        // for a flat program (the program moved nothing; the host settles its own moves), and the
+        // first exposure is then scheduled on the first tick.
         (void)target;
         settle_armed_ = true;
         settle_done_us_ = now_us + loop_.z_settle_us;

@@ -147,7 +147,7 @@ class StackPlan:
     """
 
     axis: StackAxisType  # StackAxisType.NONE or StackAxisType.PIEZO
-    piezo_range_um: Optional[float]  # None: no piezo on the system (a NONE plan reads it for its settle)
+    piezo_range_um: Optional[float]  # None: no piezo on the system
     piezo_flip: bool
 
     def __post_init__(self) -> None:
@@ -174,9 +174,10 @@ class StackPlan:
         return piezo_um_to_dac(start_um, self.piezo_range_um, self.piezo_flip)
 
     def settle_us(self, z_settle_ms: float) -> int:
-        """The program's settle: before every layer for PIEZO; for NONE, once before the first exposure when a
-        piezo exists (laser AF may have just moved it, open loop), 0 without one (nothing can have moved)."""
-        if self.axis is StackAxisType.NONE and self.piezo_range_um is None:
+        """The program's settle for the moves the program makes: the piezo settle before every layer for PIEZO,
+        0 for NONE, which moves nothing. A piezo the host moved before the burst (laser AF) is the host's to
+        settle, and the worker does (its _piezo_settle_s after every piezo move), with or without a piezo here."""
+        if self.axis is StackAxisType.NONE:
             return 0
         return round(z_settle_ms * 1000)
 

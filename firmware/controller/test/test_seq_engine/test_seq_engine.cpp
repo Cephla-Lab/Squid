@@ -1154,8 +1154,12 @@ void test_none_axis_program_fires_without_touching_any_axis(void) {
     TEST_ASSERT_FALSE(saw(hal, "dac"));
     TEST_ASSERT_FALSE(saw(hal, "move"));
     TEST_ASSERT_EQUAL(2, (int)hal.plans.size());
-    TEST_ASSERT_TRUE(hal.plans[0].t_assert_us >= 50000);  // the settle, once, before the first exposure
-    TEST_ASSERT_TRUE(hal.plans[0].t_assert_us <= 50200);  // and nothing else: no move to wait for (100 us quantum)
+    TEST_ASSERT_TRUE(hal.plans[0].t_assert_us >= 50000);  // the settle gates the first exposure...
+    TEST_ASSERT_TRUE(hal.plans[0].t_assert_us <= 50200);  // ...and nothing else: no move to wait for (100 us quantum)
+    // ...and is re-armed at the next PREP (at the exposure's end) like a piezo program's, so a nonzero
+    // z_settle_us would gate every exposure; the host sends 0 for a flat program.
+    TEST_ASSERT_TRUE(hal.plans[1].t_assert_us >= hal.plans[0].t_illum_off_us + 50000);
+    TEST_ASSERT_TRUE(hal.plans[1].t_assert_us <= hal.plans[0].t_illum_off_us + 50200);
 }
 
 // The stack_start is ignored for None: a value no axis could reach never refuses the run.

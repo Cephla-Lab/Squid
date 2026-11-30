@@ -240,10 +240,10 @@ def test_flat_stack_start_is_zero_and_a_piezo_start_converts():
 
 @pytest.mark.parametrize(
     "piezo_range_um, z_settle_us",
-    [(None, 0), (300, 20_000)],
+    [(None, 0), (300, 0)],
     ids=[
         "no piezo: nothing to settle",
-        "piezo present: its settle before the first exposure (laser AF may have moved it)",
+        "piezo present: still nothing, the program moves nothing (the worker settles its own moves)",
     ],
 )
 def test_build_program_emits_a_flat_none_loop_for_a_single_plane(piezo_range_um, z_settle_us):
