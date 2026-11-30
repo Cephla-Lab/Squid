@@ -734,14 +734,18 @@ class FirmwareSimSerial(AbstractCephlaMicroSerial):
             self._queue_response(self._last_cmd_id, self._packet_status(self.sequencer.execution_status()))
 
     def turn_focus_wheel(self, ticks: int) -> None:
-        """Simulate the control panel's focus wheel: moves Z in DRIVES_Z, counts in TO_HOST (wrapping int32);
-        nothing while the panel is locked."""
-        if self.panel_locked:
-            return
-        if self.focus_wheel_mode == self.fw.get("FOCUS_WHEEL_TO_HOST", 1):
-            self.focus_wheel_count = ((self.focus_wheel_count + ticks + 2**31) % 2**32) - 2**31
-        else:
-            self.z += ticks
+        """Simulate the control panel's focus wheel: moves Z in DRIVES_Z, counts in TO_HOST (wrapping int32).
+        Nothing while the panel is locked, and nothing while a sequence runs: the firmware locks the panel
+        out for the length of a run (panel_locked_out()) and DROPS the wheel's travel, so nothing is released
+        when the run ends. Called from a test's own thread, so the check and the update hold the lock a
+        sequence's Z moves are applied under."""
+        with self._update_lock:
+            if self.panel_locked or self.sequencer.running():
+                return
+            if self.focus_wheel_mode == self.fw.get("FOCUS_WHEEL_TO_HOST", 1):
+                self.focus_wheel_count = ((self.focus_wheel_count + ticks + 2**31) % 2**32) - 2**31
+            else:
+                self.z += ticks
 
     def _set_limit_switch_config(self, axis: int, config: int) -> bool:
         """SET_LIMIT_SWITCH_CONFIG. Returns False for a command the firmware refuses (CMD_EXECUTION_ERROR).
