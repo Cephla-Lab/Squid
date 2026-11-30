@@ -5,6 +5,7 @@
 #include "constants.h"
 #include "functions.h"
 #include "globals.h"
+#include "operations.h"  // focus_adopt_z_target
 #include "timing/event_timer.h"
 #include "tmc/drivers/stepper_driver.h"  // tmc_driver_ready
 #include "trigger_pins.h"
@@ -25,6 +26,7 @@ class TeensySeqHal : public seq::SeqHal {
         if (tmc4361A_moveTo(&tmc4361[a], target_usteps) != 0) return false;
         targets_[a] = target_usteps;
         commanded_[a] = true;
+        moved_[a] = true;
         return true;
     }
 
@@ -85,17 +87,26 @@ class TeensySeqHal : public seq::SeqHal {
         }
     }
 
-    void run_ended() override {}
+    // The run is over and no move of its own is in flight on the stack axis (SeqHal::run_ended).
+    // If it moved Z, the focus control takes Z's target: the last plane, the return position, or
+    // where a failure stopped the motor. Without this do_focus_control(), back on in this very
+    // loop pass, would re-issue the target it held BEFORE the run and drive Z back there. A run
+    // that did not move Z (a piezo stack, a run refused at RUN) hands nothing over: a target the
+    // focus control holds but has not issued yet must survive it.
+    void run_ended() override {
+        if (moved_[z]) focus_adopt_z_target();
+    }
 
     void begin_run() {
         schedule_failed_ = false;
-        for (uint8_t a = 0; a < TOTAL_AXES; a++) commanded_[a] = false;
+        for (uint8_t a = 0; a < TOTAL_AXES; a++) commanded_[a] = moved_[a] = false;
     }
     bool schedule_failed() const { return schedule_failed_; }
 
    private:
     int32_t targets_[TOTAL_AXES] = {0};
-    bool commanded_[TOTAL_AXES] = {false};
+    bool commanded_[TOTAL_AXES] = {false};  // has a move that stop_motion() has to stop
+    bool moved_[TOTAL_AXES] = {false};      // was moved by this run; stop_motion() does not clear it
     bool schedule_failed_ = false;
 };
 
@@ -113,11 +124,11 @@ seq::ValidationResult seq_load(const seq::wire::ParsedProgram& p) {
         if (line != seq::kNone && (line != 0 || TRIGGER_READY_PIN < 0))
             return {seq::SeqError::BadCamera, i};
     }
-    // The stepper binding above keeps its own targets and never writes focusPosition, which
-    // do_focus_control() re-issues as the Z target every pass once the run ends: a stepper stack
-    // would be undone (and a stopped abort move re-issued) the moment the sequence finished.
-    // Refused until the stepper stack axis is bound properly; the host builds piezo stacks only.
-    if (p.loop.stack_axis_type == (uint8_t)seq::StackAxisType::Stepper)
+    // A stepper stack runs on Z only. What makes a stepper stack safe is Z's: the travel limits a
+    // run is checked against (axis_limits) and the hand-over of the Z target to do_focus_control()
+    // when the run ends (run_ended). On X or Y a stack would also be stopped by the panel lock-out,
+    // which brings a jogging axis to rest when a run starts.
+    if (p.loop.stack_axis_type == (uint8_t)seq::StackAxisType::Stepper && p.loop.stack_axis_id != AXIS_Z)
         return {seq::SeqError::BadStackAxis, p.loop.stack_axis_id};
     for (uint8_t i = 0; i < p.loop.n_channels; i++) {
         if (p.channels[i].illum_ttl_mask >> kNumTtlPorts) return {seq::SeqError::BadChannel, i};
@@ -130,6 +141,10 @@ seq::ValidationResult seq_load(const seq::wire::ParsedProgram& p) {
 
 bool seq_start(int32_t stack_start, uint8_t channel) {
     if (engine.running()) return false;
+    // A host move or a homing owns its axis until it is done. A run started under it would command
+    // the same motor (a Z stack under a Z move) or expose while the stage still travels. The caller
+    // reports it to the host as Busy, like a run that is already on.
+    if (host_motion_in_progress()) return false;
     // The run owns the camera triggers and the illumination ports: a port the host switched on
     // before the run, a strobe still pending in the v1 ISR or a trigger pulse still held would
     // otherwise light or release into the first exposures. fail() releases them the same way.
