@@ -40,12 +40,15 @@ class _Stub:
         self.stage.get_pos.return_value.z_mm = 3.2
         self.camera = MagicMock()
         self.camera.get_strobe_time.return_value = strobe_time_ms
+        self.microscope = MagicMock()
+        self.microscope.addons.nl5 = None  # no confocal scan unit: the controller strobes hardware-triggered exposures
         self.liveController = MagicMock()
         self.liveController.trigger_mode = trigger_mode
         self._log = MagicMock()
         self._sleep = MagicMock()
 
     _piezo_settle_s = MultiPointWorker._piezo_settle_s
+    _scan_unit_triggers_camera = MultiPointWorker._scan_unit_triggers_camera
     move_z_for_stack = MultiPointWorker.move_z_for_stack
     _move_z_to_stack_start = MultiPointWorker._move_z_to_stack_start
     move_z_back_after_stack = MultiPointWorker.move_z_back_after_stack
@@ -84,6 +87,29 @@ def test_hardware_trigger_under_global_reset_waits_almost_the_whole_delay():
 def test_hardware_trigger_with_a_short_readout_waits_the_remainder():
     w = _Stub(trigger_mode=TriggerMode.HARDWARE, strobe_time_ms=10.0)
     assert w._piezo_settle_s() == pytest.approx(0.010)
+
+
+def test_a_confocal_scan_unit_that_triggers_the_camera_gets_the_whole_delay(monkeypatch):
+    """With an NL5/AION on its DOUT the scan is the light and the unit triggers the camera: the controller's
+    strobe is not in the path, so there is nothing to net out, however long the camera's readout."""
+    monkeypatch.setattr(control._def, "NL5_USE_DOUT", True)
+    w = _Stub(trigger_mode=TriggerMode.HARDWARE, strobe_time_ms=62.0)
+    w.microscope.addons.nl5 = MagicMock()
+    assert w._piezo_settle_s() == pytest.approx(0.020)
+
+
+def test_continuous_illumination_gets_the_whole_delay():
+    w = _Stub(trigger_mode=TriggerMode.CONTINUOUS, strobe_time_ms=62.0)
+    assert w._piezo_settle_s() == pytest.approx(0.020)
+
+
+def test_a_move_followed_by_a_laser_af_measurement_gets_the_whole_delay():
+    """Z FIRST with AF per stack: after the move back to the stack start the next light is the AF laser on the
+    focus camera, which comes on at once; the main camera's strobe has nothing to do with it."""
+    w = _Stub(trigger_mode=TriggerMode.HARDWARE, strobe_time_ms=62.0)
+    assert w._piezo_settle_s(before_laser_af=True) == pytest.approx(0.020)
+    w._move_z_to_stack_start(120.0, before_laser_af=True)
+    assert _sleeps(w) == [pytest.approx(0.020)]
 
 
 # --- every piezo move in the stack path waits that settle --------------------------------------------
@@ -128,7 +154,7 @@ class _AfStub(_Stub):
         self.laser_auto_focus_controller.move_to_target.return_value = af_succeeds
 
 
-def test_the_laser_af_region_offset_move_is_settled_before_anything_else_happens():
+def test_the_laser_af_region_offset_move_is_settled_once_before_anything_else_happens():
     """The open-loop offset is the last piezo move before a FOV's first exposure; nothing waited for it."""
     w = _AfStub(offsets={"A1": 3.0})
     assert w._laser_af_anchor("A1", 0, restore_on_failure=False) is True
@@ -136,11 +162,35 @@ def test_the_laser_af_region_offset_move_is_settled_before_anything_else_happens
     assert _sleeps(w) == [pytest.approx(0.01995)]
 
 
-def test_no_region_offset_means_no_open_loop_move_and_no_wait():
+def test_the_closed_loop_correction_alone_is_settled_too():
+    """move_to_target moves the piezo and then verifies with a focus-camera image, which is not a settle."""
     w = _AfStub(offsets={})
     assert w._laser_af_anchor("A1", 0, restore_on_failure=False) is True
     w.laser_auto_focus_controller.apply_relative_offset_um.assert_not_called()
+    assert _sleeps(w) == [pytest.approx(0.01995)]
+
+
+def test_a_failed_verification_reverts_the_piezo_and_that_move_is_settled_before_the_exposure():
+    """move_to_target moves, fails its verification, moves back and returns False; per FOV nothing restores
+    and the next thing is the exposure."""
+    w = _AfStub(offsets={"A1": 3.0}, af_succeeds=False)
+    assert w._laser_af_anchor("A1", 0, restore_on_failure=False) is False
+    w.laser_auto_focus_controller.apply_relative_offset_um.assert_not_called()
+    assert _sleeps(w) == [pytest.approx(0.01995)]
+
+
+def test_a_laser_af_controller_that_drives_the_stage_leaves_nothing_for_the_piezo_to_settle():
+    w = _AfStub(offsets={"A1": 3.0}, af_drives_piezo=False)
+    assert w._laser_af_anchor("A1", 0, restore_on_failure=False) is True
     assert _sleeps(w) == []
+
+
+def test_a_per_stack_re_anchor_with_an_offset_is_settled_once_and_re_reads_the_piezo():
+    w = _AfStub(offsets={"A1": 3.0})
+    w.piezo.position = 123.0
+    assert w._laser_af_anchor("A1", 0, restore_on_failure=True) is True
+    assert _sleeps(w) == [pytest.approx(0.01995)]
+    assert w.z_piezo_um == 123.0  # laser AF moves the piezo behind the worker's cache
 
 
 def test_a_failed_af_with_restore_settles_the_piezo_it_put_back(monkeypatch):
