@@ -136,6 +136,12 @@ class ProtocolRunner:
         return self._state
 
     @property
+    def started(self) -> bool:
+        """start() was called. A started run is IDLE while its thread opens the run folder, and its loop checks for
+        an abort before the first step, so an abort_run() from then on ends it."""
+        return self._thread is not None
+
+    @property
     def hold(self) -> Optional[Hold]:
         return self._hold
 

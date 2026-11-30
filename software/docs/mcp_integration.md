@@ -186,7 +186,7 @@ Control** (see above); `control_enabled` in the status says whether it is on.
 | `fluidics_protocol_hold_action` | `action`, `restore_tec` | Act on a held run: `resume`, `restart`, `skip`, `accept` or `end` |
 | `pause_fluidics_protocol` | - | Pause the run (an imaging step finishes first) |
 | `resume_fluidics_protocol` | - | Resume a paused run |
-| `abort_fluidics_protocol` | - | End the run (outcome `stopped`) |
+| `abort_fluidics_protocol` | - | End the run (outcome `stopped`), also one still opening its run folder: it then ends before its first step |
 
 `get_fluidics_protocol_status` returns `has_run: false` until a run is started. `step_index` counts from 0 (the GUI
 shows step `step_index + 1`). When `state` is `HELD`, `hold` has `kind`, `reason`, `message`, `can_resume`,

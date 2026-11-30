@@ -3,6 +3,7 @@
 The commands go through MicroscopeControlServer._execute, so each check sees the reply a client would get.
 """
 
+import threading
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -190,6 +191,33 @@ def test_pause_resume_and_abort_a_running_protocol(tmp_path, runners):
     _ok(server, "abort_fluidics_protocol")
     assert runner.wait(10) and runner.outcome == "stopped"
     assert "No fluidics protocol run in progress" in _refused(server, "abort_fluidics_protocol")
+
+
+def test_abort_ends_a_run_that_is_still_opening_its_folder_before_its_first_step(tmp_path, runners):
+    # A started run is IDLE while its thread opens the run folder; the GUI's tab already counts it as active.
+    runner, fluidics, *_ = _runner(tmp_path)
+    runners.append(runner)
+    folder_open = threading.Event()
+    open_run = runner._open_run
+
+    def slow_open_run():
+        assert folder_open.wait(10)
+        open_run()
+
+    runner._open_run = slow_open_run
+    runner.start()
+    server = _server(runner)
+    assert runner.state is RunnerState.IDLE
+
+    assert _ok(server, "abort_fluidics_protocol") == {"abort_requested": True}
+    folder_open.set()
+    assert runner.wait(10) and runner.outcome == "stopped"
+    assert fluidics.starts == [] and all(not step.attempts for step in runner.manifest.steps)
+
+
+def test_abort_refuses_a_run_that_was_never_started(tmp_path):
+    runner, *_ = _runner(tmp_path)
+    assert "No fluidics protocol run in progress (state IDLE)" in _refused(_server(runner), "abort_fluidics_protocol")
 
 
 def test_resume_of_a_held_run_points_to_the_hold_action(tmp_path, runners):

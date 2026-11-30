@@ -1083,13 +1083,14 @@ class MicroscopeControlServer:
 
     @schema_method
     def _cmd_abort_fluidics_protocol(self) -> Dict[str, Any]:
-        """Abort the whole fluidics protocol run: it stops the step in progress and ends with outcome 'stopped'."""
+        """Abort the whole fluidics protocol run: it stops the step in progress and ends with outcome 'stopped'. A run
+        still opening its run folder ends before its first step."""
         from control.core.fluidics_protocol.events import RunnerState
 
         self._require_fluidics_protocol_control()
         runner = self._require_fluidics_protocol_runner()
         state = runner.state
-        if state in (RunnerState.IDLE, RunnerState.ENDED):
+        if not runner.started or state is RunnerState.ENDED:
             raise RuntimeError(f"No fluidics protocol run in progress (state {state.value})")
         runner.abort_run()
         self._log.info("Fluidics protocol run aborted from the control server")
