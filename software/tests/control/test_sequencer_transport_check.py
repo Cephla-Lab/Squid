@@ -1,7 +1,8 @@
 """tools/sequencer_transport_check.py: the soak verdict (what spread of run times is healthy), and the check
 lists themselves run against the simulated controllers."""
 
-import threading
+import time
+import types
 
 import pytest
 
@@ -64,12 +65,14 @@ Z_START = 1000  # where the simulated stage stands when the tool finds it
 
 @pytest.fixture
 def fast_bench(monkeypatch):
-    """The Z list's waits, shortened. The checks keep their order and what they assert."""
+    """The Z list's waits, shortened. The checks keep their order and what they assert, with one exception:
+    how much longer the long settle makes a run is host wall time, so the band it has to fall in is not
+    asserted in a simulated list (test_the_settle_verdict tests it with numbers)."""
     monkeypatch.setattr(tool, "HOLD_S", 0.1)
     monkeypatch.setattr(tool, "LONG_EXPOSURE_US", 60_000)  # the long run: 24 frames, about 2 s
-    monkeypatch.setattr(tool, "MID_RUN_S", 0.4)
     monkeypatch.setattr(tool, "WHEEL_WAIT_S", 0.5)
     monkeypatch.setattr(tool, "STILL_S", 0.05)
+    monkeypatch.setattr(tool, "SETTLE_BAND", (float("-inf"), float("inf")))
 
 
 def _z_checker(z_step, real_controller=False, ready_line_unconnected=False):
@@ -139,7 +142,9 @@ def test_the_limit_check_fails_and_aborts_when_the_controller_starts_the_stack(z
     after_run = codes_after_last(serial, microcontroller.CMD_SET.SEQ_RUN)
     assert microcontroller.CMD_SET.TURN_OFF_ALL_PORTS in after_run
     assert microcontroller.CMD_SET.SEQ_RUN not in codes_after_last(serial, microcontroller.CMD_SET.TURN_OFF_ALL_PORTS)
-    assert abs(sim_z(serial) - Z_START) <= 16 * 10  # stopped within the first planes
+    # Stopped in the stack's first planes, not at its end 65 534 planes away. The bound is wide on purpose:
+    # how many planes a simulated stack steps before the abort lands is the host's speed, not the tool's doing.
+    assert 0 < abs(sim_z(serial) - Z_START) <= 16 * 400
 
 
 def test_the_wheel_check_fails_when_the_wheel_moves_z_during_a_run(z_checker, monkeypatch):
@@ -190,22 +195,28 @@ def test_the_abort_check_fails_when_z_is_driven_straight_back_to_its_start(z_che
     assert "driven back" in [problem for name, ok, problem in checker.results if name == names[0]][0]
 
 
-def test_the_abort_check_fails_when_z_moves_after_the_stop(z_checker, monkeypatch):
-    """A stopped Z that moves again later (here: back to its pre-run target, after the first reading)."""
+def test_the_abort_check_fails_when_z_moves_after_the_stop(z_checker):
+    """A stopped Z that moves again later: back to its pre-run target, between the tool's reading of where
+    the abort stopped it and its second reading."""
     checker, serial, mcu = z_checker
-    monkeypatch.setattr(tool, "HOLD_S", 0.6)
-    real_abort = serial.sequencer.host_abort
+    real_abort, real_z = serial.sequencer.host_abort, checker.z
+    readings_since_the_abort = []
 
-    def abort_then_drive_z_back():
+    def abort():
         real_abort()
+        readings_since_the_abort.append("aborted")
 
-        def back():
+    def z_then_drive_back():
+        value = real_z()
+        if readings_since_the_abort == ["aborted"]:  # this is the tool's first reading of the stopped Z
             with serial._update_lock:
                 serial.z = Z_START
+        if readings_since_the_abort:
+            readings_since_the_abort.append(value)
+        return value
 
-        threading.Timer(0.3, back).start()  # after the tool's first reading, before its second
-
-    serial.sequencer.host_abort = abort_then_drive_z_back
+    serial.sequencer.host_abort = abort
+    checker.z = z_then_drive_back
 
     assert not checker.run_all()
     names = failed(checker)
@@ -420,3 +431,106 @@ def test_a_real_z_run_that_is_not_confirmed_opens_no_port(monkeypatch, capsys):
     )
     assert tool.main(["--stack-axis", "z"]) == 1
     assert "Nothing was sent" in capsys.readouterr().out
+
+
+# --- nothing in the list may hang on the host's clock --------------------------------------------------
+# A check that waits a set time and then assumes where the run is fails on a slow host (a loaded CI runner,
+# a busy bench PC) with a verdict that blames the controller.
+
+
+def a_host_ten_times_slower(monkeypatch):
+    """The tool's own waits take ten times as long; the simulated controller keeps its pace."""
+    monkeypatch.setattr(tool, "time", types.SimpleNamespace(time=time.time, sleep=lambda s: time.sleep(10 * s)))
+
+
+def test_the_simulated_wheel_turns_inside_the_run_however_slow_the_host_is(z_checker, monkeypatch):
+    """The nudge that tests the lock-out has to land while the run is on. After the run the wheel moves Z
+    again, as it should, and the check would blame the controller."""
+    checker, serial, mcu = z_checker
+    run_was_on = []
+    real_wheel = type(serial).turn_focus_wheel
+
+    def recording_wheel(self, ticks):
+        run_was_on.append(self.sequencer.running())
+        real_wheel(self, ticks)
+
+    monkeypatch.setattr(type(serial), "turn_focus_wheel", recording_wheel)
+    a_host_ten_times_slower(monkeypatch)
+    mcu.seq_upload(checker.z_long())
+
+    mcu.seq_run(Z_START)
+    checker.wheel.turn_now("")
+    mcu.wait_till_operation_is_completed(30)
+    checker.wheel.stop_now("")
+
+    assert run_was_on == [True]
+    assert checker.wheel.confirm("")
+    assert sim_z(serial) == Z_START  # dropped by the controller, and the run's return move ended on the start
+
+
+def test_a_simulated_wheel_that_found_no_frame_to_turn_at_does_not_say_it_turned(z_checker, monkeypatch):
+    checker, serial, mcu = z_checker
+    monkeypatch.setattr(serial.sequencer, "running", lambda: True)  # a run in its last moments: no frame comes
+
+    checker.wheel.turn_now("")
+    checker.wheel.stop_now("")
+
+    assert not checker.wheel.confirm("")  # the check then reports "inconclusive", not a pass
+    assert serial.sequencer.on_hardware_trigger is None
+    assert sim_z(serial) == Z_START
+
+
+@pytest.fixture
+def slow_frames(fast_bench, monkeypatch):
+    """A long run whose frames come slowly, about 325 ms each: 0.4 s into it Z is still on the first plane."""
+    monkeypatch.setattr(tool, "LONG_EXPOSURE_US", 300_000)
+    checker, serial, mcu = _z_checker(16)
+    checker.z_start = Z_START
+    mcu.seq_upload(checker.z_long())
+    yield checker, serial, mcu
+    mcu.close()
+
+
+THIRD_PLANE_FRAME = 5  # the long run's fifth frame is the first one on its third plane
+
+
+def test_the_abort_is_sent_past_the_first_plane_however_slow_the_frames_are(slow_frames):
+    """An abort sent a set time into the run can land before Z left the first plane, where a stop that holds
+    and a Z driven back look the same ("inconclusive"). It is sent after a set number of frames instead."""
+    checker, serial, mcu = slow_frames
+    assert checker.z_turn_off_all_ports_mid_run() == ""
+    assert THIRD_PLANE_FRAME <= mcu.seq_status.frames_fired < 24
+
+
+def test_the_cancel_is_sent_after_the_same_number_of_frames(slow_frames):
+    checker, serial, mcu = slow_frames
+    assert checker.z_cancel_mid_run() == ""
+    assert THIRD_PLANE_FRAME <= mcu.seq_status.frames_fired < 24
+
+
+def test_a_refusal_that_arrives_after_the_window_is_still_a_refusal(z_checker):
+    """The window bounds how long a stack that DID start may step before it is aborted. A refusal that was
+    only slow to arrive is told from that by what the controller reports once it has been told to stop."""
+    checker, serial, mcu = z_checker
+    checker.z_start = Z_START
+    real_wait = mcu.wait_till_operation_is_completed
+
+    def the_answer_comes_late(timeout_s=5):
+        if timeout_s == tool.REFUSAL_WINDOW_S:
+            raise TimeoutError("no answer within the window")
+        return real_wait(timeout_s)
+
+    mcu.wait_till_operation_is_completed = the_answer_comes_late
+
+    assert checker.check_z("the stack is refused", checker.z_unreachable_stack_is_refused), checker.results
+    assert not checker.stopped
+    assert sim_z(serial) == Z_START
+
+
+def test_the_settle_verdict():
+    # Six planes and the return move each wait 100 ms longer: 700 ms.
+    assert tool.settle_verdict(slow_s=1.95, fast_s=1.25) == ""
+    assert tool.settle_verdict(slow_s=1.80, fast_s=1.25) == ""  # 550 ms: the host's timing noise
+    assert tool.settle_verdict(slow_s=2.20, fast_s=1.25) == ""  # 950 ms
+    assert "added 50 ms" in tool.settle_verdict(slow_s=1.30, fast_s=1.25)  # the settle is not waited
+    assert "added 1400 ms" in tool.settle_verdict(slow_s=2.65, fast_s=1.25)  # waited twice per plane

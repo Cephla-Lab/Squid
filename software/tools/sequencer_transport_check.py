@@ -157,10 +157,15 @@ LONG_LAYERS = 12  # the long program: 12 planes x 2 channels, so 11 steps of tra
 LONG_EXPOSURE_US = 250_000  # ... about 6.6 s, time to turn the wheel or to send an abort mid-run
 UNREACHABLE_LAYERS = 65_535  # x one channel: the stack no Z can travel (the most planes a program holds)
 HOLD_S = 1.0  # how long Z must stay put after a run before "left where the run ended" counts
-MID_RUN_S = 1.0  # how far into the long run an abort or a cancel is sent
+# An abort or a cancel is sent when the long run reports this many frames fired: the first frame of its
+# third plane (about 1.1 s in). Counted in frames, not in seconds: where the run is after a set time
+# depends on the host's clock, and before Z has left the first plane the abort check can tell nothing.
+MID_RUN_FRAMES = 5
 WHEEL_WAIT_S = 15.0  # how long the operator has to turn the wheel outside a run
 STILL_S = 0.5  # two Z readings this far apart that agree: the wheel has been let go
-REFUSAL_WINDOW_S = 0.15  # a stack the controller must refuse is aborted if it is still on after this
+REFUSAL_WINDOW_S = 0.15  # a stack the controller must refuse is aborted if it has not answered by then
+# The settle check: the longer settle must add between these fractions of what it adds on paper.
+SETTLE_BAND = (0.7, 1.5)
 # Wait timeouts for the failure-while-moving check, longest first: the run times out this long after it
 # commanded the step to the second plane. The first one that catches Z between the two planes is enough.
 MID_MOVE_TIMEOUTS_US = (8000, 4000, 2000, 1000, 500)
@@ -288,28 +293,64 @@ class ConsoleWheelOperator(WheelOperator):
 
 
 class SimulatedWheelOperator(WheelOperator):
-    """The firmware simulator's wheel: one nudge against the stack's direction, a moment after it is asked
-    for (so that, during a run, it lands between two of the run's own moves). 7 ticks: not a multiple of
-    the plane spacing, so a nudge that got through cannot be mistaken for a plane."""
+    """The firmware simulator's wheel: one nudge against the stack's direction. 7 ticks: not a multiple of
+    the plane spacing, so a nudge that got through cannot be mistaken for a plane.
 
-    def __init__(self, serial: FirmwareSimSerial, z_step: int, delay_s: float = 0.3):
+    Outside a run the nudge is made at once. During a run the run makes it itself, as its next frame
+    fires: the run's next Z move is then a whole exposure away, so a wheel that does move Z shows in that
+    exposure's status packets, and the nudge is inside the run whatever the host's clock does."""
+
+    def __init__(self, serial: FirmwareSimSerial, z_step: int):
         self._serial = serial
         self._ticks = -7 if z_step > 0 else 7
-        self._delay_s = delay_s
+        self._turned_in_run = False
+        self._waiting: Optional[Callable[[int], None]] = None  # the hook of a nudge that waits for a frame
+        self._trigger_before: Optional[Callable[[int], None]] = None
 
     def turn_now(self, prompt: str) -> None:
-        time.sleep(self._delay_s)
-        self._serial.turn_focus_wheel(self._ticks)
+        sequencer = self._serial.sequencer
+        self._turned_in_run = False
+        if not sequencer.running():
+            self._serial.turn_focus_wheel(self._ticks)
+            return
+        camera_trigger = sequencer.on_hardware_trigger
+
+        def nudge_as_the_frame_fires(camera_id: int) -> None:
+            sequencer.on_hardware_trigger = camera_trigger
+            self._waiting = None
+            self._turned_in_run = True
+            self._serial.turn_focus_wheel(self._ticks)
+            if camera_trigger is not None:
+                camera_trigger(camera_id)
+
+        self._waiting, self._trigger_before = nudge_as_the_frame_fires, camera_trigger
+        sequencer.on_hardware_trigger = nudge_as_the_frame_fires
 
     def stop_now(self, prompt: str) -> None:
-        pass  # the one nudge is long over
+        """Hands off: a nudge that found no frame to land on is not made later, outside the run."""
+        sequencer = self._serial.sequencer
+        if self._waiting is not None and sequencer.on_hardware_trigger is self._waiting:
+            sequencer.on_hardware_trigger = self._trigger_before
+        self._waiting = None
 
     def confirm(self, question: str) -> bool:
-        return True
+        return self._turned_in_run
 
 
 class StopChecks(Exception):
     """A Z check found the controller in a state the following checks must not run in."""
+
+
+def settle_verdict(slow_s: float, fast_s: float) -> str:
+    """'' when a run with the long settle took about as much longer as its settles add, else what is wrong.
+
+    Six planes and the return move each wait the settle. Host wall time, so a smoke check of the duration
+    only: the order (move, settle, trigger) is the firmware's native tests' business."""
+    expected = 7 * (Z_LONG_SETTLE_US - Z_SETTLE_US) / 1e6
+    extra = slow_s - fast_s
+    if not SETTLE_BAND[0] * expected <= extra <= SETTLE_BAND[1] * expected:
+        return f"the longer settle added {extra * 1000:.0f} ms, expected about {expected * 1000:.0f} ms"
+    return ""
 
 
 SOAK_LATE_MS = 100  # a run this much slower than the median counts as late
@@ -405,6 +446,19 @@ class Checker:
         if frames is not None and not frames(status.frames_fired):
             problems.append(f"frames_fired {status.frames_fired}")
         return "; ".join(problems)
+
+    def wait_until_frames_fired(self, frames: int, timeout_s: float) -> bool:
+        """Whether the run that is on now reported at least `frames` frames fired within the timeout. Only
+        a packet from a run in progress counts: until the new run's first packet, the status is the one
+        the run before it ended with."""
+        in_progress = (SeqState.PREP, SeqState.WAIT_HW, SeqState.EXPOSING)
+        deadline = time.time() + timeout_s
+        while time.time() < deadline:
+            status = self.mcu.seq_status
+            if status is not None and status.state in in_progress and status.frames_fired >= frames:
+                return True
+            time.sleep(0.005)
+        return False
 
     def run_and_wait(self, stack_start: int, timeout_s: float, channel: Optional[int] = None) -> float:
         started = time.time()
@@ -753,16 +807,10 @@ class Checker:
         self.mcu.seq_upload(self.z_standard())
         fast = self.run_and_wait(self.z_start, 10)
         problem = problem or self.expect_status(SeqState.DONE, SeqError.NONE, lambda n: n == 6)
-        # Six planes and the return move each wait the settle. A smoke check of the duration only: the order
-        # (move, settle, trigger) is the firmware's native tests' business.
-        expected = 7 * (Z_LONG_SETTLE_US - Z_SETTLE_US) / 1e6
-        extra = slow - fast
         print(
             f"         {Z_LONG_SETTLE_US // 1000} ms settle: {slow * 1000:.0f} ms; {Z_SETTLE_US // 1000} ms: {fast * 1000:.0f} ms"
         )
-        if not problem and not 0.7 * expected <= extra <= 1.5 * expected:
-            problem = f"the longer settle added {extra * 1000:.0f} ms, expected about {expected * 1000:.0f} ms"
-        return problem
+        return problem or settle_verdict(slow, fast)
 
     def z_run_one_channel(self) -> str:
         self.run_and_wait(self.z_start, 10, channel=1)
@@ -780,9 +828,15 @@ class Checker:
             return self.expect_status(SeqState.FAILED, SeqError.STACK_OUT_OF_RANGE, lambda n: n == 0)
         except TimeoutError:
             pass
-        # Not refused: the controller is stepping Z through a stack of `travel` usteps. Stop it now.
+        # No answer within the window. If the controller is stepping Z through a stack of `travel` usteps,
+        # it has to stop now; so stop it first, and let its status say afterwards what it was doing. A
+        # refusal that was only slow to arrive still reads STACK_OUT_OF_RANGE with no frame fired (the stop
+        # does nothing to a run that is not on); a stack that had started reads HOST_ABORT.
         self.mcu.turn_off_all_ports()
         self.mcu.wait_till_operation_is_completed(10)
+        if not self.expect_status(SeqState.FAILED, SeqError.STACK_OUT_OF_RANGE, lambda n: n == 0):
+            print(f"         refused, but the answer took longer than {REFUSAL_WINDOW_S * 1000:.0f} ms to arrive")
+            return ""
         raise StopChecks(
             f"the controller STARTED a stack of {travel} usteps instead of refusing it (no range check against "
             f"the Z limits, or no Z limits set); aborted after {REFUSAL_WINDOW_S * 1000:.0f} ms"
@@ -875,10 +929,14 @@ class Checker:
 
     def z_turn_off_all_ports_mid_run(self) -> str:
         self.mcu.seq_run(self.z_start)
-        time.sleep(MID_RUN_S)
+        reached = self.wait_until_frames_fired(MID_RUN_FRAMES, self.long_run_s() + 10)
         self.mcu.turn_off_all_ports()
         self.mcu.wait_till_operation_is_completed(10)
         problem = self.expect_status(SeqState.FAILED, SeqError.HOST_ABORT, lambda n: 0 < n < 2 * self.long_layers)
+        if not reached:
+            problem = f"the long run never reported {MID_RUN_FRAMES} frames fired" + (
+                f" ({problem})" if problem else ""
+            )
         status = self.mcu.seq_status
         stopped = self.z()
         time.sleep(HOLD_S)
@@ -910,10 +968,15 @@ class Checker:
 
     def z_cancel_mid_run(self) -> str:
         self.mcu.seq_run(self.z_start)
-        time.sleep(MID_RUN_S)
+        reached = self.wait_until_frames_fired(MID_RUN_FRAMES, self.long_run_s() + 10)
         self.mcu.seq_cancel()
         self.mcu.wait_till_operation_is_completed(10)
-        return self.expect_status(SeqState.DONE, SeqError.CANCELED, lambda n: 0 < n < 2 * self.long_layers)
+        problem = self.expect_status(SeqState.DONE, SeqError.CANCELED, lambda n: 0 < n < 2 * self.long_layers)
+        if not reached:
+            problem = f"the long run never reported {MID_RUN_FRAMES} frames fired" + (
+                f" ({problem})" if problem else ""
+            )
+        return problem
 
     def z_ready_line_stuck_stops_z(self) -> str:
         """A failure in the middle of a stack, on a plane that is not the first. Gated on the level the
