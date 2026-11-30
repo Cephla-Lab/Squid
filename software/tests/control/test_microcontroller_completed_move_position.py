@@ -18,10 +18,12 @@ def test_a_caller_that_waits_for_a_move_reads_the_position_of_the_packet_that_en
 
     def debug(message, *args, **kwargs):
         # The read thread writes this line right after it clears the in-progress flag. Hold it there: a log
-        # write lets other threads run, and on a busy machine they run for a while.
+        # write lets other threads run, and on a busy machine they run for a while. No timeout: the thread
+        # must not go on before the caller has read the position, however slow the machine is. The `finally`
+        # below always releases it.
         if "complete" in str(message):
             in_the_gap.set()
-            go_on.wait(5)
+            go_on.wait()
         real_debug(message, *args, **kwargs)
 
     monkeypatch.setattr(mcu.log, "debug", debug)
