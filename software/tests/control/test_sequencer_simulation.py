@@ -81,6 +81,44 @@ class BlockingTrigger(TriggerRecorder):
             self.gate.wait(RUN_TIMEOUT_S)
 
 
+class HeldSecondMove:
+    """Holds the run thread just before its second Z move applies (the step to the second plane), until
+    `release` is set: a command sent meanwhile reaches the run while the stack axis is on its way."""
+
+    def __init__(self, sequencer):
+        self.reached, self.release = threading.Event(), threading.Event()
+        self.targets = []
+        real = sequencer._steppers
+
+        def held_move_to(target, still_current):
+            self.targets.append(target)
+            if len(self.targets) == 2:
+                self.reached.set()
+                self.release.wait(RUN_TIMEOUT_S)
+            return real.move_to(target, still_current)
+
+        sequencer._steppers = dataclasses.replace(real, move_to=held_move_to)
+
+
+class ListThatHoldsAt(list):
+    """A list whose append() of `item` (its `occurrence`-th, 1-based) waits for `release`, after setting
+    `reached`: as the sequencer's `events`, it holds the run thread at that point of the run."""
+
+    def __init__(self, item, occurrence=1):
+        super().__init__()
+        self._item = item
+        self._left = occurrence
+        self.reached, self.release = threading.Event(), threading.Event()
+
+    def append(self, value):
+        if value == self._item:
+            self._left -= 1
+            if self._left == 0:
+                self.reached.set()
+                self.release.wait(RUN_TIMEOUT_S)
+        super().append(value)
+
+
 def two_camera_program(n_layers=4):
     """A one-channel piezo stack that triggers cameras 0 and 1 together."""
     loop = minimal_program().loop.replace(
@@ -516,31 +554,20 @@ class TestStepperStack:
         """TURN_OFF_ALL_PORTS ends the run while its thread may be about to step Z. A move that lands after
         the abort - or worse, after the host has moved Z elsewhere - would put Z where nobody commanded it."""
         sequencer = sequencer_of(mcu)
-        real = sequencer._steppers
-        at_second_move, release = threading.Event(), threading.Event()
-        targets = []
-
-        def held_move_to(target, still_current):
-            targets.append(target)
-            if len(targets) == 2:  # the second plane: hold the run thread just before the move applies
-                at_second_move.set()
-                release.wait(RUN_TIMEOUT_S)
-            real.move_to(target, still_current)
-
-        sequencer._steppers = dataclasses.replace(real, move_to=held_move_to)
+        held = HeldSecondMove(sequencer)  # the second plane: the run thread waits just before the move applies
         move_z_to(mcu, 1000)
         mcu.seq_upload(stepper_program(n_channels=1, n_layers=3))
         mcu.seq_run(1000)
-        assert at_second_move.wait(RUN_TIMEOUT_S)
+        assert held.reached.wait(RUN_TIMEOUT_S)
         old_thread = sequencer._thread
 
         mcu.turn_off_all_ports()
         mcu.wait_till_operation_is_completed(RUN_TIMEOUT_S)
         move_z_to(mcu, 500)
-        release.set()
+        held.release.set()
         _wait_until(lambda: not old_thread.is_alive(), "the aborted run's thread to exit")
 
-        assert targets == [1000, 1016]
+        assert held.targets == [1000, 1016]
         assert z_of(mcu) == 500
         assert mcu.seq_status.error == sp.SeqError.HOST_ABORT
 
@@ -573,6 +600,82 @@ class TestStepperStack:
         mcu.wait_till_operation_is_completed(RUN_TIMEOUT_S)
         assert [event for event in events if event[0] == "move"] == []
         assert z_of(mcu) == 1000
+
+    def test_a_cancel_while_z_steps_to_a_plane_fires_no_frame_on_it(self, mcu):
+        """SeqEngine::tick(), WaitHw: a cancel that arrives while the stack axis is on its way to a plane ends
+        the run once the axis is in position. The move in flight is finished; that plane's frame is not fired."""
+        sequencer = sequencer_of(mcu)
+        sequencer.events = events = []
+        held = HeldSecondMove(sequencer)
+        recorder = TriggerRecorder()
+        sequencer.on_hardware_trigger = recorder
+        move_z_to(mcu, 1000)
+        mcu.seq_upload(stepper_program(n_channels=1, n_layers=3))
+        mcu.seq_run(1000)
+        assert held.reached.wait(RUN_TIMEOUT_S)
+
+        mcu.seq_cancel()
+        held.release.set()
+        mcu.wait_till_operation_is_completed(RUN_TIMEOUT_S)
+
+        assert recorder.count == 1
+        assert mcu.seq_status.frames_fired == 1
+        assert (mcu.seq_status.state, mcu.seq_status.error) == (sp.SeqState.DONE, sp.SeqError.CANCELED)
+        assert z_of(mcu) == 1016  # in position on the plane it was stepping to
+        assert len([event for event in events if event[0] == "settle_us"]) == 1  # ... and not settled there
+
+    def test_a_cancel_while_z_settles_on_a_plane_fires_no_frame_on_it(self, mcu):
+        """The same, a moment later: Z has arrived on the second plane and its settle is about to be waited."""
+        sequencer = sequencer_of(mcu)
+        sequencer.events = events = ListThatHoldsAt(("settle_us", 20_000), occurrence=2)
+        recorder = TriggerRecorder()
+        sequencer.on_hardware_trigger = recorder
+        move_z_to(mcu, 1000)
+        mcu.seq_upload(stepper_program(n_channels=1, n_layers=3, z_settle_us=20_000))
+        mcu.seq_run(1000)
+        assert events.reached.wait(RUN_TIMEOUT_S)
+
+        mcu.seq_cancel()
+        events.release.set()
+        mcu.wait_till_operation_is_completed(RUN_TIMEOUT_S)
+
+        assert recorder.count == 1
+        assert mcu.seq_status.frames_fired == 1
+        assert (mcu.seq_status.state, mcu.seq_status.error) == (sp.SeqState.DONE, sp.SeqError.CANCELED)
+        assert z_of(mcu) == 1016
+
+    def test_a_move_dropped_after_an_abort_is_not_recorded_as_a_move(self, mcu):
+        """`events` says what the run DID: a step that the serial simulator dropped (the run was aborted while
+        its thread was about to move Z) moved nothing."""
+        sequencer = sequencer_of(mcu)
+        sequencer.events = events = []
+        held = HeldSecondMove(sequencer)
+        move_z_to(mcu, 1000)
+        mcu.seq_upload(stepper_program(n_channels=1, n_layers=3))
+        mcu.seq_run(1000)
+        assert held.reached.wait(RUN_TIMEOUT_S)
+        run_thread = sequencer._thread
+
+        mcu.turn_off_all_ports()
+        mcu.wait_till_operation_is_completed(RUN_TIMEOUT_S)
+        held.release.set()
+        _wait_until(lambda: not run_thread.is_alive(), "the aborted run's thread to exit")
+
+        assert [event for event in events if event[0] == "move"] == [("move", 1000)]
+        assert z_of(mcu) == 1000
+
+    def test_a_stepper_stack_off_z_is_refused_before_the_program_is_validated(self, mcu):
+        """seq_load() (seq_bind.cpp) checks the axis of a stepper stack BEFORE SeqEngine::load() validates the
+        program, so a program with both faults is refused for its axis, as on the controller."""
+        staged = bytearray(stepper_program(n_channels=1, stack_axis_id=AXIS.X).pack())
+        staged[sp.CHANNELS_OFFSET + 10 : sp.CHANNELS_OFFSET + 14] = b"\x00\x00\x00\x00"  # exposure_us: BAD_EXPOSURE
+        _stage_raw(mcu, bytes(staged))
+        _commit(mcu, len(staged), sp.crc16_ccitt_false(bytes(staged)))
+
+        with pytest.raises(CommandAborted) as exc:
+            mcu.wait_till_operation_is_completed()
+        assert exc.value.seq_status.error == sp.SeqError.BAD_STACK_AXIS
+        assert exc.value.seq_status.detail == AXIS.X
 
 
 class TestCancel:
@@ -801,6 +904,28 @@ class TestTimeline:
         # Lower bound only: CI runners are slow, but the timeline must not be free.
         assert elapsed >= 0.5 * programmed_s / TEST_SPEED_UP
 
+    def test_done_is_in_the_events_before_the_run_reads_as_over(self, mcu):
+        """A test waits for the run to end and then reads `events`: the DONE entry has to be there by then.
+        The run thread is held while it records DONE; meanwhile nothing may see the run as ended."""
+        sequencer = sequencer_of(mcu)
+        sequencer.events = events = ListThatHoldsAt(("state", sp.SeqState.DONE))
+        mcu.seq_upload(stack_program(n_channels=1, n_layers=2))
+        mcu.seq_run(0)
+        assert events.reached.wait(RUN_TIMEOUT_S)
+
+        seen = []
+        probe = threading.Thread(target=lambda: seen.append(sequencer.running()), daemon=True)
+        probe.start()
+        probe.join(0.3)
+        ended_before_done_was_recorded = seen == [False]
+        events.release.set()
+        probe.join(RUN_TIMEOUT_S)
+        mcu.wait_till_operation_is_completed(RUN_TIMEOUT_S)
+
+        assert not ended_before_done_was_recorded
+        assert events[-1] == ("state", sp.SeqState.DONE)
+        assert not sequencer.running()
+
     def test_close_stops_a_running_sequence(self, mcu):
         mcu.seq_upload(stack_program(n_channels=2, n_layers=200))
         mcu.seq_run(0)
@@ -815,7 +940,7 @@ class TestSimulatedSequencerUnit:
 
     def sequencer(self):
         steppers = seq_sim.SimStepperAxes(
-            limits=lambda: (-(2**31), 2**31 - 1), host_busy=lambda: False, move_to=lambda target, still_current: None
+            limits=lambda: (-(2**31), 2**31 - 1), host_busy=lambda: False, move_to=lambda target, still_current: True
         )
         return seq_sim.SimulatedSequencer(emit_status_packet=lambda: None, steppers=steppers)
 

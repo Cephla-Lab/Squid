@@ -100,7 +100,8 @@ class SimStepperAxes:
     #: simulator takes ITS lock, then calls still_current() (which takes the sequencer's lock: serial
     #: -> sequencer, the existing order) and writes the counter only when it answers True.  A run that
     #: was aborted or replaced can therefore never move Z, however late its thread gets there.
-    move_to: Callable[[int, Callable[[], bool]], None]
+    #: Returns whether the counter was written.
+    move_to: Callable[[int, Callable[[], bool]], bool]
 
 
 def cameras_in_mask(camera_mask: int) -> List[int]:
@@ -155,8 +156,10 @@ class SimulatedSequencer:
         self.on_hardware_trigger: Optional[Callable[[int], None]] = None
 
         #: For tests: None, or a list the run thread appends what it does to, in order -
-        #: ("move", z target), ("settle_us", the dwell asked for, before SPEED_UP_FACTOR),
-        #: ("trigger", camera id), ("state", SeqState).  Assert on these rather than on timing.
+        #: ("move", z target) for a Z move that was applied, ("settle_us", the dwell asked for, before
+        #: SPEED_UP_FACTOR), ("trigger", camera id), ("state", SeqState).  A state is appended in the
+        #: critical section that sets it, so a test that saw the run end finds DONE here.  Assert on
+        #: these rather than on timing.
         self.events: Optional[List[Tuple[str, int]]] = None
 
     # --- state the serial simulator and tests read ----------------------------------------
@@ -329,19 +332,25 @@ class SimulatedSequencer:
             )
             return
         try:
-            program = sp.unpack(staged)
-            program.validate()  # what SeqEngine::load() runs
+            program = sp.unpack(staged)  # parse_staging(): the structural checks
         except sp.ProgramValidationError as e:
             self._refuse(e.error, e.detail, str(e))
             return
         if program.loop.stack_axis_type == sp.StackAxisType.STEPPER and program.loop.stack_axis_id != AXIS.Z:
-            # seq_load() (seq_bind.cpp): a stepper stack runs on Z only - the limits a run is checked
-            # against and the hand-over of the Z target when it ends are Z's.
+            # seq_load() (seq_bind.cpp), BEFORE it hands the program to the engine: a stepper stack runs
+            # on Z only - the limits a run is checked against and the hand-over of the Z target when it
+            # ends are Z's.  (seq_load()'s two other checks, the controller profile's camera count and
+            # TTL ports, are not modelled: this simulator has no profile.)
             self._refuse(
                 sp.SeqError.BAD_STACK_AXIS,
                 program.loop.stack_axis_id,
                 f"a stepper stack runs on Z only, not on axis {program.loop.stack_axis_id}",
             )
+            return
+        try:
+            program.validate()  # what SeqEngine::load() runs
+        except sp.ProgramValidationError as e:
+            self._refuse(e.error, e.detail, str(e))
             return
         with self._lock:
             self._program = program
@@ -451,8 +460,8 @@ class SimulatedSequencer:
 
     def _move_z(self, target: int, run_id: int) -> None:
         """Step the Z stepper.  Never called with self._lock held."""
-        self._record("move", target)
-        self._steppers.move_to(target, lambda: self._run_is_live(run_id))
+        if self._steppers.move_to(target, lambda: self._run_is_live(run_id)):
+            self._record("move", target)
 
     def _run_timeline(
         self,
@@ -482,20 +491,27 @@ class SimulatedSequencer:
                         if not self._owns_run(run_id):
                             return
                         self._state = sp.SeqState.WAIT_HW
-                    self._record("state", sp.SeqState.WAIT_HW)
+                        self._record("state", sp.SeqState.WAIT_HW)
                     self._move_z(program.stack_target(layer, channel_index, stack_start), run_id)
+                    # SeqEngine::tick(), WaitHw: a cancel that arrives while the axis steps to this plane or
+                    # settles on it ends the run with the axis in position, without this plane's frame
+                    # (and, if it came during the move, without the settle).
+                    if cancel.is_set():
+                        break
                     settle_us = max(program.loop.z_settle_us, readout_left_us)
                     self._record("settle_us", settle_us)
                     self._dwell(settle_us / 1e6, abort)
                     if abort.is_set():
                         return
+                    if cancel.is_set():
+                        break
 
                 with self._lock:
                     if not self._owns_run(run_id):
                         return
                     self._state = sp.SeqState.EXPOSING
                     self._frames_fired += 1
-                self._record("state", sp.SeqState.EXPOSING)
+                    self._record("state", sp.SeqState.EXPOSING)
                 for camera_id in cameras_in_mask(channel.camera_mask):
                     # A callback can block (a camera slow to take its trigger) while the host aborts this run
                     # and starts another: the step's remaining cameras must not be triggered into the new run.
@@ -555,7 +571,7 @@ class SimulatedSequencer:
                 if not self._owns_run(run_id):
                     return
                 self._state = sp.SeqState.RETURNING
-            self._record("state", sp.SeqState.RETURNING)
+                self._record("state", sp.SeqState.RETURNING)
             self._emit()
             if program.loop.stack_axis_type == sp.StackAxisType.STEPPER:
                 self._move_z(stack_start, run_id)
@@ -570,9 +586,9 @@ class SimulatedSequencer:
             if canceled:
                 # A cancelled run still reached Done, not Failed, so the command COMPLETED.
                 self._engine_error = sp.SeqError.CANCELED
+            self._record("state", sp.SeqState.DONE)  # before the run reads as over
             self._cmd_in_progress = False
             self._last_activity_s = time.monotonic()  # the terminal status stays readable
-        self._record("state", sp.SeqState.DONE)
 
     def _dwell(self, seconds: float, abort: threading.Event) -> None:
         """Sleep, emitting status packets meanwhile and returning early on abort."""

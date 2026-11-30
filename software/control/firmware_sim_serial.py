@@ -333,13 +333,15 @@ class FirmwareSimSerial(AbstractCephlaMicroSerial):
             ),
         )
 
-    def _sequencer_move_z(self, target: int, still_current: Callable[[], bool]) -> None:
+    def _sequencer_move_z(self, target: int, still_current: Callable[[], bool]) -> bool:
         """A running sequence steps Z (called from the sequencer's run thread, no lock held). The counter is
         written only if that run is still the current one, checked under this simulator's lock: a run the
-        host aborted must not move Z after the host's next command."""
+        host aborted must not move Z after the host's next command. Returns whether Z was moved."""
         with self._update_lock:
-            if still_current():
-                self.z = target
+            if not still_current():
+                return False
+            self.z = target
+            return True
 
     def set_power_good(self, power_good: bool) -> None:
         """The stage power supply's power-good line. Low clears every homed flag (and the query reports UNHEALTHY
