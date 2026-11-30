@@ -515,3 +515,51 @@ def test_relative_z_goes_through_the_microscope():
     server._cmd_move_relative(dx_mm=0, dy_mm=0, dz_mm=0.1, blocking=True)
     server.microscope.move_z.assert_called_once_with(0.1, blocking=True)
     server.microscope.stage.move_z.assert_not_called()
+
+
+def test_an_optional_parameter_gets_the_schema_type_of_what_it_holds():
+    from typing import Any, Dict, List, Optional
+
+    from pydantic import Field
+
+    from control.microscope_control_server import schema_method
+
+    @schema_method
+    def _cmd_toy(
+        self,
+        number: Optional[float] = Field(None, description="n", ge=0),
+        whole: Optional[int] = Field(None, description="w"),
+        flag: Optional[bool] = Field(None, description="f"),
+        text: Optional[str] = Field(None, description="t"),
+        numbers: Optional[List[float]] = Field(None, description="l"),
+        newer: float | None = Field(None, description="the other way to write Optional[float]"),
+    ) -> Dict[str, Any]:
+        """Toy."""
+
+    parameters = _cmd_toy._schema["parameters"]
+
+    assert {name: info["type"] for name, info in parameters.items()} == {
+        "number": "number",
+        "whole": "integer",
+        "flag": "boolean",
+        "text": "string",
+        "numbers": "array",
+        "newer": "number",
+    }
+    assert parameters["numbers"]["items"] == {"type": "number"}
+    assert parameters["number"]["minimum"] == 0
+    assert _cmd_toy._schema["required"] == []
+
+
+def test_agents_are_told_that_coordinates_are_numbers_and_switches_are_booleans():
+    # The MCP bridge copies these types into each tool's input schema.
+    from control.microscope_control_server import MicroscopeControlServer
+
+    schemas = MicroscopeControlServer(MagicMock())._cmd_get_schemas()["schemas"]
+
+    move_to = schemas["move_to"]["parameters"]
+    assert {name: move_to[name]["type"] for name in ("x_mm", "y_mm", "z_mm")} == dict.fromkeys(
+        ("x_mm", "y_mm", "z_mm"), "number"
+    )
+    switches = schemas["set_view_settings"]["parameters"]
+    assert {info["type"] for info in switches.values()} == {"boolean"}
