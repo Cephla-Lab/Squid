@@ -641,6 +641,38 @@ class TestStackRange:
             program.check_stack_range(1, channel=2)
         assert exc.value.detail == 2
 
+    def stepper(self, dz=16, n_layers=5, z_offsets=(0, 0)):
+        return minimal_program(
+            loop=minimal_program().loop.replace(
+                stack_axis_type=StackAxisType.STEPPER, stack_axis_id=2, dz=dz, n_layers=n_layers
+            ),
+            channels=tuple(SeqChannelSpec(exposure_us=100, z_offset=z) for z in z_offsets),
+        )
+
+    def test_a_stepper_stack_is_checked_against_the_limits_it_is_given(self):
+        # The firmware asks its binding for the axis's travel limits (SeqHal::axis_limits); here the caller,
+        # which knows them, passes them in.
+        program = self.stepper(dz=16, n_layers=5)  # a span of 64
+        program.check_stack_range(1000, stepper_limits=(0, 1064))  # last plane 1064: fine
+        with pytest.raises(ProgramValidationError) as exc:
+            program.check_stack_range(1001, stepper_limits=(0, 1064))
+        assert (exc.value.error, exc.value.detail) == (SeqError.STACK_OUT_OF_RANGE, 0)
+
+    def test_a_stepper_start_outside_its_limits_names_the_start(self):
+        with pytest.raises(ProgramValidationError) as exc:
+            self.stepper().check_stack_range(999, stepper_limits=(1000, 2000))
+        assert (exc.value.error, exc.value.detail) == (SeqError.STACK_OUT_OF_RANGE, 0xFF)
+
+    def test_on_a_stepper_only_the_selected_channel_is_checked_against_the_limits(self):
+        program = self.stepper(z_offsets=(0, 1))  # from 1000: channel 1 ends at 1065
+        program.check_stack_range(1000, channel=0, stepper_limits=(0, 1064))
+        with pytest.raises(ProgramValidationError) as exc:
+            program.check_stack_range(1000, channel=1, stepper_limits=(0, 1064))
+        assert exc.value.detail == 1
+
+    def test_stepper_limits_do_not_apply_to_a_piezo_stack(self):
+        self.piezo(dz=100, n_layers=10).check_stack_range(0, stepper_limits=(5000, 6000))
+
     def test_a_stepper_stack_has_the_full_int32_range(self):
         stepper = minimal_program(
             loop=minimal_program().loop.replace(

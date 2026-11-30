@@ -13,8 +13,16 @@ to SimulatedCamera.emit_hardware_triggered_frame().
 
 Timeline fidelity is deliberately coarse.  Per frame it dwells
 (strobe_delay + exposure + readout) of the camera(s) in the channel's mask, divided by
-SPEED_UP_FACTOR.  It does not model ready lines, min trigger period, readout overlap,
-z_settle or per-step settling; the firmware's own native tests cover the engine's timing.
+SPEED_UP_FACTOR.  It does not model ready lines, min trigger period, readout overlap or a
+piezo's settling; the firmware's own native tests cover the engine's timing.
+
+A stack on the Z stepper is modelled one step further, because the host reads Z back: each step
+moves the serial simulator's Z counter to the step's plane (at once: no ramp), dwells the longer
+of z_settle and what is left of the previous frame's readout, and only then triggers - the
+engine's PREP / WAIT order.  Z is left where the run ended, or back on the start after a return
+move, and an aborted run moves nothing more.  The binding's rules are the firmware's
+(seq_bind.cpp): Z is the only stepper stack axis, a run is checked against Z's limits, and
+SEQ_RUN is refused while the host has a move or a homing in progress.
 
 Threading contract
 ------------------
@@ -24,6 +32,11 @@ calls `emit_status_packet()` WITHOUT holding it, so the lock order is always
 serial lock -> sequencer lock.  `on_hardware_trigger` is called with no lock held at all,
 because it reaches into camera code.  `close()` joins the run thread, so the serial
 simulator must call it before taking its own lock.
+
+The serial simulator's Z stepper is reached through `SimStepperAxes`, under the same rule:
+`limits()` and `host_busy()` are called from `dispatch()`, so under the serial lock, and must not
+take it; `move_to()` is called from the run thread with no lock held, takes the serial lock
+itself and asks back (sequencer lock inside it) whether the run is still the current one.
 """
 
 import dataclasses
@@ -34,7 +47,7 @@ from typing import Callable, List, Optional, Tuple
 
 import squid.logging
 import control.sequencer_program as sp
-from control._def import CMD_EXECUTION_STATUS, CMD_SET
+from control._def import AXIS, CMD_EXECUTION_STATUS, CMD_SET
 
 #: Divisor for the simulated frame timeline.  1.0 runs the programmed frame times in real
 #: time, which is what `--simulation` wants; tests raise it so a 32-frame stack takes
@@ -74,6 +87,22 @@ class CommandOutcome:
     handled: bool
 
 
+@dataclasses.dataclass(frozen=True)
+class SimStepperAxes:
+    """How the simulated sequencer reaches its serial simulator's Z stepper."""
+
+    #: Z's inclusive travel limits in usteps.  Called from dispatch(), UNDER the serial simulator's
+    #: lock: must not take it.
+    limits: Callable[[], Tuple[int, int]]
+    #: Whether the host has a move or a homing in progress.  Called from dispatch(), same rule.
+    host_busy: Callable[[], bool]
+    #: move_to(target, still_current): called from the run thread with no lock held.  The serial
+    #: simulator takes ITS lock, then calls still_current() (which takes the sequencer's lock: serial
+    #: -> sequencer, the existing order) and writes the counter only when it answers True.  A run that
+    #: was aborted or replaced can therefore never move Z, however late its thread gets there.
+    move_to: Callable[[int, Callable[[], bool]], None]
+
+
 def cameras_in_mask(camera_mask: int) -> List[int]:
     return [i for i in range(sp.MAX_CAMERAS) if camera_mask & (1 << i)]
 
@@ -81,9 +110,10 @@ def cameras_in_mask(camera_mask: int) -> List[int]:
 class SimulatedSequencer:
     """The MCU-side sequencer, as far as the host can tell."""
 
-    def __init__(self, emit_status_packet: Callable[[], None]):
+    def __init__(self, emit_status_packet: Callable[[], None], steppers: SimStepperAxes):
         self._log = squid.logging.get_logger(self.__class__.__name__)
         self._emit_status_packet = emit_status_packet
+        self._steppers = steppers
 
         self._lock = threading.Lock()
         self._staging = bytearray(sp.STAGING_BYTES)
@@ -123,6 +153,11 @@ class SimulatedSequencer:
         #: Called once per triggered camera, per frame, from the run thread with no lock
         #: held.  The simulation Microscope points this at the simulated camera.
         self.on_hardware_trigger: Optional[Callable[[int], None]] = None
+
+        #: For tests: None, or a list the run thread appends what it does to, in order -
+        #: ("move", z target), ("settle_us", the dwell asked for, before SPEED_UP_FACTOR),
+        #: ("trigger", camera id), ("state", SeqState).  Assert on these rather than on timing.
+        self.events: Optional[List[Tuple[str, int]]] = None
 
     # --- state the serial simulator and tests read ----------------------------------------
 
@@ -299,10 +334,14 @@ class SimulatedSequencer:
         except sp.ProgramValidationError as e:
             self._refuse(e.error, e.detail, str(e))
             return
-        if program.loop.stack_axis_type == sp.StackAxisType.STEPPER:
-            # seq_load() (seq_bind.cpp): the stepper binding never updates focusPosition, so a stepper
-            # stack is refused until it is bound properly; the host builds piezo stacks only.
-            self._refuse(sp.SeqError.BAD_STACK_AXIS, program.loop.stack_axis_id, "the stepper stack axis is not bound")
+        if program.loop.stack_axis_type == sp.StackAxisType.STEPPER and program.loop.stack_axis_id != AXIS.Z:
+            # seq_load() (seq_bind.cpp): a stepper stack runs on Z only - the limits a run is checked
+            # against and the hand-over of the Z target when it ends are Z's.
+            self._refuse(
+                sp.SeqError.BAD_STACK_AXIS,
+                program.loop.stack_axis_id,
+                f"a stepper stack runs on Z only, not on axis {program.loop.stack_axis_id}",
+            )
             return
         with self._lock:
             self._program = program
@@ -315,6 +354,10 @@ class SimulatedSequencer:
             program = self._program if self._committed else None
         if program is None:
             self._refuse(sp.SeqError.NOT_COMMITTED, 0, "SEQ_RUN without a committed program")
+            return
+        if self._steppers.host_busy():
+            # seq_start() (seq_bind.cpp): a host move or a homing owns its axis until it is done.
+            self._refuse(sp.SeqError.BUSY, 0, "SEQ_RUN while a host move or a homing is in progress")
             return
 
         # SeqEngine::start() resets progress before anything else, then refuses the whole
@@ -330,7 +373,8 @@ class SimulatedSequencer:
             self._fail(sp.SeqError.BAD_CHANNEL, channel)  # SeqEngine::start(): refused before anything moves
             return
         try:
-            program.check_stack_range(stack_start, channel)
+            # A stepper stack (Z: the only axis _seq_commit lets through) is held to Z's travel limits.
+            program.check_stack_range(stack_start, channel, stepper_limits=self._steppers.limits())
         except sp.ProgramValidationError as e:
             self._fail(e.error, e.detail)  # nothing is triggered
             return
@@ -395,6 +439,21 @@ class SimulatedSequencer:
         """Whether the timeline thread with this id is still the current run's (else its writes are stale)."""
         return self._run_id == run_id
 
+    def _run_is_live(self, run_id: int) -> bool:
+        """Whether this run is the current one AND still running: what a Z move asks, under the serial
+        simulator's lock, before it writes the counter (SimStepperAxes.move_to)."""
+        with self._lock:
+            return self._run_id == run_id and self._cmd_in_progress
+
+    def _record(self, what: str, value: int) -> None:
+        if self.events is not None:
+            self.events.append((what, value))
+
+    def _move_z(self, target: int, run_id: int) -> None:
+        """Step the Z stepper.  Never called with self._lock held."""
+        self._record("move", target)
+        self._steppers.move_to(target, lambda: self._run_is_live(run_id))
+
     def _run_timeline(
         self,
         program: sp.SequencerProgram,
@@ -405,20 +464,38 @@ class SimulatedSequencer:
         abort: threading.Event,
     ) -> None:
         total_steps = program.n_frames_for(selected)
+        stepper = program.loop.stack_axis_type == sp.StackAxisType.STEPPER
+        readout_left_us = 0  # what the previous frame's camera still needs when this step's move starts
         try:
             for step in range(total_steps):
                 if abort.is_set():
                     return  # host_abort()/reset()/close() already set the terminal state
                 if cancel.is_set():
                     break  # cancel never truncates an exposure, so it stops between frames
-                _layer, channel_index = program.step_to_layer_channel(step, selected)
+                layer, channel_index = program.step_to_layer_channel(step, selected)
                 channel = program.channels[channel_index]
+
+                if stepper:
+                    # SeqEngine PREP, then WAIT: the move starts as the previous exposure ends, behind its
+                    # readout, and the trigger waits for the axis to settle AND for that readout.
+                    with self._lock:
+                        if not self._owns_run(run_id):
+                            return
+                        self._state = sp.SeqState.WAIT_HW
+                    self._record("state", sp.SeqState.WAIT_HW)
+                    self._move_z(program.stack_target(layer, channel_index, stack_start), run_id)
+                    settle_us = max(program.loop.z_settle_us, readout_left_us)
+                    self._record("settle_us", settle_us)
+                    self._dwell(settle_us / 1e6, abort)
+                    if abort.is_set():
+                        return
 
                 with self._lock:
                     if not self._owns_run(run_id):
                         return
                     self._state = sp.SeqState.EXPOSING
                     self._frames_fired += 1
+                self._record("state", sp.SeqState.EXPOSING)
                 for camera_id in cameras_in_mask(channel.camera_mask):
                     # A callback can block (a camera slow to take its trigger) while the host aborts this run
                     # and starts another: the step's remaining cameras must not be triggered into the new run.
@@ -430,15 +507,20 @@ class SimulatedSequencer:
                     with self._lock:
                         if not self._owns_run(run_id):
                             return
+                    self._record("trigger", camera_id)
                     trigger = self.on_hardware_trigger
                     if trigger is not None:
                         trigger(camera_id)
                 self._emit()
-                self._dwell(_frame_time_s(program, channel), abort)
+                if stepper:
+                    exposure_us, readout_left_us = _exposure_and_readout_us(program, channel)
+                    self._dwell(exposure_us / 1e6, abort)  # the readout is waited out with the next settle
+                else:
+                    self._dwell(_frame_time_s(program, channel), abort)
 
             if abort.is_set():
                 return
-            self._finish(program, total_steps, run_id, cancel, abort)
+            self._finish(program, stack_start, total_steps, run_id, cancel, abort)
         except Exception:
             # An exception out of the trigger hook is a simulation bug, not a modelled
             # hardware fault.  Fail the run loudly rather than quietly produce no frames;
@@ -454,6 +536,7 @@ class SimulatedSequencer:
     def _finish(
         self,
         program: sp.SequencerProgram,
+        stack_start: int,
         total_steps: int,
         run_id: int,
         cancel: threading.Event,
@@ -472,7 +555,11 @@ class SimulatedSequencer:
                 if not self._owns_run(run_id):
                     return
                 self._state = sp.SeqState.RETURNING
+            self._record("state", sp.SeqState.RETURNING)
             self._emit()
+            if program.loop.stack_axis_type == sp.StackAxisType.STEPPER:
+                self._move_z(stack_start, run_id)
+                self._record("settle_us", program.loop.z_settle_us)
             self._dwell(program.loop.z_settle_us / 1e6, abort)
         if abort.is_set():
             return
@@ -485,6 +572,7 @@ class SimulatedSequencer:
                 self._engine_error = sp.SeqError.CANCELED
             self._cmd_in_progress = False
             self._last_activity_s = time.monotonic()  # the terminal status stays readable
+        self._record("state", sp.SeqState.DONE)
 
     def _dwell(self, seconds: float, abort: threading.Event) -> None:
         """Sleep, emitting status packets meanwhile and returning early on abort."""
@@ -500,6 +588,16 @@ class SimulatedSequencer:
         # Never called with self._lock held: the serial simulator takes its own lock here
         # and then reads our status back.
         self._emit_status_packet()
+
+
+def _exposure_and_readout_us(program: sp.SequencerProgram, channel: sp.SeqChannelSpec) -> Tuple[int, int]:
+    """(trigger to exposure end, readout after it) of the slowest camera in this channel's mask, in us."""
+    exposure_us, readout_us = 0, 0
+    for camera_id in cameras_in_mask(channel.camera_mask):
+        camera = program.cameras[camera_id]
+        exposure_us = max(exposure_us, channel.illum_lead_us + camera.strobe_delay_us + channel.exposure_us)
+        readout_us = max(readout_us, camera.readout_time_us)
+    return exposure_us, readout_us
 
 
 def _frame_time_s(program: sp.SequencerProgram, channel: sp.SeqChannelSpec) -> float:

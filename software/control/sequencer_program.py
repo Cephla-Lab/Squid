@@ -459,16 +459,24 @@ class SequencerProgram(_Replaceable):
         """Mirrors SeqEngine::stack_target_for()."""
         return stack_start + layer * self.loop.dz + self.channels[channel_index].z_offset
 
-    def check_stack_range(self, stack_start: int, channel: Optional[int] = None) -> None:
+    def check_stack_range(
+        self, stack_start: int, channel: Optional[int] = None, *, stepper_limits: Optional[Tuple[int, int]] = None
+    ) -> None:
         """Raise if any target of the run - of every channel, or of `channel` alone - would
         leave the stack axis range.
 
         Mirrors SeqEngine::stack_range_ok(), which refuses the whole run before the first
         move rather than discovering the problem part-way through.  detail is the offending
         channel index, or 0xFF for the start position (which is also the return target).
+
+        A piezo stack's range is the DAC's.  A stepper stack's is the axis's travel limits, which the
+        firmware asks its binding for (SeqHal::axis_limits): pass them as `stepper_limits` (inclusive
+        usteps).  Without them only the int32 range of the counter is checked.
         """
         if self.loop.stack_axis_type == StackAxisType.PIEZO:
             low, high = PIEZO_DAC_MIN, PIEZO_DAC_MAX  # a piezo target is a u16 DAC code
+        elif stepper_limits is not None:
+            low, high = stepper_limits
         else:
             low, high = -(2**31), 2**31 - 1
         if not low <= stack_start <= high:

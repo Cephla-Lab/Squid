@@ -17,7 +17,7 @@ import squid.logging
 import control._def
 import control.sequencer_program as sequencer_program
 from control.sequencer_program import SequencerProgram, SequencerStatus
-from control.sequencer_sim import SimulatedSequencer
+from control.sequencer_sim import SimStepperAxes, SimulatedSequencer
 from control.startup_homing import (
     CONFIG_SIGNATURE_FORMAT,
     config_signature,
@@ -349,7 +349,26 @@ class SimSerial(AbstractCephlaMicroSerial):
         # Hardware sequencer (firmware 2.0). Point sequencer.on_hardware_trigger at a
         # simulated camera to get real frames out of a simulated sequenced acquisition.
         self._last_cmd_id = 0
-        self.sequencer = SimulatedSequencer(emit_status_packet=self._emit_status_packet)
+        # Z's soft limits (SET_LIM), in usteps: what a stepper stack is checked against. The whole int32 range
+        # until the host sets them (a simplification: the firmware starts with +/-20 mm compiled in).
+        self.z_neg_limit = -(2**31)
+        self.z_pos_limit = 2**31 - 1
+        self.sequencer = SimulatedSequencer(
+            emit_status_packet=self._emit_status_packet,
+            steppers=SimStepperAxes(
+                limits=lambda: (self.z_neg_limit, self.z_pos_limit),
+                host_busy=lambda: self.hold_in_progress,
+                move_to=self._sequencer_move_z,
+            ),
+        )
+
+    def _sequencer_move_z(self, target: int, still_current: Callable[[], bool]) -> None:
+        """A running sequence steps Z (called from the sequencer's run thread, no lock held). The counter is
+        written only if that run is still the current one, checked under this simulator's lock: a run the
+        host aborted must not move Z after the host's next command."""
+        with self._update_lock:
+            if still_current():
+                self.z = target
 
     @staticmethod
     def unpack_position(pos_bytes):
@@ -388,6 +407,12 @@ class SimSerial(AbstractCephlaMicroSerial):
             self.y = self.unpack_position(position_bytes)
         elif command_byte == CMD_SET.MOVETO_Z:
             self.z = self.unpack_position(position_bytes)
+        elif command_byte == CMD_SET.SET_LIM:
+            limit = struct.unpack(">i", bytes(write_bytes[3:7]))[0]
+            if write_bytes[2] == LIMIT_CODE.Z_POSITIVE:
+                self.z_pos_limit = limit
+            elif write_bytes[2] == LIMIT_CODE.Z_NEGATIVE:
+                self.z_neg_limit = limit
         elif command_byte == CMD_SET.HOME_OR_ZERO:
             axis = write_bytes[2]
             # NOTE: write_bytes[3] might indicate that we only want to "ZERO", but
