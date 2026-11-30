@@ -65,8 +65,9 @@ class SeqEngine {
     void step_to_layer_channel(uint32_t k, uint16_t* layer, uint8_t* ch) const;
     int32_t stack_target_for(uint16_t layer, uint8_t ch) const;
     // True when every stack target of the run (and the start itself, which is also the
-    // return_to_start target) lies inside the axis range. *bad_channel: offending channel,
-    // or 0xFF for the start position.
+    // return_to_start target) lies inside the axis range: 0..65535 for a piezo, the travel
+    // limits the HAL answers for a stepper. *bad_channel: offending channel, or 0xFF for the
+    // start position.
     bool stack_range_ok(int32_t start, uint8_t* bad_channel) const;
     void begin_prep(uint32_t k, uint32_t now_us);   // moves + DAC pre-arm + LED
     // Command the stack axis (piezo DAC write or stepper move) and arm the settle gate.
@@ -79,6 +80,8 @@ class SeqEngine {
     void retire_camera_timing(uint32_t now_us);      // drop camera deadlines that have passed
     void schedule_exposures(uint32_t k, uint32_t now_us);
     void fail(SeqError e, uint8_t detail, uint32_t now_us);
+    // The ONLY place a run becomes terminal (Done or Failed): sets the state and tells the HAL.
+    void end_run(SeqState terminal);
 
     SeqHal& hal_;
     SeqLoop loop_{};

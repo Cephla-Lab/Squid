@@ -55,6 +55,27 @@ static bool saw(const FakeHal& hal, const char* what) {
     return false;
 }
 
+static int count(const FakeHal& hal, const char* what) {
+    int n = 0;
+    for (size_t i = 0; i < hal.calls.size(); i++)
+        if (hal.calls[i].what == what) n++;
+    return n;
+}
+
+// Position of the first such call, -1 when there is none.
+static int index_of(const FakeHal& hal, const char* what) {
+    for (size_t i = 0; i < hal.calls.size(); i++)
+        if (hal.calls[i].what == what) return (int)i;
+    return -1;
+}
+
+// The last thing a finished run did to the hardware: the call just before its run_ended report.
+static const FakeHal::Call& last_before_run_ended(const FakeHal& hal) {
+    TEST_ASSERT_TRUE(hal.calls.size() >= 2);
+    TEST_ASSERT_EQUAL_STRING("run_ended", hal.calls.back().what.c_str());
+    return hal.calls[hal.calls.size() - 2];
+}
+
 void setUp(void) {}
 void tearDown(void) {}
 
@@ -641,9 +662,9 @@ void test_cancel_finishes_current_exposure_then_stops(void) {
     TEST_ASSERT_EQUAL_UINT8((uint8_t)SeqError::Canceled, e.progress().abort_error);
     // exposure 2's plan was never truncated: its deassert time stands as scheduled
     TEST_ASSERT_TRUE(hal.plans[1].t_deassert_us > t_cancel);
-    // return_to_start honored: last HAL call is the piezo returning to 40000
-    TEST_ASSERT_EQUAL_STRING("dac", hal.calls.back().what.c_str());
-    TEST_ASSERT_EQUAL_UINT16(40000, (uint16_t)hal.calls.back().b);
+    // return_to_start honored: the last thing the run did is the piezo returning to 40000
+    TEST_ASSERT_EQUAL_STRING("dac", last_before_run_ended(hal).what.c_str());
+    TEST_ASSERT_EQUAL_UINT16(40000, (uint16_t)last_before_run_ended(hal).b);
 }
 
 void test_min_trigger_period_enforced(void) {
@@ -977,6 +998,148 @@ void test_stack_range_accounts_for_channel_offsets_and_negative_dz(void) {
     }
 }
 
+// --- A stepper stack is checked against the travel limits the HAL answers for its axis ---------
+
+// Z stepper, 5 layers x 16 usteps (a span of 64), two channels, no return move.
+static SeqLoop stepper_loop() {
+    SeqLoop l = good_loop();
+    l.stack_axis_type = (uint8_t)StackAxisType::Stepper;
+    l.stack_axis_id = 2;  // Z
+    l.dz = 16;
+    l.n_layers = 5;
+    l.return_to_start = 0;
+    l.n_channels = 2;
+    return l;
+}
+
+void test_a_stepper_stack_one_ustep_past_the_high_limit_is_refused_before_anything_moves(void) {
+    FakeHal hal;
+    SeqEngine e(hal);
+    hal.axis_hi[2] = 1064;
+    SeqChannel ch[2] = {good_channel(), good_channel()};
+    ch[1].z_offset = 1;  // from 1000: channel 0 ends at 1064, channel 1 at 1065
+    SeqCameraConfig cams[1] = {cam_level()};
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)SeqError::None, (uint8_t)e.load(stepper_loop(), ch, cams, 1).error);
+    TEST_ASSERT_TRUE(e.start(hal.now_us, 5000000, 1000));
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)SeqState::Failed, (uint8_t)e.state());
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)SeqError::StackOutOfRange, e.progress().abort_error);
+    TEST_ASSERT_EQUAL_UINT8(1, e.progress().abort_detail);  // the offending channel
+    TEST_ASSERT_FALSE(saw(hal, "move"));
+    TEST_ASSERT_FALSE(saw(hal, "expose"));
+}
+
+void test_the_same_stepper_stack_one_ustep_lower_runs(void) {
+    FakeHal hal;
+    SeqEngine e(hal);
+    hal.axis_hi[2] = 1064;
+    SeqChannel ch[2] = {good_channel(), good_channel()};
+    ch[1].z_offset = 1;  // from 999: channel 1 ends exactly on the limit
+    SeqCameraConfig cams[1] = {cam_level()};
+    e.load(stepper_loop(), ch, cams, 1);
+    TEST_ASSERT_TRUE(e.start(hal.now_us, 5000000, 999));
+    run_until(e, hal, 2000000);
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)SeqState::Done, (uint8_t)e.state());
+    TEST_ASSERT_EQUAL_UINT32(10, e.progress().frames_fired);
+}
+
+// The start is the first plane and, with return_to_start, the return destination.
+void test_a_stepper_start_below_the_low_limit_names_the_start(void) {
+    FakeHal hal;
+    SeqEngine e(hal);
+    hal.axis_lo[2] = 1001;
+    SeqChannel ch[2] = {good_channel(), good_channel()};
+    SeqCameraConfig cams[1] = {cam_level()};
+    e.load(stepper_loop(), ch, cams, 1);
+    TEST_ASSERT_TRUE(e.start(hal.now_us, 5000000, 1000));
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)SeqState::Failed, (uint8_t)e.state());
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)SeqError::StackOutOfRange, e.progress().abort_error);
+    TEST_ASSERT_EQUAL_UINT8(0xFF, e.progress().abort_detail);
+    TEST_ASSERT_FALSE(saw(hal, "move"));
+}
+
+void test_a_downward_stepper_stack_is_checked_against_the_low_limit(void) {
+    FakeHal hal;
+    SeqEngine e(hal);
+    hal.axis_lo[2] = 1000 - 63;  // the last plane is 1000 - 64
+    SeqLoop l = stepper_loop();
+    l.dz = -16;
+    SeqChannel ch[2] = {good_channel(), good_channel()};
+    SeqCameraConfig cams[1] = {cam_level()};
+    e.load(l, ch, cams, 1);
+    TEST_ASSERT_TRUE(e.start(hal.now_us, 5000000, 1000));
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)SeqState::Failed, (uint8_t)e.state());
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)SeqError::StackOutOfRange, e.progress().abort_error);
+    TEST_ASSERT_EQUAL_UINT8(0, e.progress().abort_detail);
+    TEST_ASSERT_FALSE(saw(hal, "move"));
+}
+
+// The check is done in 64 bits: a span that leaves int32 is refused, not wrapped into range.
+void test_the_stepper_range_check_cannot_overflow(void) {
+    FakeHal hal;  // limits left at the whole int32 range
+    SeqEngine e(hal);
+    SeqLoop l = stepper_loop();
+    l.dz = 1000;
+    SeqChannel ch[2] = {good_channel(), good_channel()};
+    SeqCameraConfig cams[1] = {cam_level()};
+    e.load(l, ch, cams, 1);
+    TEST_ASSERT_TRUE(e.start(hal.now_us, 5000000, INT32_MAX - 10));
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)SeqState::Failed, (uint8_t)e.state());
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)SeqError::StackOutOfRange, e.progress().abort_error);
+    TEST_ASSERT_FALSE(saw(hal, "move"));
+}
+
+// SEQ_RUN with a channel selector visits that channel's planes only, on a stepper too.
+void test_on_a_stepper_only_the_selected_channel_is_range_checked(void) {
+    SeqChannel ch[2] = {good_channel(), good_channel()};
+    ch[1].z_offset = 1;  // from 1000: channel 1 would end one ustep past the limit
+    SeqCameraConfig cams[1] = {cam_level()};
+    {
+        FakeHal hal;
+        SeqEngine e(hal);
+        hal.axis_hi[2] = 1064;
+        e.load(stepper_loop(), ch, cams, 1);
+        TEST_ASSERT_TRUE(e.start(hal.now_us, 5000000, 1000, 0));
+        run_until(e, hal, 2000000);
+        TEST_ASSERT_EQUAL_UINT8((uint8_t)SeqState::Done, (uint8_t)e.state());
+        TEST_ASSERT_EQUAL_UINT32(5, e.progress().frames_fired);
+    }
+    {
+        FakeHal hal;
+        SeqEngine e(hal);
+        hal.axis_hi[2] = 1064;
+        e.load(stepper_loop(), ch, cams, 1);
+        TEST_ASSERT_TRUE(e.start(hal.now_us, 5000000, 1000, 1));
+        TEST_ASSERT_EQUAL_UINT8((uint8_t)SeqState::Failed, (uint8_t)e.state());
+        TEST_ASSERT_EQUAL_UINT8((uint8_t)SeqError::StackOutOfRange, e.progress().abort_error);
+        TEST_ASSERT_EQUAL_UINT8(1, e.progress().abort_detail);
+        TEST_ASSERT_FALSE(saw(hal, "move"));
+    }
+}
+
+// start + layer * dz is in range for every layer here, but 2 * INT32_MAX is not an int32: the
+// target is computed in 64 bits and narrowed once the range check has proven it fits.
+void test_stack_targets_are_computed_without_int32_overflow(void) {
+    FakeHal hal;
+    SeqEngine e(hal);
+    SeqLoop l = stepper_loop();
+    l.dz = INT32_MAX;
+    l.n_layers = 3;
+    l.n_channels = 1;
+    SeqChannel ch[1] = {good_channel()};
+    SeqCameraConfig cams[1] = {cam_level()};
+    e.load(l, ch, cams, 1);
+    TEST_ASSERT_TRUE(e.start(hal.now_us, 5000000, INT32_MIN));
+    run_until(e, hal, 2000000);
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)SeqState::Done, (uint8_t)e.state());
+    std::vector<long> targets;
+    for (size_t i = 0; i < hal.calls.size(); i++)
+        if (hal.calls[i].what == "move") targets.push_back(hal.calls[i].b);
+    TEST_ASSERT_EQUAL(3, (int)targets.size());
+    TEST_ASSERT_EQUAL_INT32(INT32_MIN, (int32_t)targets[0]);
+    TEST_ASSERT_EQUAL_INT32(-1, (int32_t)targets[1]);
+    TEST_ASSERT_EQUAL_INT32(INT32_MAX - 1, (int32_t)targets[2]);
+}
+
 // E4: an interlock / watchdog abort must go THROUGH the engine (so the run fails visibly
 // instead of silently producing dark frames), and any failure stops motion too.
 void test_abort_turns_everything_off_and_stops_motion(void) {
@@ -1067,8 +1230,8 @@ void test_done_waits_for_the_piezo_return_settle(void) {
     for (int i = 0; i < 20000 && e.state() == SeqState::Returning; i++) run_for(e, hal, 100);
     TEST_ASSERT_EQUAL_UINT8((uint8_t)SeqState::Done, (uint8_t)e.state());
     TEST_ASSERT_TRUE(hal.now_us - t_ret >= 4000);
-    TEST_ASSERT_EQUAL_STRING("dac", hal.calls.back().what.c_str());  // the return write
-    TEST_ASSERT_EQUAL(40000, (int)hal.calls.back().b);
+    TEST_ASSERT_EQUAL_STRING("dac", last_before_run_ended(hal).what.c_str());  // the return write
+    TEST_ASSERT_EQUAL(40000, (int)last_before_run_ended(hal).b);
 }
 
 // Without return_to_start there is nothing to wait for.
@@ -1136,8 +1299,272 @@ void test_cancel_during_wait_fires_nothing_more(void) {
     TEST_ASSERT_EQUAL_UINT8((uint8_t)SeqError::Canceled, e.progress().abort_error);
     TEST_ASSERT_EQUAL_UINT32(0, e.progress().frames_fired);
     TEST_ASSERT_FALSE(saw(hal, "expose"));
-    TEST_ASSERT_EQUAL_STRING("dac", hal.calls.back().what.c_str());  // piezo returned to start
-    TEST_ASSERT_EQUAL(40000, (int)hal.calls.back().b);
+    TEST_ASSERT_EQUAL_STRING("dac", last_before_run_ended(hal).what.c_str());  // piezo returned to start
+    TEST_ASSERT_EQUAL(40000, (int)last_before_run_ended(hal).b);
+}
+
+// --- The engine reports the end of every run it accepted, exactly once (SeqHal::run_ended) ------
+
+// A one-channel stepper stack on Z: 3 layers x 16 usteps.
+static SeqLoop z_stack(uint8_t return_to_start) {
+    SeqLoop l = stepper_loop();
+    l.n_layers = 3;
+    l.n_channels = 1;
+    l.return_to_start = return_to_start;
+    return l;
+}
+
+void test_run_ended_is_reported_once_when_a_run_reaches_done(void) {
+    FakeHal hal;
+    SeqEngine e(hal);
+    SeqChannel ch[1] = {good_channel()};
+    SeqCameraConfig cams[1] = {cam_level()};
+    e.load(z_stack(0), ch, cams, 1);
+    TEST_ASSERT_TRUE(e.start(hal.now_us, 5000000, 1000));
+    bool saw_wait = false, saw_exposing = false;
+    for (int i = 0; i < 20000 && e.state() != SeqState::Done; i++) {
+        if (e.state() == SeqState::WaitHw) saw_wait = true;
+        if (e.state() == SeqState::Exposing) saw_exposing = true;
+        TEST_ASSERT_EQUAL_INT(0, count(hal, "run_ended"));  // never while the run is on
+        run_for(e, hal, 100);
+    }
+    TEST_ASSERT_TRUE(saw_wait);
+    TEST_ASSERT_TRUE(saw_exposing);
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)SeqState::Done, (uint8_t)e.state());
+    TEST_ASSERT_EQUAL_INT(1, count(hal, "run_ended"));
+    run_for(e, hal, 1000000);  // idle ticks after the run add none
+    TEST_ASSERT_EQUAL_INT(1, count(hal, "run_ended"));
+}
+
+// With return_to_start the run is over when the stack axis is back, not when the move is commanded.
+void test_run_ended_waits_for_the_return_move(void) {
+    FakeHal hal;
+    SeqEngine e(hal);
+    hal.move_duration_us[2] = 5000;
+    SeqChannel ch[1] = {good_channel()};
+    SeqCameraConfig cams[1] = {cam_level()};
+    e.load(z_stack(1), ch, cams, 1);
+    TEST_ASSERT_TRUE(e.start(hal.now_us, 5000000, 1000));
+    for (int i = 0; i < 20000 && e.state() != SeqState::Returning; i++) run_for(e, hal, 100);
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)SeqState::Returning, (uint8_t)e.state());
+    for (int i = 0; i < 20000 && e.state() == SeqState::Returning; i++) {
+        TEST_ASSERT_EQUAL_INT(0, count(hal, "run_ended"));
+        run_for(e, hal, 100);
+    }
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)SeqState::Done, (uint8_t)e.state());
+    TEST_ASSERT_EQUAL_INT(1, count(hal, "run_ended"));
+}
+
+// A failure stops the motors first: whoever takes the axis back reads the target it stopped on.
+void test_run_ended_follows_stop_motion_on_a_refused_move(void) {
+    FakeHal hal;
+    SeqEngine e(hal);
+    hal.fail_next_move = true;  // the first plane's move is rejected
+    SeqChannel ch[1] = {good_channel()};
+    SeqCameraConfig cams[1] = {cam_level()};
+    e.load(z_stack(0), ch, cams, 1);
+    TEST_ASSERT_TRUE(e.start(hal.now_us, 5000000, 1000));
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)SeqState::Failed, (uint8_t)e.state());
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)SeqError::MoveFailed, e.progress().abort_error);
+    TEST_ASSERT_EQUAL_INT(1, count(hal, "run_ended"));
+    TEST_ASSERT_TRUE(index_of(hal, "stop_motion") >= 0);
+    TEST_ASSERT_TRUE(index_of(hal, "stop_motion") < index_of(hal, "run_ended"));
+}
+
+void test_run_ended_is_reported_once_on_a_wait_timeout(void) {
+    FakeHal hal;
+    SeqEngine e(hal);
+    SeqLoop l = good_loop();
+    l.n_layers = 1;
+    l.n_channels = 1;
+    SeqChannel ch[1] = {good_channel()};
+    SeqCameraConfig cams[1] = {cam_level()};
+    cams[0].ready_line = 0;
+    hal.ready_lines[0] = false;  // never ready
+    e.load(l, ch, cams, 1);
+    e.start(0, /*wait_timeout_us=*/100000, 40000);
+    run_until(e, hal, 300000);
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)SeqError::WaitTimeout, e.progress().abort_error);
+    TEST_ASSERT_EQUAL_INT(1, count(hal, "run_ended"));
+}
+
+void test_run_ended_is_reported_once_on_an_abort(void) {
+    FakeHal hal;
+    SeqEngine e(hal);
+    hal.move_duration_us[2] = 50000;
+    SeqChannel ch[1] = {good_channel()};
+    SeqCameraConfig cams[1] = {cam_level()};
+    e.load(z_stack(0), ch, cams, 1);
+    TEST_ASSERT_TRUE(e.start(hal.now_us, 5000000, 1000));
+    run_for(e, hal, 5000);  // mid-move
+    TEST_ASSERT_EQUAL_INT(0, count(hal, "run_ended"));
+    e.abort(SeqError::HostAbort, hal.now_us);
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)SeqState::Failed, (uint8_t)e.state());
+    TEST_ASSERT_EQUAL_INT(1, count(hal, "run_ended"));
+    TEST_ASSERT_TRUE(index_of(hal, "stop_motion") < index_of(hal, "run_ended"));
+    e.abort(SeqError::HostAbort, hal.now_us);  // already terminal
+    run_for(e, hal, 100000);
+    TEST_ASSERT_EQUAL_INT(1, count(hal, "run_ended"));
+}
+
+void test_run_ended_is_reported_once_on_a_cancel(void) {
+    FakeHal hal;
+    SeqEngine e(hal);
+    SeqLoop l = good_loop();  // piezo, with the return write
+    l.n_channels = 1;
+    SeqChannel ch[1] = {good_channel()};
+    SeqCameraConfig cams[1] = {cam_level()};
+    e.load(l, ch, cams, 1);
+    e.start(0, 5000000, 40000);
+    while (e.progress().frames_fired < 2) run_for(e, hal, 100);
+    e.cancel();
+    run_for(e, hal, 2000000);
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)SeqState::Done, (uint8_t)e.state());
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)SeqError::Canceled, e.progress().abort_error);
+    TEST_ASSERT_EQUAL_INT(1, count(hal, "run_ended"));
+}
+
+// A run the engine accepted and refused before its first move still ended: one report, nothing moved.
+void test_a_run_refused_at_start_reports_run_ended_and_moves_nothing(void) {
+    FakeHal hal;
+    SeqEngine e(hal);
+    hal.axis_hi[2] = 1031;  // the last plane is 1032
+    SeqChannel ch[1] = {good_channel()};
+    SeqCameraConfig cams[1] = {cam_level()};
+    e.load(z_stack(0), ch, cams, 1);
+    TEST_ASSERT_TRUE(e.start(hal.now_us, 5000000, 1000));
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)SeqError::StackOutOfRange, e.progress().abort_error);
+    TEST_ASSERT_EQUAL_INT(1, count(hal, "run_ended"));
+    TEST_ASSERT_FALSE(saw(hal, "move"));
+}
+
+void test_each_run_of_a_program_reports_run_ended_once(void) {
+    FakeHal hal;
+    SeqEngine e(hal);
+    SeqChannel ch[1] = {good_channel()};
+    SeqCameraConfig cams[1] = {cam_level()};
+    e.load(z_stack(0), ch, cams, 1);
+    for (int run = 1; run <= 2; run++) {
+        TEST_ASSERT_TRUE(e.start(hal.now_us, 5000000, 1000 * run));
+        for (int i = 0; i < 20000 && e.state() != SeqState::Done; i++) run_for(e, hal, 100);
+        TEST_ASSERT_EQUAL_UINT8((uint8_t)SeqState::Done, (uint8_t)e.state());
+        TEST_ASSERT_EQUAL_INT(run, count(hal, "run_ended"));
+    }
+}
+
+void test_loading_and_idle_ticks_report_no_run_ended(void) {
+    FakeHal hal;
+    SeqEngine e(hal);
+    run_for(e, hal, 100000);  // nothing loaded
+    SeqChannel ch[1] = {good_channel()};
+    SeqCameraConfig cams[1] = {cam_level()};
+    e.load(z_stack(0), ch, cams, 1);
+    run_for(e, hal, 100000);  // loaded, never started
+    e.abort(SeqError::HostAbort, hal.now_us);  // nothing to abort
+    TEST_ASSERT_EQUAL_INT(0, count(hal, "run_ended"));
+}
+
+void test_a_rejected_return_move_reports_run_ended_once_after_the_stop(void) {
+    FakeHal hal;
+    SeqEngine e(hal);
+    SeqChannel ch[1] = {good_channel()};
+    SeqCameraConfig cams[1] = {cam_level()};
+    e.load(z_stack(1), ch, cams, 1);
+    TEST_ASSERT_TRUE(e.start(hal.now_us, 5000000, 1000));
+    while (e.progress().frames_fired < 3) run_for(e, hal, 100);  // the last plane is exposing
+    hal.fail_next_move = true;                                   // the return move is the next one
+    run_for(e, hal, 1000000);
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)SeqState::Failed, (uint8_t)e.state());
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)SeqError::MoveFailed, e.progress().abort_error);
+    TEST_ASSERT_EQUAL_INT(1, count(hal, "run_ended"));
+    TEST_ASSERT_TRUE(index_of(hal, "stop_motion") < index_of(hal, "run_ended"));
+}
+
+void test_a_return_move_that_never_completes_reports_run_ended_once(void) {
+    FakeHal hal;
+    SeqEngine e(hal);
+    SeqChannel ch[1] = {good_channel()};
+    SeqCameraConfig cams[1] = {cam_level()};
+    e.load(z_stack(1), ch, cams, 1);
+    e.start(hal.now_us, /*wait_timeout_us=*/200000, 1000);
+    for (int i = 0; i < 20000 && e.state() != SeqState::Returning; i++) run_for(e, hal, 100);
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)SeqState::Returning, (uint8_t)e.state());
+    hal.move_done_at_us[2] = hal.now_us + 10000000;  // stalled
+    hal.moving[2] = true;
+    run_for(e, hal, 300000);
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)SeqError::WaitTimeout, e.progress().abort_error);
+    TEST_ASSERT_EQUAL_INT(1, count(hal, "run_ended"));
+    TEST_ASSERT_TRUE(index_of(hal, "stop_motion") < index_of(hal, "run_ended"));
+}
+
+// --- A cancel while a stepper stack axis is still moving ----------------------------------------
+// The run ends only when the axis is in position, so no sequencer move is in flight when the
+// axis is handed back (run_ended). A piezo or a camera that is not ready is not waited for.
+
+void test_a_cancel_during_a_stepper_move_ends_only_when_the_axis_is_in_position(void) {
+    FakeHal hal;
+    SeqEngine e(hal);
+    hal.move_duration_us[2] = 50000;
+    SeqChannel ch[1] = {good_channel()};
+    SeqCameraConfig cams[1] = {cam_level()};
+    e.load(z_stack(0), ch, cams, 1);
+    TEST_ASSERT_TRUE(e.start(hal.now_us, 5000000, 1000));
+    run_until(e, hal, 10000);
+    e.cancel();
+    run_until(e, hal, 30000);  // still moving
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)SeqState::WaitHw, (uint8_t)e.state());
+    TEST_ASSERT_EQUAL_INT(0, count(hal, "run_ended"));
+    run_until(e, hal, 60000);  // arrived at 50 ms
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)SeqState::Done, (uint8_t)e.state());
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)SeqError::Canceled, e.progress().abort_error);
+    TEST_ASSERT_EQUAL_UINT32(0, e.progress().frames_fired);
+    TEST_ASSERT_FALSE(saw(hal, "expose"));
+    TEST_ASSERT_FALSE(saw(hal, "stop_motion"));
+    TEST_ASSERT_EQUAL_INT(1, count(hal, "run_ended"));
+}
+
+void test_a_cancel_during_a_stepper_move_then_returns_when_asked(void) {
+    FakeHal hal;
+    SeqEngine e(hal);
+    hal.move_duration_us[2] = 50000;
+    SeqChannel ch[2] = {good_channel(), good_channel()};
+    ch[0].z_offset = 5;  // the first plane is 1005, the return target 1000
+    SeqCameraConfig cams[1] = {cam_level()};
+    SeqLoop l = z_stack(1);
+    e.load(l, ch, cams, 1);
+    TEST_ASSERT_TRUE(e.start(hal.now_us, 5000000, 1000));
+    run_until(e, hal, 10000);
+    e.cancel();
+    run_until(e, hal, 30000);
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)SeqState::WaitHw, (uint8_t)e.state());
+    TEST_ASSERT_EQUAL_INT(1, count(hal, "move"));  // the return move is not commanded over the first
+    run_until(e, hal, 60000);
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)SeqState::Returning, (uint8_t)e.state());
+    TEST_ASSERT_EQUAL_INT(2, count(hal, "move"));
+    TEST_ASSERT_EQUAL_INT32(1000, (int32_t)hal.calls.back().b);
+    TEST_ASSERT_EQUAL_INT(0, count(hal, "run_ended"));
+    run_until(e, hal, 200000);
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)SeqState::Done, (uint8_t)e.state());
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)SeqError::Canceled, e.progress().abort_error);
+    TEST_ASSERT_EQUAL_INT(1, count(hal, "run_ended"));
+}
+
+void test_a_cancel_during_a_stepper_move_that_never_ends_times_out(void) {
+    FakeHal hal;
+    SeqEngine e(hal);
+    hal.move_duration_us[2] = 10000000;  // stalled
+    SeqChannel ch[1] = {good_channel()};
+    SeqCameraConfig cams[1] = {cam_level()};
+    e.load(z_stack(0), ch, cams, 1);
+    TEST_ASSERT_TRUE(e.start(hal.now_us, /*wait_timeout_us=*/200000, 1000));
+    run_until(e, hal, 10000);
+    e.cancel();
+    run_until(e, hal, 300000);
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)SeqState::Failed, (uint8_t)e.state());
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)SeqError::WaitTimeout, e.progress().abort_error);
+    TEST_ASSERT_EQUAL_UINT8(2, e.progress().abort_detail);  // the stack axis, as in Returning
+    TEST_ASSERT_TRUE(saw(hal, "stop_motion"));
+    TEST_ASSERT_EQUAL_INT(1, count(hal, "run_ended"));
 }
 
 // E5: brightfield (LED matrix) then fluorescence — the matrix must be dark for the laser frame.
@@ -1240,6 +1667,13 @@ int main(int, char**) {
     RUN_TEST(test_durations_beyond_the_wrap_safe_range_are_rejected);
     RUN_TEST(test_stack_leaving_the_piezo_range_fails_before_anything_moves);
     RUN_TEST(test_stack_range_accounts_for_channel_offsets_and_negative_dz);
+    RUN_TEST(test_a_stepper_stack_one_ustep_past_the_high_limit_is_refused_before_anything_moves);
+    RUN_TEST(test_the_same_stepper_stack_one_ustep_lower_runs);
+    RUN_TEST(test_a_stepper_start_below_the_low_limit_names_the_start);
+    RUN_TEST(test_a_downward_stepper_stack_is_checked_against_the_low_limit);
+    RUN_TEST(test_the_stepper_range_check_cannot_overflow);
+    RUN_TEST(test_on_a_stepper_only_the_selected_channel_is_range_checked);
+    RUN_TEST(test_stack_targets_are_computed_without_int32_overflow);
     RUN_TEST(test_abort_turns_everything_off_and_stops_motion);
     RUN_TEST(test_abort_during_exposure_is_terminal_immediately);
     RUN_TEST(test_done_waits_for_the_stepper_return_move);
@@ -1247,6 +1681,20 @@ int main(int, char**) {
     RUN_TEST(test_no_return_means_done_at_the_last_exposure_end);
     RUN_TEST(test_return_move_that_never_completes_times_out);
     RUN_TEST(test_cancel_during_wait_fires_nothing_more);
+    RUN_TEST(test_run_ended_is_reported_once_when_a_run_reaches_done);
+    RUN_TEST(test_run_ended_waits_for_the_return_move);
+    RUN_TEST(test_run_ended_follows_stop_motion_on_a_refused_move);
+    RUN_TEST(test_run_ended_is_reported_once_on_a_wait_timeout);
+    RUN_TEST(test_run_ended_is_reported_once_on_an_abort);
+    RUN_TEST(test_run_ended_is_reported_once_on_a_cancel);
+    RUN_TEST(test_a_run_refused_at_start_reports_run_ended_and_moves_nothing);
+    RUN_TEST(test_each_run_of_a_program_reports_run_ended_once);
+    RUN_TEST(test_loading_and_idle_ticks_report_no_run_ended);
+    RUN_TEST(test_a_rejected_return_move_reports_run_ended_once_after_the_stop);
+    RUN_TEST(test_a_return_move_that_never_completes_reports_run_ended_once);
+    RUN_TEST(test_a_cancel_during_a_stepper_move_ends_only_when_the_axis_is_in_position);
+    RUN_TEST(test_a_cancel_during_a_stepper_move_then_returns_when_asked);
+    RUN_TEST(test_a_cancel_during_a_stepper_move_that_never_ends_times_out);
     RUN_TEST(test_led_matrix_is_turned_off_for_a_following_ttl_channel);
     RUN_TEST(test_led_matrix_is_off_when_the_run_ends);
     RUN_TEST(test_ttl_only_program_never_touches_the_led_matrix);

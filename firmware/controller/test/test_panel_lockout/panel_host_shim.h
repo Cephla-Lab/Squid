@@ -2,7 +2,7 @@
 #define TEST_PANEL_HOST_SHIM_H
 
 /*
-  Host stand-ins for the Arduino / Teensy core, for test_panel_lockout ONLY.
+  Host stand-ins for the Arduino / Teensy core, for test_panel_lockout and test_seq_bind ONLY.
 
   test_panel_lockout.cpp includes this header BEFORE it includes the firmware
   sources, because the <Arduino.h> that env:native resolves is
@@ -43,7 +43,9 @@ static inline void analogWrite(int, int) {}
 static inline void analogWriteResolution(int) {}
 static inline void analogWriteFrequency(int, float) {}
 static inline void delay(unsigned long) {}
-static inline unsigned long micros() { return 0; }
+/* 0 unless a test moves it: test_seq_bind advances it by one step per loop pass. */
+static unsigned long host_micros = 0;
+static inline unsigned long micros() { return host_micros; }
 static inline unsigned long millis() { return 0; }
 static inline void noInterrupts() {}
 static inline void interrupts() {}

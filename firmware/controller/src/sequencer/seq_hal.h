@@ -27,6 +27,10 @@ class SeqHal {
     // Motion (stepper axes and filter wheels). Returns false if the move is rejected.
     virtual bool start_axis_move(uint8_t axis_id, int32_t target_usteps) = 0;
     virtual bool axis_in_position(uint8_t axis_id) = 0;
+    // Inclusive travel limits of a stepper axis, in usteps: a move outside them would be refused
+    // part-way through a run. Asked only for the stack axis of a Stepper program the binding
+    // accepted at load, when a run starts.
+    virtual void axis_limits(uint8_t axis_id, int32_t* lo, int32_t* hi) = 0;
     // Analog / illumination setup (loop-context SPI — engine only calls these in PREP).
     virtual void set_dac(uint8_t dac_id, uint16_t value) = 0;
     // pattern_id == kNone turns the LED matrix off.
@@ -40,6 +44,11 @@ class SeqHal {
     virtual void all_off() = 0;
     // Abort path: stop every axis the sequencer may have commanded.
     virtual void stop_motion() = 0;
+    // The run is over. Called exactly once for every run the engine accepted, at the moment it
+    // becomes terminal (Done or Failed), after stop_motion() on a failure, and never while a run
+    // is on. No move the run commanded on a stepper stack axis is in flight at that moment: the
+    // axis is in position, or was stopped. The binding hands the axes back to their owners here.
+    virtual void run_ended() = 0;
 };
 
 }  // namespace seq

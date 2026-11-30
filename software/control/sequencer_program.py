@@ -459,16 +459,24 @@ class SequencerProgram(_Replaceable):
         """Mirrors SeqEngine::stack_target_for()."""
         return stack_start + layer * self.loop.dz + self.channels[channel_index].z_offset
 
-    def check_stack_range(self, stack_start: int, channel: Optional[int] = None) -> None:
+    def check_stack_range(
+        self, stack_start: int, channel: Optional[int] = None, *, stepper_limits: Optional[Tuple[int, int]] = None
+    ) -> None:
         """Raise if any target of the run - of every channel, or of `channel` alone - would
         leave the stack axis range.
 
         Mirrors SeqEngine::stack_range_ok(), which refuses the whole run before the first
         move rather than discovering the problem part-way through.  detail is the offending
         channel index, or 0xFF for the start position (which is also the return target).
+
+        A piezo stack's range is the DAC's.  A stepper stack's is the axis's travel limits, which the
+        firmware asks its binding for (SeqHal::axis_limits): pass them as `stepper_limits` (inclusive
+        usteps).  Without them only the int32 range of the counter is checked.
         """
         if self.loop.stack_axis_type == StackAxisType.PIEZO:
             low, high = PIEZO_DAC_MIN, PIEZO_DAC_MAX  # a piezo target is a u16 DAC code
+        elif stepper_limits is not None:
+            low, high = stepper_limits
         else:
             low, high = -(2**31), 2**31 - 1
         if not low <= stack_start <= high:
@@ -584,6 +592,20 @@ class SequencerProgram(_Replaceable):
             if channel.intensity_dac != NONE_ID and not 0 <= channel.intensity_dac < N_DACS:
                 raise ProgramValidationError(
                     SeqError.BAD_CHANNEL, i, f"intensity_dac {channel.intensity_dac} must be 0..{N_DACS - 1} or NONE_ID"
+                )
+            # A stepper stack axis is a motor axis like a filter wheel, and the firmware's PREP commands the
+            # stack move and then the filter move: on the same axis the filter target would replace the
+            # layer's position.
+            if (
+                self.loop.stack_axis_type == StackAxisType.STEPPER
+                and channel.filter_wheel != NONE_ID
+                and channel.filter_wheel == self.loop.stack_axis_id
+            ):
+                raise ProgramValidationError(
+                    SeqError.BAD_CHANNEL,
+                    i,
+                    f"filter_wheel {channel.filter_wheel} is the stepper stack axis: the filter move would "
+                    "replace the layer's stack target",
                 )
             # A piezo stack lives on a DAC too, and the firmware's PREP writes the stack target before the
             # intensity pre-arm: on the same DAC the intensity would replace the layer's position.
