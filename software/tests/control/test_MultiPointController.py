@@ -534,6 +534,50 @@ def _controller_with_tracker():
     return scope, tt, mpc
 
 
+class ProgressTracker(CountingTracker):
+    """Reads the controller's progress at every new image."""
+
+    def __init__(self):
+        super().__init__()
+        self.read_progress = lambda: None
+        self.samples = []
+
+    def receive_image(self, frame, info):
+        super().receive_image(frame, info)
+        self.samples.append(self.read_progress())
+
+
+def test_progress_is_reported_while_an_acquisition_runs_and_not_before_or_after():
+    control._def.MERGE_CHANNELS = False
+    scope = control.microscope.Microscope.build_from_global_config(True)
+    tt = ProgressTracker()
+    mpc = ts.get_test_multi_point_controller(microscope=scope, callbacks=tt.get_callbacks())
+    add_some_coordinates(mpc)
+    select_some_configs(mpc, scope.objective_store.current_objective)
+    mpc.set_Nt(2)
+    mpc.set_deltat(0)
+    total_fovs = sum(len(fovs) for fovs in mpc.scanCoordinates.region_fov_coordinates.values())
+    tt.read_progress = mpc.acquisition_progress
+
+    assert mpc.acquisition_progress() is None
+
+    mpc.run_acquisition()
+    assert tt.finished_event.wait(60)
+    mpc.thread.join(10)
+
+    assert mpc.acquisition_progress() is None
+    samples = tt.samples
+    assert len(samples) == tt.image_count > 0 and None not in samples
+    assert {sample["total_fovs"] for sample in samples} == {total_fovs}
+    assert {sample["total_timepoints"] for sample in samples} == {2}
+    assert {sample["current_timepoint"] for sample in samples} == {1, 2}
+    images = [sample["images_acquired"] for sample in samples]
+    assert images == sorted(images) and images[-1] > images[0] and images[-1] <= tt.image_count
+    second = [sample["fovs_done"] for sample in samples if sample["current_timepoint"] == 2]
+    assert second == sorted(second) and 0 <= second[0] and second[-1] <= total_fovs and second[-1] > second[0]
+    assert set(samples[0]) == {"current_timepoint", "total_timepoints", "fovs_done", "total_fovs", "images_acquired"}
+
+
 def test_completed_run_reports_end_reason_and_image_count():
     scope, tt, mpc = _controller_with_tracker()
     assert mpc.last_end_reason is None

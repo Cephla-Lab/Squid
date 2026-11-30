@@ -860,7 +860,8 @@ class MicroscopeControlServer:
 
     @schema_method
     def _cmd_get_acquisition_status(self) -> Dict[str, Any]:
-        """Get the status of the current acquisition including progress information."""
+        """Get the status of the current acquisition. While one runs: the time point (of how many), the FOVs
+        done in it (of how many), and the images acquired so far."""
         if not self.multipoint_controller:
             raise RuntimeError("MultiPointController not available")
 
@@ -871,14 +872,10 @@ class MicroscopeControlServer:
             "status": "running" if in_progress else "idle",
         }
 
-        # Add worker progress if available
-        if self.multipoint_controller.multiPointWorker:
-            worker = self.multipoint_controller.multiPointWorker
-            # The worker may have progress attributes we can check
-            if hasattr(worker, "current_fov_index"):
-                result["current_fov"] = worker.current_fov_index
-            if hasattr(worker, "total_fovs"):
-                result["total_fovs"] = worker.total_fovs
+        # current_timepoint, total_timepoints, fovs_done, total_fovs, images_acquired
+        progress = self.multipoint_controller.acquisition_progress()
+        if progress is not None:
+            result.update(progress)
 
         # Add experiment info if available
         if self.multipoint_controller.experiment_ID:

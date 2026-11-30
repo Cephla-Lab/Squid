@@ -9,7 +9,7 @@ import yaml
 from datetime import datetime
 from enum import Enum
 from threading import Thread
-from typing import Any, Callable, Optional, Tuple
+from typing import Any, Callable, Dict, Optional, Tuple
 
 import numpy as np
 import pandas as pd
@@ -467,6 +467,13 @@ class MultiPointController:
             self._log.exception("Failed to stop per-acquisition logging")
         finally:
             self._per_acq_log_handler = None
+
+    def acquisition_progress(self) -> Optional[Dict[str, int]]:
+        """The running acquisition's progress (MultiPointWorker.progress), or None when none is running."""
+        worker = self.multiPointWorker  # read once: the end of a run sets it to None from another thread
+        if worker is None or not self.acquisition_in_progress():
+            return None
+        return worker.progress()
 
     def acquisition_in_progress(self):
         if self.thread and self.thread.is_alive() and self.multiPointWorker:

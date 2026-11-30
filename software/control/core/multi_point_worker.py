@@ -462,6 +462,17 @@ class MultiPointWorker:
         self._abort_cause = "error"
         self.request_abort_fn()
 
+    def progress(self) -> Dict[str, int]:
+        """Where the run is, for a caller on another thread (the control server). Plain counts, read without
+        a lock; each is written by this worker's thread only."""
+        return {
+            "current_timepoint": min(self.time_point + 1, self.Nt),  # counted from 1
+            "total_timepoints": self.Nt,
+            "fovs_done": self._timepoint_fov_count,  # in the current time point
+            "total_fovs": sum(len(fovs) for fovs in self.scan_region_fov_coords_mm.values()),  # per time point
+            "images_acquired": self.image_count,  # in the whole run
+        }
+
     def _run_state_beat(self) -> None:
         self._run_state.beat(
             {
