@@ -59,6 +59,9 @@
   "F403 `from ctypes import *` used; unable to detect undefined names",
   "F541 f-string without any placeholders"
  ],
+ "control/channel_sequence.py": [
+  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason"
+ ],
  "control/console.py": [
   "F401 `qtpy.QtCore.QMetaObject` imported but unused",
   "F401 `qtpy.QtCore.Qt` imported but unused",
@@ -68,6 +71,12 @@
   "F401 `qtpy` imported but unused",
   "F401 `rlcompleter` imported but unused",
   "F401 `traceback` imported but unused"
+ ],
+ "control/core/acquisition_settings.py": [
+  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason"
+ ],
+ "control/core/config/repository.py": [
+  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason"
  ],
  "control/core/core.py": [
   "F401 `control.core.contrast_manager.ContrastManager` imported but unused",
@@ -90,7 +99,9 @@
   "F403 `from qtpy.QtCore import *` used; unable to detect undefined names",
   "F403 `from qtpy.QtGui import *` used; unable to detect undefined names",
   "F403 `from qtpy.QtWidgets import *` used; unable to detect undefined names",
-  "F841 Local variable `t0` is assigned to but never used"
+  "F841 Local variable `t0` is assigned to but never used",
+  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
+  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason"
  ],
  "control/core/job_processing.py": [
   "F401 `control._def.DownsamplingMethod` imported but unused",
@@ -99,7 +110,8 @@
   "F401 `imageio` imported but unused",
   "F401 `typing.Union` imported but unused",
   "F821 Undefined name `ZarrWriter`",
-  "F841 Local variable `saved_image` is assigned to but never used"
+  "F841 Local variable `saved_image` is assigned to but never used",
+  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason"
  ],
  "control/core/laser_auto_focus_controller.py": [
   "F541 f-string without any placeholders"
@@ -109,7 +121,9 @@
  ],
  "control/core/memory_profiler.py": [
   "F541 f-string without any placeholders",
-  "F541 f-string without any placeholders"
+  "F541 f-string without any placeholders",
+  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
+  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason"
  ],
  "control/core/multi_point_controller.py": [
   "F401 `enum.Enum` imported but unused",
@@ -121,7 +135,9 @@
   "F821 Undefined name `JobRunner`",
   "F821 Undefined name `JobRunner`",
   "F821 Undefined name `JobRunner`",
-  "F841 Local variable `saved_image` is assigned to but never used"
+  "F841 Local variable `saved_image` is assigned to but never used",
+  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
+  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason"
  ],
  "control/core/multi_point_utils.py": [
   "F821 Undefined name `np`"
@@ -189,6 +205,10 @@
   "F403 `from qtpy.QtGui import *` used; unable to detect undefined names",
   "F403 `from qtpy.QtWidgets import *` used; unable to detect undefined names"
  ],
+ "control/fluidics_system.py": [
+  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
+  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason"
+ ],
  "control/gallery_import.py": [
   "F401 `typing.Dict` imported but unused"
  ],
@@ -207,7 +227,19 @@
   "F403 `from qtpy.QtGui import *` used; unable to detect undefined names",
   "F403 `from qtpy.QtWidgets import *` used; unable to detect undefined names",
   "F811 Redefinition of unused `IntensityControlMode` from line N: `IntensityControlMode` redefined here",
-  "F811 Redefinition of unused `microcontroller` from line N: `microcontroller` redefined here"
+  "F811 Redefinition of unused `microcontroller` from line N: `microcontroller` redefined here",
+  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
+  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
+  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
+  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
+  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
+  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
+  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
+  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
+  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
+  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
+  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
+  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason"
  ],
  "control/microcontroller.py": [
   "F403 `from control._def import *` used; unable to detect undefined names",
@@ -220,8 +252,35 @@
  "control/microscope.py": [
   "F811 Redefinition of unused `squid.stage.utils` from line N: `squid.stage.utils` redefined here"
  ],
+ "control/microscope_control_server.py": [
+  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
+  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
+  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
+  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
+  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
+  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
+  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
+  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
+  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
+  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
+  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
+  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
+  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
+  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
+  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
+  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
+  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
+  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason"
+ ],
+ "control/models/filter_wheel_config.py": [
+  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason"
+ ],
  "control/models/fluidics_protocol.py": [
   "F402 Import `field` from line N shadowed by loop variable"
+ ],
+ "control/models/illumination_config.py": [
+  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
+  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason"
  ],
  "control/objective_changer_2_pos_controller.py": [
   "F401 `os` imported but unused",
@@ -253,13 +312,20 @@
   "F401 `cv2` imported but unused",
   "F403 `from control._def import *` used; unable to detect undefined names"
  ],
+ "control/theme.py": [
+  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
+  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason"
+ ],
  "control/tracking.py": [
   "F401 `control.DaSiamRPN.code.utils.get_axis_aligned_bbox` imported but unused",
   "F401 `control.DaSiamRPN.code.vot` imported but unused"
  ],
  "control/utils.py": [
   "F541 f-string without any placeholders",
-  "F841 Local variable `file` is assigned to but never used"
+  "F841 Local variable `file` is assigned to but never used",
+  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
+  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
+  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason"
  ],
  "control/utils_/image_processing.py": [
   "F401 `numpy.std` imported but unused",
@@ -280,7 +346,35 @@
   "F403 `from qtpy.QtGui import *` used; unable to detect undefined names",
   "F403 `from qtpy.QtWidgets import *` used; unable to detect undefined names",
   "F841 Local variable `positions` is assigned to but never used",
-  "F841 Local variable `retval` is assigned to but never used"
+  "F841 Local variable `retval` is assigned to but never used",
+  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
+  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
+  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
+  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
+  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
+  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
+  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
+  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
+  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
+  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
+  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
+  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
+  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
+  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
+  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
+  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
+  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
+  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
+  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
+  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
+  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
+  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
+  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
+  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
+  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
+  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
+  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
+  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason"
  ],
  "control/widgets_fluidics/dialogs.py": [
   "F401 `qtpy.QtCore.Qt` imported but unused"
@@ -290,6 +384,9 @@
  ],
  "control/widgets_gallery_details.py": [
   "F402 Import `squid` from line N shadowed by loop variable"
+ ],
+ "control/widgets_mosaic.py": [
+  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason"
  ],
  "control/widgets_usbspectrometer.py": [
   "F401 `datetime.datetime` imported but unused",
@@ -306,6 +403,9 @@
   "F403 `from qtpy.QtGui import *` used; unable to detect undefined names",
   "F403 `from qtpy.QtWidgets import *` used; unable to detect undefined names"
  ],
+ "scripts/run_acquisition.py": [
+  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason"
+ ],
  "squid/abc.py": [
   "F401 `dataclasses` imported but unused",
   "F401 `squid.config.AxisConfig` imported but unused"
@@ -315,7 +415,8 @@
   "F841 Local variable `config` is assigned to but never used"
  ],
  "squid/filter_wheel_controller/zaber.py": [
-  "F401 `threading` imported but unused"
+  "F401 `threading` imported but unused",
+  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason"
  ],
  "squid/filter_wheel_tuning.py": [
   "F841 Local variable `slot` is assigned to but never used"
@@ -323,6 +424,9 @@
  "squid/stage/cephla.py": [
   "F401 `control.utils` imported but unused",
   "F401 `typing.Callable` imported but unused"
+ ],
+ "squid/stage/pi.py": [
+  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason"
  ],
  "squid/stage/prior.py": [
   "F541 f-string without any placeholders",
@@ -469,7 +573,8 @@
  ],
  "tools/migrate_acquisition_configs.py": [
   "F401 `control.models.ConfocalSettings` imported but unused",
-  "F841 Local variable `has_confocal` is assigned to but never used"
+  "F841 Local variable `has_confocal` is assigned to but never used",
+  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason"
  ],
  "tools/script_create_desktop_shortcut.py": [
   "F541 f-string without any placeholders",

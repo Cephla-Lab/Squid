@@ -20,11 +20,16 @@ whatever ruff finds today; it is not the command for a rename.
 also compares the baseline with the one on the base branch (--added-since): an added entry fails, unless the
 same pull request changes the ruff rules in pyproject.toml or the pinned ruff version.
 
+Besides ruff's rules there are rules of our own (OWN_RULES), for habits ruff has no rule for. Their findings
+go through the same baseline. They leave tests/ out, and a deliberate case takes `# noqa: <rule>` on its line,
+with the reason.
+
 Only files git tracks count (a staged new file is tracked), so a scratch file never fails a commit. A file
 that a sparse checkout leaves out cannot be checked, so its baseline findings stay as they are.
 """
 
 import argparse
+import ast
 import json
 import os
 import re
@@ -277,38 +282,86 @@ def version_problem(version_output: str) -> Optional[str]:
     )
 
 
-def run_ruff(root: Path) -> List[dict]:
-    ruff = [sys.executable, "-m", "ruff"]
-    version = subprocess.run([*ruff, "--version"], capture_output=True, encoding="utf-8")
-    problem = version_problem(version.stdout)
-    if problem:
-        raise SystemExit(problem)
+def _ruff_check(root: Path, *options: str) -> str:
+    """What `ruff check` prints for the whole of `root`, with the given options."""
     # --config: the root's pyproject.toml alone decides the rules. Left to look for itself, ruff also reads
     # every config file in the folders below: one in a subfolder changes the rules there, and a broken one
     # in a scratch folder stops the run. With --config, the paths in that file are taken from the current
     # folder, hence cwd=root.
     # --no-respect-gitignore: ruff would skip a tracked file that a .gitignore pattern matches. Which files
     # count is decided from git's own list (git_files), not from ignore patterns.
-    config = ["--config", str(root / "pyproject.toml")]
+    command = [sys.executable, "-m", "ruff", "check", ".", "--config", str(root / "pyproject.toml")]
     check = subprocess.run(
-        [
-            *ruff,
-            "check",
-            ".",
-            *config,
-            "--output-format",
-            "json",
-            "--exit-zero",
-            "--no-cache",
-            "--no-respect-gitignore",
-        ],
-        cwd=root,
-        capture_output=True,
-        encoding="utf-8",
+        [*command, "--no-cache", "--no-respect-gitignore", *options], cwd=root, capture_output=True, encoding="utf-8"
     )
     if check.returncode != 0:
         raise SystemExit(f"ruff did not run:\n{check.stderr}")
-    return json.loads(check.stdout)
+    return check.stdout
+
+
+def run_ruff(root: Path) -> List[dict]:
+    version = subprocess.run([sys.executable, "-m", "ruff", "--version"], capture_output=True, encoding="utf-8")
+    problem = version_problem(version.stdout)
+    if problem:
+        raise SystemExit(problem)
+    return json.loads(_ruff_check(root, "--output-format", "json", "--exit-zero"))
+
+
+# --- Rules of our own ------------------------------------------------------------------------------------
+# For habits ruff has no rule for. A finding has the shape of an item of ruff's JSON output, so it goes
+# through the same baseline. Each code is also listed in pyproject.toml ([tool.ruff.lint] external).
+
+OWN_RULES = {
+    "SQ001": (
+        "`hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` "
+        "and the reason"
+    ),
+}
+# A test may ask what an object has.
+OWN_RULES_LEAVE_OUT = ("tests/",)
+
+_NOQA = re.compile(r"#\s*noqa\s*:([^#]*)", re.IGNORECASE)
+
+
+def _marked(line: str, code: str) -> bool:
+    """Whether the line carries `# noqa: <code>` (other codes may be beside it)."""
+    mark = _NOQA.search(line)
+    return mark is not None and code in re.findall(r"[A-Z]+[0-9]+", mark.group(1))
+
+
+def own_findings(source: str, filename: str) -> List[dict]:
+    """What our own rules find in one file."""
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError):
+        return []  # ruff reports a file that does not parse
+    lines = source.splitlines()
+    places = sorted(
+        (node.lineno, node.col_offset + 1)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "hasattr"
+    )
+    return [
+        {
+            "filename": filename,
+            "code": "SQ001",
+            "message": OWN_RULES["SQ001"],
+            "location": {"row": row, "column": column},
+        }
+        for row, column in places
+        if not _marked(lines[row - 1], "SQ001")
+    ]
+
+
+def run_own_rules(root: Path) -> List[dict]:
+    """Our own rules on the Python files ruff checks, so that both skip the same vendor code."""
+    found: List[dict] = []
+    for name in _ruff_check(root, "--show-files").splitlines():
+        path = Path(name)
+        if path.suffix != ".py" or path.relative_to(root).as_posix().startswith(OWN_RULES_LEAVE_OUT):
+            continue
+        found.extend(own_findings(path.read_text(encoding="utf-8", errors="replace"), name))
+    return found
 
 
 def _git_dir(cwd: Optional[Path], env: Optional[Dict[str, str]]) -> Optional[str]:
@@ -457,7 +510,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.added_since:
         return added_since(root, args.added_since)
     baseline_file = root / BASELINE_NAME
-    now = findings(run_ruff(root), root)
+    now = findings(run_ruff(root) + run_own_rules(root), root)
     tracked = git_files(root)
     if tracked is not None:
         now = [finding for finding in now if finding.file in tracked.present]
