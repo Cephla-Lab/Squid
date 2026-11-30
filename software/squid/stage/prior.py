@@ -8,7 +8,7 @@ from control.startup_homing import require_objective_lowered
 import squid.ftdi
 from squid.abc import AbstractStage, Pos, StageStage
 from squid.config import StageConfig
-from squid.exceptions import SquidError, SquidReplyTimeout, SquidTimeout
+from squid.exceptions import SquidError, SquidReplyTimeout
 
 
 class PriorStage(AbstractStage):
