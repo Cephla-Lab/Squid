@@ -1,6 +1,7 @@
 import copy
 import dataclasses
 import threading
+import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -534,26 +535,93 @@ def _controller_with_tracker():
     return scope, tt, mpc
 
 
-def _job_runner_processes():
+def _job_runner_pids():
     import multiprocessing
 
-    return [process for process in multiprocessing.active_children() if process.name.startswith("JobRunner")]
+    return {process.pid for process in multiprocessing.active_children() if process.name.startswith("JobRunner")}
 
 
-def test_a_run_that_saves_nothing_leaves_no_helper_process_behind():
-    # With "Skip Saving" a run has no saving jobs. The job runner process the controller started ahead for it
-    # is handed to the worker all the same, and the controller starts the next one.
+def _controller_with_a_prewarmed_job_runner(monkeypatch):
+    # The job runner is a subprocess only with multiprocessing on; make the test say so itself.
+    monkeypatch.setattr(control._def.Acquisition, "USE_MULTIPROCESSING", True)
     scope, tt, mpc = _controller_with_tracker()
+    prewarmed = mpc._prewarmed_job_runner
+    assert prewarmed is not None and prewarmed.pid in _job_runner_pids()
+    # Warmed up, as it is when a user starts a run. A worker offered a runner that is not ready yet shuts it
+    # down and starts its own, which is another path than the one these tests are about.
+    deadline = time.time() + 30
+    while not prewarmed.is_ready() and time.time() < deadline:
+        time.sleep(0.05)
+    assert prewarmed.is_ready()
+    return scope, tt, mpc, prewarmed
+
+
+def _wait_for_job_runner_pids(expected):
+    """The worker shuts its runners down in the background, so the processes take a moment to go."""
+    deadline = time.time() + 20
+    while _job_runner_pids() != expected and time.time() < deadline:
+        time.sleep(0.1)
+    return _job_runner_pids()
+
+
+def _run_to_the_end(mpc, tt):
+    tt.finished_event.clear()
+    mpc.run_acquisition()
+    assert tt.finished_event.wait(30)
+    mpc.thread.join(10)
+
+
+def test_a_run_that_saves_nothing_leaves_the_prewarmed_job_runner_with_the_controller(monkeypatch):
+    # With "Skip Saving" a run has no saving job, so nothing needs the process the controller started ahead.
+    scope, tt, mpc, prewarmed = _controller_with_a_prewarmed_job_runner(monkeypatch)
     mpc.set_skip_saving(True)
-    before = len(_job_runner_processes())
+    before = _job_runner_pids()
 
-    for _ in range(2):
-        tt.finished_event.clear()
+    _run_to_the_end(mpc, tt)
+    _run_to_the_end(mpc, tt)
+
+    assert mpc._prewarmed_job_runner is prewarmed and prewarmed.is_alive()
+    assert _job_runner_pids() == before  # the same processes: none started, none left behind
+
+
+def test_a_run_that_saves_takes_the_prewarmed_job_runner_and_a_new_one_is_started(monkeypatch, tmp_path):
+    scope, tt, mpc, prewarmed = _controller_with_a_prewarmed_job_runner(monkeypatch)
+    mpc.set_base_path(str(tmp_path))
+    mpc.start_new_experiment("acquisition", add_timestamp=False)
+    before = _job_runner_pids()
+
+    _run_to_the_end(mpc, tt)
+
+    replacement = mpc._prewarmed_job_runner
+    assert replacement is not None and replacement is not prewarmed
+    # At the end of the run the worker shuts down the runner it took, and any it started for a further kind of job.
+    expected = (before - {prewarmed.pid}) | {replacement.pid}
+    assert _wait_for_job_runner_pids(expected) == expected
+
+
+def test_a_start_that_fails_after_the_worker_took_the_job_runner_shuts_that_runner_down(monkeypatch, tmp_path):
+    scope, tt, mpc, prewarmed = _controller_with_a_prewarmed_job_runner(monkeypatch)
+    mpc.set_base_path(str(tmp_path))
+    mpc.start_new_experiment("acquisition", add_timestamp=False)
+
+    before = _job_runner_pids()
+    workers = []
+
+    def start_fails(params):
+        workers.append(mpc.multiPointWorker)
+        raise RuntimeError("the start callback failed")
+
+    mpc.callbacks = dataclasses.replace(mpc.callbacks, signal_acquisition_start=start_fails)
+
+    with pytest.raises(RuntimeError, match="the start callback failed"):
         mpc.run_acquisition()
-        assert tt.finished_event.wait(30)
-        mpc.thread.join(10)
 
-    assert len(_job_runner_processes()) == before
+    assert workers[0].took_prewarmed_job_runner
+    # Every runner the worker held is gone; what remains is the one the controller warms for the next run.
+    expected = (before - {prewarmed.pid}) | {mpc._prewarmed_job_runner.pid}
+    assert _wait_for_job_runner_pids(expected) == expected
+    assert mpc.multiPointWorker is None
+    assert not mpc.acquisition_in_progress()
 
 
 def test_completed_run_reports_end_reason_and_image_count():

@@ -265,7 +265,17 @@ class MultiPointWorker:
             "timeout_s": control._def.ACQUISITION_THROTTLE_TIMEOUT_S,
             "enabled": control._def.ACQUISITION_THROTTLING_ENABLED,
         }
-        if prewarmed_bp_values is not None:
+        # Whether this worker takes the pre-warmed job runner it is offered: only when it has a job for it. A run
+        # with Skip Saving has none; the runner then stays the controller's, warm for the next run, and so do
+        # the backpressure values that belong to it. Once taken, the runner is this worker's to shut down (at
+        # the end of the run, or below when it turns out to be hung).
+        self.took_prewarmed_job_runner = (
+            Acquisition.USE_MULTIPROCESSING
+            and bool(job_classes)
+            and prewarmed_job_runner is not None
+            and prewarmed_bp_values is not None
+        )
+        if self.took_prewarmed_job_runner:
             bp_kwargs["bp_values"] = prewarmed_bp_values
         self._backpressure = BackpressureController(**bp_kwargs)
 
@@ -333,7 +343,7 @@ class MultiPointWorker:
         # IMPORTANT: Only use pre-warmed runner if BOTH runner AND backpressure values
         # are available. Using a runner without matching backpressure values would cause
         # the BackpressureController to track different counters than the JobRunner.
-        can_use_prewarmed = prewarmed_job_runner is not None and prewarmed_bp_values is not None
+        can_use_prewarmed = self.took_prewarmed_job_runner
         used_prewarmed = False
         for job_class in job_classes:
             job_runner = None
@@ -360,7 +370,6 @@ class MultiPointWorker:
                             self._log.error(f"Error shutting down hung pre-warmed runner: {e}")
                         # Don't try to use pre-warmed runner again for subsequent job classes
                         can_use_prewarmed = False
-                        prewarmed_job_runner = None
 
                 if job_runner is None:
                     self._log.info(f"Creating job runner for {job_class.__name__} jobs")
@@ -379,15 +388,6 @@ class MultiPointWorker:
                     # Subprocess starts warming up in background - don't block here
 
             self._job_runners.append((job_class, job_runner))
-        # The pre-warmed runner is this worker's once it is handed over, and the controller has already started
-        # the next one. When no job class took it (a run with Skip Saving has none), it is shut down here;
-        # left alone, its process stays until the program exits, one more for every such run.
-        if prewarmed_job_runner is not None and not used_prewarmed:
-            self._log.info("No job in this acquisition needs the pre-warmed job runner: shutting it down")
-            try:
-                prewarmed_job_runner.shutdown(timeout_s=1.0)
-            except Exception as e:
-                self._log.error(f"Error shutting down the unused pre-warmed runner: {e}")
         self._abort_on_failed_job = abort_on_failed_jobs
         self._first_job_dispatched = False  # Track if we've waited for subprocess warmup
 
@@ -754,6 +754,13 @@ class MultiPointWorker:
             self._backpressure.close()
         except Exception as e:
             self._log.error(f"Error closing backpressure controller: {e}")
+
+    def discard(self) -> None:
+        """This worker will never run (the start failed after it was built): shut down the job runners it holds.
+
+        Nothing was dispatched to them, so there is nothing to wait for.
+        """
+        self._finish_jobs(timeout_s=0)
 
     def wait_till_operation_is_completed(self):
         self.microcontroller.wait_till_operation_is_completed()

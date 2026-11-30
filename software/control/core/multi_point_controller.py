@@ -365,8 +365,8 @@ class MultiPointController:
         pre-warmed runner and the BackpressureController in the worker.
 
         Known limitation: Pre-warming for the NEXT acquisition is started when
-        the CURRENT acquisition begins (i.e., when ``get_prewarmed_job_runner()``
-        is called). If the user starts another acquisition before pre-warming
+        the CURRENT acquisition takes this one (see ``_prewarmed_runner_is_gone``).
+        If the user starts another acquisition before pre-warming
         finishes (~1.2s), the worker will wait for the subprocess. This only
         affects rapid-fire manual clicking; real workloads (full plate scans,
         time-lapse with intervals >2s) are unaffected.
@@ -404,33 +404,13 @@ class MultiPointController:
             except Exception as e:
                 self._log.error(f"Error shutting down pre-warmed runner {context}: {e}")
 
-    def get_prewarmed_job_runner(self) -> Tuple[Optional["JobRunner"], Optional["BackpressureValues"]]:
-        """Get the pre-warmed job runner and its shared backpressure values.
-
-        Returns:
-            Tuple of (runner, bp_values) where:
-            - runner: JobRunner instance or None if not available
-            - bp_values: BackpressureValues tuple or None
-
-        The runner and values are cleared (so they're only used once).
-
-        Usage:
-            runner, bp_values = controller.get_prewarmed_job_runner()
-            worker = MultiPointWorker(..., prewarmed_job_runner=runner,
-                                      prewarmed_bp_values=bp_values)
-        """
-        runner = self._prewarmed_job_runner
-        bp_values = self._prewarmed_bp_values
-
-        # Clear references (so they're only used once)
+    def _prewarmed_runner_is_gone(self) -> None:
+        """The pre-warmed job runner is no longer this controller's (a worker took it, or it is being shut
+        down): forget it and start warming the next one."""
         self._prewarmed_job_runner = None
         self._prewarmed_bp_values = None
-
-        # Start warming up a new one for the next acquisition
         if control._def.Acquisition.USE_MULTIPROCESSING:
             self._start_prewarmed_job_runner()
-
-        return runner, bp_values
 
     def set_alignment_widget(self, alignment_widget):
         """Set the alignment widget for coordinate offset during acquisitions."""
@@ -844,6 +824,7 @@ class MultiPointController:
         thread_started = False
         start_raised = False  # the start ended in an exception: a move of its may have left the stage moving
         hardware_prepared = False
+        created_worker = None  # the worker of this call, once it is built
         own_history_entry_id: Optional[str] = None  # the history entry this call records as started, once it does
         expected_image_count = 0
         self._run_state_writer = squid.acquisition_state.NullRunStateWriter()
@@ -1094,9 +1075,9 @@ class MultiPointController:
             except Exception:
                 self._log.exception("Failed to record the acquisition start in the acquisition history")
 
-            # Get pre-warmed job runner and its shared backpressure values
-            # (starts a new one warming for next acquisition)
-            prewarmed_runner, prewarmed_bp_values = self.get_prewarmed_job_runner()
+            # Offer the pre-warmed job runner and its backpressure values to the worker. They stay this
+            # controller's unless the worker takes them (a run with Skip Saving has no job for a runner).
+            prewarmed_runner, prewarmed_bp_values = self._prewarmed_job_runner, self._prewarmed_bp_values
 
             # Worker creation can fail - ensure runner is cleaned up on error
             try:
@@ -1118,14 +1099,17 @@ class MultiPointController:
                     run_state_writer=self._run_state_writer,
                 )
             except Exception:
-                # Clean up pre-warmed runner if worker creation failed.
-                # Note: get_prewarmed_job_runner() already started a NEW pre-warmed runner,
-                # so we're cleaning up the one that was handed off to us.
+                # The worker may have set the runner up for this run before it failed: replace it.
+                self._prewarmed_runner_is_gone()
                 self._cleanup_prewarmed_runner(
                     prewarmed_runner,
                     context="after worker creation failure",
                 )
                 raise
+            created_worker = self.multiPointWorker
+            if created_worker.took_prewarmed_job_runner:
+                # The worker's now, to shut down when its run ends. Warm the next one.
+                self._prewarmed_runner_is_gone()
 
             # Signal after worker creation so backpressure_controller is available
             self.callbacks.signal_acquisition_start(acquisition_params)
@@ -1144,6 +1128,15 @@ class MultiPointController:
         finally:
             if starting_here:
                 self._starting = False
+            if not thread_started and created_worker is not None:
+                # The start failed after the worker was built (the start callback or the thread raised). It
+                # will never run, so nothing else would shut down the job runners it holds.
+                try:
+                    created_worker.discard()
+                except Exception:
+                    self._log.exception("Failed to shut down the job runners of a worker that never ran")
+                if self.multiPointWorker is created_worker:
+                    self.multiPointWorker = None
             if not thread_started:
                 self._release_stage_after_run(after_failed_move=start_raised)
                 # Acquisition never launched a worker — close out the breadcrumb so the
