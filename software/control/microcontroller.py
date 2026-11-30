@@ -2136,6 +2136,43 @@ class Microcontroller:
                             msg[1] - STARTUP_VERDICT_STATUS_BASE,
                             (msg[20] << 8 | msg[21]) if piezo_dac_written else None,
                         )
+                # The packet's positions are stored BEFORE the branches below end a caller's wait: a caller that
+                # waits for a move and then reads get_pos() must find the position this packet reports, not the
+                # one before it (CephlaStage.move_z_to() decides its backlash move from such a reading).
+                self.x_pos = self._payload_to_int(
+                    msg[2:6], MicrocontrollerDef.N_BYTES_POS
+                )  # unit: microstep or encoder resolution
+                self.y_pos = self._payload_to_int(
+                    msg[6:10], MicrocontrollerDef.N_BYTES_POS
+                )  # unit: microstep or encoder resolution
+                self.z_pos = self._payload_to_int(
+                    msg[10:14], MicrocontrollerDef.N_BYTES_POS
+                )  # unit: microstep or encoder resolution
+                theta_field = self._payload_to_int(msg[14:18], MicrocontrollerDef.N_BYTES_POS)
+                # Firmware >= 1.6 with encoder reporting on: the theta field is the reported axis's
+                # ENC_POS, byte 19 its flags and bytes 20-21 the clipped ENC_POS - XACTUAL. It is then
+                # not a theta position, so theta_pos keeps its last value (a stage position readback
+                # must not show a wheel encoder as an angle). With reporting off, and on older
+                # firmware, byte 19 bit 0 is clear and the field is theta as it always was.
+                # Firmware >= 1.8 with the focus wheel routed to the host: the field is the wheel's tick count,
+                # flagged by FOCUS_WHEEL_FLAG_REPORTING (the firmware refuses this and encoder reporting together).
+                if msg[1] in _STARTUP_VERDICT_STATUSES:
+                    # Firmware >= 1.9: a startup reply packet's bytes 14-21 are the reply (taken above), so these
+                    # fields keep their last values.
+                    pass
+                elif msg[19] & (1 << ENC_FLAG.REPORTING):
+                    self.encoder_flags = msg[19]
+                    self.encoder_pos = theta_field
+                    self.encoder_deviation = self._payload_to_int(msg[20:22], 2)
+                    self.focus_wheel_count = None
+                elif msg[19] & (1 << FOCUS_WHEEL_FLAG_REPORTING):
+                    self.encoder_flags = 0
+                    self.focus_wheel_count = theta_field
+                else:
+                    self.encoder_flags = 0
+                    self.focus_wheel_count = None
+                    self.theta_pos = theta_field  # unit: microstep or encoder resolution
+
                 if (self._cmd_id_mcu == self._cmd_id) and (
                     self._cmd_execution_status == CMD_EXECUTION_STATUS.COMPLETED_WITHOUT_ERRORS
                 ):
@@ -2190,40 +2227,6 @@ class Microcontroller:
                     self.log.debug(
                         f"[MCU] !!! received ack for command {self._cmd_id_mcu}, but waiting for command {self._cmd_id}"
                     )
-
-                self.x_pos = self._payload_to_int(
-                    msg[2:6], MicrocontrollerDef.N_BYTES_POS
-                )  # unit: microstep or encoder resolution
-                self.y_pos = self._payload_to_int(
-                    msg[6:10], MicrocontrollerDef.N_BYTES_POS
-                )  # unit: microstep or encoder resolution
-                self.z_pos = self._payload_to_int(
-                    msg[10:14], MicrocontrollerDef.N_BYTES_POS
-                )  # unit: microstep or encoder resolution
-                theta_field = self._payload_to_int(msg[14:18], MicrocontrollerDef.N_BYTES_POS)
-                # Firmware >= 1.6 with encoder reporting on: the theta field is the reported axis's
-                # ENC_POS, byte 19 its flags and bytes 20-21 the clipped ENC_POS - XACTUAL. It is then
-                # not a theta position, so theta_pos keeps its last value (a stage position readback
-                # must not show a wheel encoder as an angle). With reporting off, and on older
-                # firmware, byte 19 bit 0 is clear and the field is theta as it always was.
-                # Firmware >= 1.8 with the focus wheel routed to the host: the field is the wheel's tick count,
-                # flagged by FOCUS_WHEEL_FLAG_REPORTING (the firmware refuses this and encoder reporting together).
-                if msg[1] in _STARTUP_VERDICT_STATUSES:
-                    # Firmware >= 1.9: a startup reply packet's bytes 14-21 are the reply (taken above), so these
-                    # fields keep their last values.
-                    pass
-                elif msg[19] & (1 << ENC_FLAG.REPORTING):
-                    self.encoder_flags = msg[19]
-                    self.encoder_pos = theta_field
-                    self.encoder_deviation = self._payload_to_int(msg[20:22], 2)
-                    self.focus_wheel_count = None
-                elif msg[19] & (1 << FOCUS_WHEEL_FLAG_REPORTING):
-                    self.encoder_flags = 0
-                    self.focus_wheel_count = theta_field
-                else:
-                    self.encoder_flags = 0
-                    self.focus_wheel_count = None
-                    self.theta_pos = theta_field  # unit: microstep or encoder resolution
 
                 self.button_and_switch_state = msg[18]
                 # joystick button

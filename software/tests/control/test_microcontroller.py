@@ -1,4 +1,5 @@
 import logging
+import threading
 import time
 
 import pytest
@@ -412,5 +413,50 @@ def test_status_packet_with_encoder_reporting_is_decoded():
         assert _wait_for(lambda: not micro.get_encoder_state()["reporting"])
         state = micro.get_encoder_state()
         assert (state["encoder_pos"], state["deviation"]) == (-12345, -7)
+    finally:
+        micro.close()
+
+
+def test_the_position_of_the_completing_packet_is_visible_when_the_wait_returns(monkeypatch):
+    """A caller that waits for a move and then reads the position must get the position that move ended on.
+
+    The reader thread ends the wait by clearing the in-progress flag. If it does that before it has stored the
+    packet's positions, a caller can come back from the wait and read the position of the packet before:
+    for a move that reports completion in its first packet, the place it started from."""
+    micro = get_test_micro()
+    try:
+        micro.move_z_to_usteps(0)
+        micro.wait_till_operation_is_completed()
+        assert micro.get_pos()[2] == 0
+
+        # Hold the reader thread where it is about to store a packet's positions. Only the reader: the simulated
+        # controller decodes the command's own payload with the same helper, on the caller's thread.
+        reader = micro.thread_read_received_packet
+        storing_positions, release = threading.Event(), threading.Event()
+        decode = Microcontroller._payload_to_int
+
+        def held_in_the_reader(payload, number_of_bytes):
+            if threading.current_thread() is reader and not release.is_set():
+                storing_positions.set()
+                release.wait(5)
+            return decode(payload, number_of_bytes)
+
+        monkeypatch.setattr(Microcontroller, "_payload_to_int", staticmethod(held_in_the_reader))
+
+        micro.move_z_to_usteps(1000)  # the simulated controller completes it in its first packet
+        assert storing_positions.wait(5)
+
+        seen = []
+
+        def wait_then_read():
+            micro.wait_till_operation_is_completed()
+            seen.append(micro.get_pos()[2])
+
+        caller = threading.Thread(target=wait_then_read)
+        caller.start()
+        caller.join(0.3)  # long enough for a wait that is already over to return
+        release.set()
+        caller.join(5)
+        assert seen == [1000]
     finally:
         micro.close()
