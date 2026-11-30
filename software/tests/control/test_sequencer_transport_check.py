@@ -72,7 +72,7 @@ def fast_bench(monkeypatch):
     monkeypatch.setattr(tool, "STILL_S", 0.05)
 
 
-def _z_checker(z_step):
+def _z_checker(z_step, real_controller=False, ready_line_unconnected=False):
     serial = tool.simulated_z_controller()
     mcu = microcontroller.Microcontroller(serial, reset_and_initialize=False)
     mcu.move_z_to_usteps(Z_START)
@@ -81,11 +81,12 @@ def _z_checker(z_step):
         mcu,
         None,
         0,
-        False,
+        ready_line_unconnected,
         tool.CorruptionCounter(),
         stack_axis="z",
         z_step=z_step,
         wheel=tool.SimulatedWheelOperator(serial, z_step),
+        real_controller=real_controller,
     )
     return checker, serial, mcu
 
@@ -170,8 +171,27 @@ def test_the_wheel_check_fails_when_the_wheel_moves_nothing_outside_a_run(z_chec
     assert not checker.stopped
 
 
+def test_the_abort_check_fails_when_z_is_driven_straight_back_to_its_start(z_checker):
+    """What firmware without the run-end hand-over does: the focus control drives a stopped Z back to the
+    target it held before the run, in the same loop pass - long before the tool can read Z. Z is then on its
+    start, at rest, and stays there: only where it SHOULD have stopped tells this from a clean stop."""
+    checker, serial, mcu = z_checker
+    real_abort = serial.sequencer.host_abort
+
+    def abort_and_drive_z_back():
+        real_abort()
+        serial.z = Z_START  # host_abort() runs inside the simulator's command handling, which holds its lock
+
+    serial.sequencer.host_abort = abort_and_drive_z_back
+
+    assert not checker.run_all()
+    names = failed(checker)
+    assert len(names) == 1 and "TURN_OFF_ALL_PORTS" in names[0]
+    assert "driven back" in [problem for name, ok, problem in checker.results if name == names[0]][0]
+
+
 def test_the_abort_check_fails_when_z_moves_after_the_stop(z_checker, monkeypatch):
-    """What the firmware did before the run-end hand-over: a stopped Z driven back to its pre-run target."""
+    """A stopped Z that moves again later (here: back to its pre-run target, after the first reading)."""
     checker, serial, mcu = z_checker
     monkeypatch.setattr(tool, "HOLD_S", 0.6)
     real_abort = serial.sequencer.host_abort
@@ -245,3 +265,158 @@ def test_z_mode_does_not_ask_for_a_stack_dac():
     ):
         with pytest.raises(SystemExit):
             tool.parse_args(bad)
+
+
+# --- checks that need a real controller: the simulator has no ready line, no wait timeout and no ramp ---
+# Their verdicts are tested against a scripted run that ends the way such a controller would.
+
+
+def script_failing_runs(serial, behave):
+    """Every run of the simulated controller ends as `behave(program, stack_start, fail)` says, where
+    fail(error, frames, z, then_z=None) ends it Failed with `frames` fired and Z on `z`, and on `then_z`
+    straight after: a Z driven back once the run is over."""
+    sequencer = serial.sequencer
+
+    def timeline(program, stack_start, selected, run_id, cancel, abort):
+        def fail(error, frames, z, then_z=None):
+            with sequencer._lock:
+                sequencer._frames_fired = frames
+            with serial._update_lock:
+                serial.z = z
+            sequencer._fail(error, 0)
+            if then_z is not None:
+                with serial._update_lock:
+                    serial.z = then_z
+            sequencer._emit()
+
+        behave(program, stack_start, fail)
+
+    sequencer._run_timeline = timeline
+
+
+@pytest.fixture
+def real_checker(fast_bench):
+    """A checker that believes it drives a real controller with nothing on the ready input, Z found."""
+    checker, serial, mcu = _z_checker(16, real_controller=True, ready_line_unconnected=True)
+    checker.z_start = Z_START
+    yield checker, serial, mcu
+    mcu.close()
+
+
+def test_the_real_controller_checks_are_listed_only_for_a_real_controller(real_checker, z_checker):
+    def names(checker):
+        return [name for name, _ in checker.z_checks()]
+
+    simulated, real = names(z_checker[0]), names(real_checker[0])
+    assert not any("while Z is moving" in name or "READY_LINE_STUCK" in name for name in simulated)
+    assert any("while Z is moving" in name for name in real)
+    assert any("READY_LINE_STUCK" in name for name in real)
+
+
+def test_a_stop_between_two_planes_that_holds_passes(real_checker):
+    checker, serial, mcu = real_checker
+    script_failing_runs(serial, lambda program, start, fail: fail(sp.SeqError.WAIT_TIMEOUT, 1, start + 7))
+    assert checker.z_failure_mid_move_stops_z() == ""
+    assert sim_z(serial) == Z_START  # moved back afterwards
+
+
+def test_a_shorter_wait_timeout_is_tried_until_the_stop_lands_between_planes(real_checker):
+    checker, serial, mcu = real_checker
+    tried = []
+
+    def arrives_within_2_ms(program, start, fail):
+        tried.append(program.wait_timeout_us)
+        arrived = program.wait_timeout_us >= 2000
+        fail(sp.SeqError.WAIT_TIMEOUT, 1, start + (16 if arrived else 9))
+
+    script_failing_runs(serial, arrives_within_2_ms)
+    assert checker.z_failure_mid_move_stops_z() == ""
+    assert tried == [8000, 4000, 2000, 1000]
+
+
+def test_a_stop_mid_move_that_is_driven_back_fails(real_checker):
+    checker, serial, mcu = real_checker
+    script_failing_runs(serial, lambda program, start, fail: fail(sp.SeqError.WAIT_TIMEOUT, 1, start + 7, then_z=start))
+    assert "driven back" in checker.z_failure_mid_move_stops_z()
+
+
+def test_a_move_never_caught_between_planes_is_inconclusive_not_a_pass(real_checker):
+    checker, serial, mcu = real_checker
+    script_failing_runs(serial, lambda program, start, fail: fail(sp.SeqError.WAIT_TIMEOUT, 1, start + 16))
+    assert "inconclusive" in checker.z_failure_mid_move_stops_z()
+
+
+def _stuck_ready_line(idles_ready_when_active_high, then_z_of=None):
+    """Nothing on the ready input: gated on the level it idles at the run fires one frame, steps to the
+    second plane and fails READY_LINE_STUCK there; gated on the other level it fires nothing and times out."""
+
+    def behave(program, start, fail):
+        if program.cameras[0].ready_active_high == idles_ready_when_active_high:
+            plane_1 = start + program.loop.dz
+            fail(sp.SeqError.READY_LINE_STUCK, 1, plane_1, then_z=None if then_z_of is None else then_z_of(start))
+        else:
+            fail(sp.SeqError.WAIT_TIMEOUT, 0, start)
+
+    return behave
+
+
+@pytest.mark.parametrize("idles_ready_when_active_high", [True, False])
+def test_a_stuck_ready_line_that_leaves_z_on_the_second_plane_passes(real_checker, idles_ready_when_active_high):
+    checker, serial, mcu = real_checker
+    script_failing_runs(serial, _stuck_ready_line(idles_ready_when_active_high))
+    assert checker.z_ready_line_stuck_stops_z() == ""
+    assert sim_z(serial) == Z_START
+
+
+def test_a_stuck_ready_line_followed_by_a_drive_back_fails_and_says_so(real_checker):
+    checker, serial, mcu = real_checker
+    script_failing_runs(serial, _stuck_ready_line(True, then_z_of=lambda start: start))
+    problem = checker.z_ready_line_stuck_stops_z()
+    assert "driven back" in problem and "inconclusive" not in problem
+
+
+def test_ctrl_c_during_a_run_stops_the_run(z_checker):
+    """Someone who presses Ctrl-C while Z is stepping expects Z to stop."""
+    checker, serial, mcu = z_checker
+    real_run = mcu.seq_run
+    runs = []
+
+    def run_then_interrupt(stack_start, channel=None):
+        real_run(stack_start, channel)
+        runs.append(stack_start)
+        if len(runs) == 8:  # the first run of the long program is on its way
+            raise KeyboardInterrupt
+
+    mcu.seq_run = run_then_interrupt
+    with pytest.raises(KeyboardInterrupt):
+        checker.run_all()
+
+    assert not serial.sequencer.running()
+    assert microcontroller.CMD_SET.TURN_OFF_ALL_PORTS in codes_after_last(serial, microcontroller.CMD_SET.SEQ_RUN)
+
+
+def test_the_step_is_bounded_and_a_real_z_is_confirmed_first():
+    # 8..64 usteps: below 8 the "stack no Z can travel" could fit inside +/-20 mm; above 64 a typing slip
+    # (1600 for 16) would be millimetres of travel.
+    for step in ("8", "-8", "64", "-64"):
+        assert tool.parse_args(["--stack-axis", "z", "--z-step-usteps", step, "--simulated"]).z_step_usteps == int(step)
+    for step in ("7", "-7", "65", "1600", "-1600"):
+        with pytest.raises(SystemExit):
+            tool.parse_args(["--stack-axis", "z", "--z-step-usteps", step, "--simulated"])
+    assert tool.parse_args(["--stack-axis", "z"]).yes is False
+    assert tool.parse_args(["--stack-axis", "z", "--yes"]).yes is True
+
+    asked = []
+    assert tool.confirm_z_travel(16, ask=lambda prompt: asked.append(prompt) or "move")
+    assert "176" in asked[0]  # 11 steps of 16 usteps
+    assert not tool.confirm_z_travel(16, ask=lambda prompt: "y")
+    assert not tool.confirm_z_travel(16, ask=lambda prompt: "")
+
+
+def test_a_real_z_run_that_is_not_confirmed_opens_no_port(monkeypatch, capsys):
+    monkeypatch.setattr("builtins.input", lambda prompt: "no")
+    monkeypatch.setattr(
+        microcontroller, "get_microcontroller_serial_device", lambda **kwargs: pytest.fail("the port was opened")
+    )
+    assert tool.main(["--stack-axis", "z"]) == 1
+    assert "Nothing was sent" in capsys.readouterr().out

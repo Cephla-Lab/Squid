@@ -43,11 +43,12 @@ A second list of checks, for a controller whose firmware runs a stack on the Z s
     python -m tools.sequencer_transport_check --stack-axis z --wheel              # + the focus wheel checks
     python -m tools.sequencer_transport_check --stack-axis z --z-step-usteps -16  # step downward
 
-What moves: the Z stepper, in steps of --z-step-usteps (16 by default; the sign is the direction), by at
-most 11 steps from where it stands when the tool starts (176 usteps: about 17 um at 10 667 usteps/mm). Check
-where that leads before you start - the objective must have that much room. With --wheel, Z also moves by
-whatever you turn the wheel in the one check that asks you to; the tool then moves Z back. Every check
-ends with Z back on the counter the tool found it at.
+What moves: the Z stepper, in steps of --z-step-usteps (16 by default, 8 to 64; the sign is the direction),
+by at most 11 steps from where it stands when the tool starts (176 usteps: about 17 um at 10 667
+usteps/mm). Check where that leads before you start - the objective must have that much room. On a real
+controller the tool says the travel and waits for you to type "move" (--yes skips the question). With
+--wheel, Z also moves by whatever you turn the wheel in the one check that asks you to; the tool then moves
+Z back. Every check ends with Z back on the counter the tool found it at.
 
 What it needs: Z configured since power-up (microstepping, currents, limits) by a GUI session. The tool does
 not reset or initialize the controller, and it changes no limit. Like every connection, opening the port
@@ -62,7 +63,15 @@ How it protects the stage:
   - it stops at the first check that leaves Z anywhere but where that check should leave it, or that
     fails in a way it did not expect: no later check runs, and it prints where Z is;
   - firmware that refuses a stepper stack on Z (sequencer firmware from before this binding) stops the
-    list at the upload, before any run.
+    list at the upload, before any run;
+  - Ctrl-C aborts a running sequence (TURN_OFF_ALL_PORTS) before the tool leaves.
+
+What the stop checks look at: after a failure Z has to be where the run was - the plane of the last frame,
+or between it and the next - and still there a second later. Standing still inside the stack is not
+enough: firmware without the run-end hand-over drives a stopped Z straight back to where it stood before
+the run, and Z then sits still on its start. On a real controller one more check makes a run fail while
+Z is travelling between two planes (a wait timeout shorter than one step's move) and expects Z to stay
+where that stopped it; the simulators cannot answer it, because a simulated move takes no time.
 
 --wheel adds two checks that need a person at the control panel: the wheel moves Z outside a run (if it
 does not, the next check would prove nothing and is not run), and the wheel during a run moves nothing.
@@ -137,6 +146,11 @@ def make_program(
 
 # --- the Z stepper as the stack axis (--stack-axis z) ---
 Z_STEP_DEFAULT_USTEPS = 16
+# The step the tool accepts. Not below 8: 65 534 steps must be a stack no Z can travel (49 mm at 8), or the
+# refusal check would ask for something the limits allow. Not above 64: Z moves 11 steps, and a typing slip
+# (1600 for 16) would be millimetres under an objective.
+Z_STEP_MIN_USTEPS = 8
+Z_STEP_MAX_USTEPS = 64
 Z_SETTLE_US = 20_000
 Z_LONG_SETTLE_US = 120_000  # the settle check: this much per plane must show in the run's duration
 LONG_LAYERS = 12  # the long program: 12 planes x 2 channels, so 11 steps of travel
@@ -147,6 +161,9 @@ MID_RUN_S = 1.0  # how far into the long run an abort or a cancel is sent
 WHEEL_WAIT_S = 15.0  # how long the operator has to turn the wheel outside a run
 STILL_S = 0.5  # two Z readings this far apart that agree: the wheel has been let go
 REFUSAL_WINDOW_S = 0.15  # a stack the controller must refuse is aborted if it is still on after this
+# Wait timeouts for the failure-while-moving check, longest first: the run times out this long after it
+# commanded the step to the second plane. The first one that catches Z between the two planes is enough.
+MID_MOVE_TIMEOUTS_US = (8000, 4000, 2000, 1000, 500)
 # The firmware's power-up Z limits (+/-20 mm at 10 667 usteps/mm): what the simulated controller is given,
 # standing in for a controller a GUI session has configured.
 SIMULATED_Z_LIMIT_USTEPS = 213_333
@@ -162,6 +179,7 @@ def make_z_program(
     ready_line: int = NONE_ID,
     ready_active_high: bool = True,
     stack_axis_id: int = AXIS.Z,
+    wait_timeout_us: int = WAIT_TIMEOUT_US,
 ) -> SequencerProgram:
     """A stack on a stepper axis (Z unless told otherwise), one channel per exposure, no light."""
     return SequencerProgram(
@@ -185,7 +203,7 @@ def make_z_program(
                 readout_time_us=25_000,
             )
         ],
-        wait_timeout_us=WAIT_TIMEOUT_US,
+        wait_timeout_us=wait_timeout_us,
     )
 
 
@@ -195,6 +213,17 @@ def simulated_z_controller() -> FirmwareSimSerial:
     serial = FirmwareSimSerial(strict=True, firmware_version=(2, 0))
     serial.z_neg_limit, serial.z_pos_limit = -SIMULATED_Z_LIMIT_USTEPS, SIMULATED_Z_LIMIT_USTEPS
     return serial
+
+
+def confirm_z_travel(z_step: int, ask: Optional[Callable[[str], str]] = None) -> bool:
+    """Before a real Z moves: say how far, and go on only when the operator types "move"."""
+    travel = (LONG_LAYERS - 1) * abs(z_step)
+    answer = (ask or input)(
+        f"\n  Z will move in steps of {z_step:+d} usteps, by at most {travel} usteps from where it stands now, and "
+        "back.\n  Check which way that moves the objective and that it has that much room.\n"
+        '  Type "move" to start, anything else to leave: '
+    )
+    return answer.strip().lower() == "move"
 
 
 class StatusWatch:
@@ -339,6 +368,7 @@ class Checker:
         z_step: int = Z_STEP_DEFAULT_USTEPS,
         long_layers: int = LONG_LAYERS,
         wheel: Optional[WheelOperator] = None,
+        real_controller: bool = False,
     ):
         self.mcu = mcu
         self.stack_dac = stack_dac
@@ -352,6 +382,7 @@ class Checker:
         self.z_step = z_step
         self.long_layers = long_layers
         self.wheel = wheel
+        self.real_controller = real_controller  # adds the checks no simulator can answer
         self.z_start: Optional[int] = None  # the counter Z was found at; every check leaves Z there
         self.wheel_moves_z: Optional[bool] = None  # the positive control of the wheel checks
         self.stopped = ""  # why the Z list stopped early, '' when it ran to its end
@@ -848,17 +879,34 @@ class Checker:
         self.mcu.turn_off_all_ports()
         self.mcu.wait_till_operation_is_completed(10)
         problem = self.expect_status(SeqState.FAILED, SeqError.HOST_ABORT, lambda n: 0 < n < 2 * self.long_layers)
-        low, high = sorted((self.z_start, self.z_plane(self.long_layers - 1)))
+        status = self.mcu.seq_status
         stopped = self.z()
         time.sleep(HOLD_S)
         later = self.z()
-        if not problem and not low <= stopped <= high:
-            problem = f"Z stopped on {stopped}, outside the stack {low}..{high}"
-        if not problem and later != stopped:
-            problem = f"Z moved after the stop: on {stopped} when the run failed, on {later} {HOLD_S:g} s later"
         print(f"         Z stopped on {stopped} ({stopped - self.z_start:+d} usteps from its start); moving it back")
         self.move_z_back()
-        return problem
+        if problem:
+            return problem
+        # Where Z must be: on the plane of the last frame, or on its way to (or on) the next frame's plane.
+        # "Inside the stack and not moving" is not enough: a controller that drives a stopped Z back to the
+        # target it held before the run does so within one loop pass, and Z then sits still on its start.
+        fired = status.frames_fired
+        low, high = sorted((self.z_plane((fired - 1) // 2), self.z_plane(min(fired // 2, self.long_layers - 1))))
+        if (fired - 1) // 2 == 0:
+            return (
+                f"inconclusive: the abort landed after {fired} frames, before Z left the first plane, where a stop "
+                "that holds and a Z driven back to its start look the same"
+            )
+        if stopped == self.z_start:
+            return (
+                f"Z is on its start {self.z_start} after the abort, although {fired} frames had fired and it should "
+                f"have stopped on {low}..{high}: it was driven back to the position it held before the run"
+            )
+        if not low <= stopped <= high:
+            return f"Z stopped on {stopped}; with {fired} frames fired it should be on {low}..{high}"
+        if later != stopped:
+            return f"Z moved after the stop: on {stopped} when the run failed, on {later} {HOLD_S:g} s later"
+        return ""
 
     def z_cancel_mid_run(self) -> str:
         self.mcu.seq_run(self.z_start)
@@ -868,9 +916,11 @@ class Checker:
         return self.expect_status(SeqState.DONE, SeqError.CANCELED, lambda n: 0 < n < 2 * self.long_layers)
 
     def z_ready_line_stuck_stops_z(self) -> str:
-        """A failure in the MIDDLE of a stack, with Z possibly still on its way to the second plane: gated on
-        the level the unconnected ready input idles at, the run fires one frame, commands the next plane and
-        then fails READY_LINE_STUCK. Z must stay where that stopped it. Real controller only."""
+        """A failure in the middle of a stack, on a plane that is not the first. Gated on the level the
+        unconnected ready input idles at, the run fires one frame, steps to the second plane, and fails
+        READY_LINE_STUCK there (the engine looks at the camera only once Z has arrived and settled). Z must
+        stay on that plane. Real controller only: the simulators have no ready line."""
+        plane_1 = self.z_plane(1)
         for active_high in (True, False):
             self.mcu.seq_upload(
                 make_z_program(
@@ -895,20 +945,89 @@ class Checker:
                 self.move_z_back()
                 if status.frames_fired != 1:
                     return f"READY_LINE_STUCK after {status.frames_fired} frames, expected 1"
+                if stopped == self.z_start:
+                    return (
+                        f"Z is on its start {self.z_start} after the failure, not on the second plane {plane_1} where "
+                        "the run failed: it was driven back to the position it held before the run"
+                    )
+                if stopped != plane_1:
+                    return f"Z is on {stopped} after the failure, not on the second plane {plane_1}"
                 if later != stopped:
                     return f"Z moved after the failure: on {stopped} when the run failed, on {later} {HOLD_S:g} s later"
-                if stopped == self.z_start:
-                    return "inconclusive: the run failed before Z left the first plane"
-                print(f"         Z stopped on {stopped} ({stopped - self.z_start:+d} usteps from its start) and stayed")
+                print(
+                    f"         Z stayed on the second plane {stopped} ({stopped - self.z_start:+d} usteps from its start)"
+                )
                 return ""
             self.move_z_back()
             return "the gated run COMPLETED: something is driving the ready input - unplug it"
         return "READY_LINE_STUCK on neither level: the ready input is not at a steady level"
 
+    def z_failure_mid_move_stops_z(self) -> str:
+        """A failure while Z is travelling between two planes: the stop has to hold where it lands.
+
+        A one-channel run with no settle and a wait timeout shorter than one step's move: the first frame
+        fires on the start plane, the step to the second plane is commanded, and the run times out
+        (WAIT_TIMEOUT) that long afterwards, which stops the motor. Shorter timeouts are tried until Z is
+        caught strictly between the two planes. Real controller only: a simulated move takes no time."""
+        plane_1 = self.z_plane(1)
+        low, high = sorted((self.z_start, plane_1))
+        inconclusive = ""
+        for index, timeout_us in enumerate(MID_MOVE_TIMEOUTS_US):
+            time.sleep(0.2)  # the previous run's camera timing has passed: nothing holds the first frame up
+            self.mcu.seq_upload(
+                make_z_program(
+                    self.z_step,
+                    3,
+                    return_to_start=False,
+                    z_settle_us=0,
+                    exposures_us=EXPOSURES_US[:1],
+                    wait_timeout_us=timeout_us,
+                )
+            )
+            try:
+                self.run_and_wait(self.z_start, 10)
+            except CommandAborted:
+                status = self.status()
+                stopped = self.z()
+                time.sleep(HOLD_S)
+                later = self.z()
+                self.move_z_back()
+                if status is None or status.error != SeqError.WAIT_TIMEOUT:
+                    return f"with a {timeout_us} us wait timeout the run failed with {status!r}, expected WAIT_TIMEOUT"
+                if later != stopped:
+                    return f"Z moved after the failure: on {stopped} when the run failed, on {later} {HOLD_S:g} s later"
+                if not low <= stopped <= high:
+                    return f"Z is on {stopped} after the failure, outside {low}..{high}"
+                if status.frames_fired != 1:
+                    inconclusive = (
+                        f"with a {timeout_us} us wait timeout the run failed after {status.frames_fired} frames, not 1"
+                    )
+                elif stopped == plane_1:
+                    inconclusive = (
+                        "Z had reached the second plane within the shortest timeout that let it leave the first"
+                    )
+                elif stopped == self.z_start and index == 0:
+                    return (
+                        f"Z is on its start {self.z_start} after a failure {timeout_us} us into its move to {plane_1}: it "
+                        "was driven back to the position it held before the run (or the move never started)"
+                    )
+                elif stopped == self.z_start:
+                    inconclusive = f"Z had not left the first plane {timeout_us} us after the step was commanded"
+                else:
+                    print(
+                        f"         Z stopped on {stopped}, {stopped - self.z_start:+d} usteps into a {self.z_step:+d} ustep "
+                        f"move ({timeout_us} us wait timeout), and stayed"
+                    )
+                    return ""
+                continue
+            self.move_z_back()
+            return f"a run with a {timeout_us} us wait timeout COMPLETED: the timeout did not stop it"
+        return f"inconclusive: Z was never caught between two planes ({inconclusive})"
+
     def z_is_where_it_was_found(self) -> str:
         return ""  # check_z() compares Z with the counter it was found at after every check, this one too
 
-    def run_z_checks(self) -> bool:
+    def z_checks(self) -> List[Tuple[str, Callable[[], str]]]:
         checks: List[Tuple[str, Callable[[], str]]] = [
             ("the status packet's Z field is the motor counter (encoder reporting off)", self.z_reports_counter),
             ("firmware has the sequencer (an empty SEQ_COMMIT is refused)", self.z_has_sequencer),
@@ -949,10 +1068,17 @@ class Checker:
             ),
             ("cancel mid-run: Done / CANCELED, Z back on its start", self.z_cancel_mid_run),
         ]
+        if self.real_controller:
+            checks.append(
+                (
+                    "a failure while Z is moving (a wait timeout mid-step) leaves Z where it stopped",
+                    self.z_failure_mid_move_stops_z,
+                )
+            )
         if self.ready_line_unconnected:
             checks.append(
                 (
-                    "a run that fails mid-stack (READY_LINE_STUCK) leaves Z where it stopped",
+                    "a run that fails on the second plane (READY_LINE_STUCK) leaves Z there",
                     self.z_ready_line_stuck_stops_z,
                 )
             )
@@ -960,13 +1086,34 @@ class Checker:
             ("Z is on the counter it was found at", self.z_is_where_it_was_found),
             ("nothing but protocol packets on the serial port during all of the above", self.no_corrupted_packets),
         ]
-        for name, fn in checks:
-            if not self.check_z(name, fn):
-                self.make_idle()
-                print(f"\n  STOPPED after this check, nothing further was run: {self.stopped}")
-                print(f"  Z started on {self.z_start}. Move it by hand or from the GUI before running anything else.")
-                return False
+        return checks
+
+    def run_z_checks(self) -> bool:
+        try:
+            for name, fn in self.z_checks():
+                if not self.check_z(name, fn):
+                    self.make_idle()
+                    print(f"\n  STOPPED after this check, nothing further was run: {self.stopped}")
+                    print(
+                        f"  Z started on {self.z_start}. Move it by hand or from the GUI before running anything else."
+                    )
+                    return False
+        except BaseException:
+            # Ctrl-C, or anything else check_z() does not catch: whoever interrupts a tool that is stepping Z
+            # expects Z to stop. TURN_OFF_ALL_PORTS aborts a running sequence and is a no-op otherwise.
+            self.stop_the_controller()
+            raise
         return all(ok for _, ok, _ in self.results)
+
+    def stop_the_controller(self) -> None:
+        try:
+            self.mcu.turn_off_all_ports()
+            self.mcu.wait_till_operation_is_completed(5)
+            print(
+                f"\n  INTERRUPTED: any running sequence was aborted. Z started on {self.z_start}; it may not be there now."
+            )
+        except BaseException as e:
+            print(f"\n  INTERRUPTED, and the abort could not be confirmed ({type(e).__name__}: {e}). Check Z.")
 
     def make_idle(self) -> None:
         """The list is being abandoned: a sequence must not be left running behind it."""
@@ -1039,8 +1186,13 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         type=int,
         default=Z_STEP_DEFAULT_USTEPS,
         metavar="N",
-        help=f"--stack-axis z: the plane spacing in usteps; the sign is the direction (default {Z_STEP_DEFAULT_USTEPS}). "
-        f"Z moves by at most {LONG_LAYERS - 1} steps from where it stands.",
+        help=f"--stack-axis z: the plane spacing in usteps; the sign is the direction (default {Z_STEP_DEFAULT_USTEPS}, "
+        f"{Z_STEP_MIN_USTEPS}..{Z_STEP_MAX_USTEPS} either way). Z moves by at most {LONG_LAYERS - 1} steps from where it stands.",
+    )
+    parser.add_argument(
+        "--yes",
+        action="store_true",
+        help="--stack-axis z, real controller: do not ask before Z moves (for a scripted bench run)",
     )
     parser.add_argument(
         "--wheel",
@@ -1075,8 +1227,11 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     else:
         if args.stack_dac is not None:
             parser.error("--stack-dac does not apply to --stack-axis z")
-        if args.z_step_usteps == 0:
-            parser.error("--z-step-usteps must not be 0")
+        if not Z_STEP_MIN_USTEPS <= abs(args.z_step_usteps) <= Z_STEP_MAX_USTEPS:
+            parser.error(
+                f"--z-step-usteps must be {Z_STEP_MIN_USTEPS}..{Z_STEP_MAX_USTEPS} usteps, up or down: Z moves "
+                f"{LONG_LAYERS - 1} steps, and the refusal check needs a stack no Z can travel"
+            )
         if args.soak:
             parser.error("--soak runs the DAC list only")
     return args
@@ -1089,6 +1244,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     squid.logging.get_logger().addHandler(corruption)  # before the port opens
 
     z_mode = args.stack_axis == "z"
+    if z_mode and not args.simulated and not args.yes and not confirm_z_travel(args.z_step_usteps):
+        print("Nothing was sent to the controller.")
+        return 1
     wheel: Optional[WheelOperator] = None
     if z_mode and args.simulated:
         serial_device = simulated_z_controller()
@@ -1122,6 +1280,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             stack_axis=args.stack_axis,
             z_step=args.z_step_usteps,
             wheel=wheel,
+            real_controller=not args.simulated,
         ).run_all()
     finally:
         mcu.close()
