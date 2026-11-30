@@ -85,6 +85,8 @@ class TeensySeqHal : public seq::SeqHal {
         }
     }
 
+    void run_ended() override {}
+
     void begin_run() {
         schedule_failed_ = false;
         for (uint8_t a = 0; a < TOTAL_AXES; a++) commanded_[a] = false;

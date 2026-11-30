@@ -44,6 +44,11 @@ class SeqHal {
     virtual void all_off() = 0;
     // Abort path: stop every axis the sequencer may have commanded.
     virtual void stop_motion() = 0;
+    // The run is over. Called exactly once for every run the engine accepted, at the moment it
+    // becomes terminal (Done or Failed), after stop_motion() on a failure, and never while a run
+    // is on. No move the run commanded on a stepper stack axis is in flight at that moment: the
+    // axis is in position, or was stopped. The binding hands the axes back to their owners here.
+    virtual void run_ended() = 0;
 };
 
 }  // namespace seq

@@ -80,6 +80,8 @@ class SeqEngine {
     void retire_camera_timing(uint32_t now_us);      // drop camera deadlines that have passed
     void schedule_exposures(uint32_t k, uint32_t now_us);
     void fail(SeqError e, uint8_t detail, uint32_t now_us);
+    // The ONLY place a run becomes terminal (Done or Failed): sets the state and tells the HAL.
+    void end_run(SeqState terminal);
 
     SeqHal& hal_;
     SeqLoop loop_{};

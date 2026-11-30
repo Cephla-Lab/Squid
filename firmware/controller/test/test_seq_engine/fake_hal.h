@@ -73,6 +73,7 @@ struct FakeHal : seq::SeqHal {
     }
     void all_off() override { calls.push_back({"all_off", now_us, 0, 0}); }
     void stop_motion() override { calls.push_back({"stop_motion", now_us, 0, 0}); }
+    void run_ended() override { calls.push_back({"run_ended", now_us, 0, 0}); }
 };
 
 // Advance the engine in fixed virtual-time steps (default 100 µs ~ main-loop cadence).

@@ -170,7 +170,7 @@ void SeqEngine::finish(uint32_t now_us) {
     if (cancel_requested_ && step_ < total_steps())
         progress_.abort_error = (uint8_t)SeqError::Canceled;
     if (!loop_.return_to_start) {
-        state_ = SeqState::Done;
+        end_run(SeqState::Done);
         return;
     }
     if (!command_stack(stack_start_, now_us)) {
@@ -307,7 +307,12 @@ void SeqEngine::fail(SeqError e, uint8_t detail, uint32_t now_us) {
     }
     progress_.abort_error = (uint8_t)e;
     progress_.abort_detail = detail;
-    state_ = SeqState::Failed;
+    end_run(SeqState::Failed);
+}
+
+void SeqEngine::end_run(SeqState terminal) {
+    state_ = terminal;
+    hal_.run_ended();
 }
 
 void SeqEngine::watch_ready_lines() {
@@ -337,9 +342,18 @@ void SeqEngine::tick(uint32_t now_us) {
     switch (state_) {
         case SeqState::WaitHw:
             // A cancel while waiting winds down at once: no further frame, and no waiting
-            // out a camera-ready line that may never assert.
+            // out a camera-ready line that may never assert. One thing is waited for: a stepper
+            // stack axis still moving to this step's plane. The run ends (and a return move is
+            // commanded) only once it is in position, so that no sequencer move is in flight
+            // when run_ended() hands the axis back.
             if (cancel_requested_) {
-                finish(now_us);
+                if (loop_.stack_axis_type != (uint8_t)StackAxisType::Stepper ||
+                    hal_.axis_in_position(loop_.stack_axis_id)) {
+                    finish(now_us);
+                    break;
+                }
+                if (reached(now_us, wait_deadline_us_))
+                    fail(SeqError::WaitTimeout, loop_.stack_axis_id, now_us);
                 break;
             }
             if (hw_ready_for(step_, now_us)) {
@@ -370,7 +384,7 @@ void SeqEngine::tick(uint32_t now_us) {
         }
         case SeqState::Returning:
             if (stack_settled(now_us)) {
-                state_ = SeqState::Done;
+                end_run(SeqState::Done);
                 break;
             }
             if (reached(now_us, wait_deadline_us_))
