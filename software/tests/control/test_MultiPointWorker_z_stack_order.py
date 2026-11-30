@@ -122,6 +122,8 @@ def _worker(
     # Like the real worker, z_piezo_um only exists once a piezo stack sets it.
     w.liveController = MagicMock()
     w.liveController.trigger_mode = TriggerMode.SOFTWARE
+    w.camera = MagicMock()
+    w.camera.get_strobe_time.return_value = 0.0  # hardware trigger mode: the light-on delay the settle nets out
     w.do_reflection_af = bool(offsets)
     w.do_autofocus = False
     w.apply_channel_offset = True
