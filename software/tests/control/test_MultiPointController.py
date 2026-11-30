@@ -1,6 +1,7 @@
 import copy
 import dataclasses
 import threading
+import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -547,17 +548,24 @@ class ProgressTracker(CountingTracker):
         self.samples.append(self.read_progress())
 
 
-def test_progress_is_reported_while_an_acquisition_runs_and_not_before_or_after():
+def _controller_reporting_progress():
     control._def.MERGE_CHANNELS = False
     scope = control.microscope.Microscope.build_from_global_config(True)
     tt = ProgressTracker()
     mpc = ts.get_test_multi_point_controller(microscope=scope, callbacks=tt.get_callbacks())
     add_some_coordinates(mpc)
     select_some_configs(mpc, scope.objective_store.current_objective)
+    tt.read_progress = mpc.acquisition_progress
+    total_fovs = sum(len(fovs) for fovs in mpc.scanCoordinates.region_fov_coordinates.values())
+    return scope, tt, mpc, total_fovs
+
+
+def test_progress_is_reported_while_an_acquisition_runs_and_not_before_or_after():
+    scope, tt, mpc, total_fovs = _controller_reporting_progress()
     mpc.set_Nt(2)
     mpc.set_deltat(0)
-    total_fovs = sum(len(fovs) for fovs in mpc.scanCoordinates.region_fov_coordinates.values())
-    tt.read_progress = mpc.acquisition_progress
+    images_per_fov = mpc.NZ * len(mpc.selected_configurations)
+    images_per_timepoint = total_fovs * images_per_fov
 
     assert mpc.acquisition_progress() is None
 
@@ -566,16 +574,97 @@ def test_progress_is_reported_while_an_acquisition_runs_and_not_before_or_after(
     mpc.thread.join(10)
 
     assert mpc.acquisition_progress() is None
-    samples = tt.samples
-    assert len(samples) == tt.image_count > 0 and None not in samples
-    assert {sample["total_fovs"] for sample in samples} == {total_fovs}
-    assert {sample["total_timepoints"] for sample in samples} == {2}
-    assert {sample["current_timepoint"] for sample in samples} == {1, 2}
-    images = [sample["images_acquired"] for sample in samples]
-    assert images == sorted(images) and images[-1] > images[0] and images[-1] <= tt.image_count
-    second = [sample["fovs_done"] for sample in samples if sample["current_timepoint"] == 2]
-    assert second == sorted(second) and 0 <= second[0] and second[-1] <= total_fovs and second[-1] > second[0]
-    assert set(samples[0]) == {"current_timepoint", "total_timepoints", "fovs_done", "total_fovs", "images_acquired"}
+    # One sample at every new image, so every count is known exactly.
+    assert tt.samples == [
+        {
+            "current_timepoint": image // images_per_timepoint + 1,
+            "total_timepoints": 2,
+            "fovs_done": (image % images_per_timepoint) // images_per_fov,
+            "total_fovs": total_fovs,
+            "images_acquired": image + 1,
+        }
+        for image in range(2 * images_per_timepoint)
+    ]
+
+
+def test_progress_while_waiting_for_the_next_time_point_is_that_of_the_one_just_finished():
+    scope, tt, mpc, total_fovs = _controller_reporting_progress()
+    mpc.set_Nt(2)
+    mpc.set_deltat(20)  # the first time point takes a second or two; the rest of the 20 s is a wait
+    images_per_timepoint = total_fovs * mpc.NZ * len(mpc.selected_configurations)
+
+    mpc.run_acquisition()
+    deadline = time.time() + 15
+    while tt.image_count < images_per_timepoint and time.time() < deadline:
+        time.sleep(0.05)
+    time.sleep(1.0)  # the worker has left the time point and waits for the next one
+    waiting = mpc.acquisition_progress()
+    mpc.request_abort_aquisition()
+    assert tt.finished_event.wait(30)
+    mpc.thread.join(10)
+
+    assert waiting == {
+        "current_timepoint": 1,
+        "total_timepoints": 2,
+        "fovs_done": total_fovs,
+        "total_fovs": total_fovs,
+        "images_acquired": images_per_timepoint,
+    }
+
+
+def test_a_fov_whose_stack_was_aborted_is_not_counted_as_done():
+    scope, tt, mpc, total_fovs = _controller_reporting_progress()
+    mpc.set_NZ(3)
+    seen = {}
+
+    def abort_at_the_first_image(frame, info):
+        if not seen:
+            seen["worker"] = mpc.multiPointWorker
+            mpc.request_abort_aquisition()
+
+    callbacks = dataclasses.replace(mpc.callbacks, signal_new_image=abort_at_the_first_image)
+    mpc.callbacks = callbacks
+
+    mpc.run_acquisition()
+    assert tt.finished_event.wait(30)
+    mpc.thread.join(10)
+
+    progress = seen["worker"].progress()
+    assert progress["fovs_done"] == 0
+    assert 1 <= progress["images_acquired"] < 3 * len(mpc.selected_configurations)
+
+
+def test_progress_of_a_worker_that_was_replaced_while_it_was_read_is_not_reported():
+    from unittest.mock import PropertyMock
+
+    old_worker, new_worker = MagicMock(), MagicMock()
+    old_worker.progress.return_value = {"images_acquired": 200}
+
+    class Controller:
+        multiPointWorker = PropertyMock(side_effect=[old_worker, new_worker])
+        acquisition_in_progress = MagicMock(return_value=True)
+
+    assert MultiPointController.acquisition_progress(Controller()) is None
+
+
+def test_an_rgb_capture_counts_as_one_image():
+    import numpy as np
+
+    from control.core.multi_point_worker import MultiPointWorker
+
+    worker = MagicMock()
+    worker.image_count = 0
+    worker._timepoint_image_count = 0
+    worker.liveController.get_channels.return_value = [
+        SimpleNamespace(name=f"BF LED matrix full_{colour}") for colour in "RGB"
+    ]
+    worker.camera.read_frame.return_value = np.zeros((4, 4), dtype=np.uint8)
+    rgb_config = SimpleNamespace(name="BF LED matrix full_RGB", id=7)
+
+    MultiPointWorker.acquire_rgb_image(worker, rgb_config, "file_0", "/tmp/nowhere", 0, "region_1", 0)
+
+    assert worker.construct_rgb_image.call_count == 1
+    assert (worker.image_count, worker._timepoint_image_count) == (1, 1)
 
 
 def test_completed_run_reports_end_reason_and_image_count():

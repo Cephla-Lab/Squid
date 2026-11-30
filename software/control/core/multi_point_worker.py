@@ -109,6 +109,7 @@ class MultiPointWorker:
         # Slack notification tracking counters
         self._timepoint_image_count = 0
         self._timepoint_fov_count = 0
+        self._timepoint_number = 0  # no time point started yet
         self._timepoint_start_time = 0.0
         self._acquisition_error_count = 0
         self._laser_af_successes = 0
@@ -466,9 +467,11 @@ class MultiPointWorker:
         """Where the run is, for a caller on another thread (the control server). Plain counts, read without
         a lock; each is written by this worker's thread only."""
         return {
-            "current_timepoint": min(self.time_point + 1, self.Nt),  # counted from 1
+            # The time point last started, counted from 1; 0 before the first one starts. Between two time
+            # points this is the one just finished, with all its FOVs done.
+            "current_timepoint": self._timepoint_number,
             "total_timepoints": self.Nt,
-            "fovs_done": self._timepoint_fov_count,  # in the current time point
+            "fovs_done": self._timepoint_fov_count,  # finished in that time point
             "total_fovs": sum(len(fovs) for fovs in self.scan_region_fov_coords_mm.values()),  # per time point
             "images_acquired": self.image_count,  # in the whole run
         }
@@ -765,6 +768,9 @@ class MultiPointWorker:
             self._timepoint_start_time = start
             self._timepoint_image_count = 0
             self._timepoint_fov_count = 0
+            # Counted from 1. Set together with the counts above: self.time_point moves on to the next time
+            # point while the worker still waits for it, and the counts are then still those of this one.
+            self._timepoint_number = self.time_point + 1
             self._laser_af_successes = 0
             self._laser_af_failures = 0
             self._laser_af_per_stack_successes = 0
@@ -1163,8 +1169,10 @@ class MultiPointWorker:
             # Undo only the steps actually taken: an abort leaves the loop before the last plane.
             self.move_z_back_after_stack(z_steps_taken)
 
-        # Increment FOV counter for Slack notification stats
-        self._timepoint_fov_count += 1
+        # A finished FOV, for progress and the Slack notification stats. A FOV during which the run was
+        # aborted is not finished: the stack loops leave before its last plane.
+        if not self.abort_requested_fn():
+            self._timepoint_fov_count += 1
 
     def _acquire_channel_first(self, region_id, current_path, fov, af_succeeded) -> int:
         """At each z level, acquire every selected channel before stepping to the next z level.
@@ -1834,6 +1842,9 @@ class MultiPointWorker:
             # If monochrome, reconstruct RGB image
             self._log.debug("constructing RGB image")
             self.construct_rgb_image(images, current_capture_info)
+        # One image of the run. This path reads its frames itself, so _image_callback never counts them.
+        self._timepoint_image_count += 1
+        self.image_count += 1
 
     @staticmethod
     def handle_rgb_generation(current_round_images, capture_info: CaptureInfo):

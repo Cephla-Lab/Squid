@@ -865,7 +865,10 @@ class MicroscopeControlServer:
         if not self.multipoint_controller:
             raise RuntimeError("MultiPointController not available")
 
-        in_progress = self.multipoint_controller.acquisition_in_progress()
+        # Progress first: it is only there while a run is in progress, so a run that starts between the two
+        # questions cannot be reported as idle together with its progress.
+        progress = self.multipoint_controller.acquisition_progress()
+        in_progress = progress is not None or self.multipoint_controller.acquisition_in_progress()
 
         result = {
             "in_progress": in_progress,
@@ -873,7 +876,6 @@ class MicroscopeControlServer:
         }
 
         # current_timepoint, total_timepoints, fovs_done, total_fovs, images_acquired
-        progress = self.multipoint_controller.acquisition_progress()
         if progress is not None:
             result.update(progress)
 

@@ -473,7 +473,10 @@ class MultiPointController:
         worker = self.multiPointWorker  # read once: the end of a run sets it to None from another thread
         if worker is None or not self.acquisition_in_progress():
             return None
-        return worker.progress()
+        progress = worker.progress()
+        # A new run may have started between the reads above. Its worker is another one, and these counts
+        # are then those of the run before it.
+        return progress if self.multiPointWorker is worker else None
 
     def acquisition_in_progress(self):
         if self.thread and self.thread.is_alive() and self.multiPointWorker:
