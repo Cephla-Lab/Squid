@@ -360,7 +360,10 @@ def run_own_rules(root: Path) -> List[dict]:
         path = Path(name)
         if path.suffix != ".py" or path.relative_to(root).as_posix().startswith(OWN_RULES_LEAVE_OUT):
             continue
-        found.extend(own_findings(path.read_text(encoding="utf-8", errors="replace"), name))
+        # Opened by the bytes of its name: ruff printed the name in UTF-8, and with an ASCII locale Python
+        # on Linux cannot encode a name outside ASCII to open it.
+        with open(name.encode("utf-8"), "rb") as file:
+            found.extend(own_findings(file.read().decode("utf-8", errors="replace"), name))
     return found
 
 

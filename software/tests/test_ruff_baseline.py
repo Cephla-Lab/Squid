@@ -967,6 +967,24 @@ def test_a_file_name_outside_ascii_is_matched_whatever_the_locale(tree):
 
 
 @needs_ruff
+def test_our_own_rules_read_a_file_with_a_name_outside_ascii_whatever_the_locale(tree):
+    # On Linux an ASCII locale makes Python encode file names as ASCII, and opening this name by its text
+    # fails. (macOS always uses UTF-8, so only Linux shows it.)
+    name = "\u9855\u5fae\u93e1.py"
+    (tree.root / name).write_text("ready = hasattr(object, 'home')\n", encoding="utf-8")
+    (tree.root / "ruff_baseline.json").write_text(
+        json.dumps({name: [HASATTR], "mod.py": [OS_UNUSED]}), encoding="utf-8"
+    )
+    tree.git("init", "-q")
+    tree.git("add", ".")
+    ascii_locale = {**os.environ, "LC_ALL": "C", "LANG": "C", "PYTHONUTF8": "0", "PYTHONCOERCECLOCALE": "0"}
+
+    result = tree.run(env=ascii_locale)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@needs_ruff
 @pytest.mark.parametrize(
     "cwd, tool_path", [(REPO, "software/tools/ruff_baseline.py"), (SOFTWARE, "tools/ruff_baseline.py")]
 )
