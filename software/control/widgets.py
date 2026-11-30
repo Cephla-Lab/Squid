@@ -188,7 +188,7 @@ def get_last_used_saving_path() -> str:
                 return path
     except OSError:
         pass
-    return DEFAULT_SAVING_PATH
+    return control._def.DEFAULT_SAVING_PATH
 
 
 def save_last_used_saving_path(path: str) -> None:
@@ -1524,7 +1524,7 @@ class PreferencesDialog(QDialog):
         self.flexible_multipoint_checkbox.setChecked(
             self._get_config_bool("GENERAL", "enable_flexible_multipoint", True)
         )
-        layout.addRow("Enable Flexible Multipoint:", self.flexible_multipoint_checkbox)
+        layout.addRow("Enable Flexible Multipoint *:", self.flexible_multipoint_checkbox)
 
         # Z-stack order dropdown (Channel First / Z First) next to Nz in the acquisition tabs. Applies live.
         self.z_stack_order_dropdown_checkbox = QCheckBox()
@@ -1536,6 +1536,11 @@ class PreferencesDialog(QDialog):
             "Off, every acquisition started from the GUI runs Channel First."
         )
         layout.addRow("Z-stack Order Dropdown:", self.z_stack_order_dropdown_checkbox)
+
+        # Legend for restart indicator
+        legend_label = QLabel("* Requires software restart to take effect")
+        theme.set_role(legend_label, "hint")
+        layout.addRow(legend_label)
 
         self.tab_widget.addTab(tab, "Acquisition")
 
@@ -1887,7 +1892,7 @@ class PreferencesDialog(QDialog):
 
         self.enable_tracking_checkbox = QCheckBox()
         self.enable_tracking_checkbox.setChecked(self._get_config_bool("GENERAL", "enable_tracking", False))
-        tracking_layout.addRow("Enable Tracking:", self.enable_tracking_checkbox)
+        tracking_layout.addRow("Enable Tracking *:", self.enable_tracking_checkbox)
 
         self.default_tracker_combo = QComboBox()
         self.default_tracker_combo.addItems(["csrt", "kcf", "mil", "tld", "medianflow", "mosse", "daSiamRPN"])
@@ -2109,6 +2114,11 @@ class PreferencesDialog(QDialog):
 
         gallery_group.content.addLayout(gallery_layout)
         layout.addWidget(gallery_group)
+
+        # Legend for restart indicator
+        legend_label = QLabel("* Requires software restart to take effect")
+        theme.set_role(legend_label, "hint")
+        layout.addWidget(legend_label)
 
         layout.addStretch()
         self.tab_widget.addTab(tab, "Views")
@@ -2851,7 +2861,8 @@ class PreferencesDialog(QDialog):
         old_val = self._get_config_bool("GENERAL", "enable_flexible_multipoint", True)
         new_val = self.flexible_multipoint_checkbox.isChecked()
         if old_val != new_val:
-            changes.append(("Enable Flexible Multipoint", str(old_val), str(new_val), False))
+            # The tab is made once, when the window is built.
+            changes.append(("Enable Flexible Multipoint *", str(old_val), str(new_val), True))
 
         old_val = self._get_config_bool("GENERAL", "enable_z_stack_order_selection", False)
         new_val = self.z_stack_order_dropdown_checkbox.isChecked()
@@ -3071,7 +3082,8 @@ class PreferencesDialog(QDialog):
         old_val = self._get_config_bool("GENERAL", "enable_tracking", False)
         new_val = self.enable_tracking_checkbox.isChecked()
         if old_val != new_val:
-            changes.append(("Enable Tracking", str(old_val), str(new_val), False))
+            # The tracking tab and controller are made once, when the window is built.
+            changes.append(("Enable Tracking *", str(old_val), str(new_val), True))
 
         old_val = self._get_config_value("TRACKING", "default_tracker", "csrt")
         new_val = self.default_tracker_combo.currentText()

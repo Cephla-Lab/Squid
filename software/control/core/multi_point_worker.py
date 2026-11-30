@@ -614,7 +614,7 @@ class MultiPointWorker:
         configs = list(self.selected_configurations)
         if self.do_autofocus and not self.do_reflection_af:
             config_af = self.liveController.get_channel_by_name(
-                self.objectiveStore.current_objective, MULTIPOINT_AUTOFOCUS_CHANNEL
+                self.objectiveStore.current_objective, control._def.MULTIPOINT_AUTOFOCUS_CHANNEL
             )
             if config_af is not None:
                 configs.append(config_af)
@@ -1321,7 +1321,7 @@ class MultiPointWorker:
                 and (self.do_autofocus)
                 and (self.af_fov_count % Acquisition.NUMBER_OF_FOVS_PER_AF == 0)
             ):
-                configuration_name_AF = MULTIPOINT_AUTOFOCUS_CHANNEL
+                configuration_name_AF = control._def.MULTIPOINT_AUTOFOCUS_CHANNEL
                 config_AF = self.liveController.get_channel_by_name(
                     self.objectiveStore.current_objective, configuration_name_AF
                 )
