@@ -121,6 +121,9 @@ class FirmwareConstants:
             "SEND_HARDWARE_TRIGGER",
             "SET_STROBE_DELAY",
             "SET_AXIS_DISABLE_ENABLE",
+            # One axis's encoder in the status packet (firmware 1.6). Accepted and otherwise ignored: this
+            # simulator's position fields are always the motor counters.
+            "SET_ENCODER_REPORTING",
             "SET_PIN_LEVEL",
             "INITFILTERWHEEL",
             "INITIALIZE",
