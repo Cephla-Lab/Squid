@@ -101,7 +101,8 @@
   "F403 `from qtpy.QtWidgets import *` used; unable to detect undefined names",
   "F841 Local variable `t0` is assigned to but never used",
   "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
-  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason"
+  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
+  "SQ002 `ENABLE_TRACKING` is a copy of control._def.ENABLE_TRACKING, which the program changes while it runs: read `control._def.ENABLE_TRACKING`"
  ],
  "control/core/job_processing.py": [
   "F401 `control._def.DownsamplingMethod` imported but unused",
@@ -117,7 +118,10 @@
   "F541 f-string without any placeholders"
  ],
  "control/core/live_controller.py": [
-  "F403 `from control._def import *` used; unable to detect undefined names"
+  "F403 `from control._def import *` used; unable to detect undefined names",
+  "SQ002 `LED_MATRIX_B_FACTOR` is a copy of control._def.LED_MATRIX_B_FACTOR, which the program changes while it runs: read `control._def.LED_MATRIX_B_FACTOR`",
+  "SQ002 `LED_MATRIX_G_FACTOR` is a copy of control._def.LED_MATRIX_G_FACTOR, which the program changes while it runs: read `control._def.LED_MATRIX_G_FACTOR`",
+  "SQ002 `LED_MATRIX_R_FACTOR` is a copy of control._def.LED_MATRIX_R_FACTOR, which the program changes while it runs: read `control._def.LED_MATRIX_R_FACTOR`"
  ],
  "control/core/memory_profiler.py": [
   "F541 f-string without any placeholders",
@@ -146,7 +150,9 @@
   "F403 `from control._def import *` used; unable to detect undefined names",
   "F541 f-string without any placeholders",
   "F841 Local variable `result` is assigned to but never used",
-  "F841 Local variable `stack_start` is assigned to but never used"
+  "F841 Local variable `stack_start` is assigned to but never used",
+  "SQ002 `MULTIPOINT_AUTOFOCUS_CHANNEL` is a copy of control._def.MULTIPOINT_AUTOFOCUS_CHANNEL, which the program changes while it runs: read `control._def.MULTIPOINT_AUTOFOCUS_CHANNEL`",
+  "SQ002 `MULTIPOINT_AUTOFOCUS_CHANNEL` is a copy of control._def.MULTIPOINT_AUTOFOCUS_CHANNEL, which the program changes while it runs: read `control._def.MULTIPOINT_AUTOFOCUS_CHANNEL`"
  ],
  "control/core/scan_coordinates.py": [
   "F841 Local variable `actual_scan_height_mm` is assigned to but never used",
@@ -239,7 +245,20 @@
   "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
   "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
   "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
-  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason"
+  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
+  "SQ002 `ENABLE_FLEXIBLE_MULTIPOINT` is a copy of control._def.ENABLE_FLEXIBLE_MULTIPOINT, which the program changes while it runs: read `control._def.ENABLE_FLEXIBLE_MULTIPOINT`",
+  "SQ002 `ENABLE_FLEXIBLE_MULTIPOINT` is a copy of control._def.ENABLE_FLEXIBLE_MULTIPOINT, which the program changes while it runs: read `control._def.ENABLE_FLEXIBLE_MULTIPOINT`",
+  "SQ002 `ENABLE_FLEXIBLE_MULTIPOINT` is a copy of control._def.ENABLE_FLEXIBLE_MULTIPOINT, which the program changes while it runs: read `control._def.ENABLE_FLEXIBLE_MULTIPOINT`",
+  "SQ002 `ENABLE_FLEXIBLE_MULTIPOINT` is a copy of control._def.ENABLE_FLEXIBLE_MULTIPOINT, which the program changes while it runs: read `control._def.ENABLE_FLEXIBLE_MULTIPOINT`",
+  "SQ002 `ENABLE_FLEXIBLE_MULTIPOINT` is a copy of control._def.ENABLE_FLEXIBLE_MULTIPOINT, which the program changes while it runs: read `control._def.ENABLE_FLEXIBLE_MULTIPOINT`",
+  "SQ002 `ENABLE_FLEXIBLE_MULTIPOINT` is a copy of control._def.ENABLE_FLEXIBLE_MULTIPOINT, which the program changes while it runs: read `control._def.ENABLE_FLEXIBLE_MULTIPOINT`",
+  "SQ002 `ENABLE_FLEXIBLE_MULTIPOINT` is a copy of control._def.ENABLE_FLEXIBLE_MULTIPOINT, which the program changes while it runs: read `control._def.ENABLE_FLEXIBLE_MULTIPOINT`",
+  "SQ002 `ENABLE_FLEXIBLE_MULTIPOINT` is a copy of control._def.ENABLE_FLEXIBLE_MULTIPOINT, which the program changes while it runs: read `control._def.ENABLE_FLEXIBLE_MULTIPOINT`",
+  "SQ002 `ENABLE_TRACKING` is a copy of control._def.ENABLE_TRACKING, which the program changes while it runs: read `control._def.ENABLE_TRACKING`",
+  "SQ002 `ENABLE_TRACKING` is a copy of control._def.ENABLE_TRACKING, which the program changes while it runs: read `control._def.ENABLE_TRACKING`",
+  "SQ002 `ENABLE_TRACKING` is a copy of control._def.ENABLE_TRACKING, which the program changes while it runs: read `control._def.ENABLE_TRACKING`",
+  "SQ002 `ENABLE_TRACKING` is a copy of control._def.ENABLE_TRACKING, which the program changes while it runs: read `control._def.ENABLE_TRACKING`",
+  "SQ002 `USE_NAPARI_FOR_MOSAIC_DISPLAY` is a copy of control._def.USE_NAPARI_FOR_MOSAIC_DISPLAY, which the program changes while it runs: read `control._def.USE_NAPARI_FOR_MOSAIC_DISPLAY`"
  ],
  "control/microcontroller.py": [
   "F403 `from control._def import *` used; unable to detect undefined names",
@@ -374,7 +393,14 @@
   "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
   "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
   "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
-  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason"
+  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
+  "SQ002 `DEFAULT_SAVING_PATH` is a copy of control._def.DEFAULT_SAVING_PATH, which the program changes while it runs: read `control._def.DEFAULT_SAVING_PATH`",
+  "SQ002 `DEFAULT_SAVING_PATH` is a copy of control._def.DEFAULT_SAVING_PATH, which the program changes while it runs: read `control._def.DEFAULT_SAVING_PATH`",
+  "SQ002 `DEFAULT_SAVING_PATH` is a copy of control._def.DEFAULT_SAVING_PATH, which the program changes while it runs: read `control._def.DEFAULT_SAVING_PATH`",
+  "SQ002 `DEFAULT_SAVING_PATH` is a copy of control._def.DEFAULT_SAVING_PATH, which the program changes while it runs: read `control._def.DEFAULT_SAVING_PATH`",
+  "SQ002 `DEFAULT_SAVING_PATH` is a copy of control._def.DEFAULT_SAVING_PATH, which the program changes while it runs: read `control._def.DEFAULT_SAVING_PATH`",
+  "SQ002 `ENABLE_CLICK_TO_MOVE` is a copy of control._def.ENABLE_CLICK_TO_MOVE, which the program changes while it runs: read `control._def.ENABLE_CLICK_TO_MOVE`",
+  "SQ002 `ENABLE_CLICK_TO_MOVE` is a copy of control._def.ENABLE_CLICK_TO_MOVE, which the program changes while it runs: read `control._def.ENABLE_CLICK_TO_MOVE`"
  ],
  "control/widgets_fluidics/dialogs.py": [
   "F401 `qtpy.QtCore.Qt` imported but unused"
