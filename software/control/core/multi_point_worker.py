@@ -360,6 +360,7 @@ class MultiPointWorker:
                             self._log.error(f"Error shutting down hung pre-warmed runner: {e}")
                         # Don't try to use pre-warmed runner again for subsequent job classes
                         can_use_prewarmed = False
+                        prewarmed_job_runner = None
 
                 if job_runner is None:
                     self._log.info(f"Creating job runner for {job_class.__name__} jobs")
@@ -378,6 +379,15 @@ class MultiPointWorker:
                     # Subprocess starts warming up in background - don't block here
 
             self._job_runners.append((job_class, job_runner))
+        # The pre-warmed runner is this worker's once it is handed over, and the controller has already started
+        # the next one. When no job class took it (a run with Skip Saving has none), it is shut down here;
+        # left alone, its process stays until the program exits, one more for every such run.
+        if prewarmed_job_runner is not None and not used_prewarmed:
+            self._log.info("No job in this acquisition needs the pre-warmed job runner: shutting it down")
+            try:
+                prewarmed_job_runner.shutdown(timeout_s=1.0)
+            except Exception as e:
+                self._log.error(f"Error shutting down the unused pre-warmed runner: {e}")
         self._abort_on_failed_job = abort_on_failed_jobs
         self._first_job_dispatched = False  # Track if we've waited for subprocess warmup
 

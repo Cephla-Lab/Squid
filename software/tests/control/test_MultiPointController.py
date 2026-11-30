@@ -534,6 +534,28 @@ def _controller_with_tracker():
     return scope, tt, mpc
 
 
+def _job_runner_processes():
+    import multiprocessing
+
+    return [process for process in multiprocessing.active_children() if process.name.startswith("JobRunner")]
+
+
+def test_a_run_that_saves_nothing_leaves_no_helper_process_behind():
+    # With "Skip Saving" a run has no saving jobs. The job runner process the controller started ahead for it
+    # is handed to the worker all the same, and the controller starts the next one.
+    scope, tt, mpc = _controller_with_tracker()
+    mpc.set_skip_saving(True)
+    before = len(_job_runner_processes())
+
+    for _ in range(2):
+        tt.finished_event.clear()
+        mpc.run_acquisition()
+        assert tt.finished_event.wait(30)
+        mpc.thread.join(10)
+
+    assert len(_job_runner_processes()) == before
+
+
 def test_completed_run_reports_end_reason_and_image_count():
     scope, tt, mpc = _controller_with_tracker()
     assert mpc.last_end_reason is None
