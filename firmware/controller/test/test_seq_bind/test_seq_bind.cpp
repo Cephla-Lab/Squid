@@ -52,6 +52,8 @@ static inline int digitalReadFast(int) { return ready_pin_level; }
 static int32_t motor_pos[TOTAL_AXES];      // XACTUAL
 static int32_t motor_target[TOTAL_AXES];   // X_TARGET
 static bool motor_busy[TOTAL_AXES];        // what the chip's status says: still ramping
+static int32_t pid_error[TOTAL_AXES];      // PID_E_RD: how far the encoder is from the target (closed loop)
+static const int32_t PID_TOLERANCE = 4;    // the struct's target_tolerance
 static unsigned stop_calls[TOTAL_AXES];
 static unsigned move_calls[TOTAL_AXES];    // accepted moveTo calls
 static std::vector<int32_t> z_moves;       // every accepted moveTo target on Z, in order
@@ -77,12 +79,19 @@ void tmc4361A_stop(TMC4361ATypeDef *t)
 }
 int32_t tmc4361A_currentPosition(TMC4361ATypeDef *t) { return motor_pos[axis_of(t)]; }
 int32_t tmc4361A_targetPosition(TMC4361ATypeDef *t) { return motor_target[axis_of(t)]; }
-bool    tmc4361A_isRunning(TMC4361ATypeDef *t, bool) { return motor_busy[axis_of(t)]; }
+/* As the real one: at rest when the ramp is over and, ASKED WITH the closed loop on, the encoder is
+   within the tolerance of the target as well. Asked with it off, the encoder is not looked at. */
+bool tmc4361A_isRunning(TMC4361ATypeDef *t, bool pid_enable)
+{
+  const int a = axis_of(t);
+  if (motor_busy[a]) return true;
+  return pid_enable && abs(pid_error[a]) >= PID_TOLERANCE;
+}
 
 /* Every motor reaches its target and comes to rest. */
 static void motors_arrive()
 {
-  for (int a = 0; a < TOTAL_AXES; a++) { motor_pos[a] = motor_target[a]; motor_busy[a] = false; }
+  for (int a = 0; a < TOTAL_AXES; a++) { motor_pos[a] = motor_target[a]; motor_busy[a] = false; pid_error[a] = 0; }
 }
 
 /* the rest of what functions.cpp / operations.cpp call: not on the paths under test */
@@ -232,6 +241,7 @@ void setUp(void)
     stage_PID_enabled[a] = 0;
     motor_pos[a] = motor_target[a] = 0;
     motor_busy[a] = false;
+    pid_error[a] = 0;
     stop_calls[a] = move_calls[a] = 0;
   }
   Z_NEG_LIMIT = -200000;
@@ -459,19 +469,47 @@ void test_a_run_leaves_the_commanded_movement_flags_alone(void)
   TEST_ASSERT_EQUAL_UINT8((uint8_t)seq::SeqState::Done, (uint8_t)seq_state());
 }
 
-/* With the chip's closed loop on, the counter reaches the target before the stage has: the chip's
-   own "running" answer has to clear as well. */
-void test_a_closed_loop_z_is_in_position_only_when_the_chip_says_so(void)
+/* The counter on the plane is not enough: the chip's own "running" answer has to clear as well. */
+void test_z_is_in_position_only_when_the_chip_says_the_ramp_is_over(void)
+{
+  z_rests_at(1000);
+  start_run(z_program(16, 3, false), 1000);
+  loop_pass();
+  motor_pos[z] = motor_target[z];   // the counter is on the plane ...
+  motor_busy[z] = true;             // ... but the chip is still ramping
+  for (int i = 0; i < 50; i++) loop_pass();
+  TEST_ASSERT_EQUAL(0, (int)exposures.size());
+  motor_busy[z] = false;
+  for (int i = 0; i < 20 && exposures.empty(); i++) loop_pass();
+  TEST_ASSERT_EQUAL(1, (int)exposures.size());
+}
+
+/* With the chip's closed loop on, the ramp ends before the stage is there: the encoder still has to
+   come within the tolerance. The chip says so only when it is asked with the axis's closed-loop flag,
+   so the binding has to pass it. */
+void test_a_closed_loop_z_is_in_position_only_when_the_encoder_has_arrived(void)
 {
   z_rests_at(1000);
   stage_PID_enabled[z] = 1;
   start_run(z_program(16, 3, false), 1000);
   loop_pass();
-  motor_pos[z] = motor_target[z];   // the counter is on the plane ...
-  motor_busy[z] = true;             // ... but the loop is still pulling the stage in
+  motor_pos[z] = motor_target[z];   // the ramp is over and the counter is on the plane ...
+  pid_error[z] = 40;                // ... but the encoder says the stage is not there yet
   for (int i = 0; i < 50; i++) loop_pass();
   TEST_ASSERT_EQUAL(0, (int)exposures.size());
-  motor_busy[z] = false;
+  pid_error[z] = PID_TOLERANCE - 1;
+  for (int i = 0; i < 20 && exposures.empty(); i++) loop_pass();
+  TEST_ASSERT_EQUAL(1, (int)exposures.size());
+}
+
+/* Open loop: nothing closes a loop on the encoder, so what it reads holds nothing up. */
+void test_an_open_loop_z_does_not_wait_for_the_encoder(void)
+{
+  z_rests_at(1000);
+  start_run(z_program(16, 3, false), 1000);
+  loop_pass();
+  motor_pos[z] = motor_target[z];
+  pid_error[z] = 40;
   for (int i = 0; i < 20 && exposures.empty(); i++) loop_pass();
   TEST_ASSERT_EQUAL(1, (int)exposures.size());
 }
@@ -520,7 +558,9 @@ int main(int, char **)
   RUN_TEST(test_z_limits_are_the_soft_limits_cut_by_the_chip_range);
   RUN_TEST(test_seq_run_is_refused_during_a_host_move_or_a_homing);
   RUN_TEST(test_a_run_leaves_the_commanded_movement_flags_alone);
-  RUN_TEST(test_a_closed_loop_z_is_in_position_only_when_the_chip_says_so);
+  RUN_TEST(test_z_is_in_position_only_when_the_chip_says_the_ramp_is_over);
+  RUN_TEST(test_a_closed_loop_z_is_in_position_only_when_the_encoder_has_arrived);
+  RUN_TEST(test_an_open_loop_z_does_not_wait_for_the_encoder);
   RUN_TEST(test_focus_control_reissues_the_focus_target_every_pass);
   RUN_TEST(test_a_running_sequence_keeps_focus_control_off);
   return UNITY_END();

@@ -79,6 +79,11 @@ class TeensySeqHal : public seq::SeqHal {
         turn_off_all_ports();
     }
 
+    // tmc4361A_stop() is tmc4361A_move(0), that is moveTo(XACTUAL), and moveTo() refuses a position
+    // outside the chip struct's xmin..xmax: there the stop does nothing and the motor runs on to the
+    // target it has. Every target a run commands is inside that range (moveTo() refused it otherwise,
+    // and the stack's are proven at RUN), so this can only meet a motor that entered the run outside
+    // the range and is still on its way in; it then comes to rest on that in-range target.
     void stop_motion() override {
         for (uint8_t a = 0; a < TOTAL_AXES; a++) {
             if (!commanded_[a]) continue;
