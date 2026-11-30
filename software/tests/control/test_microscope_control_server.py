@@ -557,9 +557,13 @@ def test_agents_are_told_that_coordinates_are_numbers_and_switches_are_booleans(
 
     schemas = MicroscopeControlServer(MagicMock())._cmd_get_schemas()["schemas"]
 
-    move_to = schemas["move_to"]["parameters"]
-    assert {name: move_to[name]["type"] for name in ("x_mm", "y_mm", "z_mm")} == dict.fromkeys(
-        ("x_mm", "y_mm", "z_mm"), "number"
-    )
-    switches = schemas["set_view_settings"]["parameters"]
-    assert {info["type"] for info in switches.values()} == {"boolean"}
+    def types(command):
+        return {name: info["type"] for name, info in schemas[command]["parameters"].items()}
+
+    # Every parameter by name: one that drops out of the schema is a control the agent loses.
+    assert types("move_to") == {"x_mm": "number", "y_mm": "number", "z_mm": "number", "blocking": "boolean"}
+    assert types("set_view_settings") == {
+        "save_downsampled_overview": "boolean",
+        "save_downsampled_well_images": "boolean",
+        "display_mosaic_view": "boolean",
+    }
