@@ -2859,6 +2859,10 @@ class HighContentScreeningGui(QMainWindow):
             return reason
         if self.microscope.stage_homing_in_progress:
             return "the stage is homing"
+        # A workflow between two of its acquisitions: no acquisition runs at this moment, but the workflow starts
+        # the next one itself, and the input shield does not stop a start that the program makes.
+        if self.workflowRunner is not None and self.workflowRunner.is_running():
+            return "a workflow is running"
         if (
             not self._is_simulation
             and not self._controller_can_lock_its_panel()

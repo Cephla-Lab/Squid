@@ -2,6 +2,7 @@ import logging
 import threading
 import time
 import unittest.mock
+from types import SimpleNamespace
 
 import pytest
 
@@ -1602,6 +1603,10 @@ def test_agent_session_begin_is_refused_when_the_microscope_is_not_free(qtbot, c
     gui = _gui(qtbot)
     with unittest.mock.patch.object(gui.multipointController, "acquisition_in_progress", return_value=True):
         assert gui.run_agent_session_transition("begin") == "an acquisition is running"
+    # A workflow between two of its acquisitions: no acquisition runs, but the workflow starts the next one itself.
+    gui.workflowRunner = SimpleNamespace(is_running=lambda: True)
+    assert gui.run_agent_session_transition("begin") == "a workflow is running"
+    gui.workflowRunner = None
     claim = gui.microscope.claim_stage_homing("TCP home")
     assert gui.run_agent_session_transition("begin") == "the stage is homing"
     claim.release_when_stopped()
