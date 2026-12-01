@@ -270,9 +270,9 @@ class MultiPointWorker:
             "enabled": control._def.ACQUISITION_THROTTLING_ENABLED,
         }
         # Whether this worker takes the pre-warmed job runner it is offered: only when it has a job for it. A run
-        # with Skip Saving has none; the runner then stays the controller's, warm for the next run, and so do
-        # the backpressure values that belong to it. Once taken, the runner is this worker's to shut down (at
-        # the end of the run, or below when it turns out to be hung).
+        # with Skip Saving has none; the runner then goes back to the controller, warm for the next run, and so
+        # do the backpressure values that belong to it. Once taken, the runner is this worker's to end (at the
+        # end of the run, below when it turns out to be hung, or in discard() when the run never starts).
         self.took_prewarmed_job_runner = (
             Acquisition.USE_MULTIPROCESSING
             and bool(job_classes)
