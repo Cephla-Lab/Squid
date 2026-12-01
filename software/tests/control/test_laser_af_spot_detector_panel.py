@@ -188,3 +188,19 @@ def test_run_spot_detection_does_not_hold_the_spot_to_the_centre_row_of_a_frame_
     panel.run_spot_detection()
 
     assert find_spot_location.call_args.kwargs["params"]["row_tolerance"] is None
+
+
+def test_run_spot_detection_does_not_hold_the_spot_to_the_centre_row_before_laser_af_is_initialized(
+    make_panel, monkeypatch
+):
+    """After a change to an objective that has no profile, the camera still gives the strip of the objective before
+    it. It has the height of a strip, and it is not centred on the spot of this objective."""
+    panel = make_panel(spot_detector=SpotDetector.CONNECTED_COMPONENTS, height=256)
+    panel.laserAutofocusController.is_initialized = False
+    monkeypatch.setattr(panel, "illuminate_and_get_frame", lambda: np.zeros((256, 1536), dtype=np.uint8))
+    find_spot_location = MagicMock(return_value=(512.0, 128.0))
+    monkeypatch.setattr(control.widgets.utils, "find_spot_location", find_spot_location)
+
+    panel.run_spot_detection()
+
+    assert find_spot_location.call_args.kwargs["params"]["row_tolerance"] is None
