@@ -418,3 +418,19 @@ def test_a_command_with_a_session_id_is_refused_when_there_is_no_session():
         pass
     with s.admit("move_to"):  # with no id and no session: as before
         pass
+
+
+def test_a_hand_back_for_a_session_that_ended_during_its_snapshot_is_refused():
+    """The id is checked again in the step that gives the control: during the read of the snapshot the session
+    can end, and a different session can have a human who drives."""
+    s = stopped_for_human(AgentSession())
+    first = s.session_id
+
+    def read():
+        s.end()
+        stopped_for_human(s)  # a new session, and its human drives
+        return {}
+
+    with pytest.raises(AgentSessionRefused, match="^this is not the agent session of now$"):
+        s.hand_back(read, "x", session_id=first)
+    assert s.state is SessionState.HUMAN and s.session_id != first
