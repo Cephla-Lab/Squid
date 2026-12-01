@@ -213,7 +213,11 @@ def test_a_stalled_scan_is_aborted_rearmed_and_retried(aion_scope):
     assert camera.get_is_streaming()
 
 
-@pytest.mark.parametrize("nl5_trigger_timeout_s", [0.2])
+# 1.0 s, not the 0.2 s of the single-trigger tests: this one runs a whole acquisition, and every healthy scan in
+# it must return within the limit too. When the test process pauses for longer than the limit (seen in CI: about
+# 0.35 s, late in a long run), a healthy scan is aborted as stalled. The image still arrives and nothing is
+# retried, but it is one more stop than this test counts.
+@pytest.mark.parametrize("nl5_trigger_timeout_s", [1.0])
 def test_a_stall_during_an_acquisition_does_not_abort_it(aion_scope):
     """A dropped trigger used to leave the acquisition waiting for a frame that never came, then abort."""
     unit = FakeConfocalUnit(aion_scope.camera, stall_on_scans={3})
