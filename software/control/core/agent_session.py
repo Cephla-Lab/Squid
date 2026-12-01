@@ -26,6 +26,7 @@ REFUSAL_STOPPING = "a stop is in progress"
 REFUSAL_HUMAN = "a human is driving"
 REFUSAL_AGENT_DRIVES = "the agent is driving"
 REFUSAL_HAND_BACK = "the control goes to the agent"
+REFUSAL_NOT_NOW = "this is not the agent session of now"
 
 
 # The state from which the agent can get the control, and the refusal text in another state.
@@ -138,13 +139,22 @@ class AgentSession:
             return "the console is running a line"
         return None
 
-    def why_not(self, kind: str) -> Optional[str]:
+    def _check_session_id(self, session_id: Optional[str]) -> None:
+        """A client can say which session its request belongs to. A request for a session that is not the session
+        of now is refused: the session ended, and a different one can have begun. Called with the lock held, in
+        the block that makes the change. With no id, nothing is checked."""
+        if session_id is not None and session_id != self._session_id:
+            raise AgentSessionRefused(REFUSAL_NOT_NOW)
+
+    def why_not(self, kind: str, session_id: Optional[str] = None) -> Optional[str]:
         """Why "begin" or "hand_back" would be refused at this moment, or None. It changes nothing. For a caller
         that must prepare something before the change; the change itself asks again."""
         if kind not in _GIVE_CONTROL_FROM:
             raise ValueError(f"kind must be one of {sorted(_GIVE_CONTROL_FROM)}")
         reason = self._blocker() if self._blocker is not None else None
         with self._lock:
+            if session_id is not None and session_id != self._session_id:
+                return REFUSAL_NOT_NOW
             return self._refusal_to_give_control(kind, reason)
 
     def begin(self) -> str:
@@ -164,11 +174,13 @@ class AgentSession:
         self._notify(SessionState.NONE, SessionState.AGENT)
         return session_id
 
-    def request_stop(self, then: SessionState, cause: str) -> SessionState:
-        """Take the control from the agent. `then` is HUMAN (take over) or NONE (end). Returns the state after."""
+    def request_stop(self, then: SessionState, cause: str, session_id: Optional[str] = None) -> SessionState:
+        """Take the control from the agent. `then` is HUMAN (take over) or NONE (end). Returns the state after.
+        With a session_id, the request is refused when that is not the session of now."""
         if then not in (SessionState.HUMAN, SessionState.NONE):
             raise ValueError("then must be HUMAN or NONE")
         with self._lock:
+            self._check_session_id(session_id)
             old = self._state
             if old is SessionState.NONE:
                 raise AgentSessionRefused("no agent session")
@@ -208,13 +220,15 @@ class AgentSession:
         self._notify(SessionState.STOPPING, new)
         return new
 
-    def hand_back(self, read_snapshot: Callable[[], dict], note: str = "") -> None:
+    def hand_back(self, read_snapshot: Callable[[], dict], note: str = "", session_id: Optional[str] = None) -> None:
         """Give the control back to the agent. read_snapshot() gives the microscope state that the agent gets.
         The session calls it itself, between two locked steps: the first step sees that nothing runs and closes
         the console for new lines, the second step gives the control. So no console line changes the microscope
-        after the snapshot was read. A command of the agent is refused in that time too: a human still drives."""
+        after the snapshot was read. A command of the agent is refused in that time too: a human still drives.
+        With a session_id, the hand back is refused when that is not the session of now."""
         reason = self._blocker() if self._blocker is not None else None
         with self._lock:
+            self._check_session_id(session_id)
             if self._handing_back:
                 raise AgentSessionRefused("a hand back is in progress")
             reason = self._refusal_to_give_control("hand_back", reason)
@@ -229,6 +243,7 @@ class AgentSession:
             raise
         with self._lock:
             self._handing_back = False
+            self._check_session_id(session_id)  # again, in the block that makes the change
             if self._state is not SessionState.HUMAN:  # the session ended while the snapshot was read
                 raise AgentSessionRefused(_GIVE_CONTROL_FROM["hand_back"][1])
             self._state = SessionState.AGENT
@@ -238,11 +253,13 @@ class AgentSession:
             self._unlocked_anyway = False
         self._notify(SessionState.HUMAN, SessionState.AGENT)
 
-    def end(self) -> SessionState:
+    def end(self, session_id: Optional[str] = None) -> SessionState:
         """End the session. Returns the state after: NONE when a human drove, STOPPING when the agent did (the
         session then ends when its stop finishes). The state is read and changed under one lock: a stop that
-        finishes on a different thread at the same moment cannot come between, and leave a human who still drives."""
+        finishes on a different thread at the same moment cannot come between, and leave a human who still drives.
+        With a session_id, the end is refused when that is not the session of now."""
         with self._lock:
+            self._check_session_id(session_id)
             old = self._state
             if old is SessionState.NONE:
                 raise AgentSessionRefused("no agent session")
@@ -263,13 +280,17 @@ class AgentSession:
         self._handover_count = 0
 
     @contextlib.contextmanager
-    def admit(self, command: str):
+    def admit(self, command: str, session_id: Optional[str] = None):
         """Admission of one control-server command. A read or a session command is admitted in every state. Another
         command is refused while a stop is in progress or a human drives, and is counted while it runs. The check
-        and the count are under one lock."""
+        and the count are under one lock.
+
+        session_id: the session that the client says its command belongs to. A command for a session that is not
+        the session of now is refused. A session command checks its id in the call that makes its change."""
         counted = False
         if not is_read_command(command) and command not in SESSION_COMMANDS:
             with self._lock:
+                self._check_session_id(session_id)
                 if self._state is SessionState.STOPPING:
                     raise AgentSessionRefused(REFUSAL_STOPPING)
                 if self._state is SessionState.HUMAN:
