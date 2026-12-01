@@ -7,6 +7,7 @@ from datetime import datetime
 import math
 import numpy as np
 from qtpy.QtCore import QObject, Signal
+from scipy.ndimage import gaussian_filter
 
 from control import utils
 import control._def
@@ -228,6 +229,7 @@ class LaserAutofocusController(QObject):
                     self.laser_af_properties.initialize_crop_width,
                     self.laser_af_properties.initialize_crop_height,
                 ),
+                on_strip=False,
             )
         if result is None:
             self._log.error("Failed to find laser spot during initialization")
@@ -593,14 +595,7 @@ class LaserAutofocusController(QObject):
         x, y = result
 
         # Store cropped and normalized reference image
-        center_y = int(reference_image.shape[0] / 2)
-        x_start = max(0, int(x) - self.laser_af_properties.spot_crop_size // 2)
-        x_end = min(reference_image.shape[1], int(x) + self.laser_af_properties.spot_crop_size // 2)
-        y_start = max(0, center_y - self.laser_af_properties.spot_crop_size // 2)
-        y_end = min(reference_image.shape[0], center_y + self.laser_af_properties.spot_crop_size // 2)
-
-        reference_crop = reference_image[y_start:y_end, x_start:x_end].astype(np.float32)
-        self.reference_crop = (reference_crop - np.mean(reference_crop)) / np.max(reference_crop)
+        self.reference_crop = self._normalized_spot_crop(reference_image, int(x))
 
         self.signal_displacement_um.emit(0)
         self._log.info(f"Set reference position to ({x:.1f}, {y:.1f})")
@@ -668,20 +663,11 @@ class LaserAutofocusController(QObject):
             self._log.error("Cannot verify spot alignment - reference position not set")
             return failure_return_value
 
-        # Crop and normalize current image
-        center_x = int(self.laser_af_properties.x_reference)
-        center_y = int(current_image.shape[0] / 2)
-
-        x_start = max(0, center_x - self.laser_af_properties.spot_crop_size // 2)
-        x_end = min(current_image.shape[1], center_x + self.laser_af_properties.spot_crop_size // 2)
-        y_start = max(0, center_y - self.laser_af_properties.spot_crop_size // 2)
-        y_end = min(current_image.shape[0], center_y + self.laser_af_properties.spot_crop_size // 2)
-
-        current_crop = current_image[y_start:y_end, x_start:x_end].astype(np.float32)
+        # Crop and normalize current image, around the reference: a spot elsewhere is not aligned with it.
         # A uniform crop has no defined correlation: the normalisation (0/0 for an all-zero crop) and np.corrcoef
         # (zero variance) give NaN, which is rejected below.
         with np.errstate(divide="ignore", invalid="ignore"):
-            current_norm = (current_crop - np.mean(current_crop)) / np.max(current_crop)
+            current_norm = self._normalized_spot_crop(current_image, int(self.laser_af_properties.x_reference))
 
             # Calculate normalized cross correlation
             correlation = np.corrcoef(current_norm.ravel(), self.reference_crop.ravel())[0, 1]
@@ -700,18 +686,46 @@ class LaserAutofocusController(QObject):
 
         return True, correlation
 
+    def _normalized_spot_crop(self, image: np.ndarray, center_x: int) -> np.ndarray:
+        """Crop spot_crop_size around center_x on the centre row, and normalize it.
+
+        The reference image and the crop that the alignment check compares with it both come from here, so the
+        cross correlation compares like with like.
+        """
+        half_size = self.laser_af_properties.spot_crop_size // 2
+        center_y = int(image.shape[0] / 2)
+        x_start = max(0, center_x - half_size)
+        x_end = min(image.shape[1], center_x + half_size)
+        y_start = max(0, center_y - half_size)
+        y_end = min(image.shape[0], center_y + half_size)
+
+        crop = image[y_start:y_end, x_start:x_end].astype(np.float32)
+        filter_sigma = self.laser_af_properties.alignment_filter_sigma
+        if filter_sigma:
+            crop = gaussian_filter(crop, sigma=filter_sigma)
+        return (crop - np.mean(crop)) / np.max(crop)
+
     def get_new_frame(self):
         # IMPORTANT: This assumes that the autofocus laser is already on!
         self.camera.send_trigger(self.camera.get_exposure_time())
         return self.camera.read_frame()
 
     def _get_laser_spot_centroid(
-        self, remove_background: bool = False, use_center_crop: Optional[Tuple[int, int]] = None
+        self,
+        remove_background: bool = False,
+        use_center_crop: Optional[Tuple[int, int]] = None,
+        on_strip: bool = True,
     ) -> Optional[Tuple[float, float]]:
         """Get the centroid location of the laser spot.
 
         Averages multiple measurements to improve accuracy. The number of measurements
         is controlled by LASER_AF_AVERAGING_N.
+
+        Args:
+            remove_background: Remove the background with a top-hat filter before detection
+            use_center_crop: (width, height) of a crop around the centre of the frame to detect in
+            on_strip: The frame is the detection strip, where the spot is near the centre row. False for the search
+                on the whole sensor, where it can be on any row.
 
         Returns:
             Optional[Tuple[float, float]]: (x,y) coordinates of spot centroid, or None if detection fails
@@ -742,20 +756,11 @@ class LaserAutofocusController(QObject):
                     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (50, 50))  # TODO: tmp hard coded value
                     image = cv2.morphologyEx(image, cv2.MORPH_TOPHAT, kernel)
 
-                # calculate centroid
-                spot_detection_params = {
-                    "y_window": self.laser_af_properties.y_window,
-                    "x_window": self.laser_af_properties.x_window,
-                    "min_peak_width": self.laser_af_properties.min_peak_width,
-                    "min_peak_distance": self.laser_af_properties.min_peak_distance,
-                    "min_peak_prominence": self.laser_af_properties.min_peak_prominence,
-                    "spot_spacing": self.laser_af_properties.spot_spacing,
-                }
+                # calculate centroid, with the detector of the profile and its settings
                 result = utils.find_spot_location(
                     image,
                     mode=self.laser_af_properties.get_spot_detection_mode(),
-                    params=spot_detection_params,
-                    filter_sigma=self.laser_af_properties.filter_sigma,
+                    **self.laser_af_properties.spot_detection_arguments(on_strip=on_strip),
                 )
                 if result is None:
                     self._log.warning(

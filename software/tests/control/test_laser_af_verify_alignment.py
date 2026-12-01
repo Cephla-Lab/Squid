@@ -11,7 +11,7 @@ from unittest.mock import MagicMock
 import numpy as np
 import pytest
 
-from control._def import SpotDetectionMode
+from control._def import SpotDetectionMode, SpotDetector
 from control.core.laser_auto_focus_controller import LaserAutofocusController
 from control.models import LaserAFConfig
 from tests.control.test_laser_af_laser_off import Stage
@@ -29,7 +29,7 @@ def spot_frame(x_px=SPOT_X_PX, shape=FRAME_SHAPE, y_px=SPOT_Y_PX):
     return np.round(255 * np.outer(gy, gx)).astype(np.uint8)
 
 
-def make_controller(frames):
+def make_controller(frames, reference_frame=None, **settings):
     """A controller with a reference set from a spot frame; get_new_frame then returns `frames` in turn."""
     live = SimpleNamespace(microscope=SimpleNamespace(config_repo=SimpleNamespace(current_profile=None)))
     ctrl = LaserAutofocusController(
@@ -44,9 +44,10 @@ def make_controller(frames):
         pixel_to_um=0.2,
         spot_detection_mode=SpotDetectionMode.SINGLE,
         laser_af_averaging_n=1,
+        **settings,
     )
     ctrl.is_initialized = True
-    ctrl.get_new_frame = lambda: spot_frame()
+    ctrl.get_new_frame = lambda: spot_frame() if reference_frame is None else reference_frame
     assert ctrl.set_reference()
 
     queue = list(frames)
@@ -125,3 +126,50 @@ def test_move_to_target_fails_and_moves_back_on_a_blank_verification_frame():
     # one move to the target, then back to where z was
     assert len(ctrl.stage.moves_mm) == 1
     assert ctrl.stage.z_mm == pytest.approx(1.0)
+
+
+# --- the crops that are compared, with each detector ---
+
+
+def noisy_spot_frame(seed):
+    """A dim spot at the reference under pixel noise that differs from one frame to the next."""
+    noise = np.random.default_rng(seed).normal(0, 12, FRAME_SHAPE)
+    return np.clip(0.4 * spot_frame().astype(float) + noise, 0, 255).astype(np.uint8)
+
+
+# the detector filters the frame, and takes only the peak of the spot from its profile
+LINE_PROFILE_ON_A_NOISY_FRAME = {"filter_sigma": 1.0, "min_peak_prominence": 0.6}
+
+
+def correlation_of_two_noisy_frames(**settings):
+    ctrl = make_controller([noisy_spot_frame(seed=1)], reference_frame=noisy_spot_frame(seed=0), **settings)
+    return ctrl._verify_spot_alignment()
+
+
+def test_alignment_check_with_connected_components_compares_filtered_crops():
+    """Its detector filters the frame, and the check filters the two crops alike: pixel noise does not fail it."""
+    ok, correlation = correlation_of_two_noisy_frames(
+        spot_detector=SpotDetector.CONNECTED_COMPONENTS, cc_threshold=30.0, cc_filter_sigma=1.0
+    )
+
+    assert ok
+    assert correlation > 0.9
+
+
+def test_alignment_check_with_the_line_profile_compares_the_crops_as_they_are():
+    """As before there were two detectors, also with a filter sigma: a reference image saved then is not filtered."""
+    ok, correlation = correlation_of_two_noisy_frames(**LINE_PROFILE_ON_A_NOISY_FRAME)
+
+    assert not ok
+    assert correlation < 0.65
+
+
+def test_alignment_check_with_connected_components_and_no_filter_compares_the_crops_as_they_are():
+    _, unfiltered = correlation_of_two_noisy_frames(**LINE_PROFILE_ON_A_NOISY_FRAME)
+
+    _, correlation = correlation_of_two_noisy_frames(
+        spot_detector=SpotDetector.CONNECTED_COMPONENTS, cc_threshold=30.0, cc_min_area=50, cc_filter_sigma=0.0
+    )
+
+    # the two detectors place the reference within a pixel of each other, and so the crops
+    assert correlation == pytest.approx(unfiltered, abs=0.02)

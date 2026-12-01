@@ -12,7 +12,7 @@ import numpy as np
 from pydantic import BaseModel, Field, model_validator
 
 import control._def as _def
-from control._def import SpotDetectionMode
+from control._def import SpotDetectionMode, SpotDetector
 
 
 class LaserAFConfig(BaseModel):
@@ -76,6 +76,11 @@ class LaserAFConfig(BaseModel):
     correlation_threshold: float = Field(
         default_factory=lambda: _def.CORRELATION_THRESHOLD, description="Correlation threshold"
     )
+    spot_detector: SpotDetector = Field(
+        default_factory=lambda: SpotDetector(_def.LASER_AF_SPOT_DETECTOR),
+        description="How the spots are found: line_profile or connected_components",
+    )
+    # Settings of the line-profile detector
     y_window: int = Field(
         default_factory=lambda: _def.LASER_AF_Y_WINDOW, description="Y window half-height for detection"
     )
@@ -96,6 +101,30 @@ class LaserAFConfig(BaseModel):
     )
     filter_sigma: Optional[float] = Field(
         default_factory=lambda: _def.LASER_AF_FILTER_SIGMA, description="Gaussian filter sigma (None to disable)"
+    )
+    # Settings of the connected-components detector
+    cc_threshold: float = Field(
+        default_factory=lambda: float(_def.LASER_AF_CC_THRESHOLD),
+        description="A pixel brighter than this (of 255) belongs to a region",
+    )
+    cc_min_area: int = Field(
+        default_factory=lambda: _def.LASER_AF_CC_MIN_AREA, description="Minimum area of a spot in pixels"
+    )
+    cc_max_area: int = Field(
+        default_factory=lambda: _def.LASER_AF_CC_MAX_AREA, description="Maximum area of a spot in pixels"
+    )
+    cc_row_tolerance: float = Field(
+        default_factory=lambda: float(_def.LASER_AF_CC_ROW_TOLERANCE),
+        description="Maximum distance of a spot from the centre row of the detection strip, in pixels",
+    )
+    cc_max_aspect_ratio: float = Field(
+        default_factory=lambda: float(_def.LASER_AF_CC_MAX_ASPECT_RATIO),
+        description="Maximum of the longer side of a spot's bounding box over the shorter",
+    )
+    cc_filter_sigma: float = Field(
+        default_factory=lambda: float(_def.LASER_AF_CC_FILTER_SIGMA),
+        ge=0,
+        description="Gaussian filter sigma before detection (0 to disable)",
     )
 
     # Camera settings
@@ -137,6 +166,47 @@ class LaserAFConfig(BaseModel):
     def set_spot_detection_mode(self, mode: SpotDetectionMode) -> None:
         """Set the spot detection mode from enum."""
         self.spot_detection_mode = mode
+
+    def spot_detection_arguments(self, on_strip: bool = True) -> dict:
+        """The detector, its parameters and its filter, as utils.find_spot_location takes them.
+
+        Args:
+            on_strip: The frame is the detection strip, which Initialize centres on the spot. If False, the frame is
+                the whole sensor, where the spot can be on any row.
+        """
+        if self.spot_detector is SpotDetector.CONNECTED_COMPONENTS:
+            return {
+                "detector": self.spot_detector,
+                "params": {
+                    "threshold": self.cc_threshold,
+                    "min_area": self.cc_min_area,
+                    "max_area": self.cc_max_area,
+                    "row_tolerance": self.cc_row_tolerance if on_strip else None,
+                    "max_aspect_ratio": self.cc_max_aspect_ratio,
+                },
+                "filter_sigma": self.cc_filter_sigma,
+            }
+        return {
+            "detector": self.spot_detector,
+            "params": {
+                "y_window": self.y_window,
+                "x_window": self.x_window,
+                "min_peak_width": self.min_peak_width,
+                "min_peak_distance": self.min_peak_distance,
+                "min_peak_prominence": self.min_peak_prominence,
+                "spot_spacing": self.spot_spacing,
+            },
+            "filter_sigma": self.filter_sigma,
+        }
+
+    @property
+    def alignment_filter_sigma(self) -> Optional[float]:
+        """Sigma of the Gaussian filter of the two crops that the alignment check compares, or None for no filter.
+
+        Only with the connected-components detector. A reference image saved with the line-profile detector is not
+        filtered, and the crop compared with it has to be prepared the same way.
+        """
+        return self.cc_filter_sigma if self.spot_detector is SpotDetector.CONNECTED_COMPONENTS else None
 
     @property
     def reference_image_cropped(self) -> Optional[np.ndarray]:
