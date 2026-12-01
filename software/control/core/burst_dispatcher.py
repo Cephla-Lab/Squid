@@ -14,7 +14,8 @@ Guarantees:
 - ORDER: one thread, one FIFO. Bursts are dispatched in the order they were submitted, so the save
   jobs see frames in the same order as today, across FOVs and time points.
 - MEMORY: at most one burst waits behind the one in flight. submit() blocks beyond that, which is how
-  a disk that cannot keep up slows the acquisition down instead of filling memory.
+  a disk that cannot keep up slows the acquisition down instead of filling memory. A burst is let go of
+  as soon as it has been dispatched.
 - NO DEADLOCK: if dispatch raises, on_error is called once (the acquisition aborts) and later bursts
   are consumed and discarded, so a worker that is still handing over can never block forever.
 """
@@ -80,6 +81,9 @@ class BurstDispatcher:
                 self._log.exception("Dispatching a validated burst failed; aborting the acquisition.")
                 self._on_error(e)
             finally:
+                # Not kept until the next get() returns: that is the whole time the next burst is acquired,
+                # with this one - hundreds of frames, already handed over - still in memory beside it.
+                burst = None
                 with self._lock:
                     self._outstanding -= 1
                     self._lock.notify_all()

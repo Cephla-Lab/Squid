@@ -16,7 +16,9 @@ Worker-level: a bare MultiPointWorker with the camera, controller and timing fak
 
 import contextlib
 import dataclasses
+import gc
 import threading
+import weakref
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -27,6 +29,11 @@ from control.core.multi_point_worker import MultiPointWorker
 from control.core.pending_captures import PendingCaptures
 from control.core.sequenced_acquisition import ControllerDidNotStop
 from control.sequencer_program import SeqError, SeqState, SequencerStatus
+
+
+class _Frame(SimpleNamespace):
+    """A camera frame. A subclass, so that a test can watch one being released (SimpleNamespace itself takes no
+    weak references)."""
 
 
 class FakeCamera:
@@ -46,7 +53,7 @@ class FakeCamera:
         return self.generation
 
     def emit(self, frame_id: int, origin: str, *, in_flight: bool = False) -> None:
-        frame = SimpleNamespace(frame_id=frame_id, frame=origin, stream_generation=self.generation)
+        frame = _Frame(frame_id=frame_id, frame=origin, stream_generation=self.generation)
         if in_flight:
             self.in_flight.append(frame)
         else:
@@ -193,6 +200,60 @@ def test_a_burst_is_not_started_after_an_abort_was_requested():
     assert frames is None and "aborted" in reason
     w.microcontroller.seq_run.assert_not_called()
     assert w.camera.stream_restarts == 0
+
+
+def _abort_while_the_burst_runs(w, status):
+    """The user aborts during the burst: the flag is clear when the burst starts and set once it runs."""
+    aborted = []
+    w.abort_requested_fn = lambda: bool(aborted)
+
+    def run(*args):
+        w.camera.emit(100, "z0")
+        aborted.append(True)
+
+    w.microcontroller.seq_run.side_effect = run
+    w.microcontroller.seq_status = status
+
+
+def test_a_burst_cancelled_by_the_users_abort_is_not_logged_as_a_failure():
+    """An abort cancels the running burst and nothing of it is saved - as designed, and what the user asked
+    for. Bench 2026-11-24: every abort left "burst failed and was discarded" in the log as a warning."""
+    w = _bare_worker()
+    _abort_while_the_burst_runs(w, SequencerStatus(SeqState.DONE, SeqError.CANCELED, 0, 1))
+
+    frames, reason = w._run_sequenced_burst(_captures(3), 1000, None)
+
+    assert frames is None and "CANCELED" in reason
+    assert w.camera.stream_restarts == 1, "the camera is resynchronized after an abort as after a failure"
+    assert not [call for call in w._log.warning.call_args_list if "failed" in str(call)]
+    assert [call for call in w._log.info.call_args_list if "abort" in str(call) and "nothing saved" in str(call)]
+
+
+def test_a_burst_that_fails_for_another_reason_during_an_abort_is_still_logged_as_a_failure():
+    w = _bare_worker()
+    _abort_while_the_burst_runs(w, SequencerStatus(SeqState.FAILED, SeqError.WAIT_TIMEOUT, 0, 1))
+
+    frames, reason = w._run_sequenced_burst(_captures(3), 1000, None)
+
+    assert frames is None
+    assert [call for call in w._log.warning.call_args_list if "failed and was discarded" in str(call)]
+
+
+def test_a_finished_burst_is_held_by_its_caller_alone():
+    """A burst is hundreds of full frames. Once _run_sequenced_burst has returned it, nothing in the worker may
+    still hold it: the caller hands it to the dispatcher and drops it, and that has to free the frames.
+    Bench 2026-11-28: the last burst of an acquisition stayed alive in the idle GUI (2.4 GB at 200 frames)."""
+    w = _bare_worker()
+    w.microcontroller.seq_status = SequencerStatus(SeqState.DONE, SeqError.NONE, 0, 3)
+
+    w.microcontroller.seq_run.side_effect = lambda *args: [w.camera.emit(100 + i, f"z{i}") for i in range(3)]
+
+    frames, reason = w._run_sequenced_burst(_captures(3), 1000, None)
+    assert reason is None and len(frames) == 3
+    released = [weakref.ref(frame) for frame, _ in frames]
+    del frames
+    gc.collect()
+    assert [ref() for ref in released] == [None, None, None]
 
 
 def test_an_overrun_sequence_is_cancelled_before_the_camera_is_restarted():

@@ -52,7 +52,7 @@ from control.core.sequenced_acquisition import (
     outcome_after_failed_burst,
     piezo_um_to_dac,
 )
-from control.sequencer_program import SequencerProgram
+from control.sequencer_program import SeqError, SequencerProgram
 from control.core.job_processing import ZarrWriteResult
 from control.core.job_processing import (
     CaptureInfo,
@@ -1647,16 +1647,16 @@ class MultiPointWorker:
             self._pending_captures.drop_remaining()
             self._ready_for_next_trigger.set()
 
-        reason = burst_failure_reason(
-            self.microcontroller.seq_status, expected=len(captures), received=len(collected), first_gap=first_gap
-        )
+        status = self.microcontroller.seq_status
+        reason = burst_failure_reason(status, expected=len(captures), received=len(collected), first_gap=first_gap)
         if reason is None and run_error is not None:
             reason = f"the controller reported an error: {run_error}"
         if reason is not None:
-            return self._discard_failed_burst(reason)
+            cancelled_by_abort = self.abort_requested_fn() and status is not None and status.error == SeqError.CANCELED
+            return self._discard_failed_burst(reason, cancelled_by_abort=cancelled_by_abort)
         return collected, None
 
-    def _discard_failed_burst(self, reason: str) -> Tuple[None, str]:
+    def _discard_failed_burst(self, reason: str, *, cancelled_by_abort: bool = False) -> Tuple[None, str]:
         """Nothing of a failed burst reaches a save job - and nothing of it may reach the NEXT burst.
 
         A frame the controller fired can still be on its way (a late frame is one of the ways a burst
@@ -1666,7 +1666,12 @@ class MultiPointWorker:
         afterwards stamped with the run before, and the retry's batch (queued for the new run) refuses it
         at pairing - also when its callback was already running when this burst was given up.
         """
-        self._log.warning(f"Hardware-sequenced burst failed and was discarded (nothing saved): {reason}.")
+        if cancelled_by_abort:
+            # What the user asked for, not a fault: the abort cancelled the run (_wait_for_sequence) and the
+            # controller says so. Any other ending during an abort is still reported as the failure it is.
+            self._log.info(f"Hardware-sequenced burst cancelled by the abort and discarded (nothing saved): {reason}.")
+        else:
+            self._log.warning(f"Hardware-sequenced burst failed and was discarded (nothing saved): {reason}.")
         self.camera.stop_streaming()
         self.camera.start_streaming()
         return None, reason
