@@ -16,7 +16,9 @@ Worker-level: a bare MultiPointWorker with the camera, controller and timing fak
 
 import contextlib
 import dataclasses
+import gc
 import threading
+import weakref
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -193,6 +195,36 @@ def test_a_burst_is_not_started_after_an_abort_was_requested():
     assert frames is None and "aborted" in reason
     w.microcontroller.seq_run.assert_not_called()
     assert w.camera.stream_restarts == 0
+
+
+class _WatchedFrame:
+    """A camera frame whose release can be watched (SimpleNamespace takes no weak references)."""
+
+    def __init__(self, frame_id: int, stream_generation: int):
+        self.frame_id = frame_id
+        self.frame = f"frame {frame_id}"
+        self.stream_generation = stream_generation
+
+
+def test_a_finished_burst_is_held_by_its_caller_alone():
+    """A burst is hundreds of full frames. Once _run_sequenced_burst has returned it, nothing in the worker may
+    still hold it: the caller hands it to the dispatcher and drops it, and that has to free the frames.
+    Bench 2026-11-28: the last burst of an acquisition stayed alive in the idle GUI (2.4 GB at 200 frames)."""
+    w = _bare_worker()
+    w.microcontroller.seq_status = SequencerStatus(SeqState.DONE, SeqError.NONE, 0, 3)
+
+    def run(*args):
+        for i in range(3):
+            w._image_callback(_WatchedFrame(100 + i, w.camera.generation))
+
+    w.microcontroller.seq_run.side_effect = run
+
+    frames, reason = w._run_sequenced_burst(_captures(3), 1000, None)
+    assert reason is None and len(frames) == 3
+    released = [weakref.ref(frame) for frame, _ in frames]
+    del frames
+    gc.collect()
+    assert [ref() for ref in released] == [None, None, None]
 
 
 def test_an_overrun_sequence_is_cancelled_before_the_camera_is_restarted():
