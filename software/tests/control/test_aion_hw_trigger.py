@@ -318,6 +318,9 @@ def test_live_view_keeps_running_and_logs_a_trigger_failure_once(aion_scope, cap
     )
     live.set_trigger_mode(TriggerMode.HARDWARE)
     camera.start_streaming()
+    # set_trigger_mode() sends the controller a command and does not wait for it. A trigger while that command is
+    # still in progress is skipped (trigger_acquisition() returns False), which is not what this test is about.
+    aion_scope.low_level_drivers.microcontroller.wait_till_operation_is_completed()
 
     for _ in range(3):
         assert live.trigger_acquisition() is True  # did not raise; the timer keeps its frame cadence
