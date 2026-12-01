@@ -24,6 +24,25 @@ def stopped_for_human(session: AgentSession, snapshot=None) -> AgentSession:
     return session
 
 
+class LockWithAGap:
+    """The lock of a session. Right after it is free for the first time, it runs one action: what a different
+    thread does in the moment between two locked steps of one method."""
+
+    def __init__(self, between) -> None:
+        self._lock = threading.Lock()
+        self._between = between
+
+    def __enter__(self):
+        self._lock.acquire()
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self._lock.release()
+        between, self._between = self._between, None
+        if between is not None:
+            between()
+
+
 def test_read_commands_and_session_commands():
     assert is_read_command("ping") and is_read_command("get_position") and not is_read_command("move_to")
     assert SESSION_COMMANDS == {"begin_agent_session", "take_over", "hand_back", "end_agent_session"}
@@ -122,22 +141,93 @@ def test_end_during_stopping_changes_the_target_and_end_from_human_is_direct():
         s.end()
 
 
+def test_an_end_is_not_lost_when_the_stop_of_a_take_over_finishes_at_the_same_moment():
+    """The window finishes the stop of a take over on its thread while the control server ends the session on a
+    different one. The session ends: the caller of end() must not find a human who still drives."""
+    s = AgentSession()
+    s.begin()
+    s.request_stop(SessionState.HUMAN, "take over")
+    s._lock = LockWithAGap(lambda: s.finish_stop({}))
+    s.end()
+    assert s.state is SessionState.NONE and s.session_id is None
+
+
+def test_an_end_is_not_lost_when_a_whole_take_over_happens_at_the_same_moment():
+    s = AgentSession()
+    s.begin()
+
+    def take_over_and_finish():
+        s.request_stop(SessionState.HUMAN, "take over")
+        s.finish_stop({})
+
+    s._lock = LockWithAGap(take_over_and_finish)
+    assert s.end() is SessionState.STOPPING
+    assert s.state is SessionState.NONE and s.session_id is None
+
+
 def test_hand_back_stores_after_note_and_count():
     s = stopped_for_human(AgentSession(), {"x_mm": 1.0})
-    s.hand_back({"x_mm": 2.0}, note="looked at one organism")
+    s.hand_back(lambda: {"x_mm": 2.0}, note="looked at one organism")
     st = s.status()
     assert st["state"] == "agent" and st["handover_count"] == 1 and st["stop_cause"] is None
     assert st["handover"] == {"before": {"x_mm": 1.0}, "after": {"x_mm": 2.0}, "note": "looked at one organism"}
 
 
+def test_hand_back_reads_the_snapshot_while_no_console_line_can_start():
+    """The snapshot of a hand back is the state that the agent gets. So the session reads it itself, at a time
+    when nothing else moves the microscope: no console line starts, and the agent sends no command yet."""
+    s = stopped_for_human(AgentSession(), {"x_mm": 1.0})
+    seen = {}
+
+    def read():
+        seen["state"] = s.state
+        with pytest.raises(AgentSessionRefused, match="^the control goes to the agent$"):
+            with s.admit_console():
+                pass
+        with pytest.raises(AgentSessionRefused, match="^a hand back is in progress$"):
+            s.hand_back(dict)
+        return {"x_mm": 2.0}
+
+    s.hand_back(read, note="one organism")
+    assert seen["state"] is SessionState.HUMAN
+    assert s.state is SessionState.AGENT and s.status()["handover"]["after"] == {"x_mm": 2.0}
+
+
+def test_a_hand_back_whose_snapshot_fails_leaves_the_human_and_the_console():
+    s = stopped_for_human(AgentSession())
+
+    def read():
+        raise RuntimeError("the stage does not answer")
+
+    with pytest.raises(RuntimeError, match="the stage does not answer"):
+        s.hand_back(read)
+    assert s.state is SessionState.HUMAN
+    with s.admit_console():
+        pass
+
+
+def test_an_end_during_the_snapshot_of_a_hand_back_wins():
+    s = stopped_for_human(AgentSession())
+
+    def read():
+        s.end()  # the control server ends the session on its thread
+        return {}
+
+    with pytest.raises(AgentSessionRefused, match="^no human is driving$"):
+        s.hand_back(read)
+    assert s.state is SessionState.NONE
+    with s.admit_console():
+        pass
+
+
 def test_hand_back_is_refused_by_the_blocker_and_when_no_human_drives():
     s = AgentSession()
     with pytest.raises(AgentSessionRefused, match="no human is driving"):
-        s.hand_back({})
+        s.hand_back(dict)
     stopped_for_human(s)
     s.set_blocker(lambda: "the stage is homing")
     with pytest.raises(AgentSessionRefused, match="the stage is homing"):
-        s.hand_back({})
+        s.hand_back(dict)
     assert s.state is SessionState.HUMAN
 
 
@@ -170,7 +260,7 @@ def test_console_lines_are_admitted_by_state():
     s.finish_stop({})
     with s.admit_console():
         with pytest.raises(AgentSessionRefused, match="the console is running a line"):
-            s.hand_back({})
+            s.hand_back(dict)
 
 
 def test_a_console_line_and_begin_never_both_start():
@@ -295,9 +385,9 @@ def test_a_hand_back_with_the_id_of_an_earlier_session_is_refused():
     second = s.session_id
     assert s.why_not("hand_back", session_id=first) == NOT_NOW and s.why_not("hand_back", session_id=second) is None
     with pytest.raises(AgentSessionRefused, match=NOT_NOW):
-        s.hand_back({}, "x", session_id=first)
+        s.hand_back(dict, "x", session_id=first)
     assert s.state is SessionState.HUMAN and s.status()["handover_count"] == 0
-    s.hand_back({}, "x", session_id=second)
+    s.hand_back(dict, "x", session_id=second)
     assert s.state is SessionState.AGENT
 
 

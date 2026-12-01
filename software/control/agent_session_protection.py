@@ -148,7 +148,7 @@ class AgentSessionProtection(QObject):
             if kind == "begin":
                 self._session.begin()
             else:
-                self._session.hand_back(self._snapshot(True), note, session_id)
+                self._session.hand_back(lambda: self._snapshot(True), note, session_id)
         except AgentSessionRefused as refusal:  # something started between the question and the change
             self.sync()
             return str(refusal)

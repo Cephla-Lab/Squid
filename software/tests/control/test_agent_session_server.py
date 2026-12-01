@@ -29,7 +29,7 @@ class FakeGui:
             if kind == "begin":
                 self.microscope.agent_session.begin()
             else:
-                self.microscope.agent_session.hand_back(snapshot_microscope(self.microscope), note, session_id)
+                self.microscope.agent_session.hand_back(lambda: snapshot_microscope(self.microscope), note, session_id)
         except AgentSessionRefused as e:
             return str(e)
         return None

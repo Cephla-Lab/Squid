@@ -25,6 +25,7 @@ SESSION_COMMANDS = frozenset({"begin_agent_session", "take_over", "hand_back", "
 REFUSAL_STOPPING = "a stop is in progress"
 REFUSAL_HUMAN = "a human is driving"
 REFUSAL_AGENT_DRIVES = "the agent is driving"
+REFUSAL_HAND_BACK = "the control goes to the agent"
 REFUSAL_NOT_NOW = "this is not the agent session of now"
 
 
@@ -80,6 +81,7 @@ class AgentSession:
         self._stop_cause: Optional[str] = None
         self._in_flight = 0
         self._console_in_flight = 0
+        self._handing_back = False  # a hand back reads its snapshot: no console line starts
         self._waiting_for: List[str] = []
         self._unlocked_anyway = False
         self._handover_count = 0
@@ -184,19 +186,22 @@ class AgentSession:
                 raise AgentSessionRefused("no agent session")
             if old is SessionState.HUMAN:
                 return old
-            if old is SessionState.AGENT:
-                self._state = SessionState.STOPPING
-                self._stop_target = then
-                self._stop_cause = cause
-                self._unlocked_anyway = False
-            elif then is SessionState.NONE:  # already stopping: an end wins over a take over
-                self._stop_target = SessionState.NONE
-                self._stop_cause = cause
-                return old
-            else:
-                return old
-        self._notify(old, SessionState.STOPPING)
+            self._stop_locked(then, cause)
+        if old is SessionState.AGENT:
+            self._notify(old, SessionState.STOPPING)
         return SessionState.STOPPING
+
+    def _stop_locked(self, then: SessionState, cause: str) -> None:
+        """The agent drives, or a stop is in progress: go to STOPPING with the target `then`. Called with the lock
+        held."""
+        if self._state is SessionState.AGENT:
+            self._state = SessionState.STOPPING
+            self._stop_target = then
+            self._stop_cause = cause
+            self._unlocked_anyway = False
+        elif then is SessionState.NONE:  # already stopping: an end wins over a take over
+            self._stop_target = SessionState.NONE
+            self._stop_cause = cause
 
     def finish_stop(self, snapshot: Optional[dict], unlocked_anyway: bool = False) -> SessionState:
         """The stop sequence calls this when nothing of the agent is in progress any more. snapshot is None if the
@@ -215,13 +220,32 @@ class AgentSession:
         self._notify(SessionState.STOPPING, new)
         return new
 
-    def hand_back(self, snapshot: dict, note: str = "", session_id: Optional[str] = None) -> None:
+    def hand_back(self, read_snapshot: Callable[[], dict], note: str = "", session_id: Optional[str] = None) -> None:
+        """Give the control back to the agent. read_snapshot() gives the microscope state that the agent gets.
+        The session calls it itself, between two locked steps: the first step sees that nothing runs and closes
+        the console for new lines, the second step gives the control. So no console line changes the microscope
+        after the snapshot was read. A command of the agent is refused in that time too: a human still drives.
+        With a session_id, the hand back is refused when that is not the session of now."""
         reason = self._blocker() if self._blocker is not None else None
         with self._lock:
             self._check_session_id(session_id)
+            if self._handing_back:
+                raise AgentSessionRefused("a hand back is in progress")
             reason = self._refusal_to_give_control("hand_back", reason)
             if reason:
                 raise AgentSessionRefused(reason)
+            self._handing_back = True
+        try:
+            snapshot = read_snapshot()
+        except BaseException:
+            with self._lock:
+                self._handing_back = False
+            raise
+        with self._lock:
+            self._handing_back = False
+            self._check_session_id(session_id)  # again, in the block that makes the change
+            if self._state is not SessionState.HUMAN:  # the session ended while the snapshot was read
+                raise AgentSessionRefused(_GIVE_CONTROL_FROM["hand_back"][1])
             self._state = SessionState.AGENT
             self._handover = {"before": self._handover["before"], "after": snapshot, "note": note}
             self._handover_count += 1
@@ -230,7 +254,10 @@ class AgentSession:
         self._notify(SessionState.HUMAN, SessionState.AGENT)
 
     def end(self, session_id: Optional[str] = None) -> SessionState:
-        """End the session. With a session_id, the end is refused when that is not the session of now."""
+        """End the session. Returns the state after: NONE when a human drove, STOPPING when the agent did (the
+        session then ends when its stop finishes). The state is read and changed under one lock: a stop that
+        finishes on a different thread at the same moment cannot come between, and leave a human who still drives.
+        With a session_id, the end is refused when that is not the session of now."""
         with self._lock:
             self._check_session_id(session_id)
             old = self._state
@@ -239,10 +266,12 @@ class AgentSession:
             if old is SessionState.HUMAN:
                 self._state = SessionState.NONE
                 self._clear_session()
-        if old is SessionState.HUMAN:
-            self._notify(SessionState.HUMAN, SessionState.NONE)
-            return SessionState.NONE
-        return self.request_stop(SessionState.NONE, "end", session_id)  # it checks the id again, with its change
+            else:
+                self._stop_locked(SessionState.NONE, "end")
+            new = self._state
+        if new is not old:
+            self._notify(old, new)
+        return new
 
     def _clear_session(self) -> None:
         """Called with the lock held."""
@@ -277,12 +306,15 @@ class AgentSession:
 
     @contextlib.contextmanager
     def admit_console(self):
-        """Admission of one line of the terminal console: refused while the agent drives or a stop is in progress."""
+        """Admission of one line of the terminal console: refused while the agent drives, while a stop is in
+        progress, and while a hand back reads its snapshot."""
         with self._lock:
             if self._state is SessionState.AGENT:
                 raise AgentSessionRefused(REFUSAL_AGENT_DRIVES)
             if self._state is SessionState.STOPPING:
                 raise AgentSessionRefused(REFUSAL_STOPPING)
+            if self._handing_back:
+                raise AgentSessionRefused(REFUSAL_HAND_BACK)
             self._console_in_flight += 1
         try:
             yield

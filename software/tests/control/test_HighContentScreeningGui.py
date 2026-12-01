@@ -2,6 +2,7 @@ import logging
 import threading
 import time
 import unittest.mock
+from types import SimpleNamespace
 
 import pytest
 
@@ -1469,6 +1470,36 @@ def test_previews_wait_for_the_running_acquisition_and_flush_when_it_ends(
     assert sorted(submitted) == [("a", folder_a), ("b", folder_b)]
 
 
+def test_performance_mode_keeps_mosaic_fed_and_shows_it_at_completion(qtbot, monkeypatch, confirm_exit_yes):
+    """Performance mode keeps the mosaic's data feed connected (its canvas builds during the
+    run) and defers only the rendering: the tab is disabled for the run, then re-enabled and
+    shown at completion, which flushes the deferred redraw (UnifiedMosaicWidget.showEvent)."""
+    # gui_hcs star-imports _def; force the mosaic view on so the widget exists regardless
+    # of this machine's cached [VIEWS] config.
+    monkeypatch.setattr(control.gui_hcs, "USE_NAPARI_FOR_MOSAIC_DISPLAY", True)
+
+    scope = control.microscope.Microscope.build_from_global_config(True)
+    win = control.gui_hcs.HighContentScreeningGui(microscope=scope, is_simulation=True)
+    qtbot.add_widget(win)
+
+    mosaic = win.unifiedMosaicWidget
+    assert mosaic is not None, "mosaic widget should be created when USE_NAPARI_FOR_MOSAIC_DISPLAY is on"
+    mosaic_idx = win.imageDisplayTabs.indexOf(mosaic)
+    controller = win.multipointController
+    assert controller.receivers(controller.mosaic_tile_update) == 1
+
+    win.performanceModeToggle.click()
+    assert win.performance_mode is True
+    assert controller.receivers(controller.mosaic_tile_update) == 1, "mosaic feed must stay connected"
+
+    win.toggleAcquisitionStart(True)
+    assert not win.imageDisplayTabs.isTabEnabled(mosaic_idx)
+
+    win.toggleAcquisitionStart(False)
+    assert win.imageDisplayTabs.isTabEnabled(mosaic_idx)
+    assert win.imageDisplayTabs.currentWidget() is mosaic
+
+
 # --- Agent session: who drives the microscope ---
 
 
@@ -1572,6 +1603,10 @@ def test_agent_session_begin_is_refused_when_the_microscope_is_not_free(qtbot, c
     gui = _gui(qtbot)
     with unittest.mock.patch.object(gui.multipointController, "acquisition_in_progress", return_value=True):
         assert gui.run_agent_session_transition("begin") == "an acquisition is running"
+    # A workflow between two of its acquisitions: no acquisition runs, but the workflow starts the next one itself.
+    gui.workflowRunner = SimpleNamespace(is_running=lambda: True)
+    assert gui.run_agent_session_transition("begin") == "a workflow is running"
+    gui.workflowRunner = None
     claim = gui.microscope.claim_stage_homing("TCP home")
     assert gui.run_agent_session_transition("begin") == "the stage is homing"
     claim.release_when_stopped()

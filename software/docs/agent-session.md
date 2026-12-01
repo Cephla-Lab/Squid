@@ -111,8 +111,9 @@ The two states are in memory only.
 
 The agent gets the control only when the microscope is free. The error text says what is in the way:
 
-- `an acquisition is running`, `the stage is homing`, `an objective change is in progress`, `autofocus is running`,
-  the stage is at the loading position, or the Z lift is moving
+- `an acquisition is running`, `a workflow is running`, `the stage is homing`,
+  `an objective change is in progress`, `autofocus is running`, the stage is at the loading position, or the Z lift
+  is moving
 - `a command is in progress` or `the console is running a line`
 - `a dialog or a menu is open in Squid`
 - `this controller cannot lock its control panel (firmware 1.8 or later is necessary)`, or
@@ -139,7 +140,7 @@ While the agent drives:
 - The control panel (joystick and focus wheel) is locked. The lock is counted together with the locks of homing and
   of the loading position: the end of a homing run inside a session does not unlock the panel.
 - The terminal console answers `Refused: the agent is driving` to each line (`Refused: a stop is in progress`
-  during a stop).
+  during a stop, and `Refused: the control goes to the agent` while a hand back reads the microscope state).
 
 ### Take over
 
