@@ -3804,6 +3804,7 @@ class HighContentScreeningGui(QMainWindow):
         else:
             reason = launcher.reason if launcher is not None else "ndviewer_light could not be looked for"
             self.log.info(f"Gallery tab hidden: no viewer for saved acquisitions ({reason})")
+            gallery.withdraw_initial_import()  # a folder check still running asks nothing when it comes back
 
     def _open_acquisition_in_window(self, folder: str) -> None:
         if self._ndviewer_launcher is None:

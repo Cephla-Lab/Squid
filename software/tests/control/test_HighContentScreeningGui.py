@@ -1301,9 +1301,12 @@ def test_gallery_tab_is_shown_only_with_a_viewer(qtbot, confirm_exit_yes, monkey
     monkeypatch.setattr(control.gui_hcs, "resolve_ndviewer_light", lambda preference="": resolutions[-1])
     monkeypatch.setattr(control._def, "ENABLE_NDVIEWER", True)
     monkeypatch.setattr(control.widgets.NDViewerTab, "viewer_importable", staticmethod(lambda: False))
-    offers = []
+    offers, withdrawn = [], []
     monkeypatch.setattr(
         control.widgets_gallery.AcquisitionGalleryWidget, "offer_initial_import", lambda self: offers.append(self)
+    )
+    monkeypatch.setattr(
+        control.widgets_gallery.AcquisitionGalleryWidget, "withdraw_initial_import", lambda self: withdrawn.append(self)
     )
 
     win = _gui(qtbot)
@@ -1332,9 +1335,11 @@ def test_gallery_tab_is_shown_only_with_a_viewer(qtbot, confirm_exit_yes, monkey
     tabs.setCurrentIndex(index)
     gallery.signal_shown.emit()
     assert tabs.isTabVisible(index) and tabs.currentWidget() is gallery
-    # ... and goes when the Preferences are applied.
+    # ... and goes when the Preferences are applied; an offer whose folder check is still running is withdrawn.
+    withdrawn.clear()
     win._refresh_viewers()
     assert not tabs.isTabVisible(index) and tabs.currentWidget() is not gallery
+    assert withdrawn == [gallery]
     qtbot.wait(100)
     assert offers == [gallery]
 

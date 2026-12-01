@@ -496,6 +496,7 @@ class AcquisitionGalleryWidget(QWidget):
         self._history_write_error: Optional[str] = None  # the import worker's last failed history write
         self._deferred_import: Optional[str] = None  # the first-launch import accepted during an acquisition
         self._offer_pending = False  # the first-launch offer's folder check is running
+        self._offer_withdrawn = False  # ... and its answer is to ask nothing: the Gallery tab was hidden since
 
         self._events = _GalleryEvents()
         self._events.loaded.connect(self._on_loaded)
@@ -813,6 +814,7 @@ class AcquisitionGalleryWidget(QWidget):
 
         Called again whenever the Gallery tab comes back after being hidden: it does nothing while an earlier
         call's folder check is running or its question is open."""
+        self._offer_withdrawn = False
         if self._offer_pending:
             return
         marker = IMPORT_OFFER_MARKER
@@ -830,6 +832,11 @@ class AcquisitionGalleryWidget(QWidget):
             self._scan_executor.submit(self._check_offer_in_background, root)
         except RuntimeError:  # shut down
             self._offer_pending = False
+
+    def withdraw_initial_import(self) -> None:
+        """The Gallery tab was hidden: a folder check of offer_initial_import that is still running asks nothing
+        when it comes back. The next offer_initial_import makes the offer again."""
+        self._offer_withdrawn = True
 
     @staticmethod
     def _holds_acquisitions(root: str) -> bool:
@@ -857,7 +864,7 @@ class AcquisitionGalleryWidget(QWidget):
         self._emit(self._events.offer_checked, root, found)
 
     def _on_offer_checked(self, root: str, found: bool) -> None:
-        if self._closed or not found:
+        if self._closed or not found or self._offer_withdrawn:
             self._offer_pending = False
             return
         marker = IMPORT_OFFER_MARKER

@@ -1308,6 +1308,47 @@ def test_initial_offer_asked_for_again_while_pending_checks_and_asks_once(
     widget.shutdown()
 
 
+@pytest.mark.parametrize("back_before_the_check_returns", [False, True])
+def test_initial_offer_withdrawn_while_the_folder_is_checked_asks_nothing(
+    qtbot, tmp_path, saving_root, marker, monkeypatch, back_before_the_check_returns
+):
+    """The Gallery tab hidden while the folder is checked (the viewer lost in Preferences, the folder on a slow
+    drive): the check's answer asks no question and writes no marker, and the offer is made when the tab is back.
+    A tab that is back before the check returns gets that check's answer."""
+    write_acquisition(saving_root, "first", start_time=T0 + 10)
+    widget = _new_gallery(qtbot, tmp_path, saving_root)
+    asked = []
+    no = control.widgets_gallery.QMessageBox.No
+    monkeypatch.setattr(
+        control.widgets_gallery.QMessageBox, "question", lambda parent, title, text, *args: asked.append(title) or no
+    )
+    release = threading.Event()
+    checks = []
+    real_check = widget._holds_acquisitions
+
+    def slow_check(root):
+        checks.append(root)
+        release.wait(10)
+        return real_check(root)
+
+    monkeypatch.setattr(widget, "_holds_acquisitions", slow_check)
+
+    widget.offer_initial_import()
+    widget.withdraw_initial_import()  # the tab is hidden while the folder is checked
+    if back_before_the_check_returns:
+        widget.offer_initial_import()
+    release.set()
+    qtbot.waitUntil(lambda: not widget._offer_pending, timeout=10000)
+    if not back_before_the_check_returns:
+        qtbot.wait(300)  # a question would come now
+        assert asked == [] and not marker.exists()
+        _offer(widget, qtbot)  # the tab is back: the folder is checked again
+
+    assert asked == ["Add existing acquisitions?"] and marker.exists()
+    assert checks == [str(saving_root)] * (1 if back_before_the_check_returns else 2)
+    widget.shutdown()
+
+
 def test_initial_offer_writes_the_marker_on_no_and_imports_nothing(qtbot, tmp_path, saving_root, marker, monkeypatch):
     write_acquisition(saving_root, "first", start_time=T0 + 10)
     monkeypatch.setattr(
