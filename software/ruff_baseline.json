@@ -260,9 +260,9 @@
   "F401 `scipy.ndimage.filters.laplace` imported but unused",
   "F841 Local variable `rect` is assigned to but never used"
  ],
- "control/widgets.py": [
-  "F401 `control.core.mosaic_utils.format_well_id` imported but unused",
-  "F401 `control.microcontroller.Microcontroller` imported but unused",
+ "control/widgets/__init__.py": [
+  "F401 `control.core.mosaic_utils.format_well_id` imported but unused; consider removing, adding to `__all__`, or using a redundant alias",
+  "F401 `control.microcontroller.Microcontroller` imported but unused; consider removing, adding to `__all__`, or using a redundant alias",
   "F401 `control.models.AcquisitionChannel` imported but unused",
   "F401 `control.models.GeneralChannelConfig` imported but unused",
   "F401 `gc` imported but unused",
