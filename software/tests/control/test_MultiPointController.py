@@ -1,4 +1,11 @@
+import copy
+import dataclasses
 import threading
+import time
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+import pytest
 
 import control._def
 import control.microscope
@@ -370,7 +377,6 @@ def test_acquisition_parameters_has_apply_channel_offset_default_true():
         display_resolution_scaling=1.0,
         z_stacking_config="FROM CENTER",
         z_range=(0.0, 0.0),
-        use_fluidics=False,
     )
     assert p.apply_channel_offset is True
 
@@ -403,7 +409,653 @@ def test_acquisition_parameters_apply_channel_offset_can_be_overridden():
         display_resolution_scaling=1.0,
         z_stacking_config="FROM CENTER",
         z_range=(0.0, 0.0),
-        use_fluidics=False,
         apply_channel_offset=False,
     )
     assert p.apply_channel_offset is False
+
+
+class StubFocusMap:
+    def interpolate(self, x, y, region_id=None):
+        return 3.0
+
+
+def test_focus_map_does_not_mutate_gui_scan_coordinates():
+    control._def.MERGE_CHANNELS = False
+    scope = control.microscope.Microscope.build_from_global_config(True)
+    tt = TestAcquisitionTracker()
+    mpc = ts.get_test_multi_point_controller(microscope=scope, callbacks=tt.get_callbacks())
+
+    add_some_coordinates(mpc)
+    select_some_configs(mpc, scope.objective_store.current_objective)
+
+    coords_before = copy.deepcopy(mpc.scanCoordinates.region_fov_coordinates)
+    centers_before = copy.deepcopy(mpc.scanCoordinates.region_centers)
+
+    mpc.set_focus_map(StubFocusMap())
+    mpc.run_acquisition()
+
+    timeout_s = 5
+    assert tt.started_event.wait(timeout_s)
+    assert tt.finished_event.wait(timeout_s)
+
+    assert mpc.scanCoordinates.region_fov_coordinates == coords_before
+    assert mpc.scanCoordinates.region_centers == centers_before
+
+
+def test_acquisition_moves_to_per_fov_z():
+    # Characterization/regression guard: the worker honors a 3-tuple coordinate's z
+    # (multi_point_worker.py move_to_coordinate). Loaded-with-z plans rely on this.
+    control._def.MERGE_CHANNELS = False
+    scope = control.microscope.Microscope.build_from_global_config(True)
+    tt = TestAcquisitionTracker()
+
+    captured_z_mm = []
+
+    def record_z(frame, info):
+        captured_z_mm.append(info.position.z_mm)
+        tt.receive_image(frame, info)
+
+    callbacks = tt.get_callbacks()
+    callbacks.signal_new_image = record_z
+    mpc = ts.get_test_multi_point_controller(microscope=scope, callbacks=callbacks)
+
+    stage = mpc.stage
+    x = stage.get_config().X_AXIS.MIN_POSITION + 1.0
+    y = stage.get_config().Y_AXIS.MIN_POSITION + 1.0
+    z_target = 3.0
+    # Inject regions the way a loaded CSV stores them: 3-tuple FOVs, [x, y] list centers.
+    mpc.scanCoordinates.region_fov_coordinates = {"A1": [(x, y, z_target)]}
+    mpc.scanCoordinates.region_centers = {"A1": [x, y]}
+
+    select_some_configs(mpc, scope.objective_store.current_objective)
+    mpc.run_acquisition()
+
+    timeout_s = 5
+    assert tt.started_event.wait(timeout_s)
+    assert tt.finished_event.wait(timeout_s)
+
+    # Every image of this single-FOV, NZ=1 acquisition was captured at the per-FOV z.
+    assert captured_z_mm, "no images were captured"
+    assert all(z == pytest.approx(z_target, abs=1e-3) for z in captured_z_mm)
+
+
+def test_engine_has_no_fluidics_coupling():
+    from dataclasses import fields
+
+    assert "use_fluidics" not in {f.name for f in fields(AcquisitionParameters)}
+    assert not hasattr(MultiPointController, "set_use_fluidics")
+
+
+def test_start_new_experiment_without_timestamp_uses_the_folder_verbatim(tmp_path):
+    scope = control.microscope.Microscope.build_from_global_config(True)
+    mpc = ts.get_test_multi_point_controller(microscope=scope)
+    mpc.set_base_path(str(tmp_path))
+
+    mpc.start_new_experiment("R01_image", add_timestamp=False)
+
+    assert mpc.experiment_ID == "R01_image"
+    assert (tmp_path / "R01_image" / "acquisition parameters.json").exists()
+    with pytest.raises(FileExistsError):
+        mpc.start_new_experiment("R01_image", add_timestamp=False)
+
+
+def test_start_new_experiment_default_still_appends_a_timestamp(tmp_path):
+    scope = control.microscope.Microscope.build_from_global_config(True)
+    mpc = ts.get_test_multi_point_controller(microscope=scope)
+    mpc.set_base_path(str(tmp_path))
+
+    mpc.start_new_experiment("my exp")
+
+    assert mpc.experiment_ID.startswith("my_exp_")
+    assert len(mpc.experiment_ID) > len("my_exp_")
+
+
+class CountingTracker(TestAcquisitionTracker):
+    def __init__(self):
+        super().__init__()
+        self.finished_count = 0
+
+    def get_callbacks(self) -> MultiPointControllerFunctions:
+        callbacks = super().get_callbacks()
+
+        def finished():
+            self.finished_count += 1
+            self.finished_event.set()
+
+        return dataclasses.replace(callbacks, signal_acquisition_finished=finished)
+
+
+def _controller_with_tracker():
+    control._def.MERGE_CHANNELS = False
+    scope = control.microscope.Microscope.build_from_global_config(True)
+    tt = CountingTracker()
+    mpc = ts.get_test_multi_point_controller(microscope=scope, callbacks=tt.get_callbacks())
+    add_some_coordinates(mpc)
+    select_some_configs(mpc, scope.objective_store.current_objective)
+    return scope, tt, mpc
+
+
+class ProgressTracker(CountingTracker):
+    """Reads the controller's progress at every new image."""
+
+    def __init__(self):
+        super().__init__()
+        self.read_progress = lambda: None
+        self.samples = []
+
+    def receive_image(self, frame, info):
+        super().receive_image(frame, info)
+        self.samples.append(self.read_progress())
+
+
+def _controller_reporting_progress():
+    control._def.MERGE_CHANNELS = False
+    scope = control.microscope.Microscope.build_from_global_config(True)
+    tt = ProgressTracker()
+    mpc = ts.get_test_multi_point_controller(microscope=scope, callbacks=tt.get_callbacks())
+    add_some_coordinates(mpc)
+    select_some_configs(mpc, scope.objective_store.current_objective)
+    tt.read_progress = mpc.acquisition_progress
+    total_fovs = sum(len(fovs) for fovs in mpc.scanCoordinates.region_fov_coordinates.values())
+    return scope, tt, mpc, total_fovs
+
+
+def test_progress_is_reported_while_an_acquisition_runs_and_not_before_or_after():
+    scope, tt, mpc, total_fovs = _controller_reporting_progress()
+    mpc.set_Nt(2)
+    mpc.set_deltat(0)
+    images_per_fov = mpc.NZ * len(mpc.selected_configurations)
+    images_per_timepoint = total_fovs * images_per_fov
+
+    assert mpc.acquisition_progress() is None
+
+    mpc.run_acquisition()
+    assert tt.finished_event.wait(60)
+    mpc.thread.join(10)
+
+    assert mpc.acquisition_progress() is None
+    # One sample at every new image, so every count is known exactly.
+    assert tt.samples == [
+        {
+            "current_timepoint": image // images_per_timepoint + 1,
+            "total_timepoints": 2,
+            "fovs_done": (image % images_per_timepoint) // images_per_fov,
+            "total_fovs": total_fovs,
+            "images_acquired": image + 1,
+        }
+        for image in range(2 * images_per_timepoint)
+    ]
+
+
+def test_progress_while_waiting_for_the_next_time_point_is_that_of_the_one_just_finished():
+    scope, tt, mpc, total_fovs = _controller_reporting_progress()
+    mpc.set_Nt(2)
+    mpc.set_deltat(20)  # the first time point takes a second or two; the rest of the 20 s is a wait
+    images_per_timepoint = total_fovs * mpc.NZ * len(mpc.selected_configurations)
+
+    mpc.run_acquisition()
+    deadline = time.time() + 15
+    while tt.image_count < images_per_timepoint and time.time() < deadline:
+        time.sleep(0.05)
+    time.sleep(1.0)  # the worker has left the time point and waits for the next one
+    waiting = mpc.acquisition_progress()
+    mpc.request_abort_aquisition()
+    assert tt.finished_event.wait(30)
+    mpc.thread.join(10)
+
+    assert waiting == {
+        "current_timepoint": 1,
+        "total_timepoints": 2,
+        "fovs_done": total_fovs,
+        "total_fovs": total_fovs,
+        "images_acquired": images_per_timepoint,
+    }
+
+
+def test_a_fov_whose_stack_was_aborted_is_not_counted_as_done():
+    scope, tt, mpc, total_fovs = _controller_reporting_progress()
+    mpc.set_NZ(3)
+    seen = {}
+
+    def abort_at_the_first_image(frame, info):
+        if not seen:
+            seen["worker"] = mpc.multiPointWorker
+            mpc.request_abort_aquisition()
+
+    callbacks = dataclasses.replace(mpc.callbacks, signal_new_image=abort_at_the_first_image)
+    mpc.callbacks = callbacks
+
+    mpc.run_acquisition()
+    assert tt.finished_event.wait(30)
+    mpc.thread.join(10)
+
+    progress = seen["worker"].progress()
+    assert progress["fovs_done"] == 0
+    assert 1 <= progress["images_acquired"] < 3 * len(mpc.selected_configurations)
+
+
+def test_progress_of_a_worker_that_was_replaced_while_it_was_read_is_not_reported():
+    from unittest.mock import PropertyMock
+
+    old_worker, new_worker = MagicMock(), MagicMock()
+    old_worker.progress.return_value = {"images_acquired": 200}
+
+    class Controller:
+        multiPointWorker = PropertyMock(side_effect=[old_worker, new_worker])
+        acquisition_in_progress = MagicMock(return_value=True)
+
+    assert MultiPointController.acquisition_progress(Controller()) is None
+
+
+def test_an_rgb_capture_counts_as_one_image():
+    import numpy as np
+
+    from control.core.multi_point_worker import MultiPointWorker
+
+    worker = MagicMock()
+    worker.image_count = 0
+    worker._timepoint_image_count = 0
+    worker.liveController.get_channels.return_value = [
+        SimpleNamespace(name=f"BF LED matrix full_{colour}") for colour in "RGB"
+    ]
+    worker.camera.read_frame.return_value = np.zeros((4, 4), dtype=np.uint8)
+    rgb_config = SimpleNamespace(name="BF LED matrix full_RGB", id=7)
+
+    MultiPointWorker.acquire_rgb_image(worker, rgb_config, "file_0", "/tmp/nowhere", 0, "region_1", 0)
+
+    assert worker.construct_rgb_image.call_count == 1
+    assert (worker.image_count, worker._timepoint_image_count) == (1, 1)
+
+
+def test_completed_run_reports_end_reason_and_image_count():
+    scope, tt, mpc = _controller_with_tracker()
+    assert mpc.last_end_reason is None
+
+    mpc.run_acquisition()
+    assert tt.finished_event.wait(30)
+    mpc.thread.join(10)
+
+    assert tt.finished_count == 1
+    assert mpc.last_end_reason == "completed"
+    assert mpc.last_image_count == tt.image_count > 0
+
+
+def test_saving_settings_changed_after_startup_apply_to_the_next_acquisition(tmp_path, monkeypatch):
+    """The saving subprocess is started ahead of the acquisition, with its own copy of control._def
+    from that moment, so the settings have to reach it with the acquisition."""
+    import tifffile
+
+    monkeypatch.setattr(control._def, "FILE_SAVING_OPTION", control._def.FileSavingOption.INDIVIDUAL_IMAGES)
+    monkeypatch.setattr(control._def, "TIFF_COMPRESSION_LEVEL", 0)
+    scope, tt, mpc = _controller_with_tracker()
+    # One image is enough.
+    mpc.scanCoordinates.remove_region("region_2")
+    mpc.scanCoordinates.remove_region("region_grid")
+    mpc.selected_configurations = mpc.selected_configurations[:1]
+    mpc.set_base_path(str(tmp_path))
+    mpc.start_new_experiment("acquisition", add_timestamp=False)
+
+    # What saving the Preferences dialog does.
+    monkeypatch.setattr(control._def, "FILE_SAVING_OPTION", control._def.FileSavingOption.MULTI_PAGE_TIFF)
+    monkeypatch.setattr(control._def, "TIFF_COMPRESSION_LEVEL", 6)
+
+    mpc.run_acquisition()
+    assert tt.finished_event.wait(30)
+    mpc.thread.join(10)
+
+    stacks = list((tmp_path / "acquisition").rglob("*_stack.tiff"))
+    assert stacks, "Nothing was saved as MULTI_PAGE_TIFF"
+    with tifffile.TiffFile(stacks[0]) as tif:
+        assert tif.pages[0].compression == tifffile.COMPRESSION.ADOBE_DEFLATE
+
+
+def test_user_abort_reports_user_abort():
+    scope, tt, mpc = _controller_with_tracker()
+    mpc.run_acquisition()
+    mpc.request_abort_aquisition()
+    assert tt.finished_event.wait(30)
+    mpc.thread.join(10)
+
+    assert tt.finished_count == 1
+    assert mpc.last_end_reason == "user_abort"
+
+
+def test_validation_failure_reports_failed_to_start_exactly_once():
+    scope, tt, mpc = _controller_with_tracker()
+    mpc.laserAutoFocusController.laser_af_properties.has_reference = False
+    mpc.set_reflection_af_flag(True)
+
+    mpc.run_acquisition()
+
+    assert tt.finished_event.is_set()
+    assert tt.finished_count == 1
+    assert mpc.last_end_reason == "failed_to_start"
+    assert not mpc.acquisition_in_progress()
+
+
+def test_an_exception_before_the_protected_region_leaves_no_start_under_way(monkeypatch):
+    """Something raising between the refusals and the protected region (here the per-acquisition log) must not leave
+    the controller believing a start is under way: the next refused start is still reported as finished."""
+    scope, tt, mpc = _controller_with_tracker()
+    try:
+
+        def unwritable_log():
+            raise OSError("the log folder is not writable")
+
+        monkeypatch.setattr(mpc, "_start_per_acquisition_log", unwritable_log)
+        with pytest.raises(OSError):
+            mpc.run_acquisition()
+        assert not mpc._another_acquisition_in_progress()
+
+        mpc.validate_acquisition_settings = lambda: False
+        assert mpc.run_acquisition() is False
+        assert tt.finished_count == 1
+    finally:
+        scope.close()
+
+
+def test_focus_map_without_scan_bounds_reports_failed_to_start_and_restores_the_camera():
+    scope, tt, mpc = _controller_with_tracker()
+    mpc.set_gen_focus_map_flag(True)
+    mpc.scanCoordinates.get_scan_bounds = lambda: None  # the focus-map early return
+    callbacks_before = scope.camera.get_callbacks_enabled()
+
+    mpc.run_acquisition()
+
+    assert tt.finished_count == 1
+    assert mpc.last_end_reason == "failed_to_start"
+    assert scope.camera.get_callbacks_enabled() == callbacks_before
+    assert not mpc.acquisition_in_progress()
+
+
+def test_worker_construction_failure_reports_failed_to_start_once_and_reraises(monkeypatch):
+    import control.core.multi_point_controller as mpc_module
+
+    class BrokenWorker:
+        def __init__(self, *args, **kwargs):
+            raise RuntimeError("boom")
+
+    monkeypatch.setattr(mpc_module, "MultiPointWorker", BrokenWorker)
+    scope, tt, mpc = _controller_with_tracker()
+
+    with pytest.raises(RuntimeError, match="boom"):
+        mpc.run_acquisition()
+
+    assert tt.finished_count == 1
+    assert mpc.last_end_reason == "failed_to_start"
+
+
+def test_acquisition_yaml_has_region_fovs_and_the_protocol_section(tmp_path):
+    import yaml
+
+    scope, tt, mpc = _controller_with_tracker()
+    mpc.set_base_path(str(tmp_path))
+    mpc.start_new_experiment("R01_image", add_timestamp=False)
+    mpc.protocol_info = {"name": "demo", "round": "R01", "step": "image", "run_name": "liver"}
+
+    mpc.run_acquisition()
+    assert tt.finished_event.wait(30)
+    mpc.thread.join(10)
+
+    with open(tmp_path / "R01_image" / "acquisition.yaml", encoding="utf-8") as f:
+        data = yaml.safe_load(f)
+    regions = {r["name"]: r for r in data["wellplate_scan"]["regions"]}
+    expected = [list(fov) for fov in mpc.scanCoordinates.region_fov_coordinates["region_1"]]
+    assert regions["region_1"]["fovs"] == expected
+    assert len(regions["region_grid"]["fovs"]) == 9
+    assert data["protocol"] == {"name": "demo", "round": "R01", "step": "image", "run_name": "liver"}
+    assert "fluidics" not in data
+    assert mpc.protocol_info is None
+
+
+def test_protocol_info_is_consumed_even_when_the_run_fails_to_start(tmp_path):
+    import yaml
+
+    scope, tt, mpc = _controller_with_tracker()
+    mpc.set_base_path(str(tmp_path))
+    mpc.start_new_experiment("R01_image", add_timestamp=False)
+    mpc.protocol_info = {"name": "demo", "round": "R01"}
+    mpc.laserAutoFocusController.laser_af_properties.has_reference = False
+    mpc.set_reflection_af_flag(True)
+    mpc.run_acquisition()  # validation failure
+    assert mpc.last_end_reason == "failed_to_start" and mpc.protocol_info is None
+
+    mpc.set_reflection_af_flag(False)
+    tt.finished_event.clear()
+    mpc.start_new_experiment("R02_image", add_timestamp=False)
+    mpc.run_acquisition()
+    assert tt.finished_event.wait(30)
+    mpc.thread.join(10)
+    with open(tmp_path / "R02_image" / "acquisition.yaml", encoding="utf-8") as f:
+        assert "protocol" not in yaml.safe_load(f)
+
+
+# --- MCU-idle pre-flight -----------------------------------------------------
+# Starting an acquisition must survive a stop_live() timeout and wait for the MCU to
+# go idle before the worker moves the stage (see LiveController.trigger_acquisition).
+
+
+def _stop_live_like_wedged_mcu(live_controller):
+    """Mimic the real failure: is_live goes False, then the illumination-off wait raises."""
+
+    def stop_live():
+        live_controller.is_live = False
+        raise TimeoutError("illumination-off wait timed out")
+
+    return stop_live
+
+
+def test_run_acquisition_aborts_cleanly_when_microcontroller_stays_busy():
+    scope, tt, mpc = _controller_with_tracker()
+
+    mpc.liveController.is_live = True
+    with patch.object(
+        mpc.liveController, "stop_live", side_effect=_stop_live_like_wedged_mcu(mpc.liveController)
+    ), patch.object(
+        mpc.microcontroller, "wait_till_operation_is_completed", side_effect=TimeoutError("busy")
+    ) as wait_mock:
+        assert mpc.run_acquisition() is False  # must not raise, and must say it did not start
+
+    wait_mock.assert_called_once()
+    assert mpc.thread is None
+    assert tt.finished_event.wait(5)
+    assert not tt.started_event.is_set()
+    assert mpc.last_end_reason == "failed_to_start"
+
+
+def test_run_acquisition_continues_when_stop_live_times_out_but_mcu_recovers():
+    scope, tt, mpc = _controller_with_tracker()
+
+    mpc.liveController.is_live = True
+    with patch.object(
+        mpc.liveController, "stop_live", side_effect=_stop_live_like_wedged_mcu(mpc.liveController)
+    ), patch.object(
+        mpc.liveController, "start_live"
+    ):  # keep post-acquisition resume from really starting live
+        assert mpc.run_acquisition() is True
+        assert tt.started_event.wait(5)
+        assert tt.finished_event.wait(30)
+        mpc.thread.join(10)
+
+    assert tt.image_count == mpc.get_acquisition_image_count()
+
+
+# --- Live after an acquisition -----------------------------------------------
+# Live is off once an acquisition ends, whether or not it was on before. A machine that
+# wants live back sets resume_live_after_acquisition = True in its INI.
+
+
+def _controller_with_live_on():
+    scope, tt, mpc = _controller_with_tracker()
+    mpc.liveController.start_live()
+    assert mpc.liveController.is_live
+    return scope, tt, mpc
+
+
+def test_live_is_off_after_an_acquisition_that_started_with_live_on():
+    scope, tt, mpc = _controller_with_live_on()
+
+    assert mpc.run_acquisition() is True
+    assert tt.finished_event.wait(30)
+    mpc.thread.join(10)
+
+    assert mpc.last_end_reason == "completed"
+    assert not mpc.liveController.is_live
+
+
+def test_live_is_off_after_an_acquisition_that_fails_to_start_with_live_on():
+    scope, tt, mpc = _controller_with_live_on()
+    mpc.set_gen_focus_map_flag(True)
+    mpc.scanCoordinates.get_scan_bounds = lambda: None  # the focus-map early return, after live is stopped
+
+    assert mpc.run_acquisition() is False
+
+    assert mpc.last_end_reason == "failed_to_start"
+    assert not mpc.liveController.is_live
+
+
+def test_live_comes_back_after_an_acquisition_when_the_ini_asks_for_it(monkeypatch):
+    monkeypatch.setattr(control._def, "RESUME_LIVE_AFTER_ACQUISITION", True)
+    scope, tt, mpc = _controller_with_live_on()
+    try:
+        assert mpc.run_acquisition() is True
+        assert tt.finished_event.wait(30)
+        mpc.thread.join(10)
+
+        assert mpc.liveController.is_live
+    finally:
+        mpc.liveController.stop_live()
+
+
+def _record_run_events(mpc):
+    """Wrap the run's callbacks to record (event, live on?) in the order they fire."""
+    events = []
+    callbacks = mpc.callbacks
+
+    def start(params):
+        events.append(("start", mpc.liveController.is_live))
+        callbacks.signal_acquisition_start(params)
+
+    def finished():
+        events.append(("finished", mpc.liveController.is_live))
+        callbacks.signal_acquisition_finished()
+
+    mpc.callbacks = dataclasses.replace(
+        callbacks,
+        signal_acquisition_preparing=lambda: events.append(("preparing", mpc.liveController.is_live)),
+        signal_acquisition_start=start,
+        signal_acquisition_finished=finished,
+    )
+    return events
+
+
+def test_preparing_is_reported_before_the_run_stops_live():
+    """The GUI locks Live and Snap on this. A TCP run prepares on the server's thread (stopping live, autofocusing
+    for a focus map) while the GUI still takes clicks, so it must come before the run touches live or the camera."""
+    scope, tt, mpc = _controller_with_live_on()
+    events = _record_run_events(mpc)
+
+    assert mpc.run_acquisition() is True
+    assert tt.finished_event.wait(30)
+    mpc.thread.join(10)
+
+    assert events == [("preparing", True), ("start", False), ("finished", False)]
+
+
+def test_a_start_that_fails_after_preparing_still_reports_finished():
+    """Finished is what unlocks Live and Snap, so a start that fails once preparing was sent must still send it."""
+    scope, tt, mpc = _controller_with_live_on()
+    events = _record_run_events(mpc)
+    mpc.set_gen_focus_map_flag(True)
+    mpc.scanCoordinates.get_scan_bounds = lambda: None  # the focus-map early return, after live is stopped
+
+    assert mpc.run_acquisition() is False
+
+    assert events == [("preparing", True), ("finished", False)]
+
+
+def test_start_blocker_refuses_an_acquisition_before_anything_moves():
+    scope = control.microscope.Microscope.build_from_global_config(True)
+    try:
+        mpc = ts.get_test_multi_point_controller(microscope=scope)
+        mpc.validate_acquisition_settings = lambda: True
+        mpc.start_blocker = lambda: "the Z lift is moving"
+        start = scope.stage.get_pos()
+        assert mpc.run_acquisition() is False
+        assert mpc.last_end_reason == "failed_to_start"
+        assert scope.stage.get_pos() == start
+    finally:
+        scope.close()
+
+
+def test_finish_is_reported_when_the_stage_stops_answering_mid_run():
+    """A dead stage controller fails the worker's next move and then the move back to the start position. The run
+    must still report its end, or the GUI stays in "acquiring" with no acquisition left to abort."""
+    import squid.exceptions
+
+    scope, tt, mpc = _controller_with_tracker()
+    real_move_x_to = scope.stage.move_x_to
+    calls = []
+
+    def move_x_to(x_mm, *args, **kwargs):
+        calls.append(x_mm)
+        if len(calls) > 2:
+            raise squid.exceptions.SquidTimeout("stage stopped answering")
+        return real_move_x_to(x_mm, *args, **kwargs)
+
+    with patch.object(scope.stage, "move_x_to", side_effect=move_x_to):
+        mpc.run_acquisition()
+        assert tt.finished_event.wait(30)
+        mpc.thread.join(10)
+
+    assert len(calls) > 3, "the move back to the start position was not attempted"
+    assert tt.finished_count == 1
+    assert mpc.last_end_reason == "error"
+    assert not mpc.acquisition_in_progress()
+
+
+def test_a_failed_hardware_restore_does_not_skip_the_software_state(tmp_path):
+    """Restoring the mode fails (e.g. the controller is gone). The steps that touch no device - the .done file, the
+    camera's callback flag - must still happen, and the end of the run must still be reported."""
+    import squid.exceptions
+
+    scope, tt, mpc = _controller_with_tracker()
+    mpc.scanCoordinates.remove_region("region_grid")
+    mpc.set_base_path(str(tmp_path))
+    mpc.start_new_experiment("acquisition", add_timestamp=False)
+    scope.camera.enable_callbacks(False)  # run_acquisition() turns them on; the restore must turn them back off
+
+    real_set_mode = mpc.liveController.set_microscope_mode
+
+    def set_mode(*args, **kwargs):
+        if mpc.multiPointWorker is not None and mpc.multiPointWorker.end_reason is not None:
+            raise squid.exceptions.SquidTimeout("controller stopped answering")  # only the post-run restore
+        return real_set_mode(*args, **kwargs)
+
+    with patch.object(mpc.liveController, "set_microscope_mode", side_effect=set_mode):
+        mpc.run_acquisition()
+        assert tt.finished_event.wait(30)
+        mpc.thread.join(10)
+
+    assert tt.finished_count == 1
+    assert mpc.last_end_reason == "completed"
+    assert (tmp_path / "acquisition" / ".done").exists()
+    assert scope.camera.get_callbacks_enabled() is False
+
+
+@pytest.mark.parametrize("name", ["FROM BOTTOM", "FROM CENTER", "FROM TOP"])
+def test_set_z_stacking_config_takes_the_config_name(name):
+    from control.core.multi_point_controller import MultiPointController
+
+    fake = SimpleNamespace(z_stacking_config="FROM BOTTOM", _log=MagicMock())
+    MultiPointController.set_z_stacking_config(fake, name)
+    assert fake.z_stacking_config == name
+
+
+def test_set_z_stacking_config_rejects_an_unknown_name():
+    from control.core.multi_point_controller import MultiPointController
+
+    fake = SimpleNamespace(z_stacking_config="FROM BOTTOM", _log=MagicMock())
+    with pytest.raises(ValueError, match="z_stacking_config"):
+        MultiPointController.set_z_stacking_config(fake, "FROM NOWHERE")
+    assert fake.z_stacking_config == "FROM BOTTOM"

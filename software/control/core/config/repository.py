@@ -15,12 +15,15 @@ Organization:
 - Cache Management: cache control
 """
 
-import logging
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Type, TypeVar, Union
 
 import yaml
 from pydantic import BaseModel, ValidationError
+
+import squid.logging
+import control.objectives_config as objectives_config
+from control.atomic_file import NotDurableError, write_atomically
 
 from control.models import (
     AcquisitionChannel,
@@ -47,9 +50,44 @@ from control.models.hardware_bindings import (
     FILTER_WHEEL_SOURCE_STANDALONE,
 )
 
-logger = logging.getLogger(__name__)
+logger = squid.logging.get_logger(__name__)
 
 T = TypeVar("T", bound=BaseModel)
+
+
+class ChannelCopyError(Exception):
+    """A channel-settings copy failed; `__cause__` holds why. `leftover` maps each profile whose
+    earlier copy could not be removed again to the error, so the caller can name the files still
+    in place."""
+
+    def __init__(self, cause: Exception, leftover: Dict[str, OSError]):
+        super().__init__(str(cause) or type(cause).__name__)
+        self.leftover = leftover
+
+
+def _objective_channel_from_general(ch: AcquisitionChannel) -> AcquisitionChannel:
+    """Build a per-objective channel entry seeded from a general.yaml channel.
+
+    Objective files only carry per-objective settings; channel identity fields
+    (illumination_channel, filter wheel/position) stay in general.yaml.
+    """
+    return AcquisitionChannel(
+        name=ch.name,
+        display_color=ch.display_color,
+        camera=ch.camera,
+        camera_settings=CameraSettings(
+            exposure_time_ms=ch.camera_settings.exposure_time_ms,
+            gain_mode=ch.camera_settings.gain_mode,
+            pixel_format=ch.camera_settings.pixel_format,
+        ),
+        filter_wheel=None,
+        filter_position=None,
+        z_offset_um=ch.z_offset_um,
+        illumination_settings=IlluminationSettings(
+            illumination_channel=None,
+            intensity=ch.illumination_settings.intensity,
+        ),
+    )
 
 
 class ConfigRepository:
@@ -347,13 +385,22 @@ class ConfigRepository:
     # Global hardware configuration (cached indefinitely)
     # ═══════════════════════════════════════════════════════════════════════════
 
-    def get_illumination_config(self) -> Optional[IlluminationChannelConfig]:
-        """Load illumination channel configuration (cached)."""
+    def get_illumination_config(self, for_edit: bool = False) -> Optional[IlluminationChannelConfig]:
+        """Load illumination channel configuration (cached).
+
+        Args:
+            for_edit: When True, return a deep copy safe to mutate. Editors must
+                work on a copy and publish through save_illumination_config() so
+                unsaved edits never leak into the shared cache.
+        """
         cache_key = "illumination"
         if cache_key not in self._machine_cache:
             path = self.machine_configs_path / "illumination_channel_config.yaml"
             self._machine_cache[cache_key] = self._load_yaml(path, IlluminationChannelConfig)
-        return self._machine_cache[cache_key]
+        config = self._machine_cache[cache_key]
+        if for_edit and config is not None:
+            return config.model_copy(deep=True)
+        return config
 
     def get_confocal_config(self) -> Optional[ConfocalConfig]:
         """
@@ -384,6 +431,22 @@ class ConfigRepository:
         path = self.machine_configs_path / "illumination_channel_config.yaml"
         self._save_yaml(path, config)
         self._machine_cache["illumination"] = config
+
+    def update_port_mapping(self, mapping: Dict[str, int]) -> bool:
+        """Replace controller_port_mapping and save, leaving channels untouched.
+
+        Read-modify-write on the current cached config, so a mapping edit cannot
+        clobber channel edits saved since the caller loaded its snapshot.
+
+        Returns:
+            True if saved, False if no illumination config exists.
+        """
+        config = self.get_illumination_config(for_edit=True)
+        if config is None:
+            return False
+        config.controller_port_mapping = dict(mapping)
+        self.save_illumination_config(config)
+        return True
 
     def save_confocal_config(self, config: ConfocalConfig) -> None:
         """Save confocal configuration and update cache."""
@@ -437,6 +500,66 @@ class ConfigRepository:
         self._save_yaml(path, config)
         self._machine_cache["filter_wheel_registry"] = config
 
+    def get_objectives_config(self) -> Optional["objectives_config.ObjectivesConfig"]:
+        """Load machine_configs/objectives.yaml (None if absent). Not cached: the editor
+        is the only caller, and startup reads it through control._def."""
+        return objectives_config.load_objectives_config(self.machine_configs_path / "objectives.yaml")
+
+    def save_objectives_config(self, config: "objectives_config.ObjectivesConfig") -> None:
+        """Save machine_configs/objectives.yaml. Takes effect after a restart."""
+        objectives_config.save_objectives_config(config, self.machine_configs_path / "objectives.yaml")
+
+    def copy_objective_channel_configs(self, source: str, target: str) -> List[str]:
+        """Copy channel_configs/<source>.yaml to <target>.yaml in every profile that has the
+        source and not the target. Never overwrites, moves or deletes the source. Returns the
+        profiles written.
+
+        All or nothing: when a profile fails, the copies this call already made are removed before
+        the error is raised. A profile left holding one would be kept by a retry ("never
+        overwrite"), so a retry from another source would leave the profiles on different sources.
+        Any failure is raised as ChannelCopyError, naming any copy that could not be removed.
+
+        Publishes through write_atomically: a copy that dies partway through (or loses power)
+        never leaves a partial or empty file under the final name. A copy whose directory sync
+        fails is already in place, so it counts as written."""
+        written = []
+        try:
+            for profile in self.get_available_profiles():
+                src = self.objective_channel_config_path(profile, source)
+                dst = self.objective_channel_config_path(profile, target)
+                if src.exists() and not dst.exists():
+                    try:
+                        write_atomically(dst, src.read_bytes())
+                    except NotDurableError as e:
+                        logger.warning(f"copied channel settings, but could not confirm the copy on disk: {e}")
+                    written.append(profile)
+        except Exception as original_exc:
+            leftover = self.remove_objective_channel_configs(target, written)
+            raise ChannelCopyError(original_exc, leftover) from original_exc
+        finally:
+            self._profile_cache.pop(f"objective:{target}", None)
+        return written
+
+    def remove_objective_channel_configs(self, target: str, profiles: List[str]) -> Dict[str, OSError]:
+        """Remove channel_configs/<target>.yaml from `profiles`. Only for undoing copies that a
+        save attempt has just made and that did not exist before it; removing an objective from
+        the list deletes no file. Tries every profile; returns those it could not remove it from,
+        with the error ({} when all went)."""
+        failed = {}
+        for profile in profiles:
+            path = self.objective_channel_config_path(profile, target)
+            try:
+                path.unlink(missing_ok=True)
+            except OSError as e:
+                logger.error(f"Could not remove {path}: {e}")
+                failed[profile] = e
+        self._profile_cache.pop(f"objective:{target}", None)
+        return failed
+
+    def objective_channel_config_path(self, profile: str, objective: str) -> Path:
+        """channel_configs/<objective>.yaml in `profile`."""
+        return self.user_profiles_path / profile / "channel_configs" / f"{objective}.yaml"
+
     def get_camera_names(self) -> List[str]:
         """Get list of available camera names from registry."""
         registry = self.get_camera_registry()
@@ -445,11 +568,20 @@ class ConfigRepository:
         return []
 
     def get_filter_wheel_names(self) -> List[str]:
-        """Get list of available filter wheel names from registry."""
-        registry = self.get_filter_wheel_registry()
-        if registry:
-            return registry.get_wheel_names()
-        return []
+        """Names of every filter wheel the machine declares, standalone and confocal, for UI dropdowns."""
+        return [wheel.name for wheel in self.get_filter_wheels() if wheel.name is not None]
+
+    def get_filter_wheels(self) -> List[FilterWheelDefinition]:
+        """Every filter wheel from every source, standalone (filter_wheels.yaml) before confocal
+        (confocal_config.yaml). Ids and names are only guaranteed unique within one source."""
+        return [wheel for wheels in self.get_all_filter_wheels().values() for wheel in wheels]
+
+    def get_filter_wheel_by_name(self, name: str) -> Optional[FilterWheelDefinition]:
+        """Find a wheel by its user-facing name across every source; the standalone one wins a tie."""
+        matches = [wheel for wheel in self.get_filter_wheels() if wheel.name == name]
+        if len(matches) > 1:
+            logger.warning(f"Filter wheel name '{name}' is declared in more than one source; using the standalone one")
+        return matches[0] if matches else None
 
     # ───────────────────────────────────────────────────────────────────────────
     # v1.1 Hardware Bindings and Filter Wheel Aggregation
@@ -656,6 +788,61 @@ class ConfigRepository:
             path = self.user_profiles_path / profile / "channel_configs" / f"{objective}.yaml"
             self._save_yaml(path, config)
 
+    def save_general_config_with_sync(self, profile: str, config: GeneralChannelConfig) -> List[str]:
+        """
+        Save general.yaml and propagate channel list changes to the objective configs.
+
+        Compared to the previous on-disk general.yaml:
+        - Channels newly added to general are seeded into each objective file (from
+          their general settings), so per-objective edits to them can persist.
+        - Objective entries whose channel no longer exists in general are removed,
+          so a later channel reusing the name cannot resurrect stale settings.
+        - Channels present in both are left untouched: an objective entry the user
+          removed to fall back to general defaults is not re-materialized.
+
+        Raises if general.yaml cannot be saved. A failure writing one objective file
+        does not interrupt the sync of the others; the list of objectives that failed
+        to update is returned (empty on full success).
+        """
+        # Read the previous general config from disk (not the cache — the caller may
+        # have mutated the cached object in place) to diff the channel lists.
+        old_general_path = self.user_profiles_path / profile / "channel_configs" / "general.yaml"
+        old_general = self._load_yaml(old_general_path, GeneralChannelConfig)
+        old_names = {ch.name for ch in old_general.channels} if old_general else set()
+
+        self.save_general_config(profile, config)
+
+        new_by_name = {ch.name: ch for ch in config.channels}
+        added_names = [name for name in new_by_name if name not in old_names]
+
+        failed_objectives: List[str] = []
+        for objective in self.get_available_objectives(profile):
+            obj_config = self.get_objective_config(objective, profile)
+            if obj_config is None:
+                continue
+            existing_names = {ch.name for ch in obj_config.channels}
+            removed_names = [name for name in existing_names if name not in new_by_name]
+            to_seed = [name for name in added_names if name not in existing_names]
+            if not removed_names and not to_seed:
+                continue
+
+            # Mutate a copy so a failed save cannot leave unsaved changes in the cache.
+            updated = obj_config.model_copy(deep=True)
+            updated.channels = [ch for ch in updated.channels if ch.name in new_by_name]
+            updated.channels.extend(_objective_channel_from_general(new_by_name[name]) for name in to_seed)
+            try:
+                self.save_objective_config(profile, objective, updated)
+            except (OSError, yaml.YAMLError) as e:
+                logger.error(f"Failed to sync channel list to objective '{objective}': {e}")
+                failed_objectives.append(objective)
+                continue
+            if to_seed:
+                logger.info(f"Seeded channel(s) into objective '{objective}': " + ", ".join(to_seed))
+            if removed_names:
+                logger.info(f"Removed channel(s) from objective '{objective}': " + ", ".join(removed_names))
+
+        return failed_objectives
+
     # ═══════════════════════════════════════════════════════════════════════════
     # CHANNEL CONFIG CONVENIENCE METHODS
     # Higher-level helpers for common channel config operations
@@ -755,6 +942,11 @@ class ConfigRepository:
         obj_config = self.get_objective_config(objective, profile)
         general_config = self.get_general_config(profile)
 
+        if obj_config is not None:
+            # Mutate a copy so a failed save cannot leave unsaved changes in the cache;
+            # save_objective_config re-caches the copy on success.
+            obj_config = obj_config.model_copy(deep=True)
+
         if obj_config is None:
             if general_config is None:
                 logger.warning("No general config to create objective config from")
@@ -762,33 +954,21 @@ class ConfigRepository:
             # Create objective config from general config (v1.1 schema)
             obj_config = ObjectiveChannelConfig(
                 version=1.1,
-                channels=[
-                    AcquisitionChannel(
-                        name=ch.name,
-                        display_color=ch.display_color,
-                        camera=ch.camera,
-                        camera_settings=CameraSettings(
-                            exposure_time_ms=ch.camera_settings.exposure_time_ms,
-                            gain_mode=ch.camera_settings.gain_mode,
-                            pixel_format=ch.camera_settings.pixel_format,
-                        ),
-                        filter_wheel=None,  # Objective files don't include filter wheel
-                        filter_position=None,
-                        z_offset_um=ch.z_offset_um,
-                        illumination_settings=IlluminationSettings(
-                            illumination_channel=None,  # From general.yaml
-                            intensity=ch.illumination_settings.intensity,
-                        ),
-                    )
-                    for ch in general_config.channels
-                ],
+                channels=[_objective_channel_from_general(ch) for ch in general_config.channels],
             )
 
         # Find the channel
         acq_channel = obj_config.get_channel_by_name(channel_name)
         if not acq_channel:
-            logger.warning(f"Channel '{channel_name}' not found in objective config")
-            return False
+            # Channel exists in general.yaml but not in this objective config (e.g. it was
+            # added via the channel configurator after the objective file was created).
+            # Seed it from general so the edit persists instead of being dropped.
+            gen_channel = general_config.get_channel_by_name(channel_name) if general_config else None
+            if gen_channel is None:
+                logger.warning(f"Channel '{channel_name}' not found in objective or general config")
+                return False
+            acq_channel = _objective_channel_from_general(gen_channel)
+            obj_config.channels.append(acq_channel)
 
         # Iris settings go to confocal_hardware_settings (applies in both modes)
         if location == "confocal_hw":

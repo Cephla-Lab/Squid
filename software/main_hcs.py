@@ -2,12 +2,14 @@
 import argparse
 import logging
 import os
-
-os.environ["QT_API"] = "pyqt5"
 import signal
 import sys
 
+# Squid runs on PyQt6 only. Set before the first qtpy import, which fixes the binding.
+os.environ["QT_API"] = "pyqt6"
+
 # qt libraries
+from qtpy.QtCore import Qt
 from qtpy.QtWidgets import *
 from qtpy.QtGui import *
 
@@ -19,9 +21,13 @@ squid.logging.setup_uncaught_exception_logging()
 import control.gui_hcs as gui
 from control._def import USE_TERMINAL_CONSOLE, ENABLE_MCP_SERVER_SUPPORT, CONTROL_SERVER_HOST, CONTROL_SERVER_PORT
 import control._def
+import control.theme
 import control.utils
+import control.microcontroller
 import control.microscope
 from control.single_instance import acquire_single_instance_lock
+from control.startup_homing import StartupHomingDeclined
+from control.widgets_homing import confirm_nosepiece_lowered
 
 # Import auto-migration function
 from tools.migrate_acquisition_configs import run_auto_migration
@@ -54,10 +60,27 @@ if __name__ == "__main__":
     )
     args = parser.parse_args()
 
+    # This GUI embeds several napari viewers (Live, Multichannel, Mosaic), each
+    # backed by its own vispy/OpenGL canvas, in a single process. Multiple vispy
+    # canvases must share one OpenGL context or vispy misroutes GLIR draw commands
+    # between them and rendering fails with "Cannot SIZE object N because it does
+    # not exist" (the mosaic image never appears). This attribute MUST be set
+    # before the QApplication is constructed. See napari's multiple-viewer example.
+    QApplication.setAttribute(Qt.ApplicationAttribute.AA_ShareOpenGLContexts, True)
+
     # Construct QApplication first so the single-instance check can show a
     # QMessageBox before any other startup side effects (logging, migration).
     app = QApplication(["Squid"])
     app.setStyle("Fusion")
+    try:
+        control.theme.install(app, control.theme.load_theme_choice())
+    except Exception:
+        # The look is never a reason not to start: fall back to Classic (no stylesheet, default palette).
+        squid.logging.get_logger("main_hcs").exception("Could not apply the UI theme; starting in Classic")
+        try:
+            control.theme.install(app, "classic")
+        except Exception:
+            squid.logging.get_logger("main_hcs").exception("Could not restore the Classic look either")
     app.setWindowIcon(QIcon("icon/cephla_logo.ico"))
 
     # Single-instance check before file logging or migration so a losing
@@ -97,6 +120,9 @@ if __name__ == "__main__":
         sys.exit(1)
 
     log.info(f"Squid Repository State: {control.utils.get_squid_repo_state_description()}")
+    import qtpy
+
+    log.info(f"Qt binding: {qtpy.API_NAME}, Qt {qtpy.QT_VERSION}")
 
     # Auto-migrate legacy acquisition configurations if present
     run_auto_migration()
@@ -104,7 +130,29 @@ if __name__ == "__main__":
     # This allows shutdown via ctrl+C even after the gui has popped up.
     signal.signal(signal.SIGINT, signal.SIG_DFL)
 
-    microscope = control.microscope.Microscope.build_from_global_config(args.simulation, skip_init=args.skip_init)
+    try:
+        microscope = control.microscope.Microscope.build_from_global_config(
+            args.simulation,
+            skip_init=args.skip_init,
+            # Piezo-only: the stop sign, asked before startup moves anything (only when it will home X and Y, or move an
+            # objective changer)
+            confirm_objective_lowered=lambda stage_homes: confirm_nosepiece_lowered(
+                None, decline_text="Quit Squid", stage_homes=stage_homes
+            ),
+        )
+    except StartupHomingDeclined:
+        # The microscope closed its hardware; nothing homed. os._exit, as at the end: threads may still be winding down.
+        log.info("Startup homing declined at the stop sign: quitting.")
+        instance_lock.unlock()
+        logging.shutdown()
+        os._exit(0)
+    except control.microcontroller.LimitSwitchConfigError as e:
+        # Invalid [LIMIT_SWITCHES], or firmware too old to apply it: do not start with the limit switches read
+        # wrong. The message says which.
+        log.error(str(e))
+        QMessageBox.critical(None, "Limit-switch configuration", str(e))
+        instance_lock.unlock()
+        sys.exit(1)
     win = gui.HighContentScreeningGui(
         microscope=microscope,
         is_simulation=args.simulation,
@@ -112,23 +160,7 @@ if __name__ == "__main__":
         skip_init=args.skip_init,
     )
 
-    microscope_utils_menu = QMenu("Utils", win)
-
-    stage_utils_action = QAction("Stage Utils", win)
-    stage_utils_action.triggered.connect(win.stageUtils.show)
-    microscope_utils_menu.addAction(stage_utils_action)
-
-    if control._def.USE_OBJECTIVE_TURRET:
-        reset_turret_action = QAction("Reset Objective Turret", win)
-        reset_turret_action.triggered.connect(win.resetObjectiveTurret)
-        microscope_utils_menu.addAction(reset_turret_action)
-
-    workflow_runner_action = QAction("Workflow Runner...", win)
-    workflow_runner_action.triggered.connect(win.openWorkflowRunner)
-    microscope_utils_menu.addAction(workflow_runner_action)
-
-    menu_bar = win.menuBar()
-    menu_bar.addMenu(microscope_utils_menu)
+    menu_bar = win.menuBar()  # its Utils menu is built by the GUI
 
     # Show startup warning if simulated disk I/O mode is enabled
     if control._def.SIMULATED_DISK_IO_ENABLED:

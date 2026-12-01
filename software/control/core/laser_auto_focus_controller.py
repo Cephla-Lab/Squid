@@ -147,6 +147,17 @@ class LaserAutofocusController(QObject):
         """
         self.camera.set_region_of_interest(0, 0, 3088, 2064)
 
+        # The crop sizes have no control in the settings panel, so take them from the machine configuration.
+        # A loaded profile still holds the sizes it was saved with.
+        self.laser_af_properties = self.laser_af_properties.model_copy(
+            update={
+                "width": control._def.LASER_AF_CROP_WIDTH,
+                "height": control._def.LASER_AF_CROP_HEIGHT,
+                "initialize_crop_width": control._def.LASER_AF_INITIALIZE_CROP_WIDTH,
+                "initialize_crop_height": control._def.LASER_AF_INITIALIZE_CROP_HEIGHT,
+            }
+        )
+
         # update camera settings
         self.camera.set_exposure_time(self.laser_af_properties.focus_camera_exposure_time_ms)
         try:
@@ -392,6 +403,19 @@ class LaserAutofocusController(QObject):
         else:
             self.stage.move_z(um_to_move / 1000)
 
+    def apply_relative_offset_um(self, offset_um: float) -> None:
+        """Open-loop relative Z move of ``offset_um`` (displacement µm, 1:1 with Z), with NO
+        spot re-verification.
+
+        Intended to run right after ``move_to_target(0.0)`` has anchored — and verified — the
+        spot at the reference plane, to then place the sample at a target displacement from
+        that reference. Spot-alignment verification (``_verify_spot_alignment``) always crops
+        at ``x_reference`` and would fail for a deliberately-displaced spot, so it must NOT be
+        used to reach a nonzero target; this method deliberately skips it. No-op for offset 0.
+        """
+        if offset_um:
+            self._move_z(offset_um)
+
     def set_reference(self) -> bool:
         """Set the current spot position as the reference position.
 
@@ -590,9 +614,9 @@ class LaserAutofocusController(QObject):
                 spot_detection_params = {
                     "y_window": self.laser_af_properties.y_window,
                     "x_window": self.laser_af_properties.x_window,
-                    "peak_width": self.laser_af_properties.min_peak_width,
-                    "peak_distance": self.laser_af_properties.min_peak_distance,
-                    "peak_prominence": self.laser_af_properties.min_peak_prominence,
+                    "min_peak_width": self.laser_af_properties.min_peak_width,
+                    "min_peak_distance": self.laser_af_properties.min_peak_distance,
+                    "min_peak_prominence": self.laser_af_properties.min_peak_prominence,
                     "spot_spacing": self.laser_af_properties.spot_spacing,
                 }
                 result = utils.find_spot_location(

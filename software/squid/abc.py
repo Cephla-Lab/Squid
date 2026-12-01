@@ -4,6 +4,7 @@ from abc import ABC, abstractmethod
 from typing import Callable, Optional, Tuple, Sequence, List, Dict
 import abc
 import enum
+import threading
 import time
 
 import pydantic
@@ -76,6 +77,31 @@ class AbstractFilterWheelController(ABC):
         """Home the filter wheel with the given index. If index is None, home all filter wheels."""
         pass
 
+    def position_is_known(self, wheel_id: Optional[int] = None) -> bool:
+        """False when the controller cannot vouch for where a wheel is (with no argument: any of its wheels).
+        Controllers that read their position back from the hardware keep this default; one that only tracks its
+        own commands (the Squid wheel, which has no position readback) overrides it, and a wheel it answers False
+        for is homed before use."""
+        return True
+
+    def next_position(self, wheel_id: int = 1):
+        """One slot forward. The default stops at the last slot; a rotary wheel that may cross its index flag
+        overrides this and continues at the first. The GUI's Next button calls this and then reads
+        get_filter_wheel_position() back, so the arithmetic lives in one place."""
+        self._step_to_neighbour(wheel_id, +1)
+
+    def previous_position(self, wheel_id: int = 1):
+        """One slot back; see next_position()."""
+        self._step_to_neighbour(wheel_id, -1)
+
+    def _step_to_neighbour(self, wheel_id: int, direction: int):
+        current = self.get_filter_wheel_position().get(wheel_id)
+        if current is None:
+            raise ValueError(f"Filter wheel index {wheel_id} not found")
+        target = current + direction
+        if 1 <= target <= self.get_filter_wheel_info(wheel_id).number_of_slots:
+            self.set_filter_wheel_position({wheel_id: target})
+
     @abstractmethod
     def set_filter_wheel_position(self, positions: Dict[int, int]):
         """
@@ -121,8 +147,55 @@ class AbstractFilterWheelController(ABC):
         pass
 
 
+class LightSourceHold:
+    """A declared use of light source channels (LightSource.use): update() when the channels change, release() when done,
+    or use it as a context manager. This one does nothing: a light source with nothing to do on use returns it."""
+
+    def update(self, channels) -> None:
+        pass
+
+    def release(self) -> None:
+        pass
+
+    def wait_until_ready(
+        self, timeout_s: Optional[float] = None, cancel_fn: Callable[[], bool] = lambda: False
+    ) -> bool:
+        """Block until the held lines can image (e.g. a laser line warmed up, a mechanical shutter open). False on
+        timeout (the light source's own default when None) or when cancel_fn() turns True."""
+        return True
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.release()
+
+
+@dataclass(frozen=True)
+class MechanicalShutter:
+    """A mechanical shutter on a light source line (not the exposure gate that ShutterControlMode selects)."""
+
+    open_time_s: float  # from the open command until the shutter is fully open
+
+
 class LightSource(ABC):
     """Abstract base class defining the interface for different light sources."""
+
+    def use(self, name: str, channels) -> LightSourceHold:
+        """`name` (e.g. "live", "acquisition") images with these channels (channel_mappings values) until the hold is
+        released. A light source that switches lines on, keeps them on or opens a mechanical shutter for use acts on it;
+        by default nothing happens."""
+        return LightSourceHold()
+
+    def mechanical_shutter(self, channel) -> Optional[MechanicalShutter]:
+        """The mechanical shutter on this channel's line, if it has one."""
+        return None
+
+    def select(self, channel) -> None:
+        """This channel (a channel_mappings value, None when the light source has no line for it) is the one about
+        to be exposed. Called on every channel change, whether or not the power changes. A light source that must
+        arm one line at a time acts on it (the Andor HLE with active blanking); by default nothing happens."""
+        return None
 
     @abstractmethod
     def __init__(self):
@@ -286,7 +359,13 @@ class AbstractStage(metaclass=abc.ABCMeta):
         pass
 
     @abc.abstractmethod
-    def home(self, x: bool, y: bool, z: bool, theta: bool, blocking: bool = True):
+    def reports_stopped(self) -> bool:
+        """True only on fresh evidence from the hardware that the stage is not moving; False if unsure or on any
+        exception. A host-side busy flag (get_state().busy can be one) is not such evidence."""
+        pass
+
+    @abc.abstractmethod
+    def home(self, x: bool, y: bool, z: bool, theta: bool, blocking: bool = True, objective_lowered: bool = False):
         pass
 
     @abc.abstractmethod
@@ -323,6 +402,14 @@ class AbstractStage(metaclass=abc.ABCMeta):
         self._log.error(error_message)
 
         raise SquidTimeout(error_message)
+
+    def close(self):
+        """Release any transport the stage owns (e.g. a serial handle).
+
+        Default no-op: CephlaStage/PriorStage are released via their underlying
+        transports. Stages that own a connection (e.g. the PI C-414) override this.
+        """
+        pass
 
 
 class CameraAcquisitionMode(enum.Enum):
@@ -425,16 +512,23 @@ class AbstractCamera(metaclass=abc.ABCMeta):
         self._software_crop_width_ratio = 1.0
         self._software_crop_height_ratio = 1.0
 
+        # Held for the duration of any operation that pauses streaming (see
+        # _pause_streaming); send_trigger try-acquires it and drops the trigger if a
+        # pause is in flight. Reentrant so a driver can hold it across a compound
+        # operation that itself pauses streaming.
+        self._trigger_lock = threading.RLock()
+
     @contextmanager
     def _pause_streaming(self):
-        was_streaming = self.get_is_streaming()
-        try:
-            if was_streaming:
-                self.stop_streaming()
-            yield
-        finally:
-            if was_streaming:
-                self.start_streaming()
+        with self._trigger_lock:
+            was_streaming = self.get_is_streaming()
+            try:
+                if was_streaming:
+                    self.stop_streaming()
+                yield
+            finally:
+                if was_streaming:
+                    self.start_streaming()
 
     def enable_callbacks(self, enabled: bool):
         """
@@ -567,7 +661,8 @@ class AbstractCamera(metaclass=abc.ABCMeta):
     @abc.abstractmethod
     def get_available_pixel_formats(self) -> Sequence[squid.config.CameraPixelFormat]:
         """
-        Returns the list of pixel formats supported by the camera.
+        Returns the pixel formats available at the camera's current settings. Some cameras deliver a
+        different depth per binning or frame format, so re-query after set_binning / set_frame_format.
         """
         pass
 
@@ -727,8 +822,14 @@ class AbstractCamera(metaclass=abc.ABCMeta):
     @abc.abstractmethod
     def read_camera_frame(self) -> Optional[CameraFrame]:
         """
-        This calls read_frame, but also fills in all the information such that you get a CameraFrame.  The
-        frame in the CameraFrame will have had _process_raw_frame called on it already.
+        Returns the latest frame as a full CameraFrame (read_frame delegates to this and returns
+        just the image data).  The frame in the CameraFrame will have had _process_raw_frame
+        called on it already.
+
+        In SOFTWARE/HARDWARE trigger modes, the returned frame must have been captured at or after
+        the most recent send_trigger() - implementations must never return a pre-trigger frame
+        (e.g. from a cached-frame fast path), since trigger->read callers rely on seeing the
+        post-trigger state.
 
         Might return None if getting a frame timed out, or another error occurred.
         """
@@ -766,16 +867,38 @@ class AbstractCamera(metaclass=abc.ABCMeta):
     @abc.abstractmethod
     def set_black_level(self, black_level: float):
         """
-        Sets the black level of captured images.
+        Sets the black level of captured images, in counts on the 8-bit scale (0-255) whatever the pixel
+        format; drivers convert to their SDK's units.
         """
         pass
 
     @abc.abstractmethod
     def get_black_level(self) -> float:
         """
-        Gets the black level set on the camera.
+        Gets the black level set on the camera, in counts on the 8-bit scale.
         """
         pass
+
+    def get_available_sensor_modes(self) -> Sequence[str]:
+        """
+        Driver-defined sensor mode names (e.g. readout speeds, gain modes). An empty
+        list means sensor mode selection is not supported by this camera.
+        """
+        return []
+
+    def get_sensor_mode(self) -> Optional[str]:
+        """
+        The currently active sensor mode, or None if mode selection is not supported.
+        """
+        return None
+
+    def set_sensor_mode(self, mode: str):
+        """
+        Switch the camera to the given sensor mode. The mode must be one of
+        get_available_sensor_modes(). Implementations must refresh exposure/strobe
+        timing afterwards if the mode change affects it.
+        """
+        raise NotImplementedError("Sensor mode selection is not implemented for this camera.")
 
     def set_acquisition_mode(self, acquisition_mode: CameraAcquisitionMode):
         """
@@ -817,7 +940,6 @@ class AbstractCamera(metaclass=abc.ABCMeta):
         """
         pass
 
-    @abc.abstractmethod
     def send_trigger(self, illumination_time: Optional[float] = None):
         """
         If in an acquisition mode that needs triggering, send a trigger.  If in HARDWARE_TRIGGER mode, you are
@@ -829,14 +951,52 @@ class AbstractCamera(metaclass=abc.ABCMeta):
         trigger system that controls illumination, a non-None illumination_time is allowed (but will be ignored)
 
         When this returns, it does not mean it is safe to immediately send another trigger.
+
+        If a settings change that pauses streaming is in flight (the operation holds
+        self._trigger_lock, see _pause_streaming), the trigger is dropped: sending a
+        trigger into a stream that is being torn down or brought back up is never
+        useful. Callers pace themselves via get_ready_for_trigger; implementations
+        should report not-ready there while streaming is off (see HamamatsuCamera).
+        """
+        if not self._trigger_lock.acquire(blocking=False):
+            self._log.debug("Camera settings change in progress, dropping trigger.")
+            return
+        try:
+            self._send_trigger_imp(illumination_time)
+        finally:
+            self._trigger_lock.release()
+
+    @abc.abstractmethod
+    def _send_trigger_imp(self, illumination_time: Optional[float] = None):
+        """
+        Driver-specific trigger implementation called by send_trigger. Implementations
+        must raise CameraError if the camera cannot accept a trigger (not streaming,
+        not ready, or the vendor call fails).
         """
         pass
 
-    @abc.abstractmethod
     def get_ready_for_trigger(self) -> bool:
         """
         Returns true if the camera is ready for another trigger, false otherwise.  Calling
         send_trigger when this is False will result in an exception from send_trigger.
+
+        Never true while a streaming-pausing settings change is in flight (the operation holds
+        self._trigger_lock, see _pause_streaming): the driver's own check is not even consulted,
+        so it cannot race the reconfiguration with SDK calls from the trigger thread. Callers
+        such as LiveController skip the trigger and re-check.
+        """
+        if not self._trigger_lock.acquire(blocking=False):
+            return False
+        try:
+            return self._get_ready_for_trigger_imp()
+        finally:
+            self._trigger_lock.release()
+
+    @abc.abstractmethod
+    def _get_ready_for_trigger_imp(self) -> bool:
+        """
+        Driver-specific part of get_ready_for_trigger, called with no settings change in flight:
+        typically "the previous trigger has been consumed (or timed out)".  Must not block.
         """
         pass
 

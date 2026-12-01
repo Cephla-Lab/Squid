@@ -1,6 +1,7 @@
+import threading
 import time
 from pathlib import Path
-from typing import List, Optional, Protocol
+from typing import Callable, List, Optional, Protocol
 
 import imageio
 import numpy as np
@@ -11,16 +12,36 @@ from control.core.contrast_manager import ContrastManager
 from control.core.live_controller import LiveController
 from control.core.objective_store import ObjectiveStore
 from control.core.stream_handler import StreamHandler, StreamHandlerFunctions, NoOpStreamHandlerFunctions
+from control.rcm_scan_trigger import ConfocalScanFailedError, RcmScanTrigger
 
-from control.lighting import LightSourceType, IntensityControlMode, ShutterControlMode, IlluminationController
+from control.lighting import (
+    LightSourceType,
+    IntensityControlMode,
+    ShutterControlMode,
+    IlluminationController,
+    external_light_source,
+)
 from control.microcontroller import Microcontroller
 from control.piezo import PiezoStage
 from control.serial_peripherals import SciMicroscopyLEDArray
+from control.startup_homing import (
+    StageHomingInProgressError,
+    StageHomingRefused,
+    StartupHoming,
+    StartupHomingDeclined,
+    require_objective_lowered,
+    startup_needs_objective_prompt,
+    ObjectiveNotLoweredError,
+)
 from squid.abc import CameraAcquisitionMode, AbstractCamera, AbstractStage, AbstractFilterWheelController
 from squid.stage.cephla import CephlaStage
 from squid.stage.prior import PriorStage
+from squid.stage.reservation import StageMotionHold, StageMotionRefused, StageMotionReservation
 import control.celesta
 import control.illumination_andor
+import control.illumination_versalase
+import control.laser_engine_v2 as laser_engine_v2
+import control.laser_engine_v2_sim as laser_engine_v2_sim
 import control.microcontroller
 import control.serial_peripherals as serial_peripherals
 import control.squid_laser_engine as squid_laser_engine
@@ -29,6 +50,9 @@ import squid.config
 import squid.filter_wheel_controller.utils
 import squid.logging
 import squid.stage.cephla
+import squid.stage.lift
+import squid.stage.pi
+import squid.stage.utils
 import squid.stage.utils
 
 _log = squid.logging.get_logger(__name__)
@@ -60,14 +84,102 @@ class ObjectiveChangerProtocol(Protocol):
 
 
 if control._def.RUN_FLUIDICS:
-    from control.fluidics import Fluidics
+    from control.fluidics_system import FluidicsService
 else:
-    Fluidics = None
+    FluidicsService = None
 
 if control._def.ENABLE_NL5:
     import control.NL5 as NL5
 else:
     NL5 = None
+
+
+# How often a homing claim whose operation ended with the stage not reported stopped asks the stage again.
+STAGE_STOP_POLL_S = 0.2
+# How long a claim's release waits for a fresh stop report before it says the stage still moves: the operation's last
+# command may have gone out unawaited (CephlaStage.set_limits does not wait), its echo still in flight. Asked every
+# STAGE_STOP_GRACE_POLL_S meanwhile.
+STAGE_STOP_GRACE_S = 2 * STAGE_STOP_POLL_S
+STAGE_STOP_GRACE_POLL_S = 0.01
+
+# What a homing claim holds the stage-motion reservation as (Microscope.stage_motion)
+STAGE_HOMING = "the stage is homing"
+# ...and what any owner's hold becomes after a move of its raised (a timeout, say): the command was sent, and the stage
+# may still be moving until the controller reports it stopped (Microscope.release_stage_motion_when_stopped)
+STAGE_UNSETTLED = "a move failed and the stage has not reported it stopped"
+
+
+class StageHomingClaim:
+    """One homing operation's hold on the stage (Microscope.claim_stage_homing).
+
+    While it is held the Microscope refuses other motion and live stays paused until the release resumes it. It is
+    released only once the stage reports that it stopped (AbstractStage.reports_stopped): a timeout, an exception, a
+    host-side abort, a stale status or a lost link keep it held.
+    """
+
+    def __init__(self, microscope: "Microscope", operation: str, hold: StageMotionHold):
+        self._microscope = microscope
+        self.operation = operation
+        self.hold = hold  # the stage-motion reservation, given back with the claim
+        self.was_live = False  # set by claim_stage_homing
+        self._lock = threading.Lock()
+        self._released = False
+        self._releasing = False  # a release_when_stopped call owns the release
+
+    @property
+    def released(self) -> bool:
+        """True once the stage reported it stopped and the claim was released (or is being released)."""
+        return self._released
+
+    def release_when_stopped(self, refusal: Optional[str] = None) -> None:
+        """Release once the stage reports it stopped: before returning if it does within STAGE_STOP_GRACE_S, else
+        from a watcher thread whenever it does. Idempotent.
+
+        refusal: why the operation was refused before it moved anything, when it was (e.g. "the stage is still
+        moving"). The stage's motion is expected then: no grace wait, and the wait for the stop is logged at INFO.
+        Otherwise a stage that has not reported stopped after the grace is logged as an ERROR.
+        """
+        with self._lock:
+            if self._released or self._releasing:
+                return
+            self._releasing = True
+        if refusal is None:
+            stopped = self._stage_reports_stopped_within(STAGE_STOP_GRACE_S)
+        else:
+            stopped = self._microscope._stage_reports_stopped()
+        if stopped:
+            self._release()
+            return
+        if refusal is None:
+            _log.error(
+                "Homing ended without the controller reporting the stage stopped: motion stays refused until it does"
+            )
+        else:
+            _log.info(f"{self.operation} refused ({refusal}): motion stays refused until the stage reports stopped")
+        threading.Thread(target=self._release_once_stopped, daemon=True, name="stage-homing-release").start()
+
+    def _stage_reports_stopped_within(self, timeout_s: float) -> bool:
+        deadline = time.monotonic() + timeout_s
+        closed = self._microscope._closed_event
+        while not self._microscope._stage_reports_stopped():
+            if time.monotonic() >= deadline or closed.wait(STAGE_STOP_GRACE_POLL_S):
+                return False
+        return True
+
+    def _release_once_stopped(self) -> None:
+        closed = self._microscope._closed_event
+        # No time limit: a stage that never reports stopped keeps motion refused. Ends early if the microscope closes.
+        while not closed.wait(STAGE_STOP_POLL_S):
+            if self._microscope._stage_reports_stopped():
+                self._release()
+                return
+
+    def _release(self) -> None:
+        with self._lock:
+            if self._released:
+                return
+            self._released = True
+        self._microscope._end_stage_homing(self)
 
 
 def _should_simulate(global_simulated: bool, component_override: bool) -> bool:
@@ -92,6 +204,23 @@ def _should_simulate(global_simulated: bool, component_override: bool) -> bool:
     return bool(component_override)
 
 
+def _home_filter_wheels(wheel, index):
+    """Home one wheel (or all, index None) without letting a failure abort the start-up: the wheel controller
+    marks a wheel whose home failed as position-unknown, so it is homed again before its next use, and the
+    operator can re-home from the GUI. The rest of the microscope comes up regardless."""
+    try:
+        if index is None:
+            wheel.home()  # the call shape every controller has always seen
+        else:
+            wheel.home(index)
+    except Exception:
+        _log.error(
+            "Filter wheel homing failed during startup; continuing with the filter wheel position unknown. "
+            "Re-home from the GUI before relying on filter selection.",
+            exc_info=True,
+        )
+
+
 class MicroscopeAddons:
     @staticmethod
     def build_from_global_config(
@@ -102,6 +231,7 @@ class MicroscopeAddons:
         filter_wheel_simulated = _should_simulate(simulated, control._def.SIMULATE_FILTER_WHEEL)
         objective_changer_simulated = _should_simulate(simulated, control._def.SIMULATE_OBJECTIVE_CHANGER)
         laser_af_camera_simulated = _should_simulate(simulated, control._def.SIMULATE_LASER_AF_CAMERA)
+        fluidics_simulated = _should_simulate(simulated, control._def.SIMULATE_FLUIDICS)
 
         xlight = None
         if control._def.ENABLE_SPINNING_DISK_CONFOCAL and not control._def.USE_DRAGONFLY:
@@ -156,6 +286,10 @@ class MicroscopeAddons:
                 slave_id=control._def.OBJECTIVE_TURRET_SLAVE_ID,
                 baudrate=control._def.OBJECTIVE_TURRET_BAUDRATE,
                 positions=control._def.OBJECTIVE_TURRET_POSITIONS,
+                offset_pulses=control._def.OBJECTIVE_TURRET_OFFSET_PULSES,
+                backlash_deg=control._def.OBJECTIVE_TURRET_BACKLASH_DEG,
+                direction_inverted=control._def.OBJECTIVE_TURRET_DIRECTION_INVERTED,
+                di_invert=control._def.OBJECTIVE_TURRET_DI_INVERT,
                 stage=stage,
             )
             objective_changer = (
@@ -172,7 +306,11 @@ class MicroscopeAddons:
 
         fluidics = None
         if control._def.RUN_FLUIDICS:
-            fluidics = Fluidics(config_path=control._def.FLUIDICS_CONFIG_PATH, simulation=simulated)
+            # Uninitialized on purpose: the Fluidics tab's Initialize button loads the config and brings the
+            # system up (blocking, off the GUI thread). See control/fluidics_system.py.
+            fluidics = FluidicsService(
+                default_config_path=control._def.FLUIDICS_CONFIG_PATH, simulated=fluidics_simulated
+            )
 
         piezo_stage = None
         if control._def.HAS_OBJECTIVE_PIEZO:
@@ -199,11 +337,21 @@ class MicroscopeAddons:
             sci_microscopy_led_array.set_NA(control._def.SCIMICROSCOPY_LED_ARRAY_DEFAULT_NA)
 
         laser_engine = None
-        if control._def.USE_SQUID_LASER_ENGINE:
+        if control._def.LASER_ENGINE == "v1":
             laser_engine = (
-                squid_laser_engine.SquidLaserEngine(sn=control._def.SQUID_LASER_ENGINE_SN)
+                squid_laser_engine.SquidLaserEngine(sn=control._def.LASER_ENGINE_SN)
                 if not simulated
                 else squid_laser_engine.SquidLaserEngine_Simulation()
+            )
+        if control._def.LASER_ENGINE == "v2":
+            options = laser_engine_v2.options_from_cache()  # the 560 settings last set in the Laser Engine tab
+            laser_engine = (
+                laser_engine_v2.build_from_config(
+                    sn=control._def.LASER_ENGINE_SN,
+                    options=options,
+                )
+                if not simulated
+                else laser_engine_v2_sim.build_simulated_engine(options=options)
             )
 
         return MicroscopeAddons(
@@ -229,7 +377,7 @@ class MicroscopeAddons:
         emission_filter_wheel: Optional[AbstractFilterWheelController] = None,
         objective_changer: Optional[ObjectiveChangerProtocol] = None,
         camera_focus: Optional[AbstractCamera] = None,
-        fluidics: Optional[Fluidics] = None,
+        fluidics: Optional["FluidicsService"] = None,
         piezo_stage: Optional[PiezoStage] = None,
         sci_microscopy_led_array: Optional[SciMicroscopyLEDArray] = None,
         squid_laser_engine: Optional["squid_laser_engine.SquidLaserEngineBase"] = None,
@@ -241,44 +389,43 @@ class MicroscopeAddons:
         self.emission_filter_wheel = emission_filter_wheel
         self.objective_changer = objective_changer
         self.camera_focus: Optional[AbstractCamera] = camera_focus
-        self.fluidics = fluidics
+        self.fluidics: Optional["FluidicsService"] = fluidics
         self.piezo_stage = piezo_stage
         self.sci_microscopy_led_array = sci_microscopy_led_array
         self.squid_laser_engine = squid_laser_engine
 
-    def prepare_for_use(self, skip_init: bool = False):
+    def prepare_for_use(self, skip_init: bool = False, piezo_um: Optional[float] = None):
         """
         Prepare all the addon hardware for immediate use.
 
         Args:
             skip_init: If True, skip homing operations (e.g., during restart).
+            piezo_um: Where the controller reports the objective piezo is (a warm start): it stays there instead of
+                homing.
         """
         if self.emission_filter_wheel:
             fw_config = squid.config.get_filter_wheel_config()
             self.emission_filter_wheel.initialize(fw_config.indices)
+            # A restart skips homing so the system stays on the same channel. That holds per wheel, for a wheel
+            # whose position is known - read back from the hardware, or restored from the previous process's
+            # record. A wheel that cannot say where it is gets homed (slot 1 for certain beats an unknown slot),
+            # and ONLY that wheel: homing the others would throw away the channel they were restored on.
             if not skip_init:
-                try:
-                    self.emission_filter_wheel.home()
-                except Exception:
-                    # A filter-wheel homing failure must not brick the whole
-                    # microscope: the wheel controller leaves its tracked
-                    # position unchanged (and possibly stale) on failure, so
-                    # treat the position as unknown, come up anyway, and let the
-                    # operator re-home from the GUI rather than aborting startup
-                    # before the window even opens.
-                    _log.error(
-                        "Filter wheel homing failed during startup; continuing with the "
-                        "filter wheel position unknown. Re-home from the GUI before relying "
-                        "on filter selection.",
-                        exc_info=True,
-                    )
+                _home_filter_wheels(self.emission_filter_wheel, None)  # every configured wheel, as always
+            else:
+                for wheel_index in fw_config.indices:
+                    if not self.emission_filter_wheel.position_is_known(wheel_index):
+                        _home_filter_wheels(self.emission_filter_wheel, wheel_index)
         if self.piezo_stage and not skip_init:
-            self.piezo_stage.home()
+            if piezo_um is None:
+                self.piezo_stage.home()
+            else:
+                self.piezo_stage.adopt_position(piezo_um)
         if self.squid_laser_engine:
             # start() may raise if the USB device is missing — intentional hard fail
-            # when USE_SQUID_LASER_ENGINE=True so we don't silently disable it.
+            # when a laser engine is configured so we don't silently disable it.
             self.squid_laser_engine.start()
-            self.squid_laser_engine.wake_up_all()  # fire-and-forget
+            self.squid_laser_engine.on_startup()  # v1: wake all (TEC warm-up); v2: TECs on, arm, bring every line up
 
 
 class LowLevelDrivers:
@@ -317,7 +464,11 @@ class LowLevelDrivers:
 
 class Microscope:
     @staticmethod
-    def build_from_global_config(simulated: bool = False, skip_init: bool = False) -> "Microscope":
+    def build_from_global_config(
+        simulated: bool = False,
+        skip_init: bool = False,
+        confirm_objective_lowered: Optional[Callable[[bool], bool]] = None,
+    ) -> "Microscope":
         low_level_devices = LowLevelDrivers.build_from_global_config(simulated, skip_init=skip_init)
 
         # Per-component simulation for camera
@@ -325,11 +476,65 @@ class Microscope:
 
         stage_config = squid.config.get_stage_config()
         if control._def.USE_PRIOR_STAGE:
-            stage = PriorStage(sn=control._def.PRIOR_STAGE_SN, stage_config=stage_config)
+            stage = PriorStage(
+                sn=control._def.PRIOR_STAGE_SN,
+                stage_config=stage_config,
+                use_encoders=control._def.PRIOR_STAGE_USE_ENCODERS,
+                max_speed=control._def.PRIOR_STAGE_MAX_SPEED,
+                acceleration=control._def.PRIOR_STAGE_ACCELERATION,
+                max_speed_limit=control._def.PRIOR_STAGE_MAX_SPEED_LIMIT,
+                acceleration_limit=control._def.PRIOR_STAGE_ACCELERATION_LIMIT,
+            )
         else:
             if low_level_devices.microcontroller is None:
                 raise ValueError("For a cephla stage microscope, you must provide a microcontroller.")
             stage = CephlaStage(low_level_devices.microcontroller, stage_config)
+
+        if control._def.USE_PI_FOCUS_STAGE:
+            pi_simulated = _should_simulate(simulated, control._def.SIMULATE_PI_FOCUS_STAGE)
+            # Normalise SN to a string (the config reader may coerce an all-digit serial to int);
+            # treat only "" / None as "unset" so a numeric serial of 0 is not lost.
+            pi_sn = control._def.PI_FOCUS_STAGE_SN
+            pi_sn = str(pi_sn) if pi_sn not in (None, "") else None
+            z_stage = squid.stage.pi.connect_pi_focus_stage(
+                simulated=pi_simulated,
+                serialnum=pi_sn,
+                serial_port=control._def.PI_FOCUS_SERIAL_PORT or None,
+                baudrate=control._def.PI_FOCUS_BAUDRATE,
+                axis=control._def.PI_FOCUS_AXIS,
+                reference=control._def.PI_FOCUS_REFERENCE_ON_STARTUP and not skip_init,
+                velocity_mm_s=control._def.PI_FOCUS_VELOCITY_MM_S or None,
+                home_mm=control._def.OBJECTIVE_RETRACTED_POS_MM,
+                invert_z=control._def.PI_FOCUS_INVERT_Z,
+                home_to_positive_limit=control._def.PI_FOCUS_HOME_TO_POSITIVE_LIMIT,
+                z_travel_mm=control._def.PI_FOCUS_Z_TRAVEL_MM,
+                on_target_tolerance=(
+                    (
+                        control._def.PI_FOCUS_ON_TARGET_TOL_MIN_UM / 1000.0,
+                        control._def.PI_FOCUS_ON_TARGET_TOL_MAX_UM / 1000.0,
+                        control._def.PI_FOCUS_ON_TARGET_TOL_STEP_FRACTION,
+                    )
+                    if control._def.PI_FOCUS_ON_TARGET_TOL_MIN_UM
+                    else None
+                ),
+                sub_window_settle_s=control._def.PI_FOCUS_SUB_WINDOW_SETTLE_MS / 1000.0,
+                stage_config=stage_config,
+                profile_state_path=control._def.PI_FOCUS_PROFILE_STATE_PATH,
+            )
+            lift = None
+            if control._def.USE_Z_LIFT_STAGE:
+                if control._def.USE_PRIOR_STAGE:
+                    raise ValueError("USE_Z_LIFT_STAGE needs the Cephla stage: the lift is its Z stepper.")
+                lift = squid.stage.lift.LiftStage(
+                    low_level_devices.microcontroller,
+                    stage_config.Z_AXIS,
+                    min_mm=control._def.Z_LIFT_MIN_MM,
+                    max_mm=control._def.Z_LIFT_MAX_MM,
+                    lowered_mm=control._def.Z_LIFT_LOWERED_MM,
+                )
+            stage = squid.stage.pi.CombinedStage(xy_stage=stage, z_stage=z_stage, stage_config=stage_config, lift=lift)
+        elif control._def.USE_Z_LIFT_STAGE:
+            raise ValueError("USE_Z_LIFT_STAGE needs USE_PI_FOCUS_STAGE: the V-308 is the focus Z on a lift system.")
 
         addons = MicroscopeAddons.build_from_global_config(
             stage, low_level_devices.microcontroller, simulated=simulated, skip_init=skip_init
@@ -337,11 +542,37 @@ class Microscope:
 
         cam_trigger_log = squid.logging.get_logger("camera hw functions")
 
+        def rearm_camera_after_stalled_scan():
+            # The camera stopped signalling ready to the confocal unit. Re-applying hardware trigger mode
+            # (stop streaming, set the trigger, start streaming) re-arms it, as toggling the trigger mode did.
+            # Runs on the triggering thread inside send_trigger(), which holds the camera's (reentrant)
+            # trigger lock, so the check and the set are not interleaved with another thread's mode change.
+            try:
+                if camera.get_acquisition_mode() == CameraAcquisitionMode.HARDWARE_TRIGGER:
+                    camera.set_acquisition_mode(CameraAcquisitionMode.HARDWARE_TRIGGER)
+                    cam_trigger_log.warning("Re-armed the camera's hardware trigger after a stalled confocal scan")
+            except Exception as e:
+                cam_trigger_log.error(f"Could not re-arm the camera after a stalled confocal scan: {e}")
+
+        rcm_scan_trigger = RcmScanTrigger(
+            control._def.NL5_TRIGGER_TIMEOUT_S,
+            rearm=rearm_camera_after_stalled_scan,
+            frame_id=lambda: camera.get_frame_id(),
+        )
+
         def acquisition_camera_hw_trigger_fn(illumination_time: Optional[float]) -> bool:
             # NOTE(imo): If this succeeds, it means we sent the request,
             # but we didn't necessarily get confirmation of success.
             if addons.nl5 and control._def.NL5_USE_DOUT:
-                addons.nl5.start_acquisition()
+                # The confocal unit triggers the camera; a scan it cannot finish is aborted, not waited on.
+                # The timeout scales with the whole frame time (exposure plus readout), not just the exposure.
+                frame_time_ms = max(illumination_time or 0.0, camera.get_total_frame_time())
+                if not rcm_scan_trigger.trigger(addons.nl5, frame_time_ms / 1000.0):
+                    raise ConfocalScanFailedError(
+                        "The confocal scan stalled and re-arming the camera did not recover it "
+                        "(or an earlier aborted scan is still stuck)"
+                    )
+                return True
             else:
                 illumination_time_us = 1000.0 * illumination_time if illumination_time else 0
                 cam_trigger_log.debug(
@@ -367,13 +598,14 @@ class Microscope:
             hw_set_strobe_delay_ms_fn=acquisition_camera_hw_strobe_delay_fn,
         )
 
-        if control._def.USE_LDI_SERIAL_CONTROL and not simulated:
+        light_source = external_light_source(simulated)  # the tool's guard asks the same question
+        if light_source == LightSourceType.LDI:
             ldi = serial_peripherals.LDI()
 
             illumination_controller = IlluminationController(
                 low_level_devices.microcontroller, ldi.intensity_mode, ldi.shutter_mode, LightSourceType.LDI, ldi
             )
-        elif control._def.USE_CELESTA_ETHERNET_CONTROL and not simulated:
+        elif light_source == LightSourceType.CELESTA:
             celesta = control.celesta.CELESTA()
             illumination_controller = IlluminationController(
                 low_level_devices.microcontroller,
@@ -382,9 +614,11 @@ class Microscope:
                 LightSourceType.CELESTA,
                 celesta,
             )
-        elif control._def.USE_ANDOR_LASER_CONTROL and not simulated:
+        elif light_source == LightSourceType.AndorLaser:
             andor_laser = control.illumination_andor.AndorLaser(
-                control._def.ANDOR_LASER_VID, control._def.ANDOR_LASER_PID
+                control._def.ANDOR_LASER_VID,
+                control._def.ANDOR_LASER_PID,
+                active_blanking=control._def.USE_ANDOR_ACTIVE_BLANKING,
             )
             illumination_controller = IlluminationController(
                 low_level_devices.microcontroller,
@@ -393,6 +627,37 @@ class Microscope:
                 LightSourceType.AndorLaser,
                 andor_laser,
             )
+        elif light_source == LightSourceType.VersaLase:
+            if control._def.VORTRAN_SHUTTER_CONTROL_MODE == "TTL":
+                shutter_mode = ShutterControlMode.TTL
+            elif control._def.VORTRAN_SHUTTER_CONTROL_MODE == "Software":
+                shutter_mode = ShutterControlMode.Software
+            else:
+                raise ValueError(
+                    f"VORTRAN_SHUTTER_CONTROL_MODE must be 'TTL' or 'Software', got {control._def.VORTRAN_SHUTTER_CONTROL_MODE!r}"
+                )
+            versalase = control.illumination_versalase.VersaLase(
+                shutter_mode=shutter_mode,
+                ttl_input=control.illumination_versalase.TtlInput(control._def.VORTRAN_TTL_INPUT),
+            )
+            illumination_controller = IlluminationController(
+                low_level_devices.microcontroller,
+                IntensityControlMode.Software,
+                shutter_mode,
+                LightSourceType.VersaLase,
+                versalase,
+            )
+        elif light_source == LightSourceType.CephlaLaserEngineV2 and addons.squid_laser_engine is not None:
+            illumination_controller = IlluminationController(
+                low_level_devices.microcontroller,
+                IntensityControlMode.Software,
+                ShutterControlMode.TTL,
+                LightSourceType.CephlaLaserEngineV2,
+                addons.squid_laser_engine.light_source,
+            )
+            # the engine line for a wavelength is the port its TTL uses, so intensity and exposure reach the same line,
+            # and its intensity goes through the calibration the controller resolves; both read live
+            laser_engine_v2.wire_illumination(addons.squid_laser_engine, illumination_controller)
         else:
             illumination_controller = IlluminationController(low_level_devices.microcontroller)
 
@@ -404,6 +669,7 @@ class Microscope:
             low_level_drivers=low_level_devices,
             simulated=simulated,
             skip_init=skip_init,
+            confirm_objective_lowered=confirm_objective_lowered,
         )
 
     def __init__(
@@ -417,8 +683,24 @@ class Microscope:
         simulated: bool = False,
         skip_prepare_for_use: bool = False,
         skip_init: bool = False,
+        confirm_objective_lowered: Optional[Callable[[bool], bool]] = None,
     ):
         self._log = squid.logging.get_logger(self.__class__.__name__)
+        # Asked once at startup on a piezo-only system (no Qt here: the caller supplies the prompt), with whether the
+        # stage homes (else only an objective changer moves).
+        self._confirm_objective_lowered = confirm_objective_lowered
+        self.startup_homing: StartupHoming = StartupHoming.NOT_RUN
+        self._closed = False
+        self._closed_event = threading.Event()  # set by close(): ends a homing claim's wait for the stage to stop
+
+        # Who drives the stage: an acquisition, the loading-position move and the stay there, a control-server move,
+        # a home. Each takes it before moving anything, from whichever thread it starts on (squid.stage.reservation).
+        self.stage_motion = StageMotionReservation()
+        # The homing claim (claim_stage_homing): at most one at a time; other motion is refused while it is held.
+        self._stage_homing_lock = threading.Lock()
+        self._stage_homing_claim: Optional[StageHomingClaim] = None
+        self._stage_homing_listeners: List[Callable[[bool], None]] = []
+        self._stage_homing_blocker: Optional[Callable[[], Optional[str]]] = None
 
         self.stage: AbstractStage = stage
         self.camera: AbstractCamera = camera
@@ -432,8 +714,17 @@ class Microscope:
         self.objective_store: ObjectiveStore = ObjectiveStore()
         self._laser_af_controller = None
 
-        # Centralized config management
-        self.config_repo: ConfigRepository = ConfigRepository()
+        # Z lift (USE_Z_LIFT_STAGE): the Cephla Z stepper under the XY stage, with the V-308 as the focus Z.
+        self.z_lift: Optional[squid.stage.lift.LiftStage] = getattr(stage, "lift", None)
+        self.focus_wheel_router: Optional[squid.stage.lift.FocusWheelRouter] = None
+        if self.z_lift is not None:
+            self.z_lift.heights = squid.stage.lift.LiftHeights(control._def.Z_LIFT_HEIGHTS_PATH)
+            # The format the software starts with; the GUI repoints this at its sample format selector.
+            self.z_lift.current_format_fn = lambda: control._def.WELLPLATE_FORMAT
+
+        # Centralized config management (assigning through the property below also
+        # hands the same repository to the illumination controller).
+        self.config_repo = ConfigRepository()
 
         # Note: Migration from acquisition_configurations to user_profiles is handled
         # by run_auto_migration() in main_hcs.py before Microscope is created
@@ -472,9 +763,51 @@ class Microscope:
         if not skip_prepare_for_use:
             self._prepare_for_use(skip_init=skip_init)
 
+    @property
+    def config_repo(self) -> ConfigRepository:
+        """Centralized config repository, shared by every consumer in this microscope."""
+        return self._config_repo
+
+    @config_repo.setter
+    def config_repo(self, repo: ConfigRepository) -> None:
+        # One shared cache: keep the illumination controller reading the same
+        # repository so GUI-saved config edits take effect without a restart.
+        self._config_repo = repo
+        self.illumination_controller.config_repo = repo
+
+    def _confirm_startup_homing(self, skip_init: bool, warm: bool) -> bool:
+        """Piezo-only: the stop sign before startup moves what can hit the sample with the nosepiece up - the stage to
+        its X and Y limit switches (not on a restart, skip_init, nor on a warm start), or an objective changer, which
+        every startup turns to the default objective (a Xeryon re-homes first, even on a restart) with no Z motor to
+        clear the objective. True when the nosepiece was confirmed lowered, False when startup needs no confirmation.
+        Declined, or no one to ask: closes the hardware (construction fails, so no caller can) and raises, before
+        anything of startup runs."""
+        stage_homes = not skip_init and not warm and startup_needs_objective_prompt()
+        changer_moves = control._def.IS_PIEZO_ONLY and self.addons.objective_changer is not None
+        if not (stage_homes or changer_moves):
+            return False
+        if self._confirm_objective_lowered is None:
+            self._log.error("Piezo-only: no one to confirm the nosepiece is lowered; closing the hardware")
+            self.close()
+            raise ObjectiveNotLoweredError(
+                "Startup homing refused: piezo-only system and no one to confirm the objective is lowered; pass "
+                "confirm_objective_lowered"
+            )
+        if not self._confirm_objective_lowered(stage_homes):
+            self._log.info("Piezo-only: startup homing declined at the stop sign; closing the hardware")
+            self.close()
+            raise StartupHomingDeclined("Startup homing declined: the nosepiece was not lowered")
+        return True
+
     def _prepare_for_use(self, skip_init: bool = False):
+        mcu = self.low_level_drivers.microcontroller
+        warm = mcu is not None and mcu.startup_was_warm  # a warm start homes no stage axis
+        # Before anything moves: the piezo homes next (toward the sample), then X and Y go to their limit switches, then
+        # an objective changer homes and turns.
+        objective_lowered = self._confirm_startup_homing(skip_init, warm)
         self.low_level_drivers.prepare_for_use(skip_init=skip_init)
-        self.addons.prepare_for_use(skip_init=skip_init)
+        # A warm start leaves the piezo where the controller says it is (and homes it when the controller has no code)
+        self.addons.prepare_for_use(skip_init=skip_init, piezo_um=mcu.startup_piezo_um() if warm else None)
 
         # Configure serial watchdog for illumination safety (requires firmware v1.1+)
         if self.low_level_drivers.microcontroller:
@@ -528,20 +861,43 @@ class Microscope:
                     z_pos_mm=z_config.MAX_POSITION,
                     z_neg_mm=z_config.MIN_POSITION,
                 )
-                self.home_xyz()
+                if self.z_lift is not None:
+                    self._log.info(f"Setting Z lift limits: [{self.z_lift.min_mm},{self.z_lift.max_mm}]")
+                    self.z_lift.apply_limits()
+                if warm:
+                    # The controller vouched that the stage is still homed under this configuration (the
+                    # Microcontroller's startup query): no home_xyz and no lift raise. The stage stays where the last
+                    # session left it.
+                    self.startup_homing = StartupHoming.ALREADY_HOMED
+                else:
+                    self.home_xyz(objective_lowered=objective_lowered)
+                    self._raise_z_lift_to_sample_height()
+                    self.startup_homing = StartupHoming.HOMED
             except TimeoutError:
                 self._log.error("Hardware setup timed out, resetting microcontroller")
                 if self.low_level_drivers.microcontroller:
                     self.low_level_drivers.microcontroller.reset()
                 raise
 
+        if self.z_lift is not None and control._def.Z_LIFT_FOCUS_WHEEL_DRIVES_PI:
+            self._start_focus_wheel_router()
+
         if self.addons.objective_changer:
+            if (
+                control._def.USE_XERYON
+                and self.startup_homing is StartupHoming.ALREADY_HOMED
+                and squid.stage.utils.z_is_referenced()
+            ):
+                # A normal startup has homed (a V-308: retracted) Z by now; a warm one homed nothing, so Z is where
+                # the last session left it (after a crash, possibly at focus height). It retracts before the Xeryon
+                # moves. (A turret's home() retracts Z itself.)
+                squid.stage.utils.retract_objective(self.stage)
             # Xeryon always re-homes (findIndex is fast and required). The turret skips
             # homing on a software restart: the controller retains its position counter
             # across close()/re-init (the motor is de-energized but the drive stays
             # powered), so a re-home would just be wasted motion.
             if control._def.USE_XERYON or not skip_init:
-                self.addons.objective_changer.home()
+                self.addons.objective_changer.home()  # a turret homes with Z retracted and leaves it there
             if control._def.USE_XERYON:
                 self.addons.objective_changer.setSpeed(control._def.XERYON_SPEED)
             try:
@@ -683,27 +1039,30 @@ class Microscope:
         """
         using_software_trigger = self.live_controller.trigger_mode == control._def.TriggerMode.SOFTWARE
 
-        # turn on illumination and send trigger
-        if using_software_trigger:
-            self.live_controller.turn_on_illumination()
-            self._wait_for_microcontroller()
-            self.camera.send_trigger()
-        elif self.live_controller.trigger_mode == control._def.TriggerMode.HARDWARE:
-            self.low_level_drivers.microcontroller.send_hardware_trigger(
-                control_illumination=True, illumination_on_time_us=self.camera.get_exposure_time() * 1000
-            )
-
-        try:
-            # read a frame from camera
-            image = self.camera.read_frame()
-            if image is None:
-                self._log.error("camera.read_frame() returned None")
-                raise RuntimeError("Failed to acquire image: camera.read_frame() returned None")
-            return image
-        finally:
-            # always turn off illumination when using software trigger
+        with self.live_controller.use_current_channel("acquire_image") as light:  # wakes the line, opens its shutter
+            if not light.wait_until_ready():  # e.g. the 560 restarting after its idle-off: no dark image
+                raise RuntimeError("Failed to acquire image: the illumination did not become ready")
+            # turn on illumination and send trigger
             if using_software_trigger:
-                self.live_controller.turn_off_illumination()
+                self.live_controller.turn_on_illumination()
+                self._wait_for_microcontroller()
+                self.camera.send_trigger()
+            elif self.live_controller.trigger_mode == control._def.TriggerMode.HARDWARE:
+                self.low_level_drivers.microcontroller.send_hardware_trigger(
+                    control_illumination=True, illumination_on_time_us=self.camera.get_exposure_time() * 1000
+                )
+
+            try:
+                # read a frame from camera
+                image = self.camera.read_frame()
+                if image is None:
+                    self._log.error("camera.read_frame() returned None")
+                    raise RuntimeError("Failed to acquire image: camera.read_frame() returned None")
+                return image
+            finally:
+                # always turn off illumination when using software trigger
+                if using_software_trigger:
+                    self.live_controller.turn_off_illumination()
 
     def _get_channel_or_raise(self, objective: str, channel_name: str):
         config = self.live_controller.get_channel_by_name(objective, channel_name)
@@ -801,6 +1160,7 @@ class Microscope:
         NZ: int = 1,
         deltaZ_mm: float = 0.0,
         z_stacking_config: str = "FROM BOTTOM",
+        z_stack_order: str = "CHANNEL FIRST",
     ) -> List[str]:
         """Acquire a C+Z stack at the current position.
 
@@ -814,6 +1174,8 @@ class Microscope:
             NZ: Number of z-planes.
             deltaZ_mm: Z step size in mm (positive = upward).
             z_stacking_config: "FROM BOTTOM", "FROM CENTER", or "FROM TOP".
+            z_stack_order: "CHANNEL FIRST" (every channel at each z-plane) or
+                "Z FIRST" (the full z-stack in one channel before the next).
 
         Returns:
             List of saved file paths.
@@ -826,6 +1188,8 @@ class Microscope:
             raise ValueError(
                 f"Invalid z_stacking_config '{z_stacking_config}'. Must be one of: {VALID_Z_STACKING_CONFIGS}"
             )
+        if z_stack_order not in control._def.Z_STACK_ORDERS:
+            raise ValueError(f"Invalid z_stack_order '{z_stack_order}'. Must be one of: {control._def.Z_STACK_ORDERS}")
 
         Path(save_path).mkdir(parents=True, exist_ok=True)
 
@@ -838,25 +1202,42 @@ class Microscope:
         # Move to start of z-stack
         if NZ > 1 and z_stacking_config == "FROM CENTER":
             self.stage.move_z(-deltaZ * round((NZ - 1) / 2.0))
-            time.sleep(control._def.SCAN_STABILIZATION_TIME_MS_Z / 1000)
+            time.sleep(squid.stage.utils.z_stabilization_time_s())
+
+        def snap(config, z_level):
+            self.live_controller.set_microscope_mode(config)
+            self._wait_for_microcontroller()
+
+            image = self.acquire_image()
+
+            channel_name_safe = config.name.replace(" ", "_")
+            file_id = f"0_0_{z_level}_{channel_name_safe}"
+            saved_paths.append(self.save_image(image, str(Path(save_path) / file_id)))
+
+        def step_z(dz):
+            self.stage.move_z(dz)
+            time.sleep(squid.stage.utils.z_stabilization_time_s())
 
         saved_paths = []
         try:
-            for z_level in range(NZ):
-                for config in configs:
-                    self.live_controller.set_microscope_mode(config)
-                    self._wait_for_microcontroller()
-
-                    image = self.acquire_image()
-
-                    channel_name_safe = config.name.replace(" ", "_")
-                    file_id = f"0_0_{z_level}_{channel_name_safe}"
-                    saved = self.save_image(image, str(Path(save_path) / file_id))
-                    saved_paths.append(saved)
-
-                if z_level < NZ - 1:
-                    self.stage.move_z(deltaZ)
-                    time.sleep(control._def.SCAN_STABILIZATION_TIME_MS_Z / 1000)
+            if z_stack_order == "Z FIRST":
+                # Return to the stack start with an absolute move: a relative move back would not exactly
+                # undo the stack's steps (each move is rounded to microsteps), drifting channel by channel.
+                stack_start_mm = self.stage.get_pos().z_mm
+                for config_idx, config in enumerate(configs):
+                    if config_idx > 0 and NZ > 1:
+                        self.stage.move_z_to(stack_start_mm)
+                        time.sleep(squid.stage.utils.z_stabilization_time_s())
+                    for z_level in range(NZ):
+                        snap(config, z_level)
+                        if z_level < NZ - 1:
+                            step_z(deltaZ)
+            else:
+                for z_level in range(NZ):
+                    for config in configs:
+                        snap(config, z_level)
+                    if z_level < NZ - 1:
+                        step_z(deltaZ)
         finally:
             # Always return Z to starting position
             try:
@@ -867,15 +1248,182 @@ class Microscope:
         self._log.info(f"Acquired {len(saved_paths)} images ({len(configs)} channels x {NZ} z-planes)")
         return saved_paths
 
-    def home_xyz(self) -> None:
-        """Home the X, Y, and Z axes based on configuration settings.
+    @property
+    def stage_homing_in_progress(self) -> bool:
+        """True while a homing claim is held: other motion is refused and live stays paused."""
+        return self._stage_homing_claim is not None
 
-        Homes Z first if enabled, then performs a coordinated X/Y homing sequence
-        that avoids the plate clamp actuation post by moving Y first, homing X,
-        moving X clear, then homing Y.
+    def add_stage_homing_listener(self, listener: Callable[[bool], None]) -> None:
+        """Call listener(True) when a homing claim is taken and listener(False) when it is released, from whichever
+        thread takes or releases it. A claim's False always comes before the next claim's True. listener(False) runs
+        just before the claim clears: stage_homing_in_progress is still True then, and a claim taken from the
+        listener is refused."""
+        self._stage_homing_listeners.append(listener)
+
+    def set_stage_homing_blocker(self, blocker: Optional[Callable[[], Optional[str]]]) -> None:
+        """blocker() says why the stage must not home now (e.g. "an acquisition is running"), or returns None.
+        Every claim_stage_homing consults it first, whoever claims (the GUI, the control server, a script): one
+        exclusion for every home. No Qt here: the caller supplies it. It runs on whichever thread claims, with no
+        lock held, so it must only read plain state (flags, thread liveness), never touch a widget or send a
+        command. None removes it."""
+        self._stage_homing_blocker = blocker
+
+    def claim_stage_homing(self, operation: str) -> StageHomingClaim:
+        """Take the stage for one homing operation: pause live and refuse other motion until the claim is released
+        (StageHomingClaim.release_when_stopped). Raises StageHomingRefused, with nothing claimed, while the blocker
+        (set_stage_homing_blocker) gives a reason, and StageHomingInProgressError if a claim is already held."""
+        blocker = self._stage_homing_blocker
+        reason = blocker() if blocker is not None else None
+        if reason:
+            self._log.info(f"{operation} refused: {reason}")
+            raise StageHomingRefused(operation, reason)
+        with self._stage_homing_lock:
+            if self._stage_homing_claim is not None:
+                raise StageHomingInProgressError("stage homing in progress")
+            try:
+                # The claim holds the stage-motion reservation: refused while anything else drives the stage (an
+                # acquisition, the loading position, a control-server move), and refusing them while it homes.
+                hold = self.stage_motion.take(STAGE_HOMING)
+            except StageMotionRefused as e:
+                self._log.info(f"{operation} refused: {e.reason}")
+                raise StageHomingRefused(operation, e.reason) from None
+            claim = StageHomingClaim(self, operation, hold)
+            self._stage_homing_claim = claim
+        try:
+            claim.was_live = self.live_controller.is_live
+            if claim.was_live:
+                self.stop_live()
+        except BaseException:
+            # Nothing has moved under this claim, and the caller never gets it to release: give it back now.
+            self._clear_stage_homing_claim(claim)
+            raise
+        self._log.info(f"{operation}: stage homing claimed (live was {'on' if claim.was_live else 'off'})")
+        self._notify_stage_homing_listeners(True)
+        return claim
+
+    def _clear_stage_homing_claim(self, claim: StageHomingClaim) -> None:
+        with self._stage_homing_lock:
+            if self._stage_homing_claim is claim:
+                self._stage_homing_claim = None
+            claim.hold.release()
+
+    def release_stage_motion_when_stopped(self, hold: StageMotionHold, after_failed_move: bool = False) -> None:
+        """Give hold back once the stage reports it stopped (AbstractStage.reports_stopped), from a watcher thread: the
+        hold of a move started without waiting for it, or of a move that raised with its command sent
+        (after_failed_move: a timeout leaves the controller moving), covers the motion, not just the call. A stage that
+        never reports stopped keeps it held (a homing claim does the same); the watcher ends if the microscope
+        closes."""
+        if after_failed_move:
+            hold.reason = STAGE_UNSETTLED
+            self._log.error(f"{STAGE_UNSETTLED}: stage moves stay refused until it does")
+
+        def release_once_stopped():
+            while not self._stage_reports_stopped():
+                if self._closed_event.wait(STAGE_STOP_POLL_S):
+                    return
+            hold.release()
+
+        threading.Thread(target=release_once_stopped, daemon=True, name="stage-motion-release").start()
+
+    def _end_stage_homing(self, claim: StageHomingClaim) -> None:
+        """StageHomingClaim's release, once the stage reported it stopped: resume live if it was running before, tell
+        the listeners, and only then clear the claim.
+
+        The claim stays held until the end, so a new claim (which is refused until the clear) always finds live as
+        this one left it and is announced after this one's False. No lock is held while start_live() or the listeners
+        run: a claim attempted from them is refused, it cannot deadlock.
         """
-        if control._def.HOMING_ENABLED_Z:
-            self.stage.home(x=False, y=False, z=True, theta=False)
+        try:
+            if claim.was_live and not self._closed:
+                try:
+                    self.start_live()
+                except Exception as e:
+                    self._log.error(f"Could not resume live after {claim.operation}: {e}")
+            self._log.info(f"{claim.operation}: the stage reports stopped; stage homing released")
+            self._notify_stage_homing_listeners(False)
+        finally:
+            self._clear_stage_homing_claim(claim)
+
+    def _notify_stage_homing_listeners(self, active: bool) -> None:
+        for listener in list(self._stage_homing_listeners):
+            try:
+                listener(active)
+            except Exception as e:
+                self._log.error(f"Stage homing listener failed: {e}")
+
+    def _stage_reports_stopped(self) -> bool:
+        try:
+            return self.stage.reports_stopped() is True
+        except Exception as e:
+            self._log.debug(f"Asking the stage whether it stopped failed: {e}")
+            return False
+
+    def _refuse_motion_while_homing(self) -> None:
+        if self.stage_homing_in_progress:
+            raise StageHomingInProgressError("stage homing in progress")
+
+    def home_xyz(self, objective_lowered: bool = False, claim: Optional[StageHomingClaim] = None) -> None:
+        """Home the X, Y, and Z axes based on configuration settings, holding a homing claim (taken here unless one
+        is passed in) while it runs.
+
+        On a piezo-only system an XY home needs objective_lowered=True, checked before anything moves. Taking the
+        claim raises StageHomingRefused, with nothing moved, while the homing blocker gives a reason
+        (set_stage_homing_blocker). A claim passed in belongs to this call: it is released (once the stage reports
+        stopped) on every exit, a refused confirmation included.
+        """
+        try:
+            self._require_home_confirmation(objective_lowered, "Home XYZ")
+            if claim is None:
+                claim = self.claim_stage_homing("Home XYZ")
+            self._home_xyz(objective_lowered)
+        finally:
+            if claim is not None:
+                claim.release_when_stopped()
+
+    def home_stage(self, objective_lowered: bool = False, claim: Optional[StageHomingClaim] = None) -> None:
+        """Home stage: home_xyz, then finish as startup does with no cached position - the Z lift to the sample
+        format's working height and, when Z is referenced, Z to its safety position. Claim and confirmation as
+        home_xyz."""
+        try:
+            self._require_home_confirmation(objective_lowered, "Home stage")
+            if claim is None:
+                claim = self.claim_stage_homing("Home stage")
+            self._home_xyz(objective_lowered)
+            self._raise_z_lift_to_sample_height()
+            if squid.stage.utils.z_is_referenced():
+                squid.stage.utils.move_z_axis_to_safety_position(self.stage)
+        finally:
+            if claim is not None:
+                claim.release_when_stopped()
+
+    @staticmethod
+    def _require_home_confirmation(objective_lowered: bool, operation: str) -> None:
+        # First, before the Z home, the lift, the V-308 retract and the Y +20 mm move.
+        if control._def.HOMING_ENABLED_X and control._def.HOMING_ENABLED_Y:
+            require_objective_lowered(objective_lowered, operation)
+
+    def _home_xyz(self, objective_lowered: bool) -> None:
+        """The homing sequence. Homes Z first if enabled, then (for a V-308 focus stage) ensures Z is referenced and
+        retracts it to the objective-clear end before moving XY, then performs a coordinated
+        X/Y homing sequence that avoids the plate clamp actuation post by moving Y first,
+        homing X, moving X clear, then homing Y. Moves through self.stage, never the refusing Microscope methods.
+        """
+        if control._def.HOMING_ENABLED_Z and not control._def.USE_PI_FOCUS_STAGE:
+            self.stage.home(x=False, y=False, z=True, theta=False, objective_lowered=objective_lowered)
+
+        # Z lift: down to its bottom sensor first, taking the sample away from the objective before anything moves.
+        if self.z_lift is not None:
+            self.z_lift.home()
+
+        # The V-308 voice coil has no self-locking, so before sweeping XY make sure the objective
+        # is clear: home(z) references-if-needed and drives Z to the retracted position
+        # (the positive travel limit when PI_FOCUS_HOME_TO_POSITIVE_LIMIT is set, e.g. an upright
+        # system; otherwise OBJECTIVE_RETRACTED_POS_MM). Gated on the PI stage so Cephla/Prior
+        # behaviour is unchanged.
+        if control._def.USE_PI_FOCUS_STAGE:
+            self._log.info("Homing Z (V-308) to the retracted position before XY homing.")
+            self.stage.home(x=False, y=False, z=True, theta=False, objective_lowered=objective_lowered)
+
         if control._def.HOMING_ENABLED_X and control._def.HOMING_ENABLED_Y:
             # The plate clamp actuation post can get in the way of homing if we start with
             # the stage in "just the wrong" position.  Blindly moving the Y out 20, then home x
@@ -888,11 +1436,47 @@ class Microscope:
             # case.
             self._log.info("Moving y+20, then x->home->+50 to make sure system is clear for homing.")
             self.stage.move_y(20)
-            self.stage.home(x=True, y=False, z=False, theta=False)
+            self.stage.home(x=True, y=False, z=False, theta=False, objective_lowered=objective_lowered)
             self.stage.move_x(50)
 
             self._log.info("Homing the Y axis...")
-            self.stage.home(x=False, y=True, z=False, theta=False)
+            self.stage.home(x=False, y=True, z=False, theta=False, objective_lowered=objective_lowered)
+
+    def _raise_z_lift_to_sample_height(self) -> None:
+        """After homing, raise the Z lift to the working height saved for the sample format; with none it stays
+        lowered. Not when Squid was closed at the loading position: the GUI starts there again, lift lowered."""
+        if self.z_lift is None:
+            return
+        if squid.stage.utils.load_loading_state() is not None:
+            self._log.info("Squid was closed at the loading position: the Z lift stays lowered.")
+            return
+        sample_format = self.z_lift.current_format()
+        height = self.z_lift.sample_height_mm()
+        if height is None:
+            self._log.info(f"Z lift: no height saved for {sample_format}, leaving it lowered.")
+            return
+        self._log.info(f"Z lift: raising to the {sample_format} height, {height:.3f} mm.")
+        self.z_lift.move_to(height)
+
+    def _start_focus_wheel_router(self) -> None:
+        """Hand the control panel's focus wheel to the V-308 (it would otherwise move the lift)."""
+        mcu = self.low_level_drivers.microcontroller
+        if not mcu.supports_focus_wheel_to_host():
+            version = ".".join(str(v) for v in mcu.firmware_version)
+            needed = ".".join(str(v) for v in control._def.FOCUS_WHEEL_TO_HOST_MIN_FIRMWARE)
+            self._log.warning(
+                f"Firmware {version} cannot route the focus wheel to the V-308 (needs {needed}); "
+                "the focus wheel keeps moving the Z lift."
+            )
+            return
+        mm_per_tick = squid.stage.lift.default_focus_wheel_mm_per_tick(squid.config.get_stage_config().Z_AXIS)
+        self.focus_wheel_router = squid.stage.lift.FocusWheelRouter(
+            mcu,
+            self.stage.z_stage,
+            mm_per_tick,
+            max_speed_mm_s=control._def.PI_FOCUS_WHEEL_MAX_SPEED_UM_S / 1000.0,
+        )
+        self.focus_wheel_router.start()
 
     def move_x(self, distance: float, blocking: bool = True) -> None:
         """Move the stage by a relative distance along the X axis.
@@ -900,7 +1484,11 @@ class Microscope:
         Args:
             distance: Distance to move in mm (positive or negative).
             blocking: If True, wait for movement to complete before returning.
+
+        Raises:
+            StageHomingInProgressError: While the stage is homing.
         """
+        self._refuse_motion_while_homing()
         self.stage.move_x(distance, blocking=blocking)
 
     def move_y(self, distance: float, blocking: bool = True) -> None:
@@ -909,8 +1497,25 @@ class Microscope:
         Args:
             distance: Distance to move in mm (positive or negative).
             blocking: If True, wait for movement to complete before returning.
+
+        Raises:
+            StageHomingInProgressError: While the stage is homing.
         """
+        self._refuse_motion_while_homing()
         self.stage.move_y(distance, blocking=blocking)
+
+    def move_z(self, distance: float, blocking: bool = True) -> None:
+        """Move the stage by a relative distance along the Z axis.
+
+        Args:
+            distance: Distance to move in mm (positive or negative).
+            blocking: If True, wait for movement to complete before returning.
+
+        Raises:
+            StageHomingInProgressError: While the stage is homing.
+        """
+        self._refuse_motion_while_homing()
+        self.stage.move_z(distance, blocking=blocking)
 
     def move_x_to(self, position: float, blocking: bool = True) -> None:
         """Move the stage to an absolute X position.
@@ -918,7 +1523,11 @@ class Microscope:
         Args:
             position: Target position in mm.
             blocking: If True, wait for movement to complete before returning.
+
+        Raises:
+            StageHomingInProgressError: While the stage is homing.
         """
+        self._refuse_motion_while_homing()
         self.stage.move_x_to(position, blocking=blocking)
 
     def move_y_to(self, position: float, blocking: bool = True) -> None:
@@ -927,7 +1536,11 @@ class Microscope:
         Args:
             position: Target position in mm.
             blocking: If True, wait for movement to complete before returning.
+
+        Raises:
+            StageHomingInProgressError: While the stage is homing.
         """
+        self._refuse_motion_while_homing()
         self.stage.move_y_to(position, blocking=blocking)
 
     def get_x(self) -> float:
@@ -977,7 +1590,11 @@ class Microscope:
         Args:
             z_mm: Target position in mm.
             blocking: If True, wait for movement to complete before returning.
+
+        Raises:
+            StageHomingInProgressError: While the stage is homing.
         """
+        self._refuse_motion_while_homing()
         self.stage.move_z_to(z_mm, blocking=blocking)
 
     def start_live(self) -> None:
@@ -1011,13 +1628,42 @@ class Microscope:
 
         Attempts to cleanly shut down all hardware components. Errors during
         shutdown are logged but do not prevent other components from being closed.
+        Calling close() more than once is a no-op.
         """
+        if self._closed:
+            return
+        self._closed = True
+        self._closed_event.set()  # a homing claim waiting for the stage to stop gives up
+
         try:
             self.stop_live()
         except Exception as e:
             self._log.warning(f"Error stopping live view during close: {e}")
 
+        # Turn an external light source's lines off first, while everything else is still connected.
+        try:
+            self.illumination_controller.close()
+        except Exception as e:
+            self._log.warning(f"Error closing illumination: {e}")
+
+        if self.focus_wheel_router is not None:
+            try:
+                self.focus_wheel_router.stop()  # the wheel stays in TO_HOST: with no Squid it moves nothing
+            except Exception as e:
+                self._log.warning(f"Error stopping the focus wheel router: {e}")
+
+        try:
+            self.stage.close()  # stage-owned transports, e.g. the PI C-414 serial handle
+        except Exception as e:
+            self._log.warning(f"Error closing stage: {e}")
+
         if self.low_level_drivers.microcontroller:
+            try:
+                # A lock the GUI set (a Z lift system at the loading position) is not left behind: with Squid
+                # closed the joystick works on its own again.
+                self.low_level_drivers.microcontroller.unlock_panel()
+            except Exception as e:
+                self._log.warning(f"Error unlocking the control panel: {e}")
             try:
                 self.low_level_drivers.microcontroller.close()
             except Exception as e:
@@ -1041,6 +1687,18 @@ class Microscope:
             except Exception as e:
                 self._log.warning(f"Error closing squid laser engine: {e}")
 
+        if self.addons.dragonfly is not None:
+            try:
+                self.addons.dragonfly.close()
+            except Exception as e:
+                self._log.warning(f"Error closing Dragonfly: {e}")
+
+        if self.addons.fluidics is not None:
+            try:
+                self.addons.fluidics.close()
+            except Exception as e:
+                self._log.warning(f"Error closing fluidics: {e}")
+
         try:
             self.camera.close()
         except Exception as e:
@@ -1053,7 +1711,11 @@ class Microscope:
             x: Target X position in mm.
             y: Target Y position in mm.
             z: Target Z position in mm.
+
+        Raises:
+            StageHomingInProgressError: While the stage is homing.
         """
+        self._refuse_motion_while_homing()
         self.move_x_to(x)
         self.move_y_to(y)
         self.move_z_to(z)
@@ -1090,7 +1752,11 @@ class Microscope:
 
         Args:
             objective: Name of the objective to set as current.
+
+        Raises:
+            StageHomingInProgressError: While the stage is homing.
         """
+        self._refuse_motion_while_homing()
         self.objective_store.set_current_objective(objective)
         # Reload laser AF config for the new objective
         if self._laser_af_controller is not None:

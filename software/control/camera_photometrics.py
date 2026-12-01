@@ -399,7 +399,7 @@ class PhotometricsCamera(AbstractCamera):
                 f"Unknown acquisition mode: {PhotometricsCamera._TRIGGER_CODE_MAPPING_KINETIX[self._camera.exp_mode]}"
             )
 
-    def send_trigger(self, illumination_time: Optional[float] = None):
+    def _send_trigger_imp(self, illumination_time: Optional[float] = None):
         if self.get_acquisition_mode() == CameraAcquisitionMode.HARDWARE_TRIGGER and not self._hw_trigger_fn:
             raise CameraError("In HARDWARE_TRIGGER mode, but no hw trigger function given.")
 
@@ -421,7 +421,7 @@ class PhotometricsCamera(AbstractCamera):
             except Exception as e:
                 raise CameraError(f"Failed to send software trigger: {e}")
 
-    def get_ready_for_trigger(self) -> bool:
+    def _get_ready_for_trigger_imp(self) -> bool:
         if time.time() - self._last_trigger_timestamp > 1.5 * ((self.get_total_frame_time() + 4) / 1000.0):
             self._trigger_sent.clear()
         return not self._trigger_sent.is_set()

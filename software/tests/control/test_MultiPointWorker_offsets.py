@@ -36,6 +36,9 @@ class _Stub:
 
     _Z_OFFSET_EPS_UM = MultiPointWorker._Z_OFFSET_EPS_UM
     _reset_channel_z_offset = MultiPointWorker._reset_channel_z_offset
+    # perform_autofocus delegates its reflection branch to these
+    _laser_af_anchor = MultiPointWorker._laser_af_anchor
+    _save_laser_af_diagnostic = MultiPointWorker._save_laser_af_diagnostic
     _move_z_for_offset = MultiPointWorker._move_z_for_offset
 
     def _apply_channel_z_offset(self, config, af_succeeded: bool = True):
@@ -363,6 +366,9 @@ def _af_stub(*, move_to_target_result=True, move_to_target_raises=False):
         w.laser_auto_focus_controller.move_to_target.return_value = move_to_target_result
     w._laser_af_successes = 0
     w._laser_af_failures = 0
+    # perform_autofocus reads this per-region target map (empty -> target 0.0, the
+    # pre-existing behavior); the real worker sets it in __init__.
+    w.region_laser_af_offsets = {}
     w.perform_autofocus = MultiPointWorker.perform_autofocus.__get__(w)
     return w
 
