@@ -15,17 +15,20 @@ jobs:
   install-and-test:
     permissions:
       contents: read
-    name: Ubuntu ${{ matrix.ubuntu }} (${{ matrix.part }})
+    name: Ubuntu ${{ matrix.ubuntu }} (${{ matrix.part }}) probe ${{ matrix.probe }}
     # Each supported release installs with its own setup script on its own runner.
     runs-on: ubuntu-${{ matrix.ubuntu }}
     strategy:
       # Let every shard finish, so one run lists all the failures.
       fail-fast: false
       matrix:
-        ubuntu: ["22.04", "24.04"]
-        # The main suite split three ways by whole test file (tests/sharding.py), plus the GUI tests
-        # that need their own processes.
-        part: ["1/3", "2/3", "3/3", "gui"]
+        # PROBE (this branch only), round 5. No Python file differs from the tree that crashes. The one shard
+        # that crashes runs four times as it is. After a crash, gdb reads the core dump: a native backtrace of
+        # every thread, and a script that reads the registers at the call to address 0 to name the object the
+        # timer event was for.
+        ubuntu: ["24.04"]
+        part: ["3/3"]
+        probe: ["who1", "who2", "who3", "who4"]
     env:
         DISPLAY: ":99.0"
         # 24.04's Python is externally managed (PEP 668): the pip calls in the steps below need this, as
@@ -65,18 +68,210 @@ jobs:
         # The setup script installs the latest tensorstore; CI keeps master's pinned version.
         # No numpy pin: this branch's stack (napari 0.7, opencv 5) needs NumPy 2.
         run: python3 -m pip install "tensorstore==0.1.78"
+      - name: Keep core dumps as files, and install gdb
+        run: |
+          sudo mkdir -p /tmp/cores && sudo chmod 777 /tmp/cores
+          sudo sysctl -w kernel.core_pattern=/tmp/cores/core.%e.%p
+          sudo apt-get install -y gdb
       - name: Run the tests
-        # SQUID_PYTEST_HARD_EXIT: belt-and-braces against segfaults during
-        # interpreter shutdown AFTER all tests pass (Qt destructor order vs
-        # Python GC — the same crash main_hcs.py avoids with os._exit()). The
-        # conftest hook hard-exits with pytest's real status once the session
-        # is complete, so real test failures still fail the step.
-        if: matrix.part != 'gui'
-        run: python3 -m pytest --ignore=tests/control/test_HighContentScreeningGui.py --ignore=tests/control/test_objective_swap_gui.py
+        # The command and its environment are those of the tree that crashes; only the core size limit is new.
+        run: |
+          ulimit -c unlimited
+          python3 -m pytest --ignore=tests/control/test_HighContentScreeningGui.py --ignore=tests/control/test_objective_swap_gui.py
         working-directory: ./software
         env:
           SQUID_PYTEST_HARD_EXIT: "1"
           SQUID_TEST_SHARD: ${{ matrix.part }}
+      - name: Native backtrace of every thread, from the core dump
+        if: failure()
+        run: |
+          ls -la /tmp/cores || true
+          for core in /tmp/cores/core.*; do
+            [ -f "$core" ] || continue
+            echo "===== $core ====="
+            gdb -q -batch -ex "info threads" -ex "thread apply all bt 45" "$(readlink -f "$(command -v python3)")" "$core" 2>&1 | head -n 700
+          done
+      - name: Name the object the timer event was for, from the core dump
+        if: failure()
+        run: |
+          cat > /tmp/who.py <<'PYEOF'
+          # Run by gdb on the core dump of the crashed pytest process: which object was the timer event for?
+          # The Qt libraries are the stripped pip wheels, so nothing is read by name: registers and memory only.
+          import traceback
+
+          import gdb
+
+          inferior = gdb.selected_inferior()
+          ALL_REGISTERS = ["rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"]
+          KEPT_ACROSS_CALLS = ["rbx", "rbp", "r12", "r13", "r14", "r15"]
+
+
+          def word(address):
+              try:
+                  return int.from_bytes(bytes(inferior.read_memory(address, 8)), "little")
+              except Exception:
+                  return None
+
+
+          def text_at(address):
+              for size in (64, 24, 8):
+                  try:
+                      raw = bytes(inferior.read_memory(address, size)).split(b"\0", 1)[0]
+                  except Exception:
+                      continue
+                  if 2 <= len(raw) < size and all(32 < byte < 127 for byte in raw):
+                      return raw.decode("ascii")
+                  return None
+              return None
+
+
+          def where(address):
+              """The symbol or the library an address is in; '' for the heap, the stack or nothing."""
+              if address is None or address < 65536:
+                  return ""
+              try:
+                  found = gdb.execute("info symbol %d" % address, to_string=True).strip()
+                  if found and not found.startswith("No symbol"):
+                      return found
+              except Exception:
+                  pass
+              try:
+                  library = gdb.solib_name(address)
+              except Exception:
+                  library = None
+              return ("in " + library.rsplit("/", 1)[-1]) if library else ""
+
+
+          def python_type(address):
+              """The type name, if this address looks like a Python object (ob_type at +8, tp_name at +24)."""
+              if address is None or address < 65536 or address % 8:
+                  return None
+              type_object = word(address + 8)
+              if type_object is None or type_object < 65536 or type_object % 8:
+                  return None
+              name = word(type_object + 24)
+              if name is None or name < 65536:
+                  return None
+              found = text_at(name)
+              if found and all(char.isalnum() or char in "._" for char in found):
+                  return found
+              return None
+
+
+          def describe(value):
+              notes = []
+              place = where(value)
+              if place:
+                  notes.append(place)
+              first = word(value) if value is not None and value >= 65536 else None
+              if first is not None and not place:
+                  target = where(first)
+                  if target:
+                      notes.append("-> first word: " + target)
+                  kind = python_type(value)
+                  if kind:
+                      notes.append("-> Python object of type " + kind)
+              return "  ".join(notes)
+
+
+          seen = set()
+
+
+          def dump(address, words, indent, follow):
+              for index in range(words):
+                  value = word(address + 8 * index)
+                  if value is None:
+                      print("%s+0x%02x  <cannot be read>" % (indent, 8 * index))
+                      return
+                  print("%s+0x%02x  0x%016x  %s" % (indent, 8 * index, value, describe(value)))
+                  if follow and value >= 65536 and not where(value) and word(value) is not None and value not in seen:
+                      seen.add(value)
+                      dump(value, 8, indent + "        ", False)
+
+
+          def show_frame(index, frame, registers, words):
+              print("")
+              print("=== frame %d  pc=0x%x  %s" % (index, frame.pc(), frame.name() or where(frame.pc())))
+              frame.select()
+              for register in registers:
+                  try:
+                      value = int(frame.read_register(register)) & 0xFFFFFFFFFFFFFFFF
+                  except Exception as error:
+                      print("%s: %s" % (register, error))
+                      continue
+                  print("%s = 0x%016x  %s" % (register, value, describe(value)))
+                  if value >= 65536 and not where(value) and word(value) is not None and value not in seen and register != "rsp":
+                      seen.add(value)
+                      dump(value, words, "    ", True)
+
+
+          def call_site(frame):
+              """The instructions that end at this frame's return address: which call went to address 0."""
+              place = where(frame.pc())
+              print("")
+              print("--- code before 0x%x (%s)" % (frame.pc(), place))
+              offset = None
+              if " + " in place:
+                  try:
+                      offset = int(place.split(" + ", 1)[1].split()[0])
+                  except Exception:
+                      offset = None
+              try:
+                  if offset is not None and offset < 4000:
+                      listing = gdb.execute("disassemble %d,%d" % (frame.pc() - offset, frame.pc() + 8), to_string=True)
+                      print("\n".join(listing.splitlines()[-28:]))
+                  else:
+                      print(gdb.execute("x/8i %d" % (frame.pc() - 24), to_string=True))
+              except Exception as error:
+                  print("no listing: %s" % error)
+
+
+          def main():
+              gdb.execute("thread 1")
+              frames = []
+              frame = gdb.newest_frame()
+              while frame is not None and len(frames) < 14:
+                  frames.append(frame)
+                  frame = frame.older()
+              print("##### who.py: the frames of the main thread")
+              for index, frame in enumerate(frames):
+                  print("#%d  0x%x  %s" % (index, frame.pc(), frame.name() or where(frame.pc())))
+              zero = next((index for index, frame in enumerate(frames) if frame.pc() == 0), None)
+              if zero is None:
+                  print("no frame at address 0: nothing more to read")
+                  return
+              print("")
+              print("##### every register at the call to address 0 (frame %d). On x86-64, rdi is the object a method was" % zero)
+              print("##### called on, rsi its first argument, and rax often the table the method was looked up in.")
+              show_frame(zero, frames[zero], ALL_REGISTERS, 16)
+              print("")
+              print("--- the stack at the call (the first word is the return address)")
+              dump(int(frames[zero].read_register("rsp")) & 0xFFFFFFFFFFFFFFFF, 24, "    ", False)
+              for index in range(zero + 1, min(zero + 3, len(frames))):
+                  call_site(frames[index])
+              print("")
+              print("##### registers that survive a call, in the callers (the receiver and the timer are kept in some of them)")
+              for index in range(zero + 1, min(zero + 7, len(frames))):
+                  show_frame(index, frames[index], KEPT_ACROSS_CALLS, 12)
+              print("")
+              print("##### where the Qt and Python libraries are loaded")
+              for line in gdb.execute("info sharedlibrary", to_string=True).splitlines():
+                  if any(part in line for part in ("Qt6", "PyQt6", "sip", "libpython", "From")):
+                      print(line)
+
+
+          try:
+              main()
+          except Exception:
+              traceback.print_exc()
+          PYEOF
+          for core in /tmp/cores/core.*; do
+            [ -f "$core" ] || continue
+            echo "===== who: $core ====="
+            gdb -q -batch -x /tmp/who.py "$(readlink -f "$(command -v python3)")" "$core" 2>&1 | head -n 3500
+          done
+          echo "===== versions ====="
+          python3 -m pip list 2>/dev/null | grep -i -E "^(pyqtgraph|PyQt6|PyQt6-Qt6|PyQt6-sip|pytest-qt|qtpy|napari|vispy|superqt|pytest|numpy) " || true
       - name: Run the GUI test in its own process
         if: matrix.part == 'gui'
         # Own invocation: the full-application GUI test leaves Qt/thread state
