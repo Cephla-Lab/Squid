@@ -118,10 +118,7 @@
   "F541 f-string without any placeholders"
  ],
  "control/core/live_controller.py": [
-  "F403 `from control._def import *` used; unable to detect undefined names",
-  "SQ002 `LED_MATRIX_B_FACTOR` is a copy of control._def.LED_MATRIX_B_FACTOR, which the program changes while it runs: read `control._def.LED_MATRIX_B_FACTOR`",
-  "SQ002 `LED_MATRIX_G_FACTOR` is a copy of control._def.LED_MATRIX_G_FACTOR, which the program changes while it runs: read `control._def.LED_MATRIX_G_FACTOR`",
-  "SQ002 `LED_MATRIX_R_FACTOR` is a copy of control._def.LED_MATRIX_R_FACTOR, which the program changes while it runs: read `control._def.LED_MATRIX_R_FACTOR`"
+  "F403 `from control._def import *` used; unable to detect undefined names"
  ],
  "control/core/memory_profiler.py": [
   "F541 f-string without any placeholders",
@@ -150,9 +147,7 @@
   "F403 `from control._def import *` used; unable to detect undefined names",
   "F541 f-string without any placeholders",
   "F841 Local variable `result` is assigned to but never used",
-  "F841 Local variable `stack_start` is assigned to but never used",
-  "SQ002 `MULTIPOINT_AUTOFOCUS_CHANNEL` is a copy of control._def.MULTIPOINT_AUTOFOCUS_CHANNEL, which the program changes while it runs: read `control._def.MULTIPOINT_AUTOFOCUS_CHANNEL`",
-  "SQ002 `MULTIPOINT_AUTOFOCUS_CHANNEL` is a copy of control._def.MULTIPOINT_AUTOFOCUS_CHANNEL, which the program changes while it runs: read `control._def.MULTIPOINT_AUTOFOCUS_CHANNEL`"
+  "F841 Local variable `stack_start` is assigned to but never used"
  ],
  "control/core/scan_coordinates.py": [
   "F841 Local variable `actual_scan_height_mm` is assigned to but never used",
@@ -286,9 +281,6 @@
   "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
   "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
   "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
-  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
-  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
-  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
   "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason"
  ],
  "control/models/filter_wheel_config.py": [
@@ -351,9 +343,9 @@
   "F401 `scipy.ndimage.filters.laplace` imported but unused",
   "F841 Local variable `rect` is assigned to but never used"
  ],
- "control/widgets.py": [
-  "F401 `control.core.mosaic_utils.format_well_id` imported but unused",
-  "F401 `control.microcontroller.Microcontroller` imported but unused",
+ "control/widgets/__init__.py": [
+  "F401 `control.core.mosaic_utils.format_well_id` imported but unused; consider removing, adding to `__all__`, or using a redundant alias",
+  "F401 `control.microcontroller.Microcontroller` imported but unused; consider removing, adding to `__all__`, or using a redundant alias",
   "F401 `control.models.AcquisitionChannel` imported but unused",
   "F401 `control.models.GeneralChannelConfig` imported but unused",
   "F401 `gc` imported but unused",
@@ -394,7 +386,6 @@
   "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
   "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
   "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
-  "SQ002 `DEFAULT_SAVING_PATH` is a copy of control._def.DEFAULT_SAVING_PATH, which the program changes while it runs: read `control._def.DEFAULT_SAVING_PATH`",
   "SQ002 `DEFAULT_SAVING_PATH` is a copy of control._def.DEFAULT_SAVING_PATH, which the program changes while it runs: read `control._def.DEFAULT_SAVING_PATH`",
   "SQ002 `DEFAULT_SAVING_PATH` is a copy of control._def.DEFAULT_SAVING_PATH, which the program changes while it runs: read `control._def.DEFAULT_SAVING_PATH`",
   "SQ002 `DEFAULT_SAVING_PATH` is a copy of control._def.DEFAULT_SAVING_PATH, which the program changes while it runs: read `control._def.DEFAULT_SAVING_PATH`",

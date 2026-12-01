@@ -66,7 +66,7 @@ def format_catalog(tmp_path, monkeypatch):
     The in-memory format table is pinned to the shipped catalog too: _def loaded
     it at import from the checkout's cwd, user YAML included, so a plate
     calibrated on this machine would move the reference wells the tests expect.
-    patch.dict swaps it in place, because widgets.py binds the dict by name."""
+    patch.dict swaps it in place, because control.widgets binds the dict by name."""
     import control._def as _def
 
     (tmp_path / "objective_and_sample_formats").mkdir()
