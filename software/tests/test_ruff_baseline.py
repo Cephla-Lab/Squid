@@ -790,6 +790,37 @@ def test_a_config_in_a_subfolder_does_not_change_the_rules_there(tree):
 
 
 @needs_ruff
+def test_the_repository_rules_report_an_except_that_hides_errors_and_commented_out_code(tmp_path):
+    # The rules software/pyproject.toml selects beyond pyflakes.
+    sample = tmp_path / "sample.py"
+    sample.write_text(
+        "def quiet(run, items):\n"
+        "    try:\n"
+        "        run()\n"
+        "    except:\n"
+        "        pass\n"
+        "    for item in items:\n"
+        "        try:\n"
+        "            run(item)\n"
+        "        except Exception:\n"
+        "            continue\n"
+        "    # result = run(1, 2)\n",
+        encoding="utf-8",
+    )
+
+    result = subprocess.run(
+        [sys.executable, "-m", "ruff", "check", "--no-cache", "--output-format", "concise", str(sample)]
+        + ["--config", str(SOFTWARE / "pyproject.toml")],
+        cwd=SOFTWARE,
+        capture_output=True,
+        encoding="utf-8",
+    )
+
+    reported = re.findall(r":(\d+):\d+: ([A-Z]+\d+) ", result.stdout)
+    assert sorted(reported) == [("11", "ERA001"), ("4", "E722"), ("4", "S110"), ("9", "S112")], result.stdout
+
+
+@needs_ruff
 def test_a_vendor_file_named_on_the_command_line_is_still_skipped():
     # black skips these through extend-exclude; ruff has to skip them too when a path names them directly.
     vendor = [
