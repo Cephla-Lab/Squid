@@ -22,12 +22,12 @@ jobs:
       # Let every shard finish, so one run lists all the failures.
       fail-fast: false
       matrix:
-        # PROBE (this branch only), round 2. No Python file differs from the tree that crashes. The one shard
-        # that crashes runs three times as it is, with a native backtrace of every thread from the core dump,
-        # and twice with Python's automatic garbage collection switched off.
+        # PROBE (this branch only), round 3. No Python file differs from the tree that crashes. The one shard
+        # that crashes runs four times with a record of every garbage collection that runs on a thread other
+        # than the main one, and twice more with automatic garbage collection switched off.
         ubuntu: ["24.04"]
         part: ["3/3"]
-        probe: ["core1", "core2", "core3", "nogc1", "nogc2"]
+        probe: ["gcwatch1", "gcwatch2", "gcwatch3", "gcwatch4", "nogc3", "nogc4"]
     env:
         DISPLAY: ":99.0"
         # 24.04's Python is externally managed (PEP 668): the pip calls in the steps below need this, as
@@ -72,16 +72,48 @@ jobs:
           sudo mkdir -p /tmp/cores && sudo chmod 777 /tmp/cores
           sudo sysctl -w kernel.core_pattern=/tmp/cores/core.%e.%p
           sudo apt-get install -y gdb
-      - name: Run the tests
-        # The command and its environment are those of the tree that crashes; only the core size limit is new.
-        if: startsWith(matrix.probe, 'core')
+      - name: Run the tests, recording garbage collections off the main thread
+        if: startsWith(matrix.probe, 'gcwatch')
         run: |
           ulimit -c unlimited
-          python3 -m pytest --ignore=tests/control/test_HighContentScreeningGui.py --ignore=tests/control/test_objective_swap_gui.py
+          cat > "$RUNNER_TEMP/gcwatch.py" <<'PY'
+          import gc, os, sys, threading, time
+
+          log = os.open(os.environ["GCWATCH_LOG"], os.O_WRONLY | os.O_CREAT | os.O_APPEND)
+          main = threading.main_thread().ident
+          counts = [0, 0, 0]
+
+
+          def watch(phase, info):
+              if phase != "stop":
+                  return
+              if threading.get_ident() == main:
+                  counts[info["generation"]] += 1
+                  return
+              line = "%.3f OFF-MAIN gen=%d collected=%d thread=%s main-so-far=%r\n" % (
+                  time.time(), info["generation"], info["collected"], threading.current_thread().name, counts)
+              os.write(log, line.encode())
+
+
+          gc.callbacks.append(watch)
+          import pytest
+
+          sys.exit(pytest.main(["--ignore=tests/control/test_HighContentScreeningGui.py", "--ignore=tests/control/test_objective_swap_gui.py"]))
+          PY
+          python3 -c "import os; exec(compile(open(os.environ['RUNNER_TEMP'] + '/gcwatch.py').read(), 'gcwatch.py', 'exec'))"
         working-directory: ./software
         env:
           SQUID_PYTEST_HARD_EXIT: "1"
           SQUID_TEST_SHARD: ${{ matrix.part }}
+          GCWATCH_LOG: ${{ runner.temp }}/gcwatch.log
+      - name: Collections that ran off the main thread
+        if: always() && startsWith(matrix.probe, 'gcwatch')
+        run: |
+          date +"now %s.%N"
+          echo "off-main collections: $(wc -l < "$RUNNER_TEMP/gcwatch.log" 2>/dev/null || echo 0)"
+          echo "by generation:"; grep -oE "gen=[0-9]" "$RUNNER_TEMP/gcwatch.log" | sort | uniq -c || true
+          echo "by thread:"; grep -oE "thread=[^ ]+" "$RUNNER_TEMP/gcwatch.log" | sed -E 's/[0-9]+//g' | sort | uniq -c || true
+          echo "===== the last 25 ====="; tail -n 25 "$RUNNER_TEMP/gcwatch.log" || true
       - name: Run the tests with automatic garbage collection off
         if: startsWith(matrix.probe, 'nogc')
         run: |
