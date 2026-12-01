@@ -14,6 +14,7 @@ import pytest
 from control._def import SpotDetectionMode
 from control.core.laser_auto_focus_controller import LaserAutofocusController
 from control.models import LaserAFConfig
+from tests.control.test_laser_af_laser_off import Stage
 
 FRAME_SHAPE = (256, 1024)
 SPOT_X_PX = 512.0
@@ -35,7 +36,7 @@ def make_controller(frames):
         microcontroller=MagicMock(),
         camera=MagicMock(),
         liveController=live,
-        stage=MagicMock(),
+        stage=Stage(),
         piezo=None,
         objectiveStore=None,
     )
@@ -121,6 +122,6 @@ def test_move_to_target_fails_and_moves_back_on_a_blank_verification_frame():
 
     assert not ctrl.move_to_target(0.0)
 
-    moves_mm = [c.args[0] for c in ctrl.stage.move_z.call_args_list]
-    assert len(moves_mm) == 2
-    assert moves_mm[0] == pytest.approx(-moves_mm[1])
+    # one move to the target, then back to where z was
+    assert len(ctrl.stage.moves_mm) == 1
+    assert ctrl.stage.z_mm == pytest.approx(1.0)

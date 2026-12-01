@@ -1,6 +1,6 @@
 import contextlib
 import time
-from typing import Iterator, Optional, Tuple
+from typing import Iterator, List, Optional, Tuple
 
 import cv2
 from datetime import datetime
@@ -18,6 +18,13 @@ from control.piezo import PiezoStage
 from control.models import LaserAFConfig
 from squid.abc import AbstractCamera, AbstractStage
 import squid.logging
+
+
+# The z search of an autofocus move steps by this much, and takes a spot within a step and the margin of the reference.
+_SEARCH_STEP_UM = 10
+_SEARCH_ACCEPT_MARGIN_UM = 4
+# z has reached a position when it reads this close to it. A stage that stops at the end of its travel does not.
+_Z_REACHED_TOLERANCE_UM = 1.0
 
 
 class _AFLaserOnTimeout(TimeoutError):
@@ -124,6 +131,12 @@ class LaserAutofocusController(QObject):
 
         if self.laser_af_properties.has_reference:
             self.reference_crop = self.laser_af_properties.reference_image_cropped
+            if self.reference_crop is None:
+                # Without the image the alignment check of every autofocus move would fail.
+                self._log.warning(
+                    "The laser AF profile has a reference but no reference image. Set the reference again."
+                )
+                self.laser_af_properties = self.laser_af_properties.model_copy(update={"has_reference": False})
 
         self.camera.set_region_of_interest(
             self.laser_af_properties.x_offset,
@@ -194,6 +207,9 @@ class LaserAutofocusController(QObject):
                 "height": control._def.LASER_AF_CROP_HEIGHT,
                 "initialize_crop_width": control._def.LASER_AF_INITIALIZE_CROP_WIDTH,
                 "initialize_crop_height": control._def.LASER_AF_INITIALIZE_CROP_HEIGHT,
+                # The reference x is on the strip that this replaces: a spot found on the whole sensor is not to be
+                # held against it.
+                "has_reference": False,
             }
         )
 
@@ -252,37 +268,41 @@ class LaserAutofocusController(QObject):
         Returns:
             bool: True if calibration successful, False otherwise
         """
-        # Calibrate pixel-to-um conversion
+        # Calibrate pixel-to-um conversion: the spot at half the distance below where z is, then at half above
+        distance_um = self.laser_af_properties.pixel_to_um_calibration_distance
+        start_z_um = self._z_um()
+        first = second = None
+        separation_um = 0.0
         try:
             with self._af_laser_on():
-                # Move to first position and measure
-                self._move_z(-self.laser_af_properties.pixel_to_um_calibration_distance / 2)
-                if self.piezo is not None:
-                    time.sleep(control._def.MULTIPOINT_PIEZO_DELAY_MS / 1000)
+                self._move_z_and_settle(-distance_um / 2)
+                first_z_um = self._z_um()
+                first = self._get_laser_spot_centroid()
 
-                result = self._get_laser_spot_centroid()
-                if result is None:
-                    self._log.error("Failed to find laser spot during calibration (position 1)")
-                    return False
-                x0, y0 = result
-
-                # Move to second position and measure
-                self._move_z(self.laser_af_properties.pixel_to_um_calibration_distance)
-                time.sleep(control._def.MULTIPOINT_PIEZO_DELAY_MS / 1000)
-
-                result = self._get_laser_spot_centroid()
-                if result is None:
-                    self._log.error("Failed to find laser spot during calibration (position 2)")
-                    return False
-                x1, y1 = result
+                if first is not None:
+                    self._move_z_and_settle(distance_um)
+                    separation_um = self._z_um() - first_z_um
+                    second = self._get_laser_spot_centroid()
         except _AFLaserOnTimeout:
             self._log.exception("Failed to turn on AF laser before pixel to um calibration, cannot continue!")
             return False
+        except Exception:
+            self._return_z_after_an_error(start_z_um)
+            raise
 
-        # move back to initial position
-        self._move_z(-self.laser_af_properties.pixel_to_um_calibration_distance / 2)
-        if self.piezo is not None:
-            time.sleep(control._def.MULTIPOINT_PIEZO_DELAY_MS / 1000)
+        # move back to initial position, also when the calibration fails
+        self._move_z_to(start_z_um)
+
+        if first is None or second is None:
+            self._log.error(f"Failed to find laser spot during calibration (position {1 if first is None else 2})")
+            return False
+        if abs(separation_um - distance_um) > _Z_REACHED_TOLERANCE_UM:
+            self._log.error(
+                f"z moved {separation_um:.1f} um between the two calibration positions, not {distance_um:.1f} um "
+                "(the end of its travel?), cannot calibrate"
+            )
+            return False
+        x0, x1 = first[0], second[0]
 
         # Calculate conversion factor
         if x1 - x0 == 0:
@@ -298,11 +318,7 @@ class LaserAutofocusController(QObject):
             update={"pixel_to_um": pixel_to_um, "calibration_timestamp": calibration_timestamp}
         )
 
-        # Update cache
-        if self.objectiveStore and self._current_profile:
-            self._config_repo.save_laser_af_config(
-                self._current_profile, self.objectiveStore.current_objective, self.laser_af_properties
-            )
+        self._save_profile()
 
         return True
 
@@ -314,46 +330,133 @@ class LaserAutofocusController(QObject):
     def update_threshold_properties(self, updates: dict) -> None:
         """Update threshold properties. Save settings without re-initializing."""
         self.laser_af_properties = self.laser_af_properties.model_copy(update=updates)
-        if self._current_profile and self.objectiveStore:
-            self._config_repo.save_laser_af_config(
-                self._current_profile, self.objectiveStore.current_objective, self.laser_af_properties
-            )
+        self._save_profile()
         self._log.info("Updated threshold properties")
 
+    def _save_profile(self) -> None:
+        """Save the settings to the profile of the current objective, if a profile is open.
+
+        The profile has the reference x on the full sensor, and the reference image. Here the reference x is on the
+        detection strip, and the image is reference_crop.
+        """
+        if not (self._current_profile and self.objectiveStore):
+            return
+        properties = self.laser_af_properties
+        saved = properties.model_copy(
+            update={
+                "x_reference": None if properties.x_reference is None else properties.x_reference + properties.x_offset
+            }
+        )
+        if saved.has_reference:
+            saved.set_reference_image(self.reference_crop)
+        self._config_repo.save_laser_af_config(self._current_profile, self.objectiveStore.current_objective, saved)
+
     def measure_displacement(self) -> float:
-        """Measure the displacement of the laser spot from the reference position.
+        """Measure the displacement of the laser spot from the reference position. z does not move.
 
         Returns:
             float: Displacement in micrometers, or float('nan') if measurement fails
         """
+        return self._measure_displacement(search_for_spot=False)
 
-        def finish_with(um: float) -> float:
-            self.signal_displacement_um.emit(um)
-            return um
+    def _measure_displacement(self, search_for_spot: bool) -> float:
+        """Measure the displacement, and with search_for_spot look in z for a spot that is not in view.
 
+        A search moves z and leaves it where it ends (see _search_for_spot_in_z): only move_to_target searches,
+        and it returns z when the move fails.
+        """
+        displacement_um = float("nan")
         try:
             with self._af_laser_on():
                 # get laser spot location
                 result = self._get_laser_spot_centroid()
+                if result is not None:
+                    displacement_um = self._displacement_um(result)
+                else:
+                    self._log.error("Failed to detect laser spot during displacement measurement")
+                    if search_for_spot:
+                        displacement_um = self._search_for_spot_in_z()
         except _AFLaserOnTimeout:
             self._log.exception("Turning on AF laser timed out, failed to measure displacement.")
-            return finish_with(float("nan"))
 
-        if result is None:
-            self._log.error("Failed to detect laser spot during displacement measurement")
-            return finish_with(float("nan"))  # Signal invalid measurement
+        self.signal_displacement_um.emit(displacement_um)
+        return displacement_um
 
+    def _displacement_um(self, centroid: Tuple[float, float]) -> float:
         if self.laser_af_properties.x_reference is None:
             self._log.warning("Cannot calculate displacement - reference position not set")
-            return finish_with(float("nan"))
+            return float("nan")
+        x, _ = centroid
+        return (x - self.laser_af_properties.x_reference) * self.laser_af_properties.pixel_to_um
 
-        x, y = result
-        # calculate displacement
-        displacement_um = (x - self.laser_af_properties.x_reference) * self.laser_af_properties.pixel_to_um
-        return finish_with(displacement_um)
+    def _search_positions_um(self) -> Tuple[List[float], List[float]]:
+        """Where the search looks, below and above where z is, nearest first: a step apart, down to the lower limit
+        and up to the upper one. A piezo cannot leave its travel, so its limits end there."""
+        start_um = self._z_um()
+        lowest_um = start_um - self.laser_af_properties.search_range_down_um
+        highest_um = start_um + self.laser_af_properties.search_range_up_um
+        if self.piezo is not None:
+            lowest_um = max(lowest_um, 0.0)
+            highest_um = min(highest_um, self.piezo.range_um)
+
+        def positions(direction: int, limit_um: float) -> List[float]:
+            # a step that ends within rounding of the limit ends on the limit, and none ends past it
+            steps = int((abs(limit_um - start_um) + 1e-6) // _SEARCH_STEP_UM)
+            stepped = (start_um + direction * _SEARCH_STEP_UM * i for i in range(1, steps + 1))
+            return [
+                max(position_um, limit_um) if direction < 0 else min(position_um, limit_um) for position_um in stepped
+            ]
+
+        return positions(-1, lowest_um), positions(1, highest_um)
+
+    def _search_for_spot_in_z(self) -> float:
+        """Look for the spot at the positions of _search_positions_um, below first. The AF laser must already be on.
+
+        The search stops at the first position where a spot is within a step and a margin of the reference: the
+        autofocus move goes on from there. A spot further away is not the surface the reference was set on.
+
+        Returns:
+            float: the displacement in um measured where the search stopped, or float('nan') when no position has
+                such a spot. z stays where the search ended.
+        """
+        below_um, above_um = self._search_positions_um()
+        self._log.info(f"Starting the z search for the laser spot, at {below_um + above_um} um")
+
+        for positions_um in (below_um, above_um):
+            for position_um in positions_um:
+                self._move_z_to(position_um)
+                if abs(self._z_um() - position_um) > _Z_REACHED_TOLERANCE_UM:
+                    self._log.warning(
+                        f"Z search: z stopped at {self._z_um():.1f} um on the way to {position_um:.1f} um, "
+                        "not searching further that way"
+                    )
+                    break
+
+                result = self._get_laser_spot_centroid()
+                if result is None:
+                    self._log.info(f"Z search: no spot at {position_um:.1f} um")
+                    continue
+
+                displacement_um = self._displacement_um(result)
+                if abs(displacement_um) <= _SEARCH_STEP_UM + _SEARCH_ACCEPT_MARGIN_UM:
+                    self._log.info(
+                        f"Z search: spot found at {position_um:.1f} um, displacement {displacement_um:.1f} um"
+                    )
+                    return displacement_um
+                self._log.info(
+                    f"Z search: the spot at {position_um:.1f} um is {displacement_um:.1f} um from the reference, "
+                    "not taken"
+                )
+
+        self._log.warning("Spot not found during z search")
+        return float("nan")
 
     def move_to_target(self, target_um: float) -> bool:
         """Move the stage to reach a target displacement from reference position.
+
+        A move that fails, or raises, returns z to where it started: the search and the move to the target may
+        both have moved it. It goes by where z is, not by the moves that were asked for, so a stage that stopped at
+        the end of its travel, or part way through a move that failed, returns too.
 
         Args:
             target_um: Target displacement in micrometers
@@ -367,7 +470,19 @@ class LaserAutofocusController(QObject):
             self._log.warning("Cannot move to target - reference not set")
             return False
 
-        current_displacement_um = self.measure_displacement()
+        start_z_um = self._z_um()
+        try:
+            succeeded = self._measure_and_move_to_target(target_um)
+        except Exception:
+            self._return_z_after_an_error(start_z_um)
+            raise
+        if not succeeded:
+            # The acquisition goes on from here when autofocus fails.
+            self._move_z_to(start_z_um)
+        return succeeded
+
+    def _measure_and_move_to_target(self, target_um: float) -> bool:
+        current_displacement_um = self._measure_displacement(search_for_spot=self.laser_af_properties.search_for_spot)
         self._log.info(f"Current laser AF displacement: {current_displacement_um:.1f} μm")
 
         if math.isnan(current_displacement_um):
@@ -380,20 +495,16 @@ class LaserAutofocusController(QObject):
             )
             return False
 
-        um_to_move = target_um - current_displacement_um
-        self._move_z(um_to_move)
+        self._move_z_and_settle(target_um - current_displacement_um)
 
         # Verify using cross-correlation that spot is in same location as reference
         cc_result, correlation = self._verify_spot_alignment()
         self.signal_cross_correlation.emit(correlation)
         if not cc_result:
             self._log.warning("Cross correlation check failed - spots not well aligned")
-            # move back to the current position
-            self._move_z(-um_to_move)
             return False
-        else:
-            self._log.info("Cross correlation check passed - spots are well aligned")
-            return True
+        self._log.info("Cross correlation check passed - spots are well aligned")
+        return True
 
     def _move_z(self, um_to_move: float) -> None:
         if self.piezo is not None:
@@ -402,6 +513,43 @@ class LaserAutofocusController(QObject):
             self.signal_piezo_position_update.emit()
         else:
             self.stage.move_z(um_to_move / 1000)
+
+    def _z_um(self) -> float:
+        """Where z is, in um: the position of the piezo if there is one, else of the stage."""
+        if self.piezo is not None:
+            return self.piezo.position
+        return self.stage.get_pos().z_mm * 1000
+
+    def _move_z_to(self, z_um: float) -> None:
+        """Move z to a position, and wait for the piezo to settle. No move when z reads that position.
+
+        This is a move to a position, not by the distance to it: a relative move of some stages counts from their
+        last target, not from where they are.
+        """
+        if self._z_um() == z_um:
+            return
+        if self.piezo is not None:
+            self.piezo.move_to(z_um)
+            self.signal_piezo_position_update.emit()
+            time.sleep(control._def.MULTIPOINT_PIEZO_DELAY_MS / 1000)
+        else:
+            self.stage.move_z_to(z_um / 1000)
+
+    def _return_z_after_an_error(self, z_um: float) -> None:
+        """Move z back to a position while an error is being raised: a failure of this move is logged, so that it
+        does not replace that error."""
+        try:
+            self._move_z_to(z_um)
+        except Exception:
+            self._log.exception("Failed to return z to where it was")
+
+    def _move_z_and_settle(self, um_to_move: float) -> None:
+        """Move z, then wait for the piezo to settle before the next frame. No move for 0."""
+        if um_to_move == 0:
+            return
+        self._move_z(um_to_move)
+        if self.piezo is not None:
+            time.sleep(control._def.MULTIPOINT_PIEZO_DELAY_MS / 1000)
 
     def apply_relative_offset_um(self, offset_um: float) -> None:
         """Open-loop relative Z move of ``offset_um`` (displacement µm, 1:1 with Z), with NO
@@ -461,16 +609,7 @@ class LaserAutofocusController(QObject):
             update={"x_reference": x, "has_reference": True}
         )  # We don't keep reference_crop here to avoid serializing it
 
-        # Update cached file. reference_crop needs to be saved.
-        if self._current_profile and self.objectiveStore:
-            # Create config for saving with reference image encoded
-            save_config = self.laser_af_properties.model_copy(
-                update={"x_reference": x + self.laser_af_properties.x_offset, "has_reference": True}
-            )
-            save_config.set_reference_image(self.reference_crop)
-            self._config_repo.save_laser_af_config(
-                self._current_profile, self.objectiveStore.current_objective, save_config
-            )
+        self._save_profile()
 
         self._log.info("Reference spot position set")
 
@@ -635,11 +774,13 @@ class LaserAutofocusController(QObject):
                 if (
                     self.laser_af_properties.has_reference
                     and self.laser_af_properties.x_reference is not None
-                    and abs(x - self.laser_af_properties.x_reference) * self.laser_af_properties.pixel_to_um
-                    > self.laser_af_properties.laser_af_range
+                    and abs(x - self.laser_af_properties.x_reference)
+                    > self.laser_af_properties.displacement_success_window_pixels
                 ):
                     self._log.warning(
-                        f"Spot detected at ({x:.1f}, {y:.1f}) is out of range ({self.laser_af_properties.laser_af_range:.1f} μm), skipping it."
+                        f"Spot detected at ({x:.1f}, {y:.1f}) is outside the success window "
+                        f"({self.laser_af_properties.displacement_success_window_pixels:.0f} pixels from the reference), "
+                        f"skipping it."
                     )
                     continue
 
@@ -653,8 +794,8 @@ class LaserAutofocusController(QObject):
                 )
                 continue
 
-        # optionally display the image
-        if control._def.LASER_AF_DISPLAY_SPOT_IMAGE:
+        # optionally display the image; there is none when the last frame could not be read
+        if control._def.LASER_AF_DISPLAY_SPOT_IMAGE and image is not None:
             self.image_to_display.emit(image)
 
         # Check if we got enough successful detections

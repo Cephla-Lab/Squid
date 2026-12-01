@@ -3873,10 +3873,24 @@ class LaserAutofocusSettingWidget(QWidget):
         # Add threshold property spinboxes
         self._add_spinbox(settings_layout, "Laser AF Averaging N:", "laser_af_averaging_n", 1, 100, 0)
         self._add_spinbox(
-            settings_layout, "Displacement Success Window (μm):", "displacement_success_window_um", 0.1, 10.0, 2
+            settings_layout,
+            "Displacement Success Window (pixels):",
+            "displacement_success_window_pixels",
+            1,
+            5000,
+            0,
         )
         self._add_spinbox(settings_layout, "Correlation Threshold:", "correlation_threshold", 0.1, 1.0, 2, 0.1)
         self._add_spinbox(settings_layout, "Laser AF Range (μm):", "laser_af_range", 1, 1000, 1)
+        self.search_for_spot_checkbox = QCheckBox("Search in Z when Spot Not Found")
+        self.search_for_spot_checkbox.setToolTip(
+            "When an autofocus move finds no spot, step z in 10 μm steps to look for it: down to the lower limit "
+            "first, then up to the upper one. Up is toward the sample."
+        )
+        self.search_for_spot_checkbox.setChecked(self.laserAutofocusController.laser_af_properties.search_for_spot)
+        settings_layout.addWidget(self.search_for_spot_checkbox)
+        self._add_spinbox(settings_layout, "Search Range Down (μm):", "search_range_down_um", 0, 1000, 0, 10)
+        self._add_spinbox(settings_layout, "Search Range Up (μm):", "search_range_up_um", 0, 1000, 0, 10)
         self.update_threshold_button = QPushButton("Apply without Re-initialization")
         settings_layout.addWidget(self.update_threshold_button)
         settings_group.setLayout(settings_layout)
@@ -3899,10 +3913,8 @@ class LaserAutofocusSettingWidget(QWidget):
         spot_mode_layout = QHBoxLayout()
         spot_mode_layout.addWidget(QLabel("Spot Detection Mode:"))
         self.spot_mode_combo = QComboBox()
-        _HIDDEN_SPOT_MODES = {SpotDetectionMode.MULTI_SECOND_RIGHT}
         for mode in SpotDetectionMode:
-            if mode not in _HIDDEN_SPOT_MODES:
-                self.spot_mode_combo.addItem(mode.value, mode)
+            self.spot_mode_combo.addItem(mode.value, mode)
         current_index = self.spot_mode_combo.findData(
             self.laserAutofocusController.laser_af_properties.spot_detection_mode
         )
@@ -4035,19 +4047,30 @@ class LaserAutofocusSettingWidget(QWidget):
         if index >= 0:
             self.spot_mode_combo.setCurrentIndex(index)
 
+        self.search_for_spot_checkbox.setChecked(self.laserAutofocusController.laser_af_properties.search_for_spot)
+
         self.update_threshold_button.setEnabled(self.laserAutofocusController.is_initialized)
         self.update_calibration_label()
+
+    def _threshold_settings(self) -> dict:
+        """The settings that are applied without re-initialization."""
+        return {
+            "laser_af_averaging_n": int(self.spinboxes["laser_af_averaging_n"].value()),
+            "displacement_success_window_pixels": self.spinboxes["displacement_success_window_pixels"].value(),
+            "correlation_threshold": self.spinboxes["correlation_threshold"].value(),
+            "laser_af_range": self.spinboxes["laser_af_range"].value(),
+            "search_for_spot": self.search_for_spot_checkbox.isChecked(),
+            "search_range_down_um": self.spinboxes["search_range_down_um"].value(),
+            "search_range_up_um": self.spinboxes["search_range_up_um"].value(),
+        }
 
     def apply_and_initialize(self):
         self.clear_labels()
 
         updates = {
-            "laser_af_averaging_n": int(self.spinboxes["laser_af_averaging_n"].value()),
-            "displacement_success_window_um": self.spinboxes["displacement_success_window_um"].value(),
+            **self._threshold_settings(),
             "spot_crop_size": int(self.spinboxes["spot_crop_size"].value()),
-            "correlation_threshold": self.spinboxes["correlation_threshold"].value(),
             "pixel_to_um_calibration_distance": self.spinboxes["pixel_to_um_calibration_distance"].value(),
-            "laser_af_range": self.spinboxes["laser_af_range"].value(),
             "spot_detection_mode": self.spot_mode_combo.currentData(),
             "y_window": int(self.spinboxes["y_window"].value()),
             "x_window": int(self.spinboxes["x_window"].value()),
@@ -4067,13 +4090,7 @@ class LaserAutofocusSettingWidget(QWidget):
         self.update_calibration_label()
 
     def update_threshold_settings(self):
-        updates = {
-            "laser_af_averaging_n": int(self.spinboxes["laser_af_averaging_n"].value()),
-            "displacement_success_window_um": self.spinboxes["displacement_success_window_um"].value(),
-            "correlation_threshold": self.spinboxes["correlation_threshold"].value(),
-            "laser_af_range": self.spinboxes["laser_af_range"].value(),
-        }
-        self.laserAutofocusController.update_threshold_properties(updates)
+        self.laserAutofocusController.update_threshold_properties(self._threshold_settings())
 
     def update_calibration_label(self):
         # Show calibration result
