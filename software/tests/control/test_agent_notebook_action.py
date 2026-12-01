@@ -57,6 +57,47 @@ def test_the_start_runs_off_the_gui_thread_and_the_entry_waits_for_it(qtbot):
     )  # the window is told on its thread
 
 
+def test_the_control_server_is_started_on_the_gui_thread_as_by_the_settings_entry(qtbot):
+    # The start of the control server checks whether it runs and then starts it, with no lock. The Settings entry
+    # starts it on the GUI thread: a start from the thread of the notebook could overlap it (two server threads).
+    window = QMainWindow()
+    qtbot.addWidget(window)
+    started_on = []
+    entry = AgentNotebookAction(
+        window,
+        "the-command",
+        "http://127.0.0.1:1/",
+        lambda: started_on.append(threading.current_thread().name),
+        notebook_class=FakeNotebook,
+    )
+    entry.notebook.may_end.set()
+    entry.action.trigger()
+    qtbot.waitUntil(entry.action.isEnabled, timeout=5000)
+    assert entry.notebook.opened_on[0] != threading.current_thread().name  # the start itself is off the GUI thread
+    assert started_on == [threading.current_thread().name]
+
+
+def test_a_control_server_that_can_not_start_is_the_reason_and_the_window_is_not_told_it_is_on(qtbot):
+    window = QMainWindow()
+    qtbot.addWidget(window)
+
+    def start_that_fails():
+        raise OSError("[Errno 48] Address already in use")
+
+    entry = AgentNotebookAction(
+        window, "the-command", "http://127.0.0.1:1/", start_that_fails, notebook_class=FakeNotebook
+    )
+    shown = []
+    entry.control_server_started.connect(lambda: shown.append(1))
+    entry.notebook.may_end.set()
+    with patch.object(QMessageBox, "warning") as warning:
+        entry.action.trigger()
+        qtbot.waitUntil(entry.action.isEnabled, timeout=5000)
+    warning.assert_called_once()
+    assert "Address already in use" in warning.call_args.args[2]
+    assert shown == []
+
+
 def test_a_start_that_fails_shows_its_reason(qtbot):
     window, entry, _ = make(qtbot)
     entry.notebook.reason = "The notebook program ended with code 3."

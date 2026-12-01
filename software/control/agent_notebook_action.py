@@ -4,7 +4,7 @@ import threading
 import webbrowser
 from typing import Callable, Optional
 
-from qtpy.QtCore import QObject, Signal
+from qtpy.QtCore import QObject, Qt, Signal, Slot
 from qtpy.QtWidgets import QAction, QMessageBox
 
 import control._def
@@ -20,6 +20,7 @@ class AgentNotebookAction(QObject):
 
     control_server_started = Signal()  # on the GUI thread: the window can show its control server as on
     _finished = Signal(object)  # the reason of a failure, or None
+    _control_server_wanted = Signal()  # from the thread of the start; it waits until the GUI thread has run it
 
     def __init__(
         self,
@@ -32,16 +33,35 @@ class AgentNotebookAction(QObject):
         super().__init__(window)
         notebook_class = notebook_class or AgentNotebook
         self._window = window
-
-        def start_control_server_and_tell_the_window():
-            start_control_server()  # before the program starts: its agent session needs the server at once
-            self.control_server_started.emit()
-
-        self.notebook = notebook_class(setting, url, start_control_server_and_tell_the_window, webbrowser.open)
+        self._start_control_server = start_control_server
+        self._control_server_error: Optional[Exception] = None
+        # The GUI thread starts the control server, as the Settings entry does. The start of the server checks
+        # whether it runs and then starts it, with no lock: two threads that start it at once can start it twice.
+        self._control_server_wanted.connect(self._start_control_server_here, Qt.BlockingQueuedConnection)
+        self.notebook = notebook_class(setting, url, self._start_control_server_on_gui_thread, webbrowser.open)
         self.action = QAction("Agent Notebook", window)
         self.action.setToolTip("Open the lab notebook of an agent session; Squid starts it if it does not run")
         self.action.triggered.connect(self._start)
         self._finished.connect(self._show_result)
+
+    def _start_control_server_on_gui_thread(self) -> None:
+        """The notebook calls this on the thread of the start, before the program starts: its agent session needs
+        the server at once. It returns when the GUI thread has started the server, and raises what that raised."""
+        self._control_server_wanted.emit()
+        error, self._control_server_error = self._control_server_error, None
+        if error is not None:
+            raise error
+
+    @Slot()
+    def _start_control_server_here(self) -> None:
+        # Qt does not give an exception of this slot to the thread that waits for it: the error goes back by an
+        # attribute (one start at a time: the entry is disabled while it runs).
+        try:
+            self._start_control_server()
+        except Exception as e:
+            self._control_server_error = e
+            return
+        self.control_server_started.emit()
 
     def _start(self) -> None:
         self.action.setEnabled(False)  # one start at a time
