@@ -28,8 +28,9 @@ from control.models.hardware_bindings import (
 )
 
 
-# A laser AF profile as it was saved while multi_left was named dual_left.
-LASER_AF_PROFILE_SAVED_WITH_DUAL_LEFT = """\
+# A laser AF profile as it was saved while multi_left was named dual_left, before the z search, with the success
+# window in um.
+LASER_AF_PROFILE_SAVED_BY_AN_EARLIER_RELEASE = """\
 version: 1
 x_offset: 776.0
 y_offset: 904.0
@@ -337,42 +338,29 @@ class TestConfigRepositoryProfileConfigs:
 
         assert "20x" in objectives
 
-    def test_laser_af_config_saved_with_the_former_name_of_its_mode(self, repo_with_profile, temp_dir):
-        """dual_left is multi_left now. The profile loads as it is, and is saved with the new name."""
+    def test_laser_af_config_saved_by_an_earlier_release(self, repo_with_profile, temp_dir):
+        """It loads as it is: dual_left is multi_left, and the search is off. It is saved with the new mode name and
+        without the success window in um, which was never applied."""
         path = temp_dir / "user_profiles" / "default" / "laser_af_configs" / "20x.yaml"
-        path.write_text(LASER_AF_PROFILE_SAVED_WITH_DUAL_LEFT)
+        path.write_text(LASER_AF_PROFILE_SAVED_BY_AN_EARLIER_RELEASE)
 
         config = repo_with_profile.get_laser_af_config("20x")
         assert config is not None
         assert config.spot_detection_mode == SpotDetectionMode.MULTI_LEFT
         assert (config.x_offset, config.pixel_to_um, config.x_reference) == (776.0, 0.2, 760.0)
-
-        repo_with_profile.save_laser_af_config("default", "20x", config)
-
-        assert yaml.safe_load(path.read_text())["spot_detection_mode"] == "multi_left"
-        reopened = ConfigRepository(base_path=temp_dir)
-        reopened.set_profile("default")
-        assert reopened.get_laser_af_config("20x").spot_detection_mode == SpotDetectionMode.MULTI_LEFT
-
-    def test_laser_af_config_saved_before_the_search_and_the_success_window_in_pixels(
-        self, repo_with_profile, temp_dir
-    ):
-        """It loads with the search off, and is saved without the success window in um, which was never applied."""
-        path = temp_dir / "user_profiles" / "default" / "laser_af_configs" / "20x.yaml"
-        path.write_text(LASER_AF_PROFILE_SAVED_WITH_DUAL_LEFT)
-        assert "displacement_success_window_um" in path.read_text()
-
-        config = repo_with_profile.get_laser_af_config("20x")
-        assert config is not None
         assert config.search_for_spot is False
         assert (config.search_range_down_um, config.search_range_up_um) == (200.0, 50.0)
 
         repo_with_profile.save_laser_af_config("default", "20x", config)
 
         saved = yaml.safe_load(path.read_text())
+        assert saved["spot_detection_mode"] == "multi_left"
         assert "displacement_success_window_um" not in saved
         assert saved["displacement_success_window_pixels"] == 300.0
         assert saved["search_for_spot"] is False
+        reopened = ConfigRepository(base_path=temp_dir)
+        reopened.set_profile("default")
+        assert reopened.get_laser_af_config("20x").spot_detection_mode == SpotDetectionMode.MULTI_LEFT
 
 
 class TestConfigRepositoryCacheManagement:

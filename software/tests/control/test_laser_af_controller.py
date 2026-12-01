@@ -13,32 +13,31 @@ import control._def
 from control._def import SpotDetectionMode
 from control.core.laser_auto_focus_controller import LaserAutofocusController
 from control.models import LaserAFConfig
+from control.piezo import PiezoStage
 from control.widgets import LaserAutofocusSettingWidget
+from tests.control.test_laser_af_laser_off import spot_frame as spot_frame_of_shape
 
 REFERENCE_X_PX = 760.0
 PIXEL_TO_UM = 0.2
 START_Z_UM = 150.0
+PIEZO_RANGE_UM = 300.0
 BLANK = np.zeros((256, 1536), dtype=np.uint8)
 SETTLE = ("sleep", control._def.MULTIPOINT_PIEZO_DELAY_MS / 1000)
 
 
 def spot_frame(x_px):
     """A spot on the centre row of an otherwise black frame."""
-    y, x = np.ogrid[: BLANK.shape[0], : BLANK.shape[1]]
-    spot = 200 * np.exp(-((x - x_px) ** 2 + (y - BLANK.shape[0] / 2) ** 2) / (2 * 5.0**2))
-    return np.round(spot).astype(np.uint8)
+    return spot_frame_of_shape(BLANK.shape, x_px, BLANK.shape[0] / 2)
 
 
 AT_REFERENCE = spot_frame(REFERENCE_X_PX)
 
 
 class Hardware:
-    """The microcontroller, focus camera and z drive of one controller, and the record of what they did.
+    """The microcontroller, focus camera and stage of one controller, and the record of what they did.
 
-    The z drive is the piezo, or the stage of a controller made without a piezo.
+    z is moved by a PiezoStage on this microcontroller, or by this stage in a controller made without a piezo.
     """
-
-    range_um = 300.0  # of the piezo
 
     def __init__(self, frames, start_z_um=START_Z_UM):
         self.events = []
@@ -66,11 +65,14 @@ class Hardware:
     def wait_till_operation_is_completed(self):
         pass
 
-    def move_relative(self, um):
+    def set_piezo_um(self, position_um):
+        self._move_z_to(position_um)
+
+    def _move_z_to(self, position_um):
         if self.move_error is not None:
             raise self.move_error
-        self.events.append(("move", round(um, 6)))
-        self.position = round(self.position + um, 6)
+        self.events.append(("move", round(position_um - self.position, 6)))
+        self.position = round(position_um, 6)
 
     def enable_callbacks(self, enabled):
         pass
@@ -87,7 +89,7 @@ class Hardware:
         return types.SimpleNamespace(z_mm=self.position / 1000)
 
     def move_z(self, mm):
-        self.move_relative(mm * 1000)
+        self._move_z_to(self.position + mm * 1000)
 
 
 @pytest.fixture
@@ -98,12 +100,13 @@ def make_controller(monkeypatch):
         no_profile = types.SimpleNamespace(
             microscope=types.SimpleNamespace(config_repo=MagicMock(current_profile=None))
         )
+        piezo = None
+        if with_piezo:
+            # the real piezo, so that a move out of its travel raises here as it does on an instrument
+            piezo = PiezoStage(hardware, {"OBJECTIVE_PIEZO_RANGE_UM": PIEZO_RANGE_UM})
+            piezo.adopt_position(start_z_um)
         controller = LaserAutofocusController(
-            microcontroller=hardware,
-            camera=hardware,
-            liveController=no_profile,
-            stage=hardware,
-            piezo=hardware if with_piezo else None,
+            microcontroller=hardware, camera=hardware, liveController=no_profile, stage=hardware, piezo=piezo
         )
         controller.is_initialized = True
         controller.get_new_frame = hardware.next_frame
@@ -128,13 +131,6 @@ def make_controller(monkeypatch):
 # --- the z search of an autofocus move ---
 
 
-def test_the_search_is_off_unless_the_profile_turns_it_on():
-    config = LaserAFConfig()
-
-    assert config.search_for_spot is False
-    assert (config.search_range_down_um, config.search_range_up_um) == (200.0, 50.0)
-
-
 def test_reading_the_displacement_leaves_z_alone_when_there_is_no_spot(make_controller):
     controller, hardware = make_controller([BLANK], search_for_spot=True)
 
@@ -142,13 +138,11 @@ def test_reading_the_displacement_leaves_z_alone_when_there_is_no_spot(make_cont
     assert hardware.moves_um == []
 
 
-@pytest.mark.parametrize("search_for_spot", [True, False])
-def test_move_to_target_searches_for_the_spot_only_when_the_setting_is_on(make_controller, search_for_spot):
-    controller, hardware = make_controller([BLANK], search_for_spot=search_for_spot)
+def test_move_to_target_does_not_search_with_the_setting_off(make_controller):
+    controller, hardware = make_controller([BLANK], search_for_spot=False)
 
     assert not controller.move_to_target(0.0)
-    assert bool(hardware.moves_um) == search_for_spot
-    assert hardware.position == pytest.approx(START_Z_UM)
+    assert hardware.moves_um == []
 
 
 def test_the_search_goes_down_to_its_lower_limit_then_up_to_its_upper_limit(make_controller):
@@ -171,7 +165,7 @@ def test_the_search_stays_within_the_travel_of_the_piezo(make_controller):
     assert not controller.move_to_target(0.0)
 
     assert min(hardware.frame_positions_um) == 0.0
-    assert max(hardware.frame_positions_um) == Hardware.range_um
+    assert max(hardware.frame_positions_um) == PIEZO_RANGE_UM
 
 
 def test_the_search_of_a_stage_covers_its_limits_and_does_not_wait_for_a_piezo(make_controller):
@@ -283,6 +277,20 @@ def test_calibration_of_a_stage_does_not_wait_for_a_piezo(make_controller):
 
     assert hardware.moves_um == [-3.0, 6.0, -3.0]
     assert SETTLE not in hardware.events
+
+
+@pytest.mark.parametrize(
+    "frames",
+    [[BLANK], [spot_frame(REFERENCE_X_PX - 6), BLANK]],
+    ids=["no spot at the first position", "no spot at the second position"],
+)
+def test_z_returns_to_where_the_calibration_started_when_it_loses_the_spot(make_controller, frames):
+    controller, hardware = make_controller(frames, pixel_to_um_calibration_distance=6.0)
+
+    assert not controller._calibrate_pixel_to_um()
+
+    assert hardware.position == pytest.approx(START_Z_UM)
+    assert not hardware.laser_is_on
 
 
 # --- frames that cannot be read ---

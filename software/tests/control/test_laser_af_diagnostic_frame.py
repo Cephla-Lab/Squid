@@ -70,20 +70,14 @@ def test_af_laser_timeout_clears_the_previous_frame():
     assert ctrl.image is None
 
 
-@pytest.fixture
-def no_spot_display(monkeypatch):
-    # The spot-image display emits the last frame read; keep it out of these tests.
-    monkeypatch.setattr(laf.control._def, "LASER_AF_DISPLAY_SPOT_IMAGE", False)
-
-
-def test_every_read_none_clears_the_previous_frame(no_spot_display):
+def test_every_read_none_clears_the_previous_frame():
     ctrl = _controller()
     assert ctrl.move_to_target(0.0) is False
     assert ctrl.camera.read_frame.call_count == 2
     assert ctrl.image is None
 
 
-def test_failure_after_reads_that_all_returned_none_saves_no_diagnostic_image(tmp_path, no_spot_display):
+def test_failure_after_reads_that_all_returned_none_saves_no_diagnostic_image(tmp_path):
     # The focus camera was read but gave no frame, then an error escapes (here the AF laser off command).
     ctrl = _controller()
     ctrl.microcontroller.turn_off_AF_laser.side_effect = RuntimeError("serial write failed")

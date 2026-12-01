@@ -263,32 +263,31 @@ class LaserAutofocusController(QObject):
         Returns:
             bool: True if calibration successful, False otherwise
         """
-        # Calibrate pixel-to-um conversion
+        # Calibrate pixel-to-um conversion: the spot at half the distance below where z is, then at half above
+        half_distance_um = self.laser_af_properties.pixel_to_um_calibration_distance / 2
+        moved_um = 0.0
+        first = second = None
         try:
             with self._af_laser_on():
-                # Move to first position and measure
-                self._move_z_and_settle(-self.laser_af_properties.pixel_to_um_calibration_distance / 2)
+                self._move_z_and_settle(-half_distance_um)
+                moved_um = -half_distance_um
+                first = self._get_laser_spot_centroid()
 
-                result = self._get_laser_spot_centroid()
-                if result is None:
-                    self._log.error("Failed to find laser spot during calibration (position 1)")
-                    return False
-                x0, y0 = result
-
-                # Move to second position and measure
-                self._move_z_and_settle(self.laser_af_properties.pixel_to_um_calibration_distance)
-
-                result = self._get_laser_spot_centroid()
-                if result is None:
-                    self._log.error("Failed to find laser spot during calibration (position 2)")
-                    return False
-                x1, y1 = result
+                if first is not None:
+                    self._move_z_and_settle(2 * half_distance_um)
+                    moved_um = half_distance_um
+                    second = self._get_laser_spot_centroid()
         except _AFLaserOnTimeout:
             self._log.exception("Failed to turn on AF laser before pixel to um calibration, cannot continue!")
             return False
 
-        # move back to initial position
-        self._move_z_and_settle(-self.laser_af_properties.pixel_to_um_calibration_distance / 2)
+        # move back to initial position, also when the spot was lost
+        self._move_z_and_settle(-moved_um)
+
+        if first is None or second is None:
+            self._log.error(f"Failed to find laser spot during calibration (position {1 if first is None else 2})")
+            return False
+        x0, x1 = first[0], second[0]
 
         # Calculate conversion factor
         if x1 - x0 == 0:

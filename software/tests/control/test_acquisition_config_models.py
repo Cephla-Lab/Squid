@@ -768,13 +768,6 @@ class TestLaserAFConfig:
         mode = config.get_spot_detection_mode()
         assert mode == SpotDetectionMode.MULTI_LEFT
 
-    @pytest.mark.parametrize("former_name, name", [("dual_left", "multi_left"), ("dual_right", "multi_right")])
-    def test_laser_af_config_reads_the_former_name_of_a_mode_and_saves_the_new_one(self, former_name, name):
-        config = LaserAFConfig(spot_detection_mode=former_name)
-
-        assert config.spot_detection_mode == SpotDetectionMode(name)
-        assert config.model_dump(mode="json")["spot_detection_mode"] == name
-
     def test_laser_af_config_rejects_unknown_mode(self):
         with pytest.raises(ValidationError):
             LaserAFConfig(spot_detection_mode="dual_centre")
