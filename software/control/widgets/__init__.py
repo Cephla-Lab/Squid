@@ -1,5 +1,6 @@
 import configparser
 import gc
+import io
 import os
 import json
 import yaml
@@ -7,7 +8,7 @@ import logging
 import sys
 from functools import partial
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple, TYPE_CHECKING
+from typing import Callable, Dict, List, Optional, Tuple, TYPE_CHECKING
 
 import psutil
 
@@ -15,6 +16,7 @@ logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from control.core.memory_profiler import MemoryMonitor
+    from control.microscope import StageHomingClaim
 
 import squid.logging
 from control.core.config import ConfigRepository
@@ -24,6 +26,7 @@ from control.core.mosaic_utils import format_well_id
 from control.core.geometry_utils import calculate_well_coverage, default_scan_shape, get_effective_well_size
 from control.microcontroller import Microcontroller
 from control.piezo import PiezoStage
+from control.startup_homing import StageHomingRefused
 from control.channel_sequence import enable_channel_sequence
 import control.utils as utils
 from control.core.coordinate_provenance import (
@@ -54,6 +57,8 @@ from control.models.yaml_store import YamlStoreDamaged
 from control.core.plate_transform import has_well_grid, plate_transform_for, PlateTransform, WellplateSettings
 import control._def  # Import module for runtime access to MCP-modifiable settings
 from squid.abc import AbstractStage, AbstractCamera, AbstractFilterWheelController, CameraError
+from squid.stage.prior import PriorStage
+from squid.stage.reservation import StageMotionHold, StageMotionRefused, StageMotionReservation
 from squid.stage.utils import (
     move_to_loading_position,
     move_to_scanning_position,
@@ -61,9 +66,20 @@ from squid.stage.utils import (
     objective_is_retracted,
 )
 from squid.config import CameraPixelFormat
+from squid.intensity_calibration import CALIBRATIONS_DIR_NAME, calibration_status, intensity_tooltip
 
 # set QT_API environment variable
-os.environ["QT_API"] = "pyqt5"
+os.environ["QT_API"] = "pyqt6"
+
+
+def checkbox_state_is_checked(state) -> bool:
+    """True when a QCheckBox.stateChanged value means Checked, under PyQt5 and PyQt6.
+
+    The signal carries an int on both bindings, but on PyQt6 Qt.Checked is a plain Enum
+    member, so ``state == Qt.Checked`` is always False there.
+    """
+    return getattr(state, "value", state) == getattr(Qt.Checked, "value", Qt.Checked)
+
 
 # qt libraries
 import qtpy
@@ -87,6 +103,9 @@ from scipy.spatial import Delaunay
 import shutil
 from control._def import *
 from control.lighting import LightSourceType
+import control.theme as theme
+from control.widgets.focus_map import FocusMapWidget as FocusMapWidget  # still offered as widgets.FocusMapWidget
+from control.widgets_homing import confirm_nosepiece_lowered
 from PIL import Image, ImageDraw, ImageFont
 
 
@@ -160,6 +179,12 @@ def check_ram_available_with_error_dialog(
     return True
 
 
+# The largest LED matrix colour factor Preferences accepts. A factor above 1 raises one colour at low
+# intensities (a shipped configuration uses 1.8); the level sent to the controller is capped at full scale.
+# A control limited to 1.0 showed such a factor as 1.0, and any Save then wrote 1.0.
+LED_MATRIX_FACTOR_MAX = 10.0
+
+
 def get_last_used_saving_path() -> str:
     """Get the last used saving path from cache file, or return the default."""
     cache_file = "cache/last_saving_path.txt"
@@ -170,7 +195,7 @@ def get_last_used_saving_path() -> str:
                 return path
     except OSError:
         pass
-    return DEFAULT_SAVING_PATH
+    return control._def.DEFAULT_SAVING_PATH
 
 
 def save_last_used_saving_path(path: str) -> None:
@@ -519,6 +544,7 @@ class NDViewerTab(QWidget):
 
         try:
             self._viewer.start_acquisition(channels, num_z, height, width, fov_labels)
+            self._dataset_path = None  # the viewer now shows the live run, not a folder it was pointed at
             self._viewer.setVisible(True)
             self._placeholder.setVisible(False)
             self._log.info(
@@ -632,6 +658,7 @@ class NDViewerTab(QWidget):
                 return False
 
             self._viewer.start_zarr_acquisition(fov_paths, channels, num_z, fov_labels, height, width)
+            self._dataset_path = None  # the viewer now shows the live run, not a folder it was pointed at
             self._viewer.setVisible(True)
             self._placeholder.setVisible(False)
             self._log.info(
@@ -688,6 +715,7 @@ class NDViewerTab(QWidget):
             self._viewer.start_zarr_acquisition_6d(
                 region_paths, channels, num_z, fovs_per_region, height, width, region_labels
             )
+            self._dataset_path = None  # the viewer now shows the live run, not a folder it was pointed at
             self._viewer.setVisible(True)
             self._placeholder.setVisible(False)
 
@@ -928,9 +956,8 @@ class ConfigEditor(QDialog):
 
     def save_to_filename(self, filename: str):
         try:
-            with open(filename, "w") as configfile:
-                self.config.write(configfile)
-                return True
+            utils.write_ini_atomically(self.config, filename)
+            return True
         except IOError:
             self._log.exception(f"Failed to write config file to '{filename}'")
             return False
@@ -970,8 +997,7 @@ class ConfigEditorBackwardsCompatible(ConfigEditor):
 
     def apply_and_exit(self):
         self.save_config()
-        with open(self.original_filepath, "w") as configfile:
-            self.config.write(configfile)
+        utils.write_ini_atomically(self.config, self.original_filepath)
         try:
             self.main_window.close()
         except (AttributeError, RuntimeError):
@@ -1019,25 +1045,19 @@ class AcquisitionYAMLDropMixin:
                 file_path = url.toLocalFile()
                 if self._is_valid_yaml_drop(file_path):
                     event.accept()
-                    # Visual feedback - dashed border (store original for restore)
-                    if not hasattr(self, "_original_stylesheet"):
-                        self._original_stylesheet = self.styleSheet()
-                    self.setStyleSheet(
-                        self._original_stylesheet + f" {self.__class__.__name__} {{ border: 3px dashed #4a90d9; }}"
-                    )
+                    # Visual feedback - dashed border
+                    theme.set_drop_target_feedback(self, True)
                     return
         event.ignore()
 
     def dragLeaveEvent(self, event):
         """Handle drag leave event."""
-        if hasattr(self, "_original_stylesheet"):
-            self.setStyleSheet(self._original_stylesheet)
+        theme.set_drop_target_feedback(self, False)
         event.accept()
 
     def dropEvent(self, event):
         """Handle drop event for YAML file or folder."""
-        if hasattr(self, "_original_stylesheet"):
-            self.setStyleSheet(self._original_stylesheet)
+        theme.set_drop_target_feedback(self, False)
         paths = [u.toLocalFile() for u in event.mimeData().urls()]
         yaml_paths = [self._resolve_yaml_path(p) for p in paths if self._is_valid_yaml_drop(p)]
         if yaml_paths:
@@ -1098,7 +1118,13 @@ class AcquisitionYAMLDropMixin:
                 e,
             )
 
-        validation = validate_hardware(yaml_data, self.objectiveStore.current_objective, current_binning)
+        piezo = self.multipointController.piezo
+        validation = validate_hardware(
+            yaml_data,
+            self.objectiveStore.current_objective,
+            current_binning,
+            piezo_travel_um=piezo.range_um if piezo is not None else None,
+        )
 
         if not validation.is_valid:
             dialog = AcquisitionYAMLMismatchDialog(validation, self)
@@ -1113,6 +1139,95 @@ class AcquisitionYAMLDropMixin:
     def _apply_yaml_settings(self, yaml_data):
         """Apply parsed YAML settings to widget controls. Override in subclass."""
         raise NotImplementedError("Subclass must implement _apply_yaml_settings()")
+
+
+class _ZRangeMixin:
+    """Set Z-range entries in the motor the z-stack runs on.
+
+    With "Piezo Z-Stack" checked (always, on a piezo-only scope) the Z-min/Z-max entries are piezo
+    positions in µm and the stepper holds where it is; unchecked, they are stepper z in µm. Host widgets
+    have ``stage``, ``multipointController``, ``checkbox_usePiezo``, ``entry_minZ`` and ``entry_maxZ``.
+    """
+
+    def _stack_z_um(self) -> float:
+        if self.checkbox_usePiezo.isChecked():
+            return self.multipointController.piezo.position
+        return self.stage.get_pos().z_mm * 1000
+
+    def _move_stack_z_to_um(self, z_um: float):
+        if self.checkbox_usePiezo.isChecked():
+            self.multipointController.piezo.move_to(z_um)
+        else:
+            self.stage.move_z_to(z_um / 1000)
+
+    def _reset_z_range_entries(self):
+        """Limit both entries to the stack motor's travel and start them at its current position."""
+        if self.checkbox_usePiezo.isChecked():
+            low_um, high_um = 0.0, self.multipointController.piezo.range_um
+        else:
+            low_um, high_um = SOFTWARE_POS_LIMIT.Z_NEGATIVE * 1000, SOFTWARE_POS_LIMIT.Z_POSITIVE * 1000
+        z_um = self._stack_z_um()
+        for entry in (self.entry_minZ, self.entry_maxZ):
+            entry.setRange(low_um, high_um)
+            entry.setValue(z_um)
+
+    def _push_set_z_range(self):
+        """Hand the Set Z-range entries to the controller (a piezo range holds the stepper where it is)."""
+        if self.checkbox_usePiezo.isChecked():
+            z_mm = self.stage.get_pos().z_mm
+            self.multipointController.set_z_range(z_mm, z_mm)
+            self.multipointController.set_piezo_z_range_um((self.entry_minZ.value(), self.entry_maxZ.value()))
+        else:
+            self.multipointController.set_z_range(self.entry_minZ.value() / 1000, self.entry_maxZ.value() / 1000)
+            self.multipointController.set_piezo_z_range_um(None)
+
+
+class _LaserAfPerStackMixin:
+    """The Z First "AF per stack" checkbox: laser AF before each later channel's stack.
+
+    Host widgets have ``combobox_z_order``, ``checkbox_withReflectionAutofocus`` and ``multipointController``
+    with ``set_laser_af_per_stack(bool)``; a tab whose z row can be hidden overrides ``_z_row_shown``.
+    """
+
+    _LASER_AF_PER_STACK_TOOLTIP = (
+        "Z First only: run laser AF before each channel's stack. The first channel uses the per-FOV laser AF."
+    )
+
+    def _create_laser_af_per_stack_checkbox(self):
+        self.checkbox_laserAfPerStack = QCheckBox("AF per stack")
+        self.checkbox_laserAfPerStack.setChecked(False)
+        self.checkbox_laserAfPerStack.setToolTip(self._LASER_AF_PER_STACK_TOOLTIP)
+        self.checkbox_laserAfPerStack.toggled.connect(lambda _checked: self._update_laser_af_per_stack_state())
+
+    def _z_row_shown(self) -> bool:
+        return True
+
+    def _laser_af_per_stack_shown(self) -> bool:
+        # Like checkbox_applyChannelOffset: the checkbox sits in a layout only when laser AF is supported, and a
+        # shown parentless widget would become a top-level window, so visibility needs the same flag.
+        return bool(
+            control._def.ENABLE_Z_STACK_ORDER_SELECTION
+            and self.combobox_z_order.currentData() == "Z FIRST"
+            and SUPPORT_LASER_AUTOFOCUS
+            and self._z_row_shown()
+        )
+
+    def laser_af_per_stack_to_start(self) -> bool:
+        return _laser_af_per_stack_to_start(
+            control._def.ENABLE_Z_STACK_ORDER_SELECTION,
+            self.combobox_z_order.currentData(),
+            SUPPORT_LASER_AUTOFOCUS,
+            self.checkbox_withReflectionAutofocus.isChecked(),
+            self._z_row_shown(),
+            self.checkbox_laserAfPerStack.isChecked(),
+        )
+
+    def _update_laser_af_per_stack_state(self):
+        """Re-apply the rule to the checkbox (shown / enabled) and push the resulting value to the controller."""
+        shown = self._laser_af_per_stack_shown()
+        self.checkbox_laserAfPerStack.setVisible(shown)
+        self.checkbox_laserAfPerStack.setEnabled(shown and self.checkbox_withReflectionAutofocus.isChecked())
+        self.multipointController.set_laser_af_per_stack(self.laser_af_per_stack_to_start())
 
 
 class _ApplyChannelOffsetMixin:
@@ -1189,7 +1304,7 @@ class AcquisitionYAMLMismatchDialog(QDialog):
         # Mismatch details
         message_label = QLabel(validation_result.message)
         message_label.setWordWrap(True)
-        message_label.setStyleSheet("background-color: #fff3cd; padding: 10px; border-radius: 4px;")
+        theme.set_role(message_label, "callout-warning")
         layout.addWidget(message_label)
 
         layout.addSpacing(10)
@@ -1199,7 +1314,7 @@ class AcquisitionYAMLMismatchDialog(QDialog):
             "Please update your hardware settings to match the YAML file, then drag and drop again."
         )
         instruction_label.setWordWrap(True)
-        instruction_label.setStyleSheet("color: #666;")
+        theme.set_role(instruction_label, "note")
         layout.addWidget(instruction_label)
 
         layout.addSpacing(15)
@@ -1214,17 +1329,71 @@ class AcquisitionYAMLMismatchDialog(QDialog):
         layout.addLayout(button_layout)
 
 
+def offer_restart(parent: QWidget, saved_text: str, on_restart: Optional[Callable[[], None]]) -> None:
+    """Ask "Restart Now / Later" after a change that only applies at the next start, and restart on "Now"."""
+    msg = QMessageBox(parent)
+    msg.setWindowTitle("Restart Required")
+    msg.setText(f"{saved_text} This change requires a restart to take effect.")
+    msg.setInformativeText("Would you like to restart now?")
+    msg.setIcon(QMessageBox.Information)
+    restart_btn = msg.addButton("Restart Now", QMessageBox.AcceptRole)
+    msg.addButton("Later", QMessageBox.RejectRole)
+    msg.exec_()
+    if msg.clickedButton() == restart_btn:
+        restart_or_warn(parent, on_restart)
+
+
+def restart_or_warn(parent: QWidget, on_restart: Optional[Callable[[], None]]) -> None:
+    """Call ``on_restart``; if it is missing or fails, tell the operator to restart by hand."""
+    if on_restart:
+        try:
+            on_restart()
+        except Exception as e:
+            logger.exception("Failed to restart application")
+            QMessageBox.warning(
+                parent,
+                "Restart Failed",
+                f"An error occurred while trying to restart the application.\n\n"
+                f"Error: {e}\n\nPlease restart the application manually.",
+            )
+    else:
+        logger.error("No restart callback configured")
+        QMessageBox.warning(
+            parent,
+            "Restart Failed",
+            "Could not trigger automatic restart.\nPlease restart the application manually.",
+        )
+
+
 class PreferencesDialog(QDialog):
     """User-friendly preferences dialog with tabbed interface for common settings."""
 
     signal_config_changed = Signal()
 
-    def __init__(self, config, config_filepath, parent=None, on_restart=None):
+    # What the File Saving Format combo box shows; the config file keeps the FileSavingOption names.
+    FILE_SAVING_LABELS = {
+        FileSavingOption.INDIVIDUAL_IMAGES: "Individual images",
+        FileSavingOption.MULTI_PAGE_TIFF: "Multi-page TIFF",
+        FileSavingOption.OME_TIFF: "OME-TIFF",
+        FileSavingOption.ZARR_V3: "OME-Zarr 0.5",
+    }
+    OME_ZARR_TOOLTIP = (
+        "OME-Zarr 0.5 (Zarr v3).\n"
+        "Tools that only read OME-Zarr 0.4 / Zarr v2 cannot open it;\n"
+        "use a reader with Zarr v3 support, such as ngff-zarr, iohub or ome-zarr-py."
+    )
+    OME_ZARR_6D_NOTE = (
+        "\n\nUse 6D FOV Dimension is on (Advanced > OME-Zarr Options):\n"
+        "non-HCS acquisitions are saved as one 6D Zarr per region, which is not OME-Zarr."
+    )
+
+    def __init__(self, config, config_filepath, parent=None, on_restart=None, stage=None):
         super().__init__(parent)
         self._log = squid.logging.get_logger(self.__class__.__name__)
         self.config = config
         self.config_filepath = config_filepath
         self._on_restart = on_restart  # Optional callback for application restart
+        self._stage = stage  # Optional; settings the stage can take live (Prior speed/acceleration) are sent to it
         self.setWindowTitle("Preferences")
         self.setMinimumWidth(500)
         self.setMinimumHeight(600)
@@ -1245,6 +1414,11 @@ class PreferencesDialog(QDialog):
         self._create_advanced_tab()
         self._create_development_tab()
 
+        # The format tooltip depends on the 6D option in the Advanced tab, so it is set up once all tabs exist
+        self._update_file_saving_tooltip()
+        self.file_saving_combo.currentIndexChanged.connect(self._update_file_saving_tooltip)
+        self.zarr_6d_fov_checkbox.toggled.connect(self._update_file_saving_tooltip)
+
         # Buttons
         button_layout = QHBoxLayout()
         self.save_button = QPushButton("Save")
@@ -1262,11 +1436,14 @@ class PreferencesDialog(QDialog):
         layout = QFormLayout(tab)
         layout.setSpacing(10)
 
-        # File Saving Format
+        # File Saving Format. Each item's data is the FileSavingOption name stored in the config file,
+        # so an item can show a friendlier label without changing what existing configs contain.
         self.file_saving_combo = QComboBox()
-        self.file_saving_combo.addItems([e.name for e in FileSavingOption])
-        current_value = self._get_file_saving_option()
-        self.file_saving_combo.setCurrentText(current_value)
+        for option in FileSavingOption:
+            self.file_saving_combo.addItem(self.FILE_SAVING_LABELS[option], option.name)
+        current_index = self.file_saving_combo.findData(self._get_file_saving_option())
+        if current_index >= 0:
+            self.file_saving_combo.setCurrentIndex(current_index)
         layout.addRow("File Saving Format:", self.file_saving_combo)
 
         # TIFF Compression (only visible for the TIFF formats that support it)
@@ -1285,21 +1462,20 @@ class PreferencesDialog(QDialog):
 
         # Zarr Compression (only visible when ZARR_V3 is selected)
         self.zarr_compression_combo = QComboBox()
-        self.zarr_compression_combo.addItems(["none", "fast", "balanced", "best"])
+        self.zarr_compression_combo.addItems([e.value for e in ZarrCompression])
         self.zarr_compression_combo.setToolTip(
             "none: No compression, maximum speed (~2x faster than TIFF)\n"
             "fast: blosc-lz4, ~1000 MB/s, ~2x compression (default)\n"
             "balanced: blosc-zstd level 3, ~500 MB/s, ~3-4x compression\n"
             "best: blosc-zstd level 9, slower but best compression"
         )
-        zarr_compression_value = self._get_config_value("GENERAL", "zarr_compression", "fast")
-        self.zarr_compression_combo.setCurrentText(zarr_compression_value)
+        self.zarr_compression_combo.setCurrentText(self._get_zarr_compression())
         self.zarr_compression_label = QLabel("Zarr Compression:")
         layout.addRow(self.zarr_compression_label, self.zarr_compression_combo)
 
         # Show/hide the per-format options based on file saving format selection
         self._update_file_format_options_visibility()
-        self.file_saving_combo.currentTextChanged.connect(self._update_file_format_options_visibility)
+        self.file_saving_combo.currentIndexChanged.connect(self._update_file_format_options_visibility)
 
         # Default Saving Path
         path_widget = QWidget()
@@ -1355,7 +1531,23 @@ class PreferencesDialog(QDialog):
         self.flexible_multipoint_checkbox.setChecked(
             self._get_config_bool("GENERAL", "enable_flexible_multipoint", True)
         )
-        layout.addRow("Enable Flexible Multipoint:", self.flexible_multipoint_checkbox)
+        layout.addRow("Enable Flexible Multipoint *:", self.flexible_multipoint_checkbox)
+
+        # Z-stack order dropdown (Channel First / Z First) next to Nz in the acquisition tabs. Applies live.
+        self.z_stack_order_dropdown_checkbox = QCheckBox()
+        self.z_stack_order_dropdown_checkbox.setChecked(
+            self._get_config_bool("GENERAL", "enable_z_stack_order_selection", False)
+        )
+        self.z_stack_order_dropdown_checkbox.setToolTip(
+            "Show the Channel First / Z First choice next to Nz in the acquisition tabs.\n"
+            "Off, every acquisition started from the GUI runs Channel First."
+        )
+        layout.addRow("Z-stack Order Dropdown:", self.z_stack_order_dropdown_checkbox)
+
+        # Legend for restart indicator
+        legend_label = QLabel("* Requires software restart to take effect")
+        theme.set_role(legend_label, "hint")
+        layout.addRow(legend_label)
 
         self.tab_widget.addTab(tab, "Acquisition")
 
@@ -1366,7 +1558,7 @@ class PreferencesDialog(QDialog):
 
         # Restart warning label
         restart_label = QLabel("Note: Camera settings require software restart to take effect.")
-        restart_label.setStyleSheet("color: #666; font-style: italic;")
+        theme.set_role(restart_label, "hint")
         layout.addRow(restart_label)
 
         # Default Binning Factor
@@ -1493,31 +1685,81 @@ class PreferencesDialog(QDialog):
         stage_group.content.addLayout(stage_layout)
         layout.addWidget(stage_group)
 
-        # Zarr v3 Options section
-        zarr_group = CollapsibleGroupBox("Zarr v3 Options", collapsed=True)
+        # Prior Stage section (sent to the stage on Save, no restart)
+        self.prior_speed_spinbox = None
+        self.prior_accel_spinbox = None
+        if control._def.USE_PRIOR_STAGE:
+            prior_group = CollapsibleGroupBox("Prior Stage", collapsed=True)
+            prior_layout = QFormLayout()
+            speed_per_step, accel_per_step = self._prior_physical_units_per_step()
+            # The rig's ceilings (prior_stage_*_limit in the machine .ini): the most the stage takes without losing steps
+            self._prior_speed_limit = PriorStage.within_controller_range(control._def.PRIOR_STAGE_MAX_SPEED_LIMIT)
+            self._prior_accel_limit = PriorStage.within_controller_range(control._def.PRIOR_STAGE_ACCELERATION_LIMIT)
+
+            self.prior_speed_spinbox, self.prior_speed_physical_label, row = self._make_prior_motion_row(
+                self._get_prior_motion_setting(
+                    "prior_stage_max_speed", control._def.PRIOR_STAGE_MAX_SPEED, self._prior_speed_limit
+                ),
+                self._prior_speed_limit,
+                speed_per_step,
+                "mm/s",
+                "Prior controller max speed (SMS). The scale is linear; the controller allows up to 1000\n"
+                "(60 mm/s on an H117 with 1 mm screws). This rig's ceiling is prior_stage_max_speed_limit\n"
+                "in the machine .ini: the most the stage takes without losing steps.",
+            )
+            prior_layout.addRow(f"Max Speed (1-{self._prior_speed_limit}):", row)
+
+            self.prior_accel_spinbox, self.prior_accel_physical_label, row = self._make_prior_motion_row(
+                self._get_prior_motion_setting(
+                    "prior_stage_acceleration", control._def.PRIOR_STAGE_ACCELERATION, self._prior_accel_limit
+                ),
+                self._prior_accel_limit,
+                accel_per_step,
+                "mm/s²",
+                "Prior controller acceleration (SAS). The scale is linear; the controller allows up to 1000\n"
+                "(285.5 mm/s² on an H117 with 1 mm screws). This rig's ceiling is prior_stage_acceleration_limit\n"
+                "in the machine .ini: the most the stage takes without losing steps.",
+            )
+            prior_layout.addRow(f"Acceleration (1-{self._prior_accel_limit}):", row)
+
+            prior_note = QLabel(
+                "Applied to the stage when you click Save. Faster moves can lose steps or leave the stage still "
+                "settling when an exposure starts: after raising these, check that the stage returns to the same "
+                "spot and that images are sharp."
+            )
+            prior_note.setWordWrap(True)
+            theme.set_role(prior_note, "hint")
+            prior_layout.addRow(prior_note)
+
+            prior_group.content.addLayout(prior_layout)
+            layout.addWidget(prior_group)
+
+        # OME-Zarr Options section
+        zarr_group = CollapsibleGroupBox("OME-Zarr Options", collapsed=True)
         zarr_layout = QFormLayout()
 
         self.zarr_chunk_mode_combo = QComboBox()
-        self.zarr_chunk_mode_combo.addItems(["full_frame", "tiled_512", "tiled_256"])
+        self.zarr_chunk_mode_combo.addItems([e.value for e in ZarrChunkMode])
         self.zarr_chunk_mode_combo.setToolTip(
             "full_frame: Each chunk is a full image plane (simplest, default)\n"
             "tiled_512: 512x512 pixel chunks for tiled visualization\n"
             "tiled_256: 256x256 pixel chunks for fine-grained streaming"
         )
-        zarr_chunk_mode_value = self._get_config_value("GENERAL", "zarr_chunk_mode", "full_frame")
-        self.zarr_chunk_mode_combo.setCurrentText(zarr_chunk_mode_value)
+        self.zarr_chunk_mode_combo.setCurrentText(self._get_zarr_chunk_mode())
         zarr_layout.addRow("Chunk Mode:", self.zarr_chunk_mode_combo)
 
         self.zarr_6d_fov_checkbox = QCheckBox()
         self.zarr_6d_fov_checkbox.setToolTip(
             "When enabled, non-HCS acquisitions use a single 6D zarr per region\n"
-            "with shape (FOV, T, C, Z, Y, X). This is non-standard but groups\n"
-            "all FOVs together. When disabled (default), creates separate 5D\n"
-            "OME-NGFF compliant zarr files per FOV."
+            "with shape (FOV, T, C, Z, Y, X). This groups all FOVs together but\n"
+            "is not OME-Zarr: OME-Zarr readers cannot open it. When disabled\n"
+            "(default), creates a separate 5D OME-Zarr image per FOV."
         )
-        zarr_6d_fov_value = self._get_config_bool("GENERAL", "zarr_use_6d_fov_dimension", False)
+        zarr_6d_fov_value = self._get_config_bool(
+            "GENERAL", "zarr_use_6d_fov_dimension", control._def.ZARR_USE_6D_FOV_DIMENSION
+        )
         self.zarr_6d_fov_checkbox.setChecked(zarr_6d_fov_value)
-        zarr_layout.addRow("Use 6D FOV Dimension:", self.zarr_6d_fov_checkbox)
+        zarr_layout.addRow("Use 6D FOV Dimension (not OME-Zarr):", self.zarr_6d_fov_checkbox)
 
         zarr_group.content.addLayout(zarr_layout)
         layout.addWidget(zarr_group)
@@ -1551,11 +1793,8 @@ class PreferencesDialog(QDialog):
         hw_group = CollapsibleGroupBox("Hardware Configuration", collapsed=True)
         hw_layout = QFormLayout()
 
-        self.z_motor_combo = QComboBox()
-        self.z_motor_combo.addItems(["STEPPER", "STEPPER + PIEZO", "PIEZO", "LINEAR"])
-        self.z_motor_combo.setCurrentText(self._get_config_value("GENERAL", "z_motor_config", "STEPPER"))
-        hw_layout.addRow("Z Motor Config *:", self.z_motor_combo)
-
+        # No Z motor choice here: z_motor_config names the Z hardware the machine has, so it is set in the
+        # config file, and saving Preferences leaves it as written.
         self.spinning_disk_checkbox = QCheckBox()
         self.spinning_disk_checkbox.setChecked(self._get_config_bool("GENERAL", "enable_spinning_disk_confocal", False))
         hw_layout.addRow("Enable Spinning Disk *:", self.spinning_disk_checkbox)
@@ -1578,28 +1817,34 @@ class PreferencesDialog(QDialog):
         hw_layout.addRow("Filter Wheel Completion Window *:", self.wheel_window_spinbox)
 
         self.led_r_factor = QDoubleSpinBox()
-        self.led_r_factor.setRange(0.0, 1.0)
+        self.led_r_factor.setRange(0.0, LED_MATRIX_FACTOR_MAX)
         self.led_r_factor.setSingleStep(0.1)
         self.led_r_factor.setValue(self._get_config_float("GENERAL", "led_matrix_r_factor", 1.0))
         hw_layout.addRow("LED Matrix R Factor:", self.led_r_factor)
 
         self.led_g_factor = QDoubleSpinBox()
-        self.led_g_factor.setRange(0.0, 1.0)
+        self.led_g_factor.setRange(0.0, LED_MATRIX_FACTOR_MAX)
         self.led_g_factor.setSingleStep(0.1)
         self.led_g_factor.setValue(self._get_config_float("GENERAL", "led_matrix_g_factor", 1.0))
         hw_layout.addRow("LED Matrix G Factor:", self.led_g_factor)
 
         self.led_b_factor = QDoubleSpinBox()
-        self.led_b_factor.setRange(0.0, 1.0)
+        self.led_b_factor.setRange(0.0, LED_MATRIX_FACTOR_MAX)
         self.led_b_factor.setSingleStep(0.1)
         self.led_b_factor.setValue(self._get_config_float("GENERAL", "led_matrix_b_factor", 1.0))
         hw_layout.addRow("LED Matrix B Factor:", self.led_b_factor)
 
-        self.illumination_factor = QDoubleSpinBox()
-        self.illumination_factor.setRange(0.0, 1.0)
-        self.illumination_factor.setSingleStep(0.1)
-        self.illumination_factor.setValue(self._get_config_float("GENERAL", "illumination_intensity_factor", 0.6))
-        hw_layout.addRow("Illumination Intensity Factor:", self.illumination_factor)
+        # Read-only: the factor matches the light source hardware and reaches the controller only at start-up, so it
+        # is set in the machine's config file; this shows the value in effect
+        self.illumination_factor_label = QLabel(f"{control._def.ILLUMINATION_INTENSITY_FACTOR:g}")
+        self.illumination_factor_label.setToolTip(
+            "Scales every controller DAC illumination output to the light source's input range\n"
+            "(0.6 = Squid LEDs, 0.8 = Squid laser engine, 1.0 = the full 2.5 V).\n"
+            "It matches the hardware, so it is set in the machine's config file (illumination_intensity_factor\n"
+            "in [GENERAL]) and sent to the controller at start-up. A higher value can overdrive the light source,\n"
+            "and changing it makes illumination power calibrations stale."
+        )
+        hw_layout.addRow("Illumination Intensity Factor:", self.illumination_factor_label)
 
         hw_group.content.addLayout(hw_layout)
         layout.addWidget(hw_group)
@@ -1654,7 +1899,7 @@ class PreferencesDialog(QDialog):
 
         self.enable_tracking_checkbox = QCheckBox()
         self.enable_tracking_checkbox.setChecked(self._get_config_bool("GENERAL", "enable_tracking", False))
-        tracking_layout.addRow("Enable Tracking:", self.enable_tracking_checkbox)
+        tracking_layout.addRow("Enable Tracking *:", self.enable_tracking_checkbox)
 
         self.default_tracker_combo = QComboBox()
         self.default_tracker_combo.addItems(["csrt", "kcf", "mil", "tld", "medianflow", "mosse", "daSiamRPN"])
@@ -1760,7 +2005,7 @@ class PreferencesDialog(QDialog):
 
         # Legend for restart indicator
         legend_label = QLabel("* Requires software restart to take effect")
-        legend_label.setStyleSheet("color: #666; font-style: italic;")
+        theme.set_role(legend_label, "hint")
         layout.addWidget(legend_label)
 
         layout.addStretch()
@@ -1822,6 +2067,19 @@ class PreferencesDialog(QDialog):
         )
         mosaic_layout.addRow("Save Downsampled Well Images:", self.save_downsampled_checkbox)
 
+        # Z-stack projection (how planes of a z-stack are combined in the mosaic and its saved overview)
+        self.mosaic_z_projection_combo = QComboBox()
+        self.mosaic_z_projection_combo.addItem("Max intensity projection", "mip")
+        self.mosaic_z_projection_combo.addItem("Last plane acquired", "last_plane")
+        self.mosaic_z_projection_combo.setCurrentIndex(
+            max(0, self.mosaic_z_projection_combo.findData(control._def.MOSAIC_Z_PROJECTION.value))
+        )
+        self.mosaic_z_projection_combo.setToolTip(
+            "How the mosaic view and its saved overview combine the planes of a z-stack: "
+            "the running maximum, or whichever plane was acquired last."
+        )
+        mosaic_layout.addRow("Z-stack projection:", self.mosaic_z_projection_combo)
+
         mosaic_group.content.addLayout(mosaic_layout)
         layout.addWidget(mosaic_group)
 
@@ -1837,6 +2095,37 @@ class PreferencesDialog(QDialog):
 
         ndviewer_group.content.addLayout(ndviewer_layout)
         layout.addWidget(ndviewer_group)
+
+        # Gallery section
+        gallery_group = CollapsibleGroupBox("Gallery")
+        gallery_layout = QFormLayout()
+
+        # Record snaps in the acquisition history
+        self.record_snaps_checkbox = QCheckBox()
+        self.record_snaps_checkbox.setChecked(control._def.RECORD_SNAPS_IN_HISTORY)
+        self.record_snaps_checkbox.setToolTip(
+            "Record single snaps from the multipoint tabs in the acquisition history (shown in the Gallery tab)."
+        )
+        gallery_layout.addRow("Record snaps in the acquisition history:", self.record_snaps_checkbox)
+
+        # ndviewer_light location
+        self.ndviewer_light_command_edit = QLineEdit()
+        self.ndviewer_light_command_edit.setText(control._def.NDVIEWER_LIGHT_COMMAND)
+        self.ndviewer_light_command_edit.setPlaceholderText("auto-detect (PATH, installed package, submodule)")
+        self.ndviewer_light_command_edit.setToolTip(
+            "Leave empty to find ndviewer_light automatically (the ndviewer-light command on the PATH, "
+            "the package in Squid's Python, or Squid's submodule). Otherwise an executable, a command line, "
+            "or a folder containing the ndviewer_light package."
+        )
+        gallery_layout.addRow("ndviewer_light location:", self.ndviewer_light_command_edit)
+
+        gallery_group.content.addLayout(gallery_layout)
+        layout.addWidget(gallery_group)
+
+        # Legend for restart indicator
+        legend_label = QLabel("* Requires software restart to take effect")
+        theme.set_role(legend_label, "hint")
+        layout.addWidget(legend_label)
 
         layout.addStretch()
         self.tab_widget.addTab(tab, "Views")
@@ -1924,7 +2213,7 @@ class PreferencesDialog(QDialog):
 
         # Legend
         legend_label = QLabel("* Requires software restart to take effect")
-        legend_label.setStyleSheet("color: #666; font-style: italic;")
+        theme.set_role(legend_label, "hint")
         layout.addWidget(legend_label)
 
         layout.addStretch()
@@ -1936,11 +2225,7 @@ class PreferencesDialog(QDialog):
 
     def _toggle_dev_tab_visibility(self, state):
         """Show or hide the Dev tab based on checkbox state."""
-        # Handle both PyQt5 (int) and PyQt6 (CheckState enum) signal types
-        # PyQt6 enums have .value property, integers don't - use getattr for compatibility
-        state_value = getattr(state, "value", state)
-        checked_value = getattr(Qt.Checked, "value", Qt.Checked)
-        self.tab_widget.setTabVisible(self._dev_tab_index, state_value == checked_value)
+        self.tab_widget.setTabVisible(self._dev_tab_index, checkbox_state_is_checked(state))
 
     # The four readers below go through control._def.conf_attribute_reader, the function the running software reads
     # the same ini with. It strips an inline comment ("30.0  # mm/s"), which ConfigParser keeps as part of the value.
@@ -2014,16 +2299,41 @@ class PreferencesDialog(QDialog):
             return 0.0
         return float(value)
 
-    def _get_file_saving_option(self):
-        """The file saving format currently in effect, as a FileSavingOption name.
+    def _get_enum_setting(self, option, enum_cls, running):
+        """A [GENERAL] enum setting as set in the config file, falling back to the running value.
 
-        The config file usually has no file_saving_option key, so the fallback has to be the value
-        the software is actually running with (control._def, which the dialog itself updates live)
-        rather than a hardcoded format.  Otherwise the combo box displays a format that isn't in
-        use, _get_changes() can't detect a change away from it, and _apply_settings() persists that
-        wrong format into the machine config file.
+        Startup reads these keys with convert_to_enum, which ignores case, so the dialog does too
+        ("zarr_v3" would otherwise match no item).  With no key, the running value (control._def,
+        which the dialog itself updates live) is the one in use, not a hardcoded default; otherwise
+        the combo box shows a value that isn't in use and _apply_settings() persists it.  A value
+        convert_to_enum rejects would have stopped startup, so it was written while Squid runs:
+        show the running value, so the dialog still opens and saving writes a valid one.
         """
-        return self._get_config_value("GENERAL", "file_saving_option", control._def.FILE_SAVING_OPTION.name)
+        value = self._get_config_value("GENERAL", option, None)
+        if value is None:
+            return running
+        try:
+            return enum_cls.convert_to_enum(value)
+        except ValueError:
+            self._log.warning(f"Config file has {option} = {value!r}, which is not valid; showing {running} instead")
+            return running
+
+    def _get_file_saving_option(self):
+        """The file saving format, as a FileSavingOption name (see _get_enum_setting)."""
+        return self._get_enum_setting("file_saving_option", FileSavingOption, control._def.FILE_SAVING_OPTION).name
+
+    def _get_zarr_compression(self):
+        """The Zarr compression preset, as its combo box item ("fast", ...; see _get_enum_setting)."""
+        return self._get_enum_setting("zarr_compression", ZarrCompression, control._def.ZARR_COMPRESSION).value
+
+    def _get_zarr_chunk_mode(self):
+        """The Zarr chunk mode, as its combo box item ("full_frame", ...; see _get_enum_setting)."""
+        return self._get_enum_setting("zarr_chunk_mode", ZarrChunkMode, control._def.ZARR_CHUNK_MODE).value
+
+    def _file_saving_label(self, option_name):
+        """The label the format combo box shows for a FileSavingOption name (the name itself if unknown)."""
+        index = self.file_saving_combo.findData(option_name)
+        return self.file_saving_combo.itemText(index) if index >= 0 else option_name
 
     def _get_tiff_compression_level(self):
         """The TIFF compression level currently in effect, falling back to the running value.
@@ -2034,6 +2344,46 @@ class PreferencesDialog(QDialog):
         level = self._get_config_int("GENERAL", "tiff_compression_level", control._def.TIFF_COMPRESSION_LEVEL)
         spinbox = self.tiff_compression_spinbox
         return min(max(level, spinbox.minimum()), spinbox.maximum())
+
+    def _get_prior_motion_setting(self, option, running_value, limit):
+        """A Prior SMS/SAS setting from the config, falling back to the running value, limited to what the spin box
+        can show (1 to the rig's ceiling) so that an out of range value in the config file isn't reported as a
+        change."""
+        value = self._get_config_int("GENERAL", option, running_value)
+        return min(max(value, PriorStage.MOTION_SETTING_MIN), limit)
+
+    def _prior_physical_units_per_step(self):
+        """(mm/s, mm/s^2) per SMS/SAS step on the connected Prior stage, from what its controller reports; the scale
+        is linear. (None, None) without a Prior stage or when the controller doesn't say."""
+        stage = self._stage
+        try:
+            return stage.get_max_speed_mm_s() / stage.speed, stage.get_acceleration_mm_s2() / stage.acceleration
+        except Exception:  # no stage, not a Prior stage, or no usable reply
+            return None, None
+
+    @staticmethod
+    def _make_prior_motion_row(value, maximum, physical_per_step, unit, tooltip):
+        spinbox = QSpinBox()
+        spinbox.setRange(PriorStage.MOTION_SETTING_MIN, maximum)
+        spinbox.setSingleStep(50)
+        spinbox.setValue(value)
+        spinbox.setToolTip(tooltip)
+        physical_label = QLabel()
+        theme.set_role(physical_label, "note")
+
+        def show_physical(steps):
+            physical_label.setText(f"≈ {steps * physical_per_step:.1f} {unit}" if physical_per_step else "")
+
+        spinbox.valueChanged.connect(show_physical)
+        show_physical(value)
+
+        row = QWidget()
+        row_layout = QHBoxLayout(row)
+        row_layout.setContentsMargins(0, 0, 0, 0)
+        row_layout.addWidget(spinbox)
+        row_layout.addWidget(physical_label)
+        row_layout.addStretch()
+        return spinbox, physical_label, row
 
     def _floats_equal(self, a, b, epsilon=1e-4):
         """Compare two floats with epsilon tolerance to avoid precision issues."""
@@ -2058,7 +2408,7 @@ class PreferencesDialog(QDialog):
 
     def _update_file_format_options_visibility(self):
         """Show/hide format specific options based on file saving format."""
-        current_format = self.file_saving_combo.currentText()
+        current_format = self.file_saving_combo.currentData()
 
         is_zarr = current_format == "ZARR_V3"
         self.zarr_compression_label.setVisible(is_zarr)
@@ -2069,6 +2419,18 @@ class PreferencesDialog(QDialog):
         self.tiff_compression_label.setVisible(supports_tiff_compression)
         self.tiff_compression_spinbox.setVisible(supports_tiff_compression)
 
+    def _update_file_saving_tooltip(self):
+        """Describe OME-Zarr on its combo box item and, while it is selected, on the combo box itself.
+
+        With the 6D FOV option on, non-HCS acquisitions are not OME-Zarr, so the tooltip says so.
+        """
+        tooltip = self.OME_ZARR_TOOLTIP
+        if self.zarr_6d_fov_checkbox.isChecked():
+            tooltip += self.OME_ZARR_6D_NOTE
+        zarr_index = self.file_saving_combo.findData(FileSavingOption.ZARR_V3.name)
+        self.file_saving_combo.setItemData(zarr_index, tooltip, Qt.ToolTipRole)
+        self.file_saving_combo.setToolTip(tooltip if self.file_saving_combo.currentIndex() == zarr_index else "")
+
     def _ensure_section(self, section):
         """Ensure a config section exists, creating it if necessary."""
         if not self.config.has_section(section):
@@ -2076,12 +2438,21 @@ class PreferencesDialog(QDialog):
 
     def _apply_settings(self) -> bool:
         """Apply settings to config file. Returns True on success, False on failure."""
+        # The Prior stage first: when it doesn't take its new speed/acceleration, nothing is saved.
+        if not self._send_prior_motion_settings():
+            return False
+
+        # The config as it is now, put back if the ini can't be written: left holding the unsaved values, it would
+        # show no change, so Save would close without trying again.
+        config_before = io.StringIO()
+        self.config.write(config_before)
+
         # Ensure all required sections exist
         for section in ["GENERAL", "CAMERA_CONFIG", "AF", "SOFTWARE_POS_LIMIT", "TRACKING", "VIEWS"]:
             self._ensure_section(section)
 
         # General settings
-        self.config.set("GENERAL", "file_saving_option", self.file_saving_combo.currentText())
+        self.config.set("GENERAL", "file_saving_option", self.file_saving_combo.currentData())
         self.config.set("GENERAL", "tiff_compression_level", str(self.tiff_compression_spinbox.value()))
         self.config.set("GENERAL", "zarr_compression", self.zarr_compression_combo.currentText())
         self.config.set("GENERAL", "zarr_chunk_mode", self.zarr_chunk_mode_combo.currentText())
@@ -2107,6 +2478,11 @@ class PreferencesDialog(QDialog):
             "enable_flexible_multipoint",
             "true" if self.flexible_multipoint_checkbox.isChecked() else "false",
         )
+        self.config.set(
+            "GENERAL",
+            "enable_z_stack_order_selection",
+            "true" if self.z_stack_order_dropdown_checkbox.isChecked() else "false",
+        )
 
         # Camera settings
         self.config.set("CAMERA_CONFIG", "binning_factor_default", str(self.binning_spinbox.value()))
@@ -2128,13 +2504,17 @@ class PreferencesDialog(QDialog):
         self.config.set("GENERAL", "scan_stabilization_time_ms_y", str(self.scan_stab_y.value()))
         self.config.set("GENERAL", "scan_stabilization_time_ms_z", str(self.scan_stab_z.value()))
 
+        # Advanced - Prior Stage
+        if self.prior_speed_spinbox is not None:
+            self.config.set("GENERAL", "prior_stage_max_speed", str(self.prior_speed_spinbox.value()))
+            self.config.set("GENERAL", "prior_stage_acceleration", str(self.prior_accel_spinbox.value()))
+
         # Advanced - Autofocus
         self.config.set("AF", "stop_threshold", str(self.af_stop_threshold.value()))
         self.config.set("AF", "crop_width", str(self.af_crop_width.value()))
         self.config.set("AF", "crop_height", str(self.af_crop_height.value()))
 
         # Advanced - Hardware
-        self.config.set("GENERAL", "z_motor_config", self.z_motor_combo.currentText())
         self.config.set(
             "GENERAL",
             "enable_spinning_disk_confocal",
@@ -2144,7 +2524,6 @@ class PreferencesDialog(QDialog):
         self.config.set("GENERAL", "led_matrix_r_factor", str(self.led_r_factor.value()))
         self.config.set("GENERAL", "led_matrix_g_factor", str(self.led_g_factor.value()))
         self.config.set("GENERAL", "led_matrix_b_factor", str(self.led_b_factor.value()))
-        self.config.set("GENERAL", "illumination_intensity_factor", str(self.illumination_factor.value()))
 
         # Advanced - Development Settings
         self.config.set(
@@ -2211,6 +2590,13 @@ class PreferencesDialog(QDialog):
             "enable_ndviewer",
             "true" if self.enable_ndviewer_checkbox.isChecked() else "false",
         )
+        self.config.set("VIEWS", "mosaic_z_projection", self.mosaic_z_projection_combo.currentData())
+        self.config.set(
+            "VIEWS",
+            "record_snaps_in_history",
+            "true" if self.record_snaps_checkbox.isChecked() else "false",
+        )
+        self.config.set("VIEWS", "ndviewer_light_command", self.ndviewer_light_command_edit.text().strip())
 
         # Hardware Simulation settings (in [SIMULATION] section)
         self._ensure_section("SIMULATION")
@@ -2229,11 +2615,13 @@ class PreferencesDialog(QDialog):
 
         # Save to file
         try:
-            with open(self.config_filepath, "w") as f:
-                self.config.write(f)
+            utils.write_ini_atomically(self.config, self.config_filepath)
             self._log.info(f"Configuration saved to {self.config_filepath}")
         except OSError as e:
             self._log.exception("Failed to save configuration")
+            self.config.clear()
+            self.config.read_string(config_before.getvalue())  # so the changes stay pending, ready to retry
+            put_back = self._put_back_prior_motion()  # it may have taken its new speed/acceleration already
             QMessageBox.warning(
                 self,
                 "Error",
@@ -2245,6 +2633,11 @@ class PreferencesDialog(QDialog):
                     "- The file is not open in another application.\n"
                     "- The disk is not full or write-protected.\n\n"
                     f"System error: {e}"
+                    + (
+                        ""
+                        if put_back
+                        else "\n\nThe Prior stage could not be put back to its earlier speed/acceleration."
+                    )
                 ),
             )
             return False
@@ -2262,7 +2655,7 @@ class PreferencesDialog(QDialog):
         """Apply settings that can take effect without restart."""
         # File saving option
         control._def.FILE_SAVING_OPTION = control._def.FileSavingOption.convert_to_enum(
-            self.file_saving_combo.currentText()
+            self.file_saving_combo.currentData()
         )
 
         # TIFF compression level (only applicable when saving individual or multi page TIFFs)
@@ -2289,6 +2682,7 @@ class PreferencesDialog(QDialog):
 
         # Flexible multipoint
         control._def.ENABLE_FLEXIBLE_MULTIPOINT = self.flexible_multipoint_checkbox.isChecked()
+        control._def.ENABLE_Z_STACK_ORDER_SELECTION = self.z_stack_order_dropdown_checkbox.isChecked()
 
         # Click to Move
         control._def.ENABLE_CLICK_TO_MOVE = self.click_to_move_enable_checkbox.isChecked()
@@ -2304,9 +2698,6 @@ class PreferencesDialog(QDialog):
         control._def.LED_MATRIX_R_FACTOR = self.led_r_factor.value()
         control._def.LED_MATRIX_G_FACTOR = self.led_g_factor.value()
         control._def.LED_MATRIX_B_FACTOR = self.led_b_factor.value()
-
-        # Illumination intensity factor
-        control._def.ILLUMINATION_INTENSITY_FACTOR = self.illumination_factor.value()
 
         # Development settings - simulated disk I/O
         control._def.SIMULATED_DISK_IO_ENABLED = self.simulated_io_checkbox.isChecked()
@@ -2341,6 +2732,71 @@ class PreferencesDialog(QDialog):
         control._def.USE_NAPARI_FOR_MOSAIC_DISPLAY = self.display_mosaic_view_checkbox.isChecked()
         control._def.MOSAIC_VIEW_TARGET_PIXEL_SIZE_UM = self.mosaic_pixel_size_spinbox.value()
         control._def.ENABLE_NDVIEWER = self.enable_ndviewer_checkbox.isChecked()
+        control._def.MOSAIC_Z_PROJECTION = control._def.ZProjectionMode.convert_to_enum(
+            self.mosaic_z_projection_combo.currentData()
+        )
+        control._def.RECORD_SNAPS_IN_HISTORY = self.record_snaps_checkbox.isChecked()
+        control._def.NDVIEWER_LIGHT_COMMAND = self.ndviewer_light_command_edit.text().strip()
+
+        # Prior stage speed and acceleration (the stage already has them: _send_prior_motion_settings)
+        if self.prior_speed_spinbox is not None:
+            control._def.PRIOR_STAGE_MAX_SPEED = self.prior_speed_spinbox.value()
+            control._def.PRIOR_STAGE_ACCELERATION = self.prior_accel_spinbox.value()
+
+    def _prior_stage_settings(self):
+        """(setter, the stage's attribute for its value, spin box, running value, name) of the Prior max speed and
+        acceleration; empty without a Prior stage. The running value is control._def's, within 1 to the rig's ceiling
+        as the stage lowered it at startup."""
+        stage = self._stage
+        if self.prior_speed_spinbox is None or not hasattr(stage, "set_max_speed"):
+            return []
+        speed = min(max(control._def.PRIOR_STAGE_MAX_SPEED, PriorStage.MOTION_SETTING_MIN), self._prior_speed_limit)
+        accel = min(max(control._def.PRIOR_STAGE_ACCELERATION, PriorStage.MOTION_SETTING_MIN), self._prior_accel_limit)
+        return [
+            (stage.set_max_speed, "speed", self.prior_speed_spinbox, speed, "max speed"),
+            (stage.set_acceleration, "acceleration", self.prior_accel_spinbox, accel, "acceleration"),
+        ]
+
+    def _send_prior_motion_settings(self) -> bool:
+        """Send the Prior stage the speed and acceleration about to be saved, when either changes. Runs before anything
+        is saved, so when the stage doesn't take them the ini and the running values stay as they were and the change
+        stays pending, ready to retry. Returns False, after putting the stage back to the running values and telling
+        the user, in that case."""
+        settings = self._prior_stage_settings()
+        if all(spinbox.value() == running for _, _, spinbox, running, _ in settings):
+            return True  # neither changes: leave the stage alone, even one that doesn't answer
+        for setter, attr, spinbox, _, name in settings:
+            value = spinbox.value()
+            if getattr(self._stage, attr) == value:
+                continue  # it has it already
+            try:
+                setter(value)
+            except Exception as e:
+                self._log.exception(f"Prior stage did not take {name} {value}; nothing saved")
+                put_back = self._put_back_prior_motion()
+                QMessageBox.warning(
+                    self,
+                    "Prior Stage Not Updated",
+                    f"The Prior stage did not take {name} {value}, so no settings were saved.\n\n{e}\n\n"
+                    "Check the stage's connection, then Save again (or set the value back)."
+                    + ("" if put_back else "\n\nThe stage could not be put back to its earlier settings."),
+                )
+                return False
+        return True
+
+    def _put_back_prior_motion(self) -> bool:
+        """Send the Prior stage its running speed and acceleration wherever it may not have them: a setting it took for a
+        Save that then failed, or one it didn't confirm (its value is then None, unknown, since the controller may have
+        taken it all the same). Returns False when the stage doesn't take them."""
+        put_back = True
+        for setter, attr, _, running, name in self._prior_stage_settings():
+            if getattr(self._stage, attr) != running:
+                try:
+                    setter(running)
+                except Exception:
+                    self._log.exception(f"Could not put the Prior stage back to {name} {running}")
+                    put_back = False
+        return put_back
 
     def _get_changes(self):
         """Get list of settings that have changed from current config.
@@ -2349,9 +2805,11 @@ class PreferencesDialog(QDialog):
 
         # General settings (live update)
         old_val = self._get_file_saving_option()
-        new_val = self.file_saving_combo.currentText()
+        new_val = self.file_saving_combo.currentData()
         if old_val != new_val:
-            changes.append(("File Saving Format", old_val, new_val, False))
+            changes.append(
+                ("File Saving Format", self._file_saving_label(old_val), self._file_saving_label(new_val), False)
+            )
 
         # A setting missing here is silently not saved: _save_and_close() returns before
         # _apply_settings() when it is the only thing the user changed.
@@ -2360,10 +2818,20 @@ class PreferencesDialog(QDialog):
         if old_val != new_val:
             changes.append(("TIFF Compression Level", str(old_val), str(new_val), False))
 
-        old_val = self._get_config_bool("GENERAL", "zarr_use_6d_fov_dimension", False)
+        old_val = self._get_zarr_compression()
+        new_val = self.zarr_compression_combo.currentText()
+        if old_val != new_val:
+            changes.append(("Zarr Compression", old_val, new_val, False))
+
+        old_val = self._get_zarr_chunk_mode()
+        new_val = self.zarr_chunk_mode_combo.currentText()
+        if old_val != new_val:
+            changes.append(("Zarr Chunk Mode", old_val, new_val, False))
+
+        old_val = self._get_config_bool("GENERAL", "zarr_use_6d_fov_dimension", control._def.ZARR_USE_6D_FOV_DIMENSION)
         new_val = self.zarr_6d_fov_checkbox.isChecked()
         if old_val != new_val:
-            changes.append(("Use 6D FOV Dimension", str(old_val), str(new_val), False))
+            changes.append(("Use 6D FOV Dimension (not OME-Zarr)", str(old_val), str(new_val), False))
 
         old_val = self._get_config_value("GENERAL", "default_saving_path", str(Path.home() / "Downloads"))
         new_val = self.saving_path_edit.text()
@@ -2400,7 +2868,13 @@ class PreferencesDialog(QDialog):
         old_val = self._get_config_bool("GENERAL", "enable_flexible_multipoint", True)
         new_val = self.flexible_multipoint_checkbox.isChecked()
         if old_val != new_val:
-            changes.append(("Enable Flexible Multipoint", str(old_val), str(new_val), False))
+            # The tab is made once, when the window is built.
+            changes.append(("Enable Flexible Multipoint *", str(old_val), str(new_val), True))
+
+        old_val = self._get_config_bool("GENERAL", "enable_z_stack_order_selection", False)
+        new_val = self.z_stack_order_dropdown_checkbox.isChecked()
+        if old_val != new_val:
+            changes.append(("Z-stack Order Dropdown", str(old_val), str(new_val), False))
 
         # Camera settings (require restart)
         old_val = self._get_config_int("CAMERA_CONFIG", "binning_factor_default", 2)
@@ -2474,6 +2948,22 @@ class PreferencesDialog(QDialog):
         if old_val != new_val:
             changes.append(("Scan Stabilization Z", f"{old_val} ms", f"{new_val} ms", True))
 
+        # Advanced - Prior Stage (live update: sent to the stage on Save)
+        if self.prior_speed_spinbox is not None:
+            old_val = self._get_prior_motion_setting(
+                "prior_stage_max_speed", control._def.PRIOR_STAGE_MAX_SPEED, self._prior_speed_limit
+            )
+            new_val = self.prior_speed_spinbox.value()
+            if old_val != new_val:
+                changes.append(("Prior Stage Max Speed", str(old_val), str(new_val), False))
+
+            old_val = self._get_prior_motion_setting(
+                "prior_stage_acceleration", control._def.PRIOR_STAGE_ACCELERATION, self._prior_accel_limit
+            )
+            new_val = self.prior_accel_spinbox.value()
+            if old_val != new_val:
+                changes.append(("Prior Stage Acceleration", str(old_val), str(new_val), False))
+
         # Advanced - Autofocus (live update)
         old_val = self._get_config_float("AF", "stop_threshold", 0.85)
         new_val = self.af_stop_threshold.value()
@@ -2491,11 +2981,6 @@ class PreferencesDialog(QDialog):
             changes.append(("AF Crop Height", f"{old_val} px", f"{new_val} px", False))
 
         # Advanced - Hardware (require restart)
-        old_val = self._get_config_value("GENERAL", "z_motor_config", "STEPPER")
-        new_val = self.z_motor_combo.currentText()
-        if old_val != new_val:
-            changes.append(("Z Motor Config", old_val, new_val, True))
-
         old_val = self._get_config_bool("GENERAL", "enable_spinning_disk_confocal", False)
         new_val = self.spinning_disk_checkbox.isChecked()
         if old_val != new_val:
@@ -2521,11 +3006,6 @@ class PreferencesDialog(QDialog):
         new_val = self.led_b_factor.value()
         if not self._floats_equal(old_val, new_val):
             changes.append(("LED Matrix B Factor", str(old_val), str(new_val), False))
-
-        old_val = self._get_config_float("GENERAL", "illumination_intensity_factor", 0.6)
-        new_val = self.illumination_factor.value()
-        if not self._floats_equal(old_val, new_val):
-            changes.append(("Illumination Intensity Factor", str(old_val), str(new_val), False))
 
         # Advanced - Development Settings
         # Enable/disable requires restart (for warning banner/dialog), but speed/compression
@@ -2609,7 +3089,8 @@ class PreferencesDialog(QDialog):
         old_val = self._get_config_bool("GENERAL", "enable_tracking", False)
         new_val = self.enable_tracking_checkbox.isChecked()
         if old_val != new_val:
-            changes.append(("Enable Tracking", str(old_val), str(new_val), False))
+            # The tracking tab and controller are made once, when the window is built.
+            changes.append(("Enable Tracking *", str(old_val), str(new_val), True))
 
         old_val = self._get_config_value("TRACKING", "default_tracker", "csrt")
         new_val = self.default_tracker_combo.currentText()
@@ -2656,6 +3137,21 @@ class PreferencesDialog(QDialog):
         if old_val != new_val:
             changes.append(("Enable NDViewer *", str(old_val), str(new_val), True))
 
+        old_val = control._def.MOSAIC_Z_PROJECTION.value
+        new_val = self.mosaic_z_projection_combo.currentData()
+        if old_val != new_val:
+            changes.append(("Z-stack projection", str(old_val), str(new_val), False))
+
+        old_val = control._def.RECORD_SNAPS_IN_HISTORY
+        new_val = self.record_snaps_checkbox.isChecked()
+        if old_val != new_val:
+            changes.append(("Record snaps in history", str(old_val), str(new_val), False))
+
+        old_val = control._def.NDVIEWER_LIGHT_COMMAND
+        new_val = self.ndviewer_light_command_edit.text().strip()
+        if old_val != new_val:
+            changes.append(("ndviewer_light location", str(old_val), str(new_val), False))
+
         # Hardware Simulation settings (require restart)
         old_val = self._get_config_value("SIMULATION", "simulate_camera", "false").lower() == "true"
         new_val = self.sim_camera_checkbox.isChecked()
@@ -2691,37 +3187,11 @@ class PreferencesDialog(QDialog):
 
     def _offer_restart_dialog(self):
         """Show a dialog offering to restart the application now."""
-        msg = QMessageBox(self)
-        msg.setWindowTitle("Restart Required")
-        msg.setText("Settings have been saved. This change requires a restart to take effect.")
-        msg.setInformativeText("Would you like to restart now?")
-        msg.setIcon(QMessageBox.Information)
-        restart_btn = msg.addButton("Restart Now", QMessageBox.AcceptRole)
-        msg.addButton("Later", QMessageBox.RejectRole)
-        msg.exec_()
-        if msg.clickedButton() == restart_btn:
-            self._trigger_restart()
+        offer_restart(self, "Settings have been saved.", self._on_restart)
 
     def _trigger_restart(self):
         """Trigger application restart via callback."""
-        if self._on_restart:
-            try:
-                self._on_restart()
-            except Exception as e:
-                self._log.exception("Failed to restart application")
-                QMessageBox.warning(
-                    self,
-                    "Restart Failed",
-                    f"An error occurred while trying to restart the application.\n\n"
-                    f"Error: {e}\n\nPlease restart the application manually.",
-                )
-        else:
-            self._log.error("No restart callback configured")
-            QMessageBox.warning(
-                self,
-                "Restart Failed",
-                "Could not trigger automatic restart.\nPlease restart the application manually.",
-            )
+        restart_or_warn(self, self._on_restart)
 
     def _save_and_close(self):
         changes = self._get_changes()
@@ -2769,7 +3239,7 @@ class PreferencesDialog(QDialog):
             note_label = QLabel(
                 "Note: Settings marked [restart required] will only take effect after restarting the software."
             )
-            note_label.setStyleSheet("color: #666; font-style: italic;")
+            theme.set_role(note_label, "hint")
             note_label.setWordWrap(True)
             layout.addWidget(note_label)
 
@@ -2807,20 +3277,69 @@ class PreferencesDialog(QDialog):
             # If save failed, dialog stays open (error already shown)
 
 
+def show_homing_failure(parent, title: str, error: str, still_homing: bool) -> None:
+    """A home that raised (Home stage, Home X/Y). still_homing: its claim is still held, as the stage has not
+    reported that it stopped."""
+    if still_homing:
+        QMessageBox.warning(
+            parent,
+            title,
+            f"Homing did not finish ({error}). The stage still reports motion: motion controls stay locked until it "
+            "stops.",
+        )
+    else:
+        QMessageBox.warning(parent, title, f"Homing failed: {error}")
+
+
+def _queued_slot(receiver: QObject, slot_name: str):
+    """A threaded_operation_helper callback that delivers (success, error_msg) to a slot of receiver, on the GUI
+    thread: the operation's own thread must not touch widgets, live view or dialogs."""
+
+    def on_finished(success, error_msg):
+        QMetaObject.invokeMethod(
+            receiver,
+            slot_name,
+            Qt.QueuedConnection,
+            Q_ARG(bool, success),
+            Q_ARG(str, error_msg or ""),
+        )
+
+    return on_finished
+
+
 class StageUtils(QDialog):
     """Dialog containing microscope utility functions like homing, zeroing, and slide positioning."""
 
     signal_threaded_stage_move_started = Signal()
     signal_loading_position_reached = Signal()
     signal_scanning_position_reached = Signal()
+    signal_home_stage_requested = Signal()  # the Home Stage button: the main window runs it (Microscope.home_stage)
 
-    def __init__(self, stage: AbstractStage, live_controller: LiveController, is_wellplate: bool, parent=None):
+    # What the loading position holds the stage-motion reservation as, from leaving the scanning position until back
+    # at it: the move there, the stay there while a sample is loaded, the move back.
+    MOVING_TO_LOADING = "a move to the loading position is running"
+    AT_LOADING = "the stage is at the loading position (return from it first)"
+    MOVING_BACK_FROM_LOADING = "a move back from the loading position is running"
+
+    def __init__(
+        self,
+        stage: AbstractStage,
+        live_controller: LiveController,
+        is_wellplate: bool,
+        stage_motion: StageMotionReservation,
+        parent=None,
+    ):
         super().__init__(parent)
         self.log = squid.logging.get_logger(self.__class__.__name__)
         self.stage = stage
         self.live_controller = live_controller
         self.is_wellplate = is_wellplate
         self.slide_position = None
+        # The Microscope's stage-motion reservation (Microscope.stage_motion), held from leaving the scanning position
+        # until back at it, so nothing else (an acquisition, a control-server move, a home) drives the stage meanwhile
+        self._stage_motion = stage_motion
+        self._loading_hold: Optional[StageMotionHold] = None
+        self._loading_hold_reason = self.MOVING_TO_LOADING
         # On a Z lift system, the lift's LiftMotionGuard (control/widgets_z_lift.py): the loading toggle is refused,
         # and its button disabled, while a lift move or an objective swap holds it. See set_lift_motion_guard().
         self.lift_motion_guard = None
@@ -2831,6 +3350,10 @@ class StageUtils(QDialog):
         # returns to its Z once the lift is back up, or stays retracted.
         self.ask_objective_return = False
         self._was_live = False
+        # Home X / Home Y (set_homing_hooks): why the stage must not home now (or None), and the Microscope's homing
+        # claim for a stopped stage, which pauses live and refuses other motion until the stage reports it stopped.
+        self._homing_blocker: Optional[Callable[[], Optional[str]]] = None
+        self._claim: Optional[Callable[[str], "StageHomingClaim"]] = None
 
         self.setWindowTitle("Stage Utils")
         self.setModal(False)  # Allow interaction with main window while dialog is open
@@ -2851,6 +3374,11 @@ class StageUtils(QDialog):
         self.btn_home_Z.setDefault(False)
         self.btn_home_Z.setEnabled(HOMING_ENABLED_Z)
 
+        # The full startup homing sequence, finishing at the end-of-homing safe position
+        self.btn_home_stage = QPushButton("Home Stage")
+        self.btn_home_stage.setDefault(False)
+        self.btn_home_stage.setEnabled(control._def.HOMING_ENABLED_X and control._def.HOMING_ENABLED_Y)
+
         self.btn_zero_X = QPushButton("Zero X")
         self.btn_zero_X.setDefault(False)
 
@@ -2861,12 +3389,13 @@ class StageUtils(QDialog):
         self.btn_zero_Z.setDefault(False)
 
         self.btn_load_slide = QPushButton("Move To Loading Position")
-        self.btn_load_slide.setStyleSheet("background-color: #C2C2FF")
+        theme.set_role(self.btn_load_slide, "action")
 
         # Connect buttons to functions
         self.btn_home_X.clicked.connect(self.home_x)
         self.btn_home_Y.clicked.connect(self.home_y)
         self.btn_home_Z.clicked.connect(self.home_z)
+        self.btn_home_stage.clicked.connect(self.signal_home_stage_requested.emit)
         self.btn_zero_X.clicked.connect(self.zero_x)
         self.btn_zero_Y.clicked.connect(self.zero_y)
         self.btn_zero_Z.clicked.connect(self.zero_z)
@@ -2881,6 +3410,7 @@ class StageUtils(QDialog):
         homing_layout.addWidget(self.btn_home_X)
         homing_layout.addWidget(self.btn_home_Y)
         homing_layout.addWidget(self.btn_home_Z)
+        homing_layout.addWidget(self.btn_home_stage)
         homing_group.setLayout(homing_layout)
 
         # Zero section
@@ -2909,21 +3439,71 @@ class StageUtils(QDialog):
 
         self.setLayout(main_layout)
 
+    def set_homing_hooks(
+        self, blocker: Callable[[], Optional[str]], claim: Callable[[str], "StageHomingClaim"]
+    ) -> None:
+        """Home X / Home Y: blocker() returns why the stage must not home now, or None; claim(operation) takes the
+        Microscope's homing claim for the home once the stage reports it stopped, or raises StageHomingRefused."""
+        self._homing_blocker = blocker
+        self._claim = claim
+
     def home_x(self):
         """Home X axis with confirmation dialog."""
-        self._show_confirmation_dialog(x=True, y=False, z=False, theta=False)
+        self._home_xy_axis("x")
 
     def home_y(self):
         """Home Y axis with confirmation dialog."""
-        self._show_confirmation_dialog(x=False, y=True, z=False, theta=False)
+        self._home_xy_axis("y")
 
     def home_z(self):
         """Home Z axis with confirmation dialog."""
-        self._show_confirmation_dialog(x=False, y=False, z=True, theta=False)
+        if self._confirm_homing():
+            self.stage.home(x=False, y=False, z=True, theta=False)
         move_z_axis_to_safety_position(self.stage)
 
-    def _show_confirmation_dialog(self, x: bool, y: bool, z: bool, theta: bool):
-        """Display a confirmation dialog and home the specified axis if confirmed."""
+    def _home_xy_axis(self, axis: str):
+        """Home X or Y: refused while something else drives the stage; on a piezo-only system the stop sign (lower the
+        nosepiece) replaces the generic confirmation; the home holds the Microscope's homing claim (live paused, other
+        motion refused), released once the stage reports it stopped. A failure is shown, as Home stage shows it."""
+        operation = f"Home {axis.upper()}"
+        if self._homing_refused():
+            return
+        if control._def.IS_PIEZO_ONLY:
+            objective_lowered = confirm_nosepiece_lowered(self, decline_text="Cancel")
+            confirmed = objective_lowered
+        else:
+            objective_lowered = False
+            confirmed = self._confirm_homing()
+        if not confirmed:
+            return
+        try:
+            # The claim asks the blocker again: something may have started while the confirmation was open.
+            claim = self._claim(operation)
+        except StageHomingRefused as e:
+            self._refuse_homing(e.reason)
+            return
+        error = None
+        try:
+            self.stage.home(x=axis == "x", y=axis == "y", z=False, theta=False, objective_lowered=objective_lowered)
+        except Exception as e:
+            self.log.exception(f"{operation} failed")
+            error = str(e)
+        finally:
+            claim.release_when_stopped()
+        if error is not None:
+            show_homing_failure(self, "Homing", error, still_homing=not claim.released)
+
+    def _homing_refused(self) -> bool:
+        reason = self._homing_blocker()
+        if reason:
+            self._refuse_homing(reason)
+        return bool(reason)
+
+    def _refuse_homing(self, reason: str):
+        QMessageBox.information(self, "Homing", f"Homing refused: {reason}.")
+
+    def _confirm_homing(self) -> bool:
+        """The generic confirmation (systems that lower the objective themselves). Enter is Cancel."""
         msg = QMessageBox()
         msg.setIcon(QMessageBox.Information)
         msg.setText("Confirm your action")
@@ -2931,9 +3511,7 @@ class StageUtils(QDialog):
         msg.setWindowTitle("Confirmation")
         msg.setStandardButtons(QMessageBox.Ok | QMessageBox.Cancel)
         msg.setDefaultButton(QMessageBox.Cancel)
-        retval = msg.exec_()
-        if QMessageBox.Ok == retval:
-            self.stage.home(x=x, y=y, z=z, theta=theta)
+        return msg.exec_() == QMessageBox.Ok
 
     def zero_x(self):
         """Zero X axis position."""
@@ -2961,33 +3539,77 @@ class StageUtils(QDialog):
         if self.lift_motion_guard is not None and self.lift_motion_guard.busy:
             self.log.info("Loading / scanning position refused: the Z lift is moving or an objective swap is running")
             return
+        at_loading = self.slide_position == "loading"
         restore_z = True
-        if self.slide_position == "loading" and self.ask_objective_return:
+        if at_loading and self.ask_objective_return:
             restore_z = self._ask_objective_return()
             if restore_z is None:
                 return  # cancelled: nothing moves
-        if not (self.keep_live_off_at_loading and self.slide_position == "loading"):
-            # (leaving a loading position where live was kept off: _was_live still holds what it was before)
-            self._was_live = self.live_controller.is_live
-        if self.live_controller.is_live:
-            self.live_controller.stop_live()
+        # First, before live stops: an acquisition starting meanwhile (from the control server, say) is refused
+        self._loading_hold_reason = self.MOVING_BACK_FROM_LOADING if at_loading else self.MOVING_TO_LOADING
+        try:
+            self._hold_stage_for_loading()
+        except StageMotionRefused as e:
+            self.log.info(f"Loading / scanning position refused: {e.reason}")
+            QMessageBox.information(self, "Loading Position", f"{e}.")
+            return
+        try:
+            if not (self.keep_live_off_at_loading and at_loading):
+                # (leaving a loading position where live was kept off: _was_live still holds what it was before)
+                self._was_live = self.live_controller.is_live
+            if self.live_controller.is_live:
+                self.live_controller.stop_live()
+        except BaseException:
+            # Nothing has moved: the stage is still where it was, and held only if that is the loading position
+            if at_loading:
+                self._loading_hold_reason = self.AT_LOADING
+            else:
+                self._release_loading_hold()
+            raise
         self.signal_threaded_stage_move_started.emit()
-        if self.slide_position != "loading":
-            move_to_loading_position(
-                self.stage,
-                blocking=False,
-                callback=self._callback_loading_position_reached,
-                is_wellplate=self.is_wellplate,
-            )
-        else:
-            move_to_scanning_position(
-                self.stage,
-                blocking=False,
-                callback=self._callback_scanning_position_reached,
-                is_wellplate=self.is_wellplate,
-                restore_z=restore_z,
-            )
         self.btn_load_slide.setEnabled(False)
+        if at_loading:
+            move, reached = move_to_scanning_position, self._callback_scanning_position_reached
+            kwargs = {"restore_z": restore_z}
+        else:
+            move, reached, kwargs = move_to_loading_position, self._callback_loading_position_reached, {}
+        try:
+            move(
+                self.stage,
+                blocking=False,
+                callback=_queued_slot(self, reached.__name__),
+                is_wellplate=self.is_wellplate,
+                **kwargs,
+            )
+        except Exception as e:
+            # The move's thread did not start: reported as a move that failed in it (the stage is treated as at the
+            # loading position, still held, and the move back is offered), which also releases the Z lift guard and
+            # the GUI's stage lock taken by the started signal
+            self.log.exception("Could not start the loading position move")
+            reached(False, f"Could not start the move: {e}")
+
+    def enter_restored_loading_position(self):
+        """Squid was closed at the loading position and starts there again: the stay holds the stage as it does after a
+        move there. A startup home still holding the stage (it does until the stage reports stopped) leaves the stay
+        unheld, which is logged; the move back takes it then."""
+        self._loading_hold_reason = self.AT_LOADING
+        try:
+            self._hold_stage_for_loading()
+        except StageMotionRefused as e:
+            self.log.error(f"Restarted at the loading position while the stage is held ({e.reason}): not held there")
+        self._was_live = False
+        self._callback_loading_position_reached(True, None)
+
+    def _hold_stage_for_loading(self):
+        """Hold the stage-motion reservation, if not held already (it is from leaving the scanning position until
+        back at it). Raises StageMotionRefused, with nothing held, while something else holds it."""
+        if self._loading_hold is None:
+            self._loading_hold = self._stage_motion.take(lambda: self._loading_hold_reason)
+
+    def _release_loading_hold(self):
+        hold, self._loading_hold = self._loading_hold, None
+        if hold is not None:
+            hold.release()
 
     def _ask_objective_return(self) -> Optional[bool]:
         """Leaving the loading position: True to lower the objective back to its Z after the lift rises, False to
@@ -3006,20 +3628,23 @@ class StageUtils(QDialog):
             return None
         return reply == QMessageBox.Ok
 
-    def _callback_loading_position_reached(self, success: bool, error_message: Optional[str]):
-        """Handle slide loading position reached signal."""
+    @Slot(bool, str)
+    def _callback_loading_position_reached(self, success: bool, error_message: str):
+        """The move to the loading position ended (on the GUI thread, from _queued_slot)."""
         self.slide_position = "loading"
-        self.btn_load_slide.setStyleSheet("background-color: #C2FFC2")
+        self._loading_hold_reason = self.AT_LOADING  # held until the stage is back at the scanning position
+        theme.set_role(self.btn_load_slide, "action", on=True)
         self.btn_load_slide.setText("Move to Scanning Position")
         self.btn_load_slide.setEnabled(True)
         if self._was_live and not self.keep_live_off_at_loading:
-            self.live_controller.start_live()
+            self._restart_live()
         if not success:
             QMessageBox.warning(self, "Error", error_message)
         self.signal_loading_position_reached.emit()
 
-    def _callback_scanning_position_reached(self, success: bool, error_message: Optional[str]):
-        """Handle slide scanning position reached signal."""
+    @Slot(bool, str)
+    def _callback_scanning_position_reached(self, success: bool, error_message: str):
+        """The move back to the scanning position ended (on the GUI thread, from _queued_slot)."""
         if not success:
             # The stage may not have left the loading position: it is still treated as there (a lift system keeps
             # everything locked), and the button offers the move back to scanning again.
@@ -3028,14 +3653,79 @@ class StageUtils(QDialog):
             )
             return
         self.slide_position = "scanning"
-        self.btn_load_slide.setStyleSheet("background-color: #C2C2FF")
+        self._release_loading_hold()
+        theme.set_role(self.btn_load_slide, "action")
         self.btn_load_slide.setText("Move to Loading Position")
         self.btn_load_slide.setEnabled(True)
         if self._was_live:
-            self.live_controller.start_live()
+            self._restart_live()
         if not success:
             QMessageBox.warning(self, "Error", error_message)
         self.signal_scanning_position_reached.emit()
+
+    def _restart_live(self):
+        """Live view back on after a move. A camera that will not restart must not stop the move ending: the reached
+        signals that follow release the Z lift guard and the GUI's stage lock."""
+        try:
+            self.live_controller.start_live()
+        except Exception:
+            self.log.exception("Could not restart live view after the loading position move")
+
+
+# Where a z stack sits relative to each FOV's z, as offered in the acquisition tabs: (label, controller name).
+# "FROM TOP" is deliberately not offered (Hongquan, 2026-10-31); the worker still runs it for a YAML / TCP request.
+_Z_STACKING_CHOICES = (("From Bottom", "FROM BOTTOM"), ("From Center", "FROM CENTER"))
+# The Wellplate tab's Z mode dropdown: the three stacking choices, or an explicit Z-min..Z-max range.
+WELLPLATE_Z_MODES = tuple(label for label, _ in _Z_STACKING_CHOICES) + ("Set Range",)
+_Z_STACKING_CONFIG_FOR_Z_MODE = dict(_Z_STACKING_CHOICES, **{"Set Range": "FROM BOTTOM"})
+_Z_MODE_FOR_Z_STACKING_CONFIG = {config: label for label, config in _Z_STACKING_CHOICES}
+
+
+def _z_stacking_config_for_z_mode(z_mode: str) -> str:
+    """The z-stacking config an acquisition started from the Wellplate tab uses for its Z mode.
+
+    Set Range runs from Z-min up, i.e. From Bottom.
+    """
+    return _Z_STACKING_CONFIG_FOR_Z_MODE[z_mode]
+
+
+def _z_stacking_config_offered(z_stacking_config: str) -> str:
+    """The config the tabs can show for a loaded acquisition's z-stacking config: itself when offered, else
+    From Bottom (e.g. "FROM TOP", which the GUI does not offer)."""
+    if z_stacking_config in _Z_MODE_FOR_Z_STACKING_CONFIG:
+        return z_stacking_config
+    squid.logging.get_logger(__name__).warning(
+        f"z-stack config '{z_stacking_config}' is not offered in the GUI; showing From Bottom instead"
+    )
+    return "FROM BOTTOM"
+
+
+def _z_mode_for_z_stacking_config(z_stacking_config: str) -> str:
+    """The Wellplate Z mode to show for a loaded acquisition's z-stacking config."""
+    return _Z_MODE_FOR_Z_STACKING_CONFIG[_z_stacking_config_offered(z_stacking_config)]
+
+
+def _laser_af_per_stack_to_start(
+    choice_enabled: bool,
+    z_stack_order: str,
+    laser_af_supported: bool,
+    laser_af_checked: bool,
+    z_row_shown: bool,
+    checkbox_checked: bool,
+) -> bool:
+    """Whether an acquisition started from a tab runs laser AF before each later channel's stack.
+
+    One rule for showing/enabling the "AF per stack" checkbox AND for the start path, so a hidden or disabled
+    checkbox never takes effect and the exported YAML never says true for a run whose GUI showed no checkbox.
+    """
+    return bool(
+        choice_enabled
+        and z_stack_order == "Z FIRST"
+        and laser_af_supported
+        and laser_af_checked
+        and z_row_shown
+        and checkbox_checked
+    )
 
 
 def _z_stack_order_to_start(combobox) -> str:
@@ -3085,6 +3775,11 @@ class LaserAutofocusSettingWidget(QWidget):
     signal_apply_settings = Signal()
     signal_laser_spot_location = Signal(np.ndarray, float, float)
 
+    def _recolour_background(self):
+        palette = self.palette()
+        palette.setColor(self.backgroundRole(), theme.manager().color("row_disabled"))
+        self.setPalette(palette)
+
     def __init__(self, streamHandler, liveController: LiveController, laserAutofocusController, stretch=True):
         super().__init__()
         self._log = squid.logging.get_logger(self.__class__.__name__)
@@ -3099,9 +3794,7 @@ class LaserAutofocusSettingWidget(QWidget):
         self.setAutoFillBackground(True)
 
         # Create and set background color
-        palette = self.palette()
-        palette.setColor(self.backgroundRole(), QColor(240, 240, 240))
-        self.setPalette(palette)
+        self._recolour_background()
 
         self.spinboxes = {}
         self.init_ui()
@@ -3119,7 +3812,7 @@ class LaserAutofocusSettingWidget(QWidget):
         # Live button
         self.btn_live = QPushButton("Start Live")
         self.btn_live.setCheckable(True)
-        self.btn_live.setStyleSheet("background-color: #C2C2FF")
+        theme.set_role(self.btn_live, "primary")
 
         # Exposure time control
         exposure_layout = QHBoxLayout()
@@ -3217,7 +3910,7 @@ class LaserAutofocusSettingWidget(QWidget):
         initialize_group = QFrame()
         initialize_layout = QVBoxLayout()
         self.initialize_button = QPushButton("Initialize")
-        self.initialize_button.setStyleSheet("background-color: #C2C2FF")
+        theme.set_role(self.initialize_button, "action")
         initialize_layout.addWidget(self.initialize_button)
         initialize_group.setLayout(initialize_layout)
 
@@ -4091,24 +4784,10 @@ class ObjectivesWidget(QWidget):
             self.signal_swap_active.emit(True)
         utils.threaded_operation_helper(
             self._lower_lift_then,
-            self._queued_slot("_on_objective_move_finished"),
+            _queued_slot(self, "_on_objective_move_finished"),
             move=self.objective_changer.move_to_objective,
             objective_name=objective_name,
         )
-
-    def _queued_slot(self, slot_name):
-        """A threaded_operation_helper callback that delivers (success, error_msg) to a slot on the GUI thread."""
-
-        def on_finished(success, error_msg):
-            QMetaObject.invokeMethod(
-                self,
-                slot_name,
-                Qt.QueuedConnection,
-                Q_ARG(bool, success),
-                Q_ARG(str, error_msg or ""),
-            )
-
-        return on_finished
 
     @Slot(bool, str)
     def _on_objective_move_finished(self, success, error_msg):
@@ -4165,7 +4844,7 @@ class ObjectivesWidget(QWidget):
         self._swap_target = objective_name
         self._swap_z_before_mm = None
         self._swap_retracted = False
-        utils.threaded_operation_helper(self._retract_z_and_release_servo, self._queued_slot("_on_servo_released"))
+        utils.threaded_operation_helper(self._retract_z_and_release_servo, _queued_slot(self, "_on_servo_released"))
 
     def _retract_z_and_release_servo(self):
         self._swap_z_before_mm = self.focus_servo.get_pos().z_mm
@@ -4230,7 +4909,7 @@ class ObjectivesWidget(QWidget):
         self._swap_servo_on = False
         self._swap_lift_raised = False
         self._swap_z_cleared = False
-        utils.threaded_operation_helper(self._reengage_servo_and_restore_z, self._queued_slot("_on_servo_reengaged"))
+        utils.threaded_operation_helper(self._reengage_servo_and_restore_z, _queued_slot(self, "_on_servo_reengaged"))
 
     def _profile_frozen(self) -> bool:
         is_frozen = getattr(self.focus_servo, "is_profile_frozen", None)
@@ -4808,6 +5487,35 @@ class ProfileWidget(QFrame):
         return self.dropdown_profiles.currentText()
 
 
+class GappedSpinBox(QDoubleSpinBox):
+    """An intensity box for a source that jumps on from nothing (a laser's threshold, an LED driver's input offset): it gives no power between 0 and
+    its lowest, so a value there - typed, dragged or saved - becomes that lowest power, and stepping down from it
+    goes to 0 (off)."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._lowest = 0.0
+
+    def set_lowest(self, lowest: float) -> None:
+        self._lowest = max(0.0, float(lowest))
+        self.setValue(self.value())
+
+    def _snapped(self, value: float) -> float:
+        return self._lowest if 0 < value < self._lowest else value
+
+    def setValue(self, value: float) -> None:
+        super().setValue(self._snapped(value))
+
+    def valueFromText(self, text: str) -> float:
+        return self._snapped(super().valueFromText(text))
+
+    def stepBy(self, steps: int) -> None:
+        if steps < 0 and 0 < self.value() <= self._lowest:
+            self.setValue(0.0)
+        else:
+            self.setValue(self.value() + steps * self.singleStep())
+
+
 class CappedSlider(QSlider):
     """Slider whose usable range can be capped below its full range.
 
@@ -4988,7 +5696,7 @@ class LiveControlWidget(QFrame):
         self.btn_live.setCheckable(True)
         self.btn_live.setChecked(False)
         self.btn_live.setDefault(False)
-        self.btn_live.setStyleSheet("background-color: #C2C2FF")
+        theme.set_role(self.btn_live, "primary")
         self.btn_live.setSizePolicy(sizePolicy)
         self.btn_live.setToolTip("Start/stop continuous live imaging with the current Live Configuration.")
 
@@ -4999,7 +5707,7 @@ class LiveControlWidget(QFrame):
         self.btn_snap = QPushButton("Snap")
         self.btn_snap.setCheckable(False)
         self.btn_snap.setDefault(False)
-        self.btn_snap.setStyleSheet("background-color: #C2C2FF")
+        theme.set_role(self.btn_snap, "action")
         self.btn_snap.setSizePolicy(sizePolicy)
         self.btn_snap.setToolTip("View a single frame with the current Live Configuration, to reduce photobleaching.")
 
@@ -5036,7 +5744,7 @@ class LiveControlWidget(QFrame):
         self.slider_illuminationIntensity.setValue(100)
         self.slider_illuminationIntensity.setSingleStep(2)
 
-        self.entry_illuminationIntensity = QDoubleSpinBox()
+        self.entry_illuminationIntensity = GappedSpinBox()
         self.entry_illuminationIntensity.setKeyboardTracking(False)
         self.entry_illuminationIntensity.setMinimum(0)
         self.entry_illuminationIntensity.setMaximum(100)
@@ -5181,6 +5889,14 @@ class LiveControlWidget(QFrame):
             # sample is already being exposed.
             _sync_live_button(self, "Stop", "Live", self.btn_snap)
 
+    def set_acquisition_running(self, running):
+        """An acquisition stops live on its own and owns the camera and the light while it runs: show the
+        real live state, and lock Live and Snap until it finishes."""
+        _sync_live_button(self, "Stop", "Live", self.btn_snap)
+        self.btn_live.setEnabled(not running)
+        if running:
+            self.btn_snap.setEnabled(False)
+
     def snap(self):
         """Acquire and display one frame with the current live configuration."""
         if self.liveController.is_live:
@@ -5255,6 +5971,12 @@ class LiveControlWidget(QFrame):
                 intensity_cap = self.liveController.get_intensity_cap_percent(self.currentConfiguration)
                 self.slider_illuminationIntensity.set_cap(intensity_cap)
                 self.entry_illuminationIntensity.setMaximum(intensity_cap)
+                # Say in the tooltip what the % means: power (calibrated), DAC output, or the source's own scale
+                description = self.liveController.get_intensity_description(self.currentConfiguration)
+                self.entry_illuminationIntensity.setToolTip(intensity_tooltip(description))
+                # A source that jumps on gives nothing between 0 and its lowest power; the lookup sends a request
+                # there to that power, and the box shows it
+                self.entry_illuminationIntensity.set_lowest(float(description.get("lowest_percent", 0.0)))
                 self.entry_illuminationIntensity.setValue(self.currentConfiguration.illumination_intensity)
                 self.entry_zOffset.setValue(self._safe_z_offset_value(self.currentConfiguration.z_offset_um))
         finally:
@@ -5626,7 +6348,7 @@ class PiezoWidget(QFrame):
     def __init__(self, piezo: PiezoStage, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.piezo = piezo
-        self.piezo_displacement_um = 0.00
+        self.piezo_displacement_um = piezo.position  # after a warm start, where the last session left it
         self.add_components()
 
     def add_components(self):
@@ -5634,7 +6356,7 @@ class PiezoWidget(QFrame):
         self.slider = QSlider(Qt.Horizontal, self)
         self.slider.setMinimum(0)
         self.slider.setMaximum(int(self.piezo.range_um * 100))  # Multiplied by 100 for 0.01 precision
-        self.slider.setValue(int(self.piezo._home_position_um * 100))
+        self.slider.setValue(int(self.piezo_displacement_um * 100))
 
         self.spinBox = QDoubleSpinBox(self)
         self.spinBox.setRange(0.0, self.piezo.range_um)
@@ -5642,7 +6364,7 @@ class PiezoWidget(QFrame):
         self.spinBox.setSingleStep(1)
         self.spinBox.setSuffix(" μm")
         self.spinBox.setKeyboardTracking(False)
-        self.spinBox.setValue(self.piezo._home_position_um)
+        self.spinBox.setValue(self.piezo_displacement_um)
 
         # Row 3: Home Button
         self.home_btn = QPushButton(f" Set to {self.piezo._home_position_um} μm ", self)
@@ -6643,7 +7365,7 @@ class WellSelectionWidget(QTableWidget):
         self.setStyleSheet(style)
 
 
-class FlexibleMultiPointWidget(AcquisitionYAMLDropMixin, _ApplyChannelOffsetMixin, QFrame):
+class FlexibleMultiPointWidget(AcquisitionYAMLDropMixin, _ApplyChannelOffsetMixin, _LaserAfPerStackMixin, QFrame):
 
     signal_acquisition_started = Signal(bool)  # true = started, false = finished
     signal_acquisition_channels = Signal(list)  # list channels
@@ -6849,6 +7571,7 @@ class FlexibleMultiPointWidget(AcquisitionYAMLDropMixin, _ApplyChannelOffsetMixi
         self.multipointController.set_reflection_af_flag(MULTIPOINT_REFLECTION_AUTOFOCUS_ENABLE_BY_DEFAULT)
 
         self._create_apply_channel_offset_checkbox()
+        self._create_laser_af_per_stack_checkbox()
 
         self.checkbox_genAFMap = QCheckBox("Generate Focus Map")
         self.checkbox_genAFMap.setChecked(False)
@@ -6865,34 +7588,16 @@ class FlexibleMultiPointWidget(AcquisitionYAMLDropMixin, _ApplyChannelOffsetMixi
         self.checkbox_skipSaving = QCheckBox("Skip Saving")
         self.checkbox_skipSaving.setChecked(False)
 
-        self.checkbox_set_z_range = QCheckBox("Set Z-range")
-        self.checkbox_set_z_range.toggled.connect(self.toggle_z_range_controls)
-
-        # Add new components for Z-range
-        self.entry_minZ = QDoubleSpinBox()
-        self.entry_minZ.setKeyboardTracking(False)
-        self.entry_minZ.setMinimum(SOFTWARE_POS_LIMIT.Z_NEGATIVE * 1000)  # Convert to μm
-        self.entry_minZ.setMaximum(SOFTWARE_POS_LIMIT.Z_POSITIVE * 1000)  # Convert to μm
-        self.entry_minZ.setSingleStep(1)  # Step by 1 μm
-        self.entry_minZ.setValue(self.stage.get_pos().z_mm * 1000)  # Set to current position
-        self.entry_minZ.setSuffix(" μm")
-        # self.entry_minZ.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        self.set_minZ_button = QPushButton("Set")
-        self.set_minZ_button.clicked.connect(self.set_z_min)
-
-        self.entry_maxZ = QDoubleSpinBox()
-        self.entry_maxZ.setKeyboardTracking(False)
-        self.entry_maxZ.setMinimum(SOFTWARE_POS_LIMIT.Z_NEGATIVE * 1000)  # Convert to μm
-        self.entry_maxZ.setMaximum(SOFTWARE_POS_LIMIT.Z_POSITIVE * 1000)  # Convert to μm
-        self.entry_maxZ.setSingleStep(1)  # Step by 1 μm
-        self.entry_maxZ.setValue(self.stage.get_pos().z_mm * 1000)  # Set to current position
-        self.entry_maxZ.setSuffix(" μm")
-        # self.entry_maxZ.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        self.set_maxZ_button = QPushButton("Set")
-        self.set_maxZ_button.clicked.connect(self.set_z_max)
-
         self.combobox_z_stack = QComboBox()
-        self.combobox_z_stack.addItems(["From Bottom (Z-min)", "From Center", "From Top (Z-max)"])
+        for label, z_stacking_config in _Z_STACKING_CHOICES:
+            self.combobox_z_stack.addItem(label, z_stacking_config)
+        self.combobox_z_stack.setCurrentIndex(
+            self.combobox_z_stack.findData(_z_stacking_config_offered(self.multipointController.z_stacking_config))
+        )
+        self.combobox_z_stack.setToolTip(
+            "Where the z stack sits relative to the current z: starting at it, or centred on it.\n"
+            "Not used with Set Z-range, which runs from Z-min up."
+        )
 
         self.combobox_z_order = QComboBox()
         for order in Z_STACK_ORDERS:
@@ -6905,7 +7610,7 @@ class FlexibleMultiPointWidget(AcquisitionYAMLDropMixin, _ApplyChannelOffsetMixi
         self.combobox_z_order.setVisible(control._def.ENABLE_Z_STACK_ORDER_SELECTION)  # opt-in
 
         self.btn_startAcquisition = QPushButton("Start\n Acquisition ")
-        self.btn_startAcquisition.setStyleSheet("background-color: #C2C2FF")
+        theme.set_role(self.btn_startAcquisition, "primary")
         self.btn_startAcquisition.setCheckable(True)
         self.btn_startAcquisition.setChecked(False)
         # self.btn_startAcquisition.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
@@ -6993,6 +7698,7 @@ class FlexibleMultiPointWidget(AcquisitionYAMLDropMixin, _ApplyChannelOffsetMixi
         dz_half.addStretch(1)
         dz_half.addWidget(QLabel("Nz"))
         dz_half.addWidget(self.entry_NZ)
+        dz_half.addWidget(self.combobox_z_stack)
         dz_half.addWidget(self.combobox_z_order)
         dz_half.addSpacing(EDGE_SPACING)
 
@@ -7015,26 +7721,12 @@ class FlexibleMultiPointWidget(AcquisitionYAMLDropMixin, _ApplyChannelOffsetMixi
         self.grid_acquisition.addLayout(dz_half, 4, 0, 1, 4)
         self.grid_acquisition.addLayout(dt_half, 4, 4, 1, 4)
 
-        self.z_min_layout = QHBoxLayout()
-        self.z_min_layout.addWidget(self.set_minZ_button)
-        self.z_min_layout.addWidget(QLabel("Z-min"), Qt.AlignRight)
-        self.z_min_layout.addWidget(self.entry_minZ)
-        self.z_min_layout.addSpacing(EDGE_SPACING)
-
-        self.z_max_layout = QHBoxLayout()
-        self.z_max_layout.addSpacing(EDGE_SPACING)
-        self.z_max_layout.addWidget(self.set_maxZ_button)
-        self.z_max_layout.addWidget(QLabel("Z-max"), Qt.AlignRight)
-        self.z_max_layout.addWidget(self.entry_maxZ)
-
-        self.grid_acquisition.addLayout(self.z_min_layout, 5, 0, 1, 4)  # hide this in toggle
-        self.grid_acquisition.addLayout(self.z_max_layout, 5, 4, 1, 4)  # hide this in toggle
-
         grid_af = QVBoxLayout()
         grid_af.addWidget(self.checkbox_withAutofocus)
         if SUPPORT_LASER_AUTOFOCUS:
             grid_af.addWidget(self.checkbox_withReflectionAutofocus)
             grid_af.addWidget(self.checkbox_applyChannelOffset)
+            grid_af.addWidget(self.checkbox_laserAfPerStack)
         # grid_af.addWidget(self.checkbox_genAFMap)  # we are not using auto-focus map for now
         grid_af.addWidget(self.checkbox_useFocusMap)
         if HAS_OBJECTIVE_PIEZO:
@@ -7042,7 +7734,6 @@ class FlexibleMultiPointWidget(AcquisitionYAMLDropMixin, _ApplyChannelOffsetMixi
             if IS_PIEZO_ONLY:
                 self.checkbox_usePiezo.setChecked(True)
                 self.checkbox_usePiezo.setVisible(False)
-        grid_af.addWidget(self.checkbox_set_z_range)
         grid_af.addWidget(self.checkbox_skipSaving)
 
         grid_config = QHBoxLayout()
@@ -7114,13 +7805,15 @@ class FlexibleMultiPointWidget(AcquisitionYAMLDropMixin, _ApplyChannelOffsetMixi
         self.checkbox_withAutofocus.toggled.connect(self.multipointController.set_af_flag)
         self.checkbox_withReflectionAutofocus.toggled.connect(self.multipointController.set_reflection_af_flag)
         self.checkbox_withReflectionAutofocus.toggled.connect(self._update_apply_channel_offset_enable_state)
+        self.checkbox_withReflectionAutofocus.toggled.connect(lambda _c: self._update_laser_af_per_stack_state())
+        self.combobox_z_order.currentIndexChanged.connect(lambda _i: self._update_laser_af_per_stack_state())
+        self._update_laser_af_per_stack_state()
         self.checkbox_usePiezo.toggled.connect(self.multipointController.set_use_piezo)
         self.checkbox_skipSaving.toggled.connect(self.multipointController.set_skip_saving)
         self.btn_setSavingDir.clicked.connect(self.set_saving_dir)
         self.btn_startAcquisition.clicked.connect(self.toggle_acquisition)
         self.multipointController.acquisition_finished.connect(self.acquisition_is_finished)
         self.list_configurations.itemSelectionChanged.connect(self.emit_selected_channels)
-        # self.combobox_z_stack.currentIndexChanged.connect(self.signal_z_stacking.emit)
 
         self.multipointController.signal_acquisition_progress.connect(self.update_acquisition_progress)
         self.multipointController.signal_region_progress.connect(self.update_region_progress)
@@ -7145,7 +7838,6 @@ class FlexibleMultiPointWidget(AcquisitionYAMLDropMixin, _ApplyChannelOffsetMixi
         self.shortcut = QShortcut(QKeySequence(";"), self)
         self.shortcut.activated.connect(self.btn_add.click)
 
-        self.toggle_z_range_controls(False)
         self.multipointController.set_use_piezo(self.checkbox_usePiezo.isChecked())
         self._update_apply_channel_offset_enable_state(self.checkbox_withReflectionAutofocus.isChecked())
 
@@ -7159,94 +7851,11 @@ class FlexibleMultiPointWidget(AcquisitionYAMLDropMixin, _ApplyChannelOffsetMixi
         self.grid.addLayout(self.row_progress_layout)
         self.setLayout(self.grid)
 
-    def toggle_z_range_controls(self, state):
-        is_visible = bool(state)
-
-        # Hide/show widgets in z_min_layout
-        for i in range(self.z_min_layout.count()):
-            widget = self.z_min_layout.itemAt(i).widget()
-            if widget is not None:
-                widget.setVisible(is_visible)
-            widget = self.z_max_layout.itemAt(i).widget()
-            if widget is not None:
-                widget.setVisible(is_visible)
-
-        # Disable reflection autofocus checkbox if Z-range is visible
-        self.checkbox_withReflectionAutofocus.setEnabled(not is_visible)
-        # Enable/disable NZ entry based on the inverse of is_visible
-        self.entry_NZ.setEnabled(not is_visible)
-        current_z = self.stage.get_pos().z_mm * 1000
-        self.entry_minZ.setValue(current_z)
-        if is_visible:
-            self._reset_reflection_af_reference()
-        self.entry_maxZ.setValue(current_z)
-
-        if not is_visible:
-            try:
-                self.entry_minZ.valueChanged.disconnect(self.update_z_max)
-                self.entry_maxZ.valueChanged.disconnect(self.update_z_min)
-                self.entry_minZ.valueChanged.disconnect(self.update_Nz)
-                self.entry_maxZ.valueChanged.disconnect(self.update_Nz)
-                self.entry_deltaZ.valueChanged.disconnect(self.update_Nz)
-            except:
-                pass
-            # When Z-range is not specified, set Z-min and Z-max to current Z position
-            current_z = self.stage.get_pos().z_mm * 1000
-            self.entry_minZ.setValue(current_z)
-            self.entry_maxZ.setValue(current_z)
-        else:
-            self.entry_minZ.valueChanged.connect(self.update_z_max)
-            self.entry_maxZ.valueChanged.connect(self.update_z_min)
-            self.entry_minZ.valueChanged.connect(self.update_Nz)
-            self.entry_maxZ.valueChanged.connect(self.update_Nz)
-            self.entry_deltaZ.valueChanged.connect(self.update_Nz)
-
-        # Update the layout
-        self.grid.update()
-        self.updateGeometry()
-        self.update()
-
-    def init_z(self, z_pos_mm=None):
-        if z_pos_mm is None:
-            z_pos_mm = self.stage.get_pos().z_mm
-
-        # block entry update signals
-        self.entry_minZ.blockSignals(True)
-        self.entry_maxZ.blockSignals(True)
-
-        # set entry range values bith to current z pos
-        self.entry_minZ.setValue(z_pos_mm * 1000)
-        self.entry_maxZ.setValue(z_pos_mm * 1000)
-        print("init z-level flexible:", self.entry_minZ.value())
-
-        # reallow updates from entry sinals (signal enforces min <= max when we update either entry)
-        self.entry_minZ.blockSignals(False)
-        self.entry_maxZ.blockSignals(False)
-
-    def set_z_min(self):
-        z_value = self.stage.get_pos().z_mm * 1000  # Convert to μm
-        self.entry_minZ.setValue(z_value)
-        self._reset_reflection_af_reference()
-
-    def set_z_max(self):
-        z_value = self.stage.get_pos().z_mm * 1000  # Convert to μm
-        self.entry_maxZ.setValue(z_value)
-
-    def update_z_min(self, z_pos_um):
-        if z_pos_um < self.entry_minZ.value():
-            self.entry_minZ.setValue(z_pos_um)
-            self._reset_reflection_af_reference()
-
-    def update_z_max(self, z_pos_um):
-        if z_pos_um > self.entry_maxZ.value():
-            self.entry_maxZ.setValue(z_pos_um)
-
-    def _reset_reflection_af_reference(self):
-        if (
-            self.checkbox_withReflectionAutofocus.isChecked()
-            and not self.multipointController.laserAutoFocusController.set_reference()
-        ):
-            error_dialog("Failed to set reference for reflection autofocus. Is the laser autofocus initialized?")
+    def update_z_order_dropdown_visibility(self):
+        """Re-apply the opt-in Z-stack order choice (ENABLE_Z_STACK_ORDER_SELECTION), e.g. after Preferences
+        changed it at runtime."""
+        self.combobox_z_order.setVisible(control._def.ENABLE_Z_STACK_ORDER_SELECTION)
+        self._update_laser_af_per_stack_state()
 
     def update_z(self):
         z_mm = self.stage.get_pos().z_mm
@@ -7259,13 +7868,6 @@ class FlexibleMultiPointWidget(AcquisitionYAMLDropMixin, _ApplyChannelOffsetMixi
         ]
         location_str = f"x:{round(self.location_list[index,0],3)} mm  y:{round(self.location_list[index,1],3)} mm  z:{round(z_mm * 1000.0,3)} μm"
         self.dropdown_location_list.setItemText(index, location_str)
-
-    def update_Nz(self):
-        z_min = self.entry_minZ.value()
-        z_max = self.entry_maxZ.value()
-        dz = self.entry_deltaZ.value()
-        nz = math.ceil((z_max - z_min) / dz) + 1
-        self.entry_NZ.setValue(nz)
 
     def update_region_progress(self, current_fov, num_fovs):
         self._log.debug(f"Updating region progress for {current_fov=}, {num_fovs=}")
@@ -7410,16 +8012,13 @@ class FlexibleMultiPointWidget(AcquisitionYAMLDropMixin, _ApplyChannelOffsetMixi
         No dialogs, no start_new_experiment, no run - the Start button and the fluidics protocol's
         "Apply current settings" share this. Returns None, or a reason nothing further should happen.
         """
-        if self.checkbox_set_z_range.isChecked():
-            # Set Z-range (convert from μm to mm)
-            minZ = self.entry_minZ.value() / 1000
-            maxZ = self.entry_maxZ.value() / 1000
-            self.multipointController.set_z_range(minZ, maxZ)
-        else:
-            z = self.stage.get_pos().z_mm
-            dz = self.entry_deltaZ.value()
-            Nz = self.entry_NZ.value()
-            self.multipointController.set_z_range(z, z + dz / 1000 * (Nz - 1))
+        # No Set Z-range in this tab: locations keep their own z, the stack is dz & Nz from the current z
+        # (Hongquan, 2026-10-31). A piezo range left by the Wellplate tab must not leak into this run.
+        z = self.stage.get_pos().z_mm
+        dz = self.entry_deltaZ.value()
+        Nz = self.entry_NZ.value()
+        self.multipointController.set_z_range(z, z + dz / 1000 * (Nz - 1))  # dz is in um, z in mm
+        self.multipointController.set_piezo_z_range_um(None)
 
         if self.checkbox_useFocusMap.isChecked():
             self.focusMapWidget.fit_surface()
@@ -7430,12 +8029,14 @@ class FlexibleMultiPointWidget(AcquisitionYAMLDropMixin, _ApplyChannelOffsetMixi
         # Set acquisition parameters
         self.multipointController.set_deltaZ(self.entry_deltaZ.value())
         self.multipointController.set_NZ(self.entry_NZ.value())
+        self.multipointController.set_z_stacking_config(self.combobox_z_stack.currentData())
         self.multipointController.set_z_stack_order(_z_stack_order_to_start(self.combobox_z_order))
         self.multipointController.set_deltat(self.entry_dt.value())
         self.multipointController.set_Nt(self.entry_Nt.value())
         self.multipointController.set_use_piezo(self.checkbox_usePiezo.isChecked())
         self.multipointController.set_af_flag(self.checkbox_withAutofocus.isChecked())
         self.multipointController.set_reflection_af_flag(self.checkbox_withReflectionAutofocus.isChecked())
+        self.multipointController.set_laser_af_per_stack(self.laser_af_per_stack_to_start())
         self.multipointController.set_base_path(self.lineEdit_savingDir.text())
         self.multipointController.set_skip_saving(self.checkbox_skipSaving.isChecked())
         self.multipointController.set_widget_type("flexible")
@@ -7896,6 +8497,7 @@ class FlexibleMultiPointWidget(AcquisitionYAMLDropMixin, _ApplyChannelOffsetMixi
 
         z = self.stage.get_pos().z_mm
         self.multipointController.set_z_range(z, z)
+        self.multipointController.set_piezo_z_range_um(None)
 
         # Start the acquisition process for the single FOV
         self.multipointController.start_new_experiment("snapped images" + self.lineEdit_experimentID.text())
@@ -7958,6 +8560,10 @@ class FlexibleMultiPointWidget(AcquisitionYAMLDropMixin, _ApplyChannelOffsetMixi
         self.entry_deltaZ.setEnabled(enabled)
         self.entry_NZ.setEnabled(enabled)
         self.combobox_z_order.setEnabled(enabled)
+        if enabled:
+            self._update_laser_af_per_stack_state()  # enabled only under its rule, not blanket
+        else:
+            self.checkbox_laserAfPerStack.setEnabled(False)
         self.entry_dt.setEnabled(enabled)
         self.entry_Nt.setEnabled(enabled)
         if not self.use_overlap:
@@ -7971,7 +8577,6 @@ class FlexibleMultiPointWidget(AcquisitionYAMLDropMixin, _ApplyChannelOffsetMixi
         self.checkbox_withAutofocus.setEnabled(enabled)
         self.checkbox_withReflectionAutofocus.setEnabled(enabled)
         self.checkbox_stitchOutput.setEnabled(enabled)
-        self.checkbox_set_z_range.setEnabled(enabled)
 
         if exclude_btn_startAcquisition is not True:
             self.btn_startAcquisition.setEnabled(enabled)
@@ -7988,8 +8593,7 @@ class FlexibleMultiPointWidget(AcquisitionYAMLDropMixin, _ApplyChannelOffsetMixi
     # ========== Drag-and-Drop for Loading Acquisition YAML ==========
     # Uses AcquisitionYAMLDropMixin for drag-drop handling
     def dropEvent(self, event):
-        if hasattr(self, "_original_stylesheet"):
-            self.setStyleSheet(self._original_stylesheet)
+        theme.set_drop_target_feedback(self, False)
 
         if not event.mimeData().hasUrls():
             event.ignore()
@@ -8061,6 +8665,9 @@ class FlexibleMultiPointWidget(AcquisitionYAMLDropMixin, _ApplyChannelOffsetMixi
             self.entry_NZ.setValue(yaml_data.nz)
             self.entry_deltaZ.setValue(yaml_data.delta_z_um)
             self.combobox_z_order.setCurrentIndex(self.combobox_z_order.findData(yaml_data.z_stack_order))
+            self.combobox_z_stack.setCurrentIndex(
+                self.combobox_z_stack.findData(_z_stacking_config_offered(yaml_data.z_stacking_config))
+            )
 
             # Piezo setting
             self.checkbox_usePiezo.setChecked(yaml_data.use_piezo)
@@ -8076,6 +8683,7 @@ class FlexibleMultiPointWidget(AcquisitionYAMLDropMixin, _ApplyChannelOffsetMixi
             # Autofocus
             self.checkbox_withAutofocus.setChecked(yaml_data.contrast_af)
             self.checkbox_withReflectionAutofocus.setChecked(yaml_data.laser_af)
+            self.checkbox_laserAfPerStack.setChecked(yaml_data.laser_af_per_stack)
 
             # Load positions if present
             if yaml_data.flexible_positions:
@@ -8085,6 +8693,7 @@ class FlexibleMultiPointWidget(AcquisitionYAMLDropMixin, _ApplyChannelOffsetMixi
             # Unblock all signals
             for widget in widgets_to_block:
                 widget.blockSignals(False)
+            self._update_laser_af_per_stack_state()  # the loaded checkbox state, under the rule
 
             # Update FOV positions to reflect new NX, NY, delta values
             self.update_fov_positions()
@@ -8164,7 +8773,9 @@ def _warn_if_coordinates_stale(widget, stamp):
         QMessageBox.warning(widget, "Coordinates may be stale", stale)
 
 
-class WellplateMultiPointWidget(AcquisitionYAMLDropMixin, _ApplyChannelOffsetMixin, QFrame):
+class WellplateMultiPointWidget(
+    AcquisitionYAMLDropMixin, _ApplyChannelOffsetMixin, _LaserAfPerStackMixin, _ZRangeMixin, QFrame
+):
 
     signal_acquisition_started = Signal(bool)
     signal_acquisition_channels = Signal(list)
@@ -8173,6 +8784,10 @@ class WellplateMultiPointWidget(AcquisitionYAMLDropMixin, _ApplyChannelOffsetMix
     signal_toggle_live_scan_grid = Signal(bool)  # enable/disable live scan grid
     # Signal to set acquisition running state from any thread (used by TCP server)
     signal_set_acquisition_running = Signal(bool, int, float)  # is_running, nz, delta_z_um
+
+    # Z parameters remembered while the Z controls are hidden; z_mode stays None until one was stored, so checking
+    # Z for the first time keeps the mode the dropdown was seeded with (INI default or cache).
+    INITIAL_STORED_Z_PARAMS = {"dz": None, "nz": None, "z_min": None, "z_max": None, "z_mode": None}
 
     def __init__(
         self,
@@ -8227,7 +8842,7 @@ class WellplateMultiPointWidget(AcquisitionYAMLDropMixin, _ApplyChannelOffsetMix
         self.cached_loaded_stamp = None
 
         # Add state tracking for Z parameters
-        self.stored_z_params = {"dz": None, "nz": None, "z_min": None, "z_max": None, "z_mode": "From Bottom"}
+        self.stored_z_params = dict(self.INITIAL_STORED_Z_PARAMS)
 
         # Add state tracking for Time parameters
         self.stored_time_params = {"dt": None, "nt": None}
@@ -8267,7 +8882,8 @@ class WellplateMultiPointWidget(AcquisitionYAMLDropMixin, _ApplyChannelOffsetMix
         self.btn_setSavingDir = QPushButton("Browse")
         self.btn_setSavingDir.setDefault(False)
         self.btn_setSavingDir.setIcon(QIcon("icon/folder.png"))
-        self.btn_setSavingDir.setFixedWidth(btn_width)
+        # Never narrower than its own icon and text (a styled button can need more than the spin box beside it).
+        self.btn_setSavingDir.setFixedWidth(max(btn_width, self.btn_setSavingDir.sizeHint().width()))
 
         self.lineEdit_savingDir = QLineEdit()
         last_path = get_last_used_saving_path()
@@ -8295,10 +8911,7 @@ class WellplateMultiPointWidget(AcquisitionYAMLDropMixin, _ApplyChannelOffsetMix
         # Add z-min and z-max entries
         self.entry_minZ = QDoubleSpinBox()
         self.entry_minZ.setKeyboardTracking(False)
-        self.entry_minZ.setMinimum(SOFTWARE_POS_LIMIT.Z_NEGATIVE * 1000)  # Convert to μm
-        self.entry_minZ.setMaximum(SOFTWARE_POS_LIMIT.Z_POSITIVE * 1000)  # Convert to μm
         self.entry_minZ.setSingleStep(1)  # Step by 1 μm
-        self.entry_minZ.setValue(self.stage.get_pos().z_mm * 1000)  # Set to minimum
         self.entry_minZ.setSuffix(" μm")
         # self.entry_minZ.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
 
@@ -8311,10 +8924,7 @@ class WellplateMultiPointWidget(AcquisitionYAMLDropMixin, _ApplyChannelOffsetMix
 
         self.entry_maxZ = QDoubleSpinBox()
         self.entry_maxZ.setKeyboardTracking(False)
-        self.entry_maxZ.setMinimum(SOFTWARE_POS_LIMIT.Z_NEGATIVE * 1000)  # Convert to μm
-        self.entry_maxZ.setMaximum(SOFTWARE_POS_LIMIT.Z_POSITIVE * 1000)  # Convert to μm
         self.entry_maxZ.setSingleStep(1)  # Step by 1 μm
-        self.entry_maxZ.setValue(self.stage.get_pos().z_mm * 1000)  # Set to maximum
         self.entry_maxZ.setSuffix(" μm")
         # self.entry_maxZ.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
 
@@ -8357,10 +8967,6 @@ class WellplateMultiPointWidget(AcquisitionYAMLDropMixin, _ApplyChannelOffsetMix
         self.entry_Nt.setMaximum(5000)
         self.entry_Nt.setSingleStep(1)
         self.entry_Nt.setValue(1)
-
-        self.combobox_z_stack = QComboBox()
-        self.combobox_z_stack.addItems(["From Bottom (Z-min)", "From Center", "From Top (Z-max)"])
-        self.combobox_z_stack.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
 
         self.combobox_z_order = QComboBox()
         for order in Z_STACK_ORDERS:
@@ -8408,9 +9014,11 @@ class WellplateMultiPointWidget(AcquisitionYAMLDropMixin, _ApplyChannelOffsetMix
         self.multipointController.set_reflection_af_flag(MULTIPOINT_REFLECTION_AUTOFOCUS_ENABLE_BY_DEFAULT)
 
         self._create_apply_channel_offset_checkbox()
+        self._create_laser_af_per_stack_checkbox()
 
         self.checkbox_usePiezo = QCheckBox("Piezo Z-Stack")
         self.checkbox_usePiezo.setChecked(MULTIPOINT_USE_PIEZO_FOR_ZSTACKS)
+        self._reset_z_range_entries()  # the entries above follow the motor the stack runs on
 
         self.checkbox_stitchOutput = QCheckBox("Stitch Scans")
         self.checkbox_stitchOutput.setChecked(False)
@@ -8419,7 +9027,7 @@ class WellplateMultiPointWidget(AcquisitionYAMLDropMixin, _ApplyChannelOffsetMix
         self.checkbox_skipSaving.setChecked(False)
 
         self.btn_startAcquisition = QPushButton("Start\n Acquisition ")
-        self.btn_startAcquisition.setStyleSheet("background-color: #C2C2FF")
+        theme.set_role(self.btn_startAcquisition, "primary")
         self.btn_startAcquisition.setCheckable(True)
         self.btn_startAcquisition.setChecked(False)
         # self.btn_startAcquisition.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
@@ -8465,7 +9073,12 @@ class WellplateMultiPointWidget(AcquisitionYAMLDropMixin, _ApplyChannelOffsetMix
         self.checkbox_z.setChecked(False)
 
         self.combobox_z_mode = QComboBox()
-        self.combobox_z_mode.addItems(["From Bottom", "Set Range"])
+        self.combobox_z_mode.addItems(list(WELLPLATE_Z_MODES))
+        self.combobox_z_mode.setCurrentText(_z_mode_for_z_stacking_config(self.multipointController.z_stacking_config))
+        self.combobox_z_mode.setToolTip(
+            "Where the z stack sits relative to each position's z: starting at it, or centred on it;\n"
+            "or Set Range for an explicit Z-min..Z-max (runs from Z-min up)."
+        )
         self.combobox_z_mode.setEnabled(False)  # Initially disabled since Z is unchecked
 
         z_layout = QHBoxLayout()
@@ -8641,6 +9254,7 @@ class WellplateMultiPointWidget(AcquisitionYAMLDropMixin, _ApplyChannelOffsetMix
         if SUPPORT_LASER_AUTOFOCUS:
             options_layout.addWidget(self.checkbox_withReflectionAutofocus)
             options_layout.addWidget(self.checkbox_applyChannelOffset)
+            options_layout.addWidget(self.checkbox_laserAfPerStack)
         # options_layout.addWidget(self.checkbox_genAFMap)  # We are not using AF map now
         options_layout.addWidget(self.checkbox_useFocusMap)
         if HAS_OBJECTIVE_PIEZO:
@@ -8716,10 +9330,14 @@ class WellplateMultiPointWidget(AcquisitionYAMLDropMixin, _ApplyChannelOffsetMix
         self.checkbox_withAutofocus.toggled.connect(self.multipointController.set_af_flag)
         self.checkbox_withReflectionAutofocus.toggled.connect(self.multipointController.set_reflection_af_flag)
         self.checkbox_withReflectionAutofocus.toggled.connect(self._update_apply_channel_offset_enable_state)
+        self.checkbox_withReflectionAutofocus.toggled.connect(lambda _c: self._update_laser_af_per_stack_state())
+        self.combobox_z_order.currentIndexChanged.connect(lambda _i: self._update_laser_af_per_stack_state())
+        self._update_laser_af_per_stack_state()
         self.checkbox_genAFMap.toggled.connect(self.multipointController.set_gen_focus_map_flag)
         self.checkbox_useFocusMap.toggled.connect(self.focusMapWidget.setEnabled)
         self.checkbox_useFocusMap.toggled.connect(self.multipointController.set_manual_focus_map_flag)
         self.checkbox_usePiezo.toggled.connect(self.multipointController.set_use_piezo)
+        self.checkbox_usePiezo.toggled.connect(self._on_stack_motor_changed)
         self.checkbox_skipSaving.toggled.connect(self.multipointController.set_skip_saving)
         self.list_configurations.itemSelectionChanged.connect(self.emit_selected_channels)
         self.multipointController.acquisition_finished.connect(self.acquisition_is_finished)
@@ -8764,6 +9382,7 @@ class WellplateMultiPointWidget(AcquisitionYAMLDropMixin, _ApplyChannelOffsetMix
         # cache), so it is intentionally NOT wired to this settings cache.
         self.checkbox_withAutofocus.toggled.connect(self.save_multipoint_widget_config_to_cache)
         self.checkbox_withReflectionAutofocus.toggled.connect(self.save_multipoint_widget_config_to_cache)
+        self.checkbox_laserAfPerStack.toggled.connect(self.save_multipoint_widget_config_to_cache)
         self._update_apply_channel_offset_enable_state(self.checkbox_withReflectionAutofocus.isChecked())
 
     def enable_manual_ROI(self):
@@ -8812,6 +9431,7 @@ class WellplateMultiPointWidget(AcquisitionYAMLDropMixin, _ApplyChannelOffsetMix
                 "z_order": self.combobox_z_order.currentData(),
                 "contrast_af": self.checkbox_withAutofocus.isChecked(),
                 "laser_af": self.checkbox_withReflectionAutofocus.isChecked(),
+                "laser_af_per_stack": self.checkbox_laserAfPerStack.isChecked(),
             }
 
             with open("cache/multipoint_widget_config.yaml", "w") as f:
@@ -8869,7 +9489,7 @@ class WellplateMultiPointWidget(AcquisitionYAMLDropMixin, _ApplyChannelOffsetMix
             self.checkbox_z.setChecked(settings.get("z_enabled", False))
 
             z_mode = settings.get("z_mode", "From Bottom")
-            if z_mode in ["From Bottom", "Set Range"]:
+            if z_mode in WELLPLATE_Z_MODES:
                 self.combobox_z_mode.setCurrentText(z_mode)
 
             self.checkbox_time.setChecked(settings.get("time_enabled", False))
@@ -8885,6 +9505,7 @@ class WellplateMultiPointWidget(AcquisitionYAMLDropMixin, _ApplyChannelOffsetMix
             # Restore autofocus settings
             self.checkbox_withAutofocus.setChecked(settings.get("contrast_af", False))
             self.checkbox_withReflectionAutofocus.setChecked(settings.get("laser_af", False))
+            self.checkbox_laserAfPerStack.setChecked(settings.get("laser_af_per_stack", False))
 
             # Unblock signals
             self.checkbox_xy.blockSignals(False)
@@ -8901,6 +9522,9 @@ class WellplateMultiPointWidget(AcquisitionYAMLDropMixin, _ApplyChannelOffsetMix
             self.list_configurations.blockSignals(False)
             self.checkbox_withAutofocus.blockSignals(False)
             self.checkbox_withReflectionAutofocus.blockSignals(False)
+            # The restored Z / Z First / Laser AF state came in with signals blocked: re-apply the rule for the
+            # "AF per stack" checkbox (shown / enabled / pushed) from the loaded values.
+            self._update_laser_af_per_stack_state()
 
             # Update UI state based on loaded settings
             self.update_scan_control_ui()
@@ -8935,110 +9559,22 @@ class WellplateMultiPointWidget(AcquisitionYAMLDropMixin, _ApplyChannelOffsetMix
     def update_tab_styles(self):
         """Update tab frame styles based on checkbox states"""
         # Active tab styles (checked) - custom colors for each tab
-        xy_active_style = """
-            QFrame {
-                border: 1px solid #FF8C00;
-                border-radius: 2px;
-            }
-        """
-
-        # Orange background with opaque widget backgrounds to prevent color bleed
-        xy_controls_style = """
-            QFrame {
-                background-color: rgba(255, 140, 0, 0.15);
-            }
-            QFrame QComboBox, QFrame QSpinBox, QFrame QDoubleSpinBox {
-                background-color: white;
-                color: black;
-            }
-            QFrame QComboBox:disabled, QFrame QSpinBox:disabled, QFrame QDoubleSpinBox:disabled {
-                background-color: palette(button);
-                color: palette(disabled-text);
-            }
-            QFrame QComboBox QAbstractItemView {
-                background-color: white;
-                color: black;
-                selection-background-color: palette(highlight);
-                selection-color: palette(highlighted-text);
-            }
-            QFrame QPushButton {
-                background-color: #FFD9B3;
-            }
-            QFrame QLabel {
-                background-color: transparent;
-            }
-        """
-
-        z_active_style = """
-            QFrame {
-                border: 1px solid palette(highlight);
-                border-radius: 2px;
-            }
-        """
-
-        # Blue background for Z controls with opaque widget backgrounds
-        z_controls_style = """
-            QFrame {
-                background-color: rgba(0, 120, 215, 0.15);
-            }
-            QFrame QComboBox, QFrame QSpinBox, QFrame QDoubleSpinBox {
-                background-color: white;
-            }
-            QFrame QPushButton {
-                background-color: #C2D9FF;
-            }
-            QFrame QLabel {
-                background-color: transparent;
-            }
-        """
-
-        time_active_style = """
-            QFrame {
-                border: 1px solid #00A000;
-                border-radius: 2px;
-            }
-        """
-
-        # Green background for Time controls with opaque widget backgrounds
-        time_controls_style = """
-            QFrame {
-                background-color: rgba(0, 160, 0, 0.15);
-            }
-            QFrame QComboBox, QFrame QSpinBox, QFrame QDoubleSpinBox {
-                background-color: white;
-            }
-            QFrame QPushButton {
-                background-color: #C2FFC2;
-            }
-            QFrame QLabel {
-                background-color: transparent;
-            }
-        """
-
-        # Inactive tab style (unchecked) - uses default Qt inactive tab colors
-        inactive_style = """
-            QFrame {
-                border: 1px solid palette(mid);
-                border-radius: 2px;
-            }
-        """
-
         # Apply styles based on checkbox states
-        self.xy_frame.setStyleSheet(xy_active_style if self.checkbox_xy.isChecked() else inactive_style)
+        theme.style_group(self.xy_frame, "xy", "frame", self.checkbox_xy.isChecked())
         if hasattr(self, "xy_controls_frame"):
-            self.xy_controls_frame.setStyleSheet(xy_controls_style if self.checkbox_xy.isChecked() else "")
+            theme.style_group(self.xy_controls_frame, "xy", "body", self.checkbox_xy.isChecked())
         if hasattr(self, "load_coordinates_frame"):
-            self.load_coordinates_frame.setStyleSheet(xy_controls_style if self.checkbox_xy.isChecked() else "")
+            theme.style_group(self.load_coordinates_frame, "xy", "body", self.checkbox_xy.isChecked())
 
-        self.z_frame.setStyleSheet(z_active_style if self.checkbox_z.isChecked() else inactive_style)
+        theme.style_group(self.z_frame, "z", "frame", self.checkbox_z.isChecked())
         if hasattr(self, "z_controls_dz_frame"):
-            self.z_controls_dz_frame.setStyleSheet(z_controls_style if self.checkbox_z.isChecked() else "")
+            theme.style_group(self.z_controls_dz_frame, "z", "body", self.checkbox_z.isChecked())
         if hasattr(self, "z_controls_range_frame"):
-            self.z_controls_range_frame.setStyleSheet(z_controls_style if self.checkbox_z.isChecked() else "")
+            theme.style_group(self.z_controls_range_frame, "z", "body", self.checkbox_z.isChecked())
 
-        self.time_frame.setStyleSheet(time_active_style if self.checkbox_time.isChecked() else inactive_style)
+        theme.style_group(self.time_frame, "time", "frame", self.checkbox_time.isChecked())
         if hasattr(self, "time_controls_frame"):
-            self.time_controls_frame.setStyleSheet(time_controls_style if self.checkbox_time.isChecked() else "")
+            theme.style_group(self.time_controls_frame, "time", "body", self.checkbox_time.isChecked())
 
     def on_xy_toggled(self, checked):
         """Handle XY checkbox toggle"""
@@ -9219,6 +9755,7 @@ class WellplateMultiPointWidget(AcquisitionYAMLDropMixin, _ApplyChannelOffsetMix
 
         # Enable/disable the Z mode dropdown
         self.combobox_z_mode.setEnabled(checked)
+        self._update_laser_af_per_stack_state()  # the "AF per stack" checkbox goes with the z row
 
         if checked:
             # Z Stack enabled - restore stored parameters and show controls
@@ -9315,6 +9852,11 @@ class WellplateMultiPointWidget(AcquisitionYAMLDropMixin, _ApplyChannelOffsetMix
         self.stored_z_params["z_max"] = self.entry_maxZ.value()
         self.stored_z_params["z_mode"] = self.combobox_z_mode.currentText()
 
+    def _on_stack_motor_changed(self):
+        """A range recorded on one motor means nothing on the other: restart it at the new motor's position."""
+        self.stored_z_params["z_min"] = self.stored_z_params["z_max"] = None
+        self._reset_z_range_entries()
+
     def restore_z_parameters(self):
         """Restore stored Z parameters when showing controls"""
         if self.stored_z_params["dz"] is not None:
@@ -9325,7 +9867,8 @@ class WellplateMultiPointWidget(AcquisitionYAMLDropMixin, _ApplyChannelOffsetMix
             self.entry_minZ.setValue(self.stored_z_params["z_min"])
         if self.stored_z_params["z_max"] is not None:
             self.entry_maxZ.setValue(self.stored_z_params["z_max"])
-        self.combobox_z_mode.setCurrentText(self.stored_z_params["z_mode"])
+        if self.stored_z_params["z_mode"] is not None:
+            self.combobox_z_mode.setCurrentText(self.stored_z_params["z_mode"])
 
     def hide_z_controls(self):
         """Hide Z-related controls and set single-slice parameters"""
@@ -9343,20 +9886,32 @@ class WellplateMultiPointWidget(AcquisitionYAMLDropMixin, _ApplyChannelOffsetMix
                     widget.setVisible(False)
 
         # Set single-slice parameters
-        current_z = self.stage.get_pos().z_mm * 1000  # Convert to μm
+        current_z = self._stack_z_um()
         self.entry_NZ.setValue(1)
         self.entry_minZ.setValue(current_z)
         self.entry_maxZ.setValue(current_z)
-        self.combobox_z_mode.blockSignals(True)
-        self.combobox_z_mode.setCurrentText("From Bottom")
-        self.combobox_z_mode.blockSignals(False)
+        # The Z mode is left alone: with Nz = 1 it does not matter, and resetting it here would drop the INI
+        # default or the user's choice every time Z is unchecked (and at start-up, when Z starts unchecked).
+
+    def _z_row_shown(self) -> bool:
+        return self.checkbox_z.isChecked()
+
+    def update_z_order_dropdown_visibility(self):
+        """Re-apply the opt-in Z-stack order choice (ENABLE_Z_STACK_ORDER_SELECTION), e.g. after Preferences
+        changed it at runtime: shown with the rest of the z row (Z checked) and only when the choice is on."""
+        self.combobox_z_order.setVisible(self.checkbox_z.isChecked() and control._def.ENABLE_Z_STACK_ORDER_SELECTION)
+        self._update_laser_af_per_stack_state()
 
     def show_z_controls(self, visible):
         """Show Z-related controls"""
         # Show dz/Nz widgets
         for i in range(self.dz_layout.count()):
             widget = self.dz_layout.itemAt(i).widget()
-            if widget:
+            if widget is self.combobox_z_order:
+                # Opt-in choice (ENABLE_Z_STACK_ORDER_SELECTION): off, it stays hidden with the row shown, since
+                # the start path (_z_stack_order_to_start) ignores it and would silently run Channel First.
+                widget.setVisible(visible and control._def.ENABLE_Z_STACK_ORDER_SELECTION)
+            elif widget:
                 widget.setVisible(visible)
 
         # Show/hide Z-min/Z-max based on dropdown selection AND visibility
@@ -9526,7 +10081,7 @@ class WellplateMultiPointWidget(AcquisitionYAMLDropMixin, _ApplyChannelOffsetMix
         self.checkbox_withReflectionAutofocus.setEnabled(not is_visible)
         # Enable/disable NZ entry based on the inverse of is_visible
         self.entry_NZ.setEnabled(not is_visible)
-        current_z = self.stage.get_pos().z_mm * 1000
+        current_z = self._stack_z_um()
         self.entry_minZ.setValue(current_z)
         if is_visible:
             self._reset_reflection_af_reference()
@@ -9673,21 +10228,19 @@ class WellplateMultiPointWidget(AcquisitionYAMLDropMixin, _ApplyChannelOffsetMix
         self.entry_NZ.setValue(nz)
 
     def set_z_min(self):
-        z_value = self.stage.get_pos().z_mm * 1000  # Convert to μm
+        z_value = self._stack_z_um()
         self.entry_minZ.setValue(z_value)
         self._reset_reflection_af_reference()
 
     def set_z_max(self):
-        z_value = self.stage.get_pos().z_mm * 1000  # Convert to μm
+        z_value = self._stack_z_um()
         self.entry_maxZ.setValue(z_value)
 
     def goto_z_min(self):
-        z_value_mm = self.entry_minZ.value() / 1000  # Convert from μm to mm
-        self.stage.move_z_to(z_value_mm)
+        self._move_stack_z_to_um(self.entry_minZ.value())
 
     def goto_z_max(self):
-        z_value_mm = self.entry_maxZ.value() / 1000  # Convert from μm to mm
-        self.stage.move_z_to(z_value_mm)
+        self._move_stack_z_to_um(self.entry_maxZ.value())
 
     def update_z_min(self, z_pos_um):
         if z_pos_um < self.entry_minZ.value():
@@ -9708,18 +10261,17 @@ class WellplateMultiPointWidget(AcquisitionYAMLDropMixin, _ApplyChannelOffsetMix
             if was_live:
                 self.liveController.start_live()
 
-    def init_z(self, z_pos_mm=None):
+    def init_z(self):
         # sets initial z range form the current z position used after startup of the GUI
-        if z_pos_mm is None:
-            z_pos_mm = self.stage.get_pos().z_mm
+        z_um = self._stack_z_um()
 
         # block entry update signals
         self.entry_minZ.blockSignals(True)
         self.entry_maxZ.blockSignals(True)
 
         # set entry range values bith to current z pos
-        self.entry_minZ.setValue(z_pos_mm * 1000)
-        self.entry_maxZ.setValue(z_pos_mm * 1000)
+        self.entry_minZ.setValue(z_um)
+        self.entry_maxZ.setValue(z_um)
         self._log.debug(f"Init z-level wellplate: {self.entry_minZ.value()}")
 
         # reallow updates from entry sinals (signal enforces min <= max when we update either entry)
@@ -9836,17 +10388,16 @@ class WellplateMultiPointWidget(AcquisitionYAMLDropMixin, _ApplyChannelOffsetMix
 
         self.scanCoordinates.sort_coordinates()
 
-        if self.combobox_z_mode.currentText() == "Set Range":
-            # Set Z-range (convert from μm to mm)
-            minZ = self.entry_minZ.value() / 1000  # Convert from μm to mm
-            maxZ = self.entry_maxZ.value() / 1000  # Convert from μm to mm
-            self.multipointController.set_z_range(minZ, maxZ)
-            self._log.debug(f"Set z-range: ({minZ}, {maxZ})")
+        # Unchecking Z leaves the Z mode as it was (Nz = 1), so a "Set Range" there only counts with Z checked
+        if self.checkbox_z.isChecked() and self.combobox_z_mode.currentText() == "Set Range":
+            self._push_set_z_range()
+            self._log.debug(f"Set z-range: ({self.entry_minZ.value()}, {self.entry_maxZ.value()}) µm")
         else:
             z = self.stage.get_pos().z_mm
             dz = self.entry_deltaZ.value()
             Nz = self.entry_NZ.value()
-            self.multipointController.set_z_range(z, z + dz * (Nz - 1))
+            self.multipointController.set_z_range(z, z + dz / 1000 * (Nz - 1))  # dz is in um, z in mm
+            self.multipointController.set_piezo_z_range_um(None)
 
         if self.checkbox_useFocusMap.isChecked():
             # Try to fit the surface; on success set the surface fitter in the controller
@@ -9860,12 +10411,16 @@ class WellplateMultiPointWidget(AcquisitionYAMLDropMixin, _ApplyChannelOffsetMix
 
         self.multipointController.set_deltaZ(self.entry_deltaZ.value())
         self.multipointController.set_NZ(self.entry_NZ.value())
+        self.multipointController.set_z_stacking_config(
+            _z_stacking_config_for_z_mode(self.combobox_z_mode.currentText())
+        )
         self.multipointController.set_z_stack_order(_z_stack_order_to_start(self.combobox_z_order))
         self.multipointController.set_deltat(self.entry_dt.value())
         self.multipointController.set_Nt(self.entry_Nt.value())
         self.multipointController.set_use_piezo(self.checkbox_usePiezo.isChecked())
         self.multipointController.set_af_flag(self.checkbox_withAutofocus.isChecked())
         self.multipointController.set_reflection_af_flag(self.checkbox_withReflectionAutofocus.isChecked())
+        self.multipointController.set_laser_af_per_stack(self.laser_af_per_stack_to_start())
         self.multipointController.set_base_path(self.lineEdit_savingDir.text())
         self.multipointController.set_skip_saving(self.checkbox_skipSaving.isChecked())
         self.multipointController.set_widget_type("wellplate")
@@ -10006,6 +10561,8 @@ class WellplateMultiPointWidget(AcquisitionYAMLDropMixin, _ApplyChannelOffsetMix
 
         # Restore scan controls visibility based on XY checkbox state
         if enabled:
+            # Every child was just enabled: the "AF per stack" box is enabled only under its rule (CodeRabbit).
+            self._update_laser_af_per_stack_state()
             self.update_scan_control_ui()
 
             # Restore mode dropdown states based on their respective checkboxes
@@ -10014,8 +10571,9 @@ class WellplateMultiPointWidget(AcquisitionYAMLDropMixin, _ApplyChannelOffsetMix
 
             # Restore Z controls based on Z mode
             if self.checkbox_z.isChecked() and self.combobox_z_mode.currentText() == "Set Range":
-                # In Set Range mode, Nz should be disabled
+                # In Set Range mode, Nz comes from the range, and laser AF stays off (see toggle_z_range_controls)
                 self.entry_NZ.setEnabled(False)
+                self.checkbox_withReflectionAutofocus.setEnabled(False)
 
             # Restore coverage based on XY mode
             if self.checkbox_xy.isChecked() and self.combobox_xy_mode.currentText() == "Current Position":
@@ -10058,6 +10616,7 @@ class WellplateMultiPointWidget(AcquisitionYAMLDropMixin, _ApplyChannelOffsetMix
 
         z = self.stage.get_pos().z_mm
         self.multipointController.set_z_range(z, z)
+        self.multipointController.set_piezo_z_range_um(None)
         # Start the acquisition process for the single FOV
         self.multipointController.start_new_experiment("snapped images" + self.lineEdit_experimentID.text())
         self.multipointController.run_acquisition(acquire_current_fov=True)
@@ -10249,6 +10808,9 @@ class WellplateMultiPointWidget(AcquisitionYAMLDropMixin, _ApplyChannelOffsetMix
         for widget in widgets_to_block:
             widget.blockSignals(True)
 
+        # Only a piezo range marks Set Range in the YAML: z_range_mm is written for every z mode.
+        piezo_z_range_um = yaml_data.piezo_z_range_um if yaml_data.use_piezo else None
+
         try:
             # Z-stack settings
             self.checkbox_z.setChecked(yaml_data.nz > 1)
@@ -10256,13 +10818,11 @@ class WellplateMultiPointWidget(AcquisitionYAMLDropMixin, _ApplyChannelOffsetMix
             self.entry_deltaZ.setValue(yaml_data.delta_z_um)
             self.combobox_z_order.setCurrentIndex(self.combobox_z_order.findData(yaml_data.z_stack_order))
 
-            # Z mode - map YAML config to combobox text
-            z_mode_map = {
-                "FROM BOTTOM": "From Bottom",
-                "SET RANGE": "Set Range",
-            }
-            z_mode = z_mode_map.get(yaml_data.z_stacking_config, "From Bottom")
-            self.combobox_z_mode.setCurrentText(z_mode)
+            # Z mode - Set Range for a saved piezo range, otherwise the YAML's z-stacking config as the dropdown shows it
+            if piezo_z_range_um is not None:
+                self.combobox_z_mode.setCurrentText("Set Range")
+            else:
+                self.combobox_z_mode.setCurrentText(_z_mode_for_z_stacking_config(yaml_data.z_stacking_config))
 
             # Piezo setting
             self.checkbox_usePiezo.setChecked(yaml_data.use_piezo)
@@ -10290,6 +10850,7 @@ class WellplateMultiPointWidget(AcquisitionYAMLDropMixin, _ApplyChannelOffsetMix
             # Autofocus
             self.checkbox_withAutofocus.setChecked(yaml_data.contrast_af)
             self.checkbox_withReflectionAutofocus.setChecked(yaml_data.laser_af)
+            self.checkbox_laserAfPerStack.setChecked(yaml_data.laser_af_per_stack)
 
             # XY mode - set to Select Wells for wellplate YAML
             if yaml_data.xy_mode in ["Current Position", "Select Wells", "Manual", "Load Coordinates"]:
@@ -10306,6 +10867,11 @@ class WellplateMultiPointWidget(AcquisitionYAMLDropMixin, _ApplyChannelOffsetMix
             # Unblock all signals
             for widget in widgets_to_block:
                 widget.blockSignals(False)
+            self._update_laser_af_per_stack_state()  # the loaded checkbox state, under the rule
+
+            # The Piezo Z-Stack checkbox changed with its signals blocked: give the Z-min/Z-max entries
+            # the loaded motor's travel limits (its toggled handler does this on a click).
+            self._on_stack_motor_changed()
 
             # Enable/disable mode dropdowns based on checkbox states
             self.combobox_z_mode.setEnabled(self.checkbox_z.isChecked())
@@ -10316,6 +10882,11 @@ class WellplateMultiPointWidget(AcquisitionYAMLDropMixin, _ApplyChannelOffsetMix
             self.update_control_visibility()
             self.update_tab_styles()
             self.update_coordinates()
+
+            # After update_control_visibility, which starts both entries at the current position
+            if piezo_z_range_um is not None:
+                self.entry_minZ.setValue(piezo_z_range_um[0])
+                self.entry_maxZ.setValue(piezo_z_range_um[1])
 
     def _load_well_regions(self, regions):
         """Load well regions from YAML and select them in the well selector."""
@@ -10369,672 +10940,6 @@ class WellplateMultiPointWidget(AcquisitionYAMLDropMixin, _ApplyChannelOffsetMix
         col = int(col_str) - 1  # Convert to 0-based index
 
         return row, col
-
-
-class FocusMapWidget(QFrame):
-    """Widget for managing focus map points and surface fitting"""
-
-    def __init__(
-        self,
-        stage: AbstractStage,
-        navigationViewer,
-        scanCoordinates,
-        focusMap,
-        laserAutofocusController=None,
-        liveController=None,
-    ):
-        super().__init__()
-        self.setFrameStyle(QFrame.Panel | QFrame.Raised)
-        self._allow_updating_focus_points_on_signal = True
-        self._log = squid.logging.get_logger(self.__class__.__name__)
-
-        # Store controllers
-        self.stage = stage
-        self.navigationViewer = navigationViewer
-        self.scanCoordinates = scanCoordinates
-        self.focusMap = focusMap
-        self.laserAutofocusController = laserAutofocusController
-        # Main imaging live controller — suspended around laser-AF offset captures (see
-        # _capture_region_offset). May be None when laser AF is unsupported.
-        self.liveController = liveController
-
-        # Store focus points in widget
-        self.focus_points = []  # list of (region_id, x, y, z) tuples
-        self.enabled = False  # toggled when focus map enabled for next acquisition
-        # Per-region laser-AF offsets (µm from the global laser-AF reference), keyed by
-        # region_id. Captured at each focus point when the combined mode is enabled.
-        self.region_laser_af_offsets = {}
-        self.capture_laser_af_offset_enabled = False
-        # The laser-AF reference (x_reference) the current offsets were measured against.
-        # Used to distinguish a genuine re-reference (which invalidates offsets) from the
-        # benign, unchanged re-emit of signal_reference_changed on every config reload.
-        self._offsets_reference_x = None
-
-        self.setup_ui()
-        self.make_connections()
-        self.setEnabled(False)
-        self.add_margin = True  # margin for focus grid makes it smaller, but will avoid points at the borders
-
-        if self.laserAutofocusController is not None:
-            self.laserAutofocusController.signal_reference_changed.connect(self._on_laser_af_reference_changed)
-
-    def setup_ui(self):
-        """Create and arrange UI components"""
-        self.layout = QVBoxLayout(self)
-
-        # Point combo and Z control
-        controls_layout = QHBoxLayout()
-        controls_layout.addWidget(QLabel("Focus Point:"))
-        self.point_combo = QComboBox()
-        controls_layout.addWidget(self.point_combo, stretch=1)
-        self.update_z_btn = QPushButton("Update Z")
-        controls_layout.addWidget(self.update_z_btn)
-        self.layout.addLayout(controls_layout)
-
-        # Point control buttons - line 1
-        point_controls = QHBoxLayout()
-        self.add_point_btn = QPushButton("Add")
-        self.remove_point_btn = QPushButton("Remove")
-        self.next_point_btn = QPushButton("Next")
-        self.edit_point_btn = QPushButton("Edit")
-        point_controls.addWidget(self.add_point_btn)
-        point_controls.addWidget(self.remove_point_btn)
-        point_controls.addWidget(self.next_point_btn)
-        point_controls.addWidget(self.edit_point_btn)
-        self.layout.addLayout(point_controls)
-
-        # Point control buttons - line 2
-        point_controls_2 = QHBoxLayout()
-        point_controls_2.addWidget(QLabel("Focus Grid:"))
-        self.rows_spin = QSpinBox()
-        self.rows_spin.setKeyboardTracking(False)
-        self.rows_spin.setRange(1, 10)
-        self.rows_spin.setValue(4)
-        point_controls_2.addWidget(self.rows_spin)
-        x_label = QLabel("×")
-        x_label.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
-        point_controls_2.addWidget(x_label)
-        self.cols_spin = QSpinBox()
-        self.cols_spin.setKeyboardTracking(False)
-        self.cols_spin.setRange(1, 10)
-        self.cols_spin.setValue(4)
-        point_controls_2.addWidget(self.cols_spin)
-        self.export_btn = QPushButton("Export")
-        self.export_btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        self.import_btn = QPushButton("Import")
-        self.import_btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        point_controls_2.addWidget(self.export_btn)
-        point_controls_2.addWidget(self.import_btn)
-        self.layout.addLayout(point_controls_2)
-
-        # Surface fitting controls
-        settings_layout = QHBoxLayout()
-        settings_layout.addWidget(QLabel("Fitting Method:"))
-        self.fit_method_combo = QComboBox()
-        self.fit_method_combo.addItems(["spline", "rbf", "constant"])
-        settings_layout.addWidget(self.fit_method_combo)
-        settings_layout.addWidget(QLabel("Smoothing:"))
-        self.smoothing_spin = QDoubleSpinBox()
-        self.smoothing_spin.setKeyboardTracking(False)
-        self.smoothing_spin.setRange(0.01, 1.0)
-        self.smoothing_spin.setValue(0.1)
-        self.smoothing_spin.setSingleStep(0.05)
-        settings_layout.addWidget(self.smoothing_spin)
-        self.by_region_checkbox = QCheckBox("Fit by Region")
-        self.by_region_checkbox.setChecked(False)
-        settings_layout.addWidget(self.by_region_checkbox)
-        self.checkbox_perRegionLaserAFOffset = QCheckBox("Laser AF Offset")
-        self.checkbox_perRegionLaserAFOffset.setChecked(False)
-        self.checkbox_perRegionLaserAFOffset.setEnabled(False)
-        self.checkbox_perRegionLaserAFOffset.setToolTip(
-            "With laser AF and focus map both on: capture each region's offset from the laser AF "
-            "reference at its focus point, and drive laser AF to that per-region target during acquisition."
-        )
-        settings_layout.addWidget(self.checkbox_perRegionLaserAFOffset)
-        self.layout.addLayout(settings_layout)
-
-        # Status label - reserve space even when hidden
-        self.status_label = QLabel()
-        self.status_label.setText(" ")  # Empty text to keep space
-        self.layout.addWidget(self.status_label)
-
-    def make_connections(self):
-        # Auto-navigate when point selection changes
-        self.point_combo.currentIndexChanged.connect(self.goto_selected_point)
-
-        # Update Z for current point
-        self.update_z_btn.clicked.connect(self.update_current_z)
-
-        # Connect grid size changes
-        self.rows_spin.valueChanged.connect(self.regenerate_grid)
-        self.cols_spin.valueChanged.connect(self.regenerate_grid)
-
-        # Connect point control buttons
-        self.add_point_btn.clicked.connect(self.add_current_point)
-        self.remove_point_btn.clicked.connect(self.remove_current_point)
-        self.next_point_btn.clicked.connect(self.goto_next_point)
-        self.edit_point_btn.clicked.connect(self.edit_current_point)
-        self.export_btn.clicked.connect(self.export_focus_points)
-        self.import_btn.clicked.connect(self.import_focus_points)
-
-        # Connect fitting method change
-        self.fit_method_combo.currentTextChanged.connect(self._match_by_region_box)
-        self.fit_method_combo.currentTextChanged.connect(self._update_per_region_offset_enabled)
-        self.by_region_checkbox.toggled.connect(self._update_per_region_offset_enabled)
-        self.checkbox_perRegionLaserAFOffset.toggled.connect(self._on_per_region_offset_toggled)
-
-    def update_point_list(self):
-        """Update point selection combo showing grid coordinates for points"""
-        self.point_combo.blockSignals(True)
-        curr_focus_point = self.point_combo.currentIndex()
-        self.point_combo.clear()
-        for idx, (region_id, x, y, z) in enumerate(self.focus_points):
-            point_text = (
-                f"{region_id}: "
-                + "x:"
-                + str(round(x, 3))
-                + "mm  y:"
-                + str(round(y, 3))
-                + "mm  z:"
-                + str(round(1000 * z, 2))
-                + "μm"
-            )
-            self.point_combo.addItem(point_text)
-        self.point_combo.setCurrentIndex(max(0, min(curr_focus_point, len(self.focus_points) - 1)))
-        self.point_combo.blockSignals(False)
-
-    def edit_current_point(self):
-        """Edit coordinates of current point in a popup dialog"""
-        index = self.point_combo.currentIndex()
-        if 0 <= index < len(self.focus_points):
-            region_id, x, y, z = self.focus_points[index]
-
-            # Create dialog
-            dialog = QDialog(self)
-            dialog.setWindowTitle("Edit Focus Point")
-            layout = QFormLayout()
-
-            # Add coordinate spinboxes with good precision
-            x_spin = QDoubleSpinBox()
-            x_spin.setKeyboardTracking(False)
-            x_spin.setRange(SOFTWARE_POS_LIMIT.X_NEGATIVE, SOFTWARE_POS_LIMIT.X_POSITIVE)
-            x_spin.setDecimals(3)
-            x_spin.setValue(x)
-            x_spin.setSuffix(" mm")
-
-            y_spin = QDoubleSpinBox()
-            y_spin.setKeyboardTracking(False)
-            y_spin.setRange(SOFTWARE_POS_LIMIT.Y_NEGATIVE, SOFTWARE_POS_LIMIT.Y_POSITIVE)
-            y_spin.setDecimals(3)
-            y_spin.setValue(y)
-            y_spin.setSuffix(" mm")
-
-            z_spin = QDoubleSpinBox()
-            z_spin.setKeyboardTracking(False)
-            z_spin.setRange(
-                SOFTWARE_POS_LIMIT.Z_NEGATIVE * 1000, SOFTWARE_POS_LIMIT.Z_POSITIVE * 1000
-            )  # Convert mm limits to μm
-            z_spin.setDecimals(2)
-            z_spin.setValue(z * 1000)  # Convert mm to μm
-            z_spin.setSuffix(" μm")
-
-            layout.addRow("X:", x_spin)
-            layout.addRow("Y:", y_spin)
-            layout.addRow("Z:", z_spin)
-
-            # Add OK/Cancel buttons
-            buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-            buttons.accepted.connect(dialog.accept)
-            buttons.rejected.connect(dialog.reject)
-            layout.addRow(buttons)
-            dialog.setLayout(layout)
-
-            # Show dialog and handle result
-            if dialog.exec_() == QDialog.Accepted:
-                new_x = x_spin.value()
-                new_y = y_spin.value()
-                new_z = z_spin.value() / 1000  # Convert μm back to mm for storage
-                self.focus_points[index] = (region_id, new_x, new_y, new_z)
-                # The point moved but the stage isn't there to re-measure, so any captured
-                # laser-AF offset is now stale — drop it (do NOT blind-capture) so it can't
-                # override the edited z at acquisition. Prompt the user to re-capture.
-                if self.region_laser_af_offsets.pop(region_id, None) is not None:
-                    msg = f"Region {region_id}: edited — laser AF offset cleared; re-capture with Update Z"
-                    self.status_label.setText(msg)
-                    self._log.info(msg)
-                self.update_point_list()
-                self.update_focus_point_display()
-
-    def update_focus_point_display(self):
-        """Update all focus points on navigation viewer"""
-        self.navigationViewer.clear_focus_points()
-        for _, x, y, _ in self.focus_points:
-            self.navigationViewer.register_focus_point(x, y)
-
-    def generate_grid(self, rows=4, cols=4):
-        """Generate focus point grid that spans scan bounds"""
-        if self.enabled:
-            self.point_combo.blockSignals(True)
-            self.focus_points.clear()
-            self._clear_region_offsets()
-            self.navigationViewer.clear_focus_points()
-            self.status_label.setText(" ")
-            current_z = self.stage.get_pos().z_mm
-
-            # Use FocusMap to generate coordinates
-            coordinates = self.focusMap.generate_grid_coordinates(
-                self.scanCoordinates, rows=rows, cols=cols, add_margin=self.add_margin
-            )
-
-            # Add points with current z coordinate
-            for region_id, coords_list in coordinates.items():
-                for coords in coords_list:
-                    self.focus_points.append((region_id, coords[0], coords[1], current_z))
-                    self.navigationViewer.register_focus_point(coords[0], coords[1])
-
-            self.update_point_list()
-            self.point_combo.blockSignals(False)
-
-    def regenerate_grid(self):
-        """Generate focus point grid given updated dims"""
-        self.generate_grid(self.rows_spin.value(), self.cols_spin.value())
-
-    def add_current_point(self):
-        # Check if any scan regions exist
-        if not self.scanCoordinates.has_regions():
-            QMessageBox.warning(self, "No Regions Defined", "Please define scan regions before adding focus points.")
-            return
-
-        pos = self.stage.get_pos()
-        region_id = None
-
-        # If by_region checkbox is checked, ask for region ID
-        if self.by_region_checkbox.isChecked():
-            region_ids = list(self.scanCoordinates.region_centers.keys())
-            if not region_ids:
-                QMessageBox.warning(
-                    self, "No Regions Defined", "Please define scan regions before adding focus points."
-                )
-                return
-
-            region_id, ok = QInputDialog.getItem(
-                self, "Select Region", "Choose a region:", [str(r) for r in region_ids], 0, False
-            )
-            if not ok or not region_id:
-                return
-            region_id = str(region_id)  # Ensure string format
-        else:
-            # Find the closest region to current position
-            closest_region = None
-            min_distance = float("inf")
-            for rid, center in self.scanCoordinates.region_centers.items():
-                dx = center[0] - pos.x_mm
-                dy = center[1] - pos.y_mm
-                distance = dx * dx + dy * dy
-                if distance < min_distance:
-                    min_distance = distance
-                    closest_region = rid
-            region_id = closest_region
-
-        if region_id is not None:
-            self.focus_points.append((region_id, pos.x_mm, pos.y_mm, pos.z_mm))
-            self.update_point_list()
-            self.navigationViewer.register_focus_point(pos.x_mm, pos.y_mm)
-            self._capture_region_offset(region_id)
-        else:
-            QMessageBox.warning(self, "Region Error", "Could not determine a valid region for this focus point.")
-
-    def remove_current_point(self):
-        index = self.point_combo.currentIndex()
-        if 0 <= index < len(self.focus_points):
-            self.focus_points.pop(index)
-            self._sync_offsets_to_focus_points()
-            self.update_point_list()
-            self.update_focus_point_display()
-
-    def goto_next_point(self):
-        if not self.focus_points:
-            return
-        current = self.point_combo.currentIndex()
-        next_index = (current + 1) % len(self.focus_points)
-        # setCurrentIndex emits currentIndexChanged -> goto_selected_point; block it so we move once, not twice.
-        self.point_combo.blockSignals(True)
-        self.point_combo.setCurrentIndex(next_index)
-        self.point_combo.blockSignals(False)
-        self.goto_selected_point()
-
-    def goto_selected_point(self):
-        if self.enabled:
-            index = self.point_combo.currentIndex()
-            if 0 <= index < len(self.focus_points):
-                _, x, y, z = self.focus_points[index]
-                self.stage.move_x_to(x)
-                self.stage.move_y_to(y)
-                self.stage.move_z_to(z)
-
-    def update_current_z(self):
-        index = self.point_combo.currentIndex()
-        if 0 <= index < len(self.focus_points):
-            new_z = self.stage.get_pos().z_mm
-            region_id, x, y, _ = self.focus_points[index]
-            self.focus_points[index] = (region_id, x, y, new_z)
-            self.update_point_list()
-            self._capture_region_offset(region_id)
-
-    def get_region_points_dict(self):
-        points_dict = {}
-        for region_id, x, y, z in self.focus_points:
-            if region_id not in points_dict:
-                points_dict[region_id] = []
-            points_dict[region_id].append((x, y, z))
-        return points_dict
-
-    def _capture_region_offset(self, region_id):
-        """Record the laser-AF displacement at the current z as this region's offset.
-
-        Called after a focus point's z is (re)set (Add / Update Z). The region's previous
-        offset is dropped up-front: the point's z just changed, so any prior offset is stale
-        and only a fresh, valid reading may replace it. On any failure (mode off / no
-        controller / no reference / bad reading) the region is left WITHOUT an offset — it
-        falls back to the reference plane at acquisition — and the reason is both shown on the
-        status line and logged (get_offsets_for_acquisition also warns at run start about
-        regions missing an offset). Warns but still stores when the offset exceeds range.
-        """
-        self.region_laser_af_offsets.pop(region_id, None)
-        if not self.capture_laser_af_offset_enabled or self.laserAutofocusController is None:
-            return
-        if not self.laserAutofocusController.laser_af_properties.has_reference:
-            msg = f"Laser AF reference not set — offset not captured for region {region_id}"
-            self.status_label.setText(msg)
-            self._log.warning(msg)
-            return
-        # Suspend the main camera's live stream during the measurement: laser AF toggles the
-        # AF laser via the microcontroller and waits for completion, while live keeps queuing
-        # triggers on the same serial link; the contention can time out and return NaN. Mirror
-        # LiveControlWidget.capture_current_z_offset. start_live() alone (no signal) resumes the
-        # stream without yanking the user to the Live tab.
-        was_live = self.liveController is not None and self.liveController.is_live
-        try:
-            if was_live:
-                self.liveController.stop_live()
-            offset_um = self.laserAutofocusController.measure_displacement()
-        finally:
-            if was_live:
-                self.liveController.start_live()
-        # measure_displacement() returns float('nan') on a soft failure; guard with isfinite
-        # (matching capture_current_z_offset) so an invalid reading is never stored.
-        if offset_um is None or not math.isfinite(offset_um):
-            msg = f"Laser AF spot not detected — offset not captured for region {region_id}"
-            self.status_label.setText(msg)
-            self._log.warning(msg)
-            return
-        laser_af_range = self.laserAutofocusController.laser_af_properties.laser_af_range
-        if abs(offset_um) > laser_af_range:
-            msg = (
-                f"Warning: region {region_id} offset {offset_um:.1f} µm exceeds laser AF range "
-                f"({laser_af_range:.1f} µm); it may fail AF during acquisition"
-            )
-            self.status_label.setText(msg)
-            self._log.warning(msg)
-        else:
-            self.status_label.setText(f"Region {region_id}: Laser AF offset {offset_um:+.2f} µm")
-            self._log.info(f"Captured laser AF offset for region {region_id}: {offset_um:+.2f} µm")
-        self.region_laser_af_offsets[region_id] = offset_um
-        # Remember which reference these offsets were measured against (see _on_laser_af_reference_changed).
-        self._offsets_reference_x = self.laserAutofocusController.laser_af_properties.x_reference
-
-    def _on_per_region_offset_toggled(self, checked):
-        # Toggling only gates whether NEW captures happen; it deliberately does not clear
-        # already-captured offsets. Those are cleared only when the laser-AF reference
-        # changes or the focus points change. get_offsets_for_acquisition returns {} while
-        # unchecked, so retaining them here is safe and avoids losing data on an incidental
-        # uncheck (e.g. switching focus-map method).
-        self.capture_laser_af_offset_enabled = checked
-
-    def _update_per_region_offset_enabled(self, *args):
-        # The per-region laser-AF offset is only valid for the constant, one-point-per-well
-        # focus map (method="constant" + Fit by Region): a non-constant surface has many
-        # points per region, so a single per-region offset cannot represent it. Enable is
-        # driven ONLY by these two SHARED focus-map controls — deliberately NOT by any
-        # multipoint tab's Reflection AF checkbox, because this one widget is shared across
-        # all tabs and a per-tab toggle would clobber the others ("last toggle wins").
-        # Whether laser AF is actually active is enforced at acquisition by
-        # get_offsets_for_acquisition, using the running tab's own checkbox.
-        # (*args absorbs the value emitted by the combo/checkbox signals.)
-        enabled = self.fit_method_combo.currentText() == "constant" and self.by_region_checkbox.isChecked()
-        self.checkbox_perRegionLaserAFOffset.setEnabled(enabled)
-        if not enabled and self.checkbox_perRegionLaserAFOffset.isChecked():
-            self.checkbox_perRegionLaserAFOffset.setChecked(False)
-
-    def _clear_region_offsets(self):
-        self.region_laser_af_offsets = {}
-        self._offsets_reference_x = None
-
-    def _sync_offsets_to_focus_points(self):
-        """Drop offsets for regions that no longer have any focus point."""
-        live_regions = {rid for rid, _, _, _ in self.focus_points}
-        self.region_laser_af_offsets = {
-            rid: offset for rid, offset in self.region_laser_af_offsets.items() if rid in live_regions
-        }
-
-    def get_offsets_for_acquisition(self, reflection_af_active):
-        """Per-region laser-AF offsets to apply for an acquisition, or {} when the combined
-        mode is inactive (reflection AF off, or the per-region checkbox unchecked).
-
-        Centralizes the reflection-AF/checkbox gating so both multipoint widgets — and any
-        future acquisition entry point — share one source of truth.
-        """
-        if not (reflection_af_active and self.checkbox_perRegionLaserAFOffset.isChecked()):
-            return {}
-        offsets = dict(self.region_laser_af_offsets)
-        # Flag scan regions with no captured offset (they fall back to the reference plane),
-        # so a silently-missing well is visible at run start rather than only diagnosable later.
-        try:
-            scan_regions = set(self.scanCoordinates.region_centers.keys())
-        except AttributeError:
-            scan_regions = set()
-        missing = sorted(str(r) for r in scan_regions if r not in offsets)
-        if missing:
-            msg = (
-                f"Laser AF Offset: {len(missing)} region(s) without a captured offset will use "
-                f"the reference plane: {', '.join(missing)}"
-            )
-            self.status_label.setText(msg)
-            self._log.warning(msg)
-        return offsets
-
-    def _on_laser_af_reference_changed(self, has_reference):
-        # signal_reference_changed is re-emitted on every config reload (objective/profile
-        # switch) with an UNCHANGED reference, so clear only when the reference actually differs
-        # from the one the current offsets were measured against — otherwise a benign reload
-        # would silently wipe valid offsets.
-        if not self.region_laser_af_offsets:
-            return
-        current_x = None
-        if has_reference and self.laserAutofocusController is not None:
-            current_x = self.laserAutofocusController.laser_af_properties.x_reference
-        if current_x == self._offsets_reference_x:
-            return
-        self._clear_region_offsets()
-        msg = "Laser AF reference changed — captured per-region offsets cleared"
-        self.status_label.setText(msg)
-        self._log.info(msg)
-
-    def fit_surface(self):
-        try:
-            method = self.fit_method_combo.currentText()
-            rows = self.rows_spin.value()
-            cols = self.cols_spin.value()
-            by_region = self.by_region_checkbox.isChecked()
-
-            # Validate settings
-            if by_region:
-                scan_regions = set(self.scanCoordinates.region_centers.keys())
-                focus_regions = set(region_id for region_id, _, _, _ in self.focus_points)
-                if focus_regions != scan_regions:
-                    QMessageBox.warning(
-                        self,
-                        "Region Mismatch",
-                        "The focus points region IDs do not match the scan regions. Please uncheck 'By Region' or select the correct regions.",
-                    )
-                    return False
-
-            if method == "constant" and (rows != 1 or cols != 1):
-                QMessageBox.warning(
-                    self,
-                    "Confirm Your Configuration",
-                    "For 'constant' method, grid size should be 1×1.\nUse 'constant' with 'By Region' checked to define a Z value for each region.",
-                )
-                return False
-
-            if method != "constant" and (rows < 2 or cols < 2):
-                QMessageBox.warning(
-                    self,
-                    "Confirm Your Configuration",
-                    "For surface fitting methods ('spline' or 'rbf'), a grid size of at least 2×2 is recommended.\nAlternatively, use 1x1 grid and 'constant' with 'By Region' checked to define a Z value for each region.",
-                )
-                return False
-
-            self.focusMap.set_method(method)
-            self.focusMap.set_fit_by_region(by_region)
-            self.focusMap.smoothing_factor = self.smoothing_spin.value()
-
-            mean_error, std_error = self.focusMap.fit(self.get_region_points_dict())
-
-            self.status_label.setText(f"Surface fit: {mean_error:.3f} mm mean error")
-            return True
-
-        except Exception as e:
-            self.status_label.setText(f"Fitting failed: {str(e)}")
-            return False
-
-    def _match_by_region_box(self):
-        if self.fit_method_combo.currentText() == "constant":
-            self.by_region_checkbox.setChecked(True)
-
-    def _write_focus_points_csv(self, file_path):
-        with open(file_path, "w", newline="") as csvfile:
-            writer = csv.writer(csvfile)
-            writer.writerow(["Region_ID", "X_mm", "Y_mm", "Z_um"])
-            for region_id, x, y, z in self.focus_points:
-                writer.writerow([region_id, x, y, z])
-
-    def _read_focus_points_csv(self, file_path):
-        """Parse a focus-points CSV into a list of (region_id, x, y, z) points.
-
-        Unknown columns are ignored. Raises ValueError if any required column is missing.
-        """
-        points = []
-        with open(file_path, "r", newline="") as csvfile:
-            reader = csv.reader(csvfile)
-            header = next(reader)
-            required_columns = ["Region_ID", "X_mm", "Y_mm", "Z_um"]
-            if not all(col in header for col in required_columns):
-                raise ValueError(f"CSV file must contain columns: {', '.join(required_columns)}")
-            region_idx = header.index("Region_ID")
-            x_idx = header.index("X_mm")
-            y_idx = header.index("Y_mm")
-            z_idx = header.index("Z_um")
-            for row in reader:
-                if len(row) >= 4:
-                    try:
-                        region_id = str(row[region_idx])
-                        x = float(row[x_idx])
-                        y = float(row[y_idx])
-                        z = float(row[z_idx])
-                    except (ValueError, IndexError):
-                        continue
-                    # Reject non-finite coordinates: float('nan')/'inf' parse fine but blow up
-                    # later in FOV pixel mapping (round(nan)/round(inf)).
-                    if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(z)):
-                        continue
-                    points.append((region_id, x, y, z))
-        return points
-
-    def export_focus_points(self):
-        """Export focus points to a CSV file"""
-        if not self.focus_points:
-            QMessageBox.warning(self, "No Focus Points", "There are no focus points to export.")
-            return
-
-        file_path, _ = QFileDialog.getSaveFileName(self, "Export Focus Points", "", "CSV Files (*.csv);;All Files (*)")
-        if not file_path:
-            return
-        if not file_path.lower().endswith(".csv"):
-            file_path += ".csv"
-
-        try:
-            self._write_focus_points_csv(file_path)
-            self.status_label.setText(f"Exported {len(self.focus_points)} points to {file_path}")
-        except Exception as e:
-            QMessageBox.critical(self, "Export Error", f"Failed to export focus points: {str(e)}")
-
-    def import_focus_points(self):
-        """Import focus points from a CSV file"""
-        file_path, _ = QFileDialog.getOpenFileName(self, "Import Focus Points", "", "CSV Files (*.csv);;All Files (*)")
-        if not file_path:
-            return
-
-        # Whole body guarded so a failure anywhere (parse, region-mismatch dialog, state
-        # assignment, display refresh) surfaces a dialog rather than only logging via the Qt
-        # excepthook and leaving the widget silently half-updated.
-        try:
-            imported_points = self._read_focus_points_csv(file_path)
-
-            # If by_region is checked, validate regions
-            if self.by_region_checkbox.isChecked():
-                scan_regions = set(self.scanCoordinates.region_centers.keys())
-                focus_regions = set(region_id for region_id, _, _, _ in imported_points)
-                if not focus_regions == scan_regions:
-                    response = QMessageBox.warning(
-                        self,
-                        "Region Mismatch",
-                        f"The imported focus points have regions: {', '.join(sorted(focus_regions))}\n\n"
-                        f"Current scan has regions: {', '.join(sorted(scan_regions))}\n\n"
-                        "Import anyway (disable 'By Region') or cancel?",
-                        QMessageBox.Ok | QMessageBox.Cancel,
-                        QMessageBox.Cancel,
-                    )
-                    if response == QMessageBox.Cancel:
-                        return
-                    else:
-                        # User chose to continue, uncheck by_region
-                        self.by_region_checkbox.setChecked(False)
-
-            # Replace existing points with the imported ones. Captured laser-AF offsets
-            # belong to the replaced points, so they are dropped (re-capture per region).
-            self.focus_points = imported_points
-            self._clear_region_offsets()
-            self.update_point_list()
-            self.update_focus_point_display()
-            self.status_label.setText(f"Imported {len(imported_points)} focus points")
-        except ValueError as e:
-            QMessageBox.warning(self, "Invalid Format", str(e))
-        except Exception as e:
-            QMessageBox.critical(self, "Import Error", f"Failed to import focus points: {str(e)}")
-
-    def on_regions_updated(self):
-        if not self._allow_updating_focus_points_on_signal:
-            return
-        if self.scanCoordinates.has_regions():
-            self.generate_grid(self.rows_spin.value(), self.cols_spin.value())
-
-    def disable_updating_focus_points_on_signal(self):
-        self._allow_updating_focus_points_on_signal = False
-
-    def enable_updating_focus_points_on_signal(self):
-        self._allow_updating_focus_points_on_signal = True
-
-    def setEnabled(self, enabled):
-        self.enabled = enabled
-        super().setEnabled(enabled)
-        self.navigationViewer.focus_point_overlay_item.setVisible(enabled)
-        self.on_regions_updated()
-
-    def resizeEvent(self, event):
-        """Handle resize events to maintain button sizing"""
-        super().resizeEvent(event)
-        self.update_z_btn.setFixedWidth(self.edit_point_btn.width())
 
 
 class AlignmentWidget(QWidget):
@@ -11792,17 +11697,6 @@ class TrackingControllerWidget(QFrame):
 
     def update_tracker(self, index):
         self.trackingController.update_tracker_selection(self.dropdown_tracker.currentText())
-
-    def update_pixel_size(self):
-        objective = self.dropdown_objective.currentText()
-        self.trackingController.objective = objective
-        # self.internal_state.data['Objective'] = self.objective
-        # TODO: these pixel size code needs to be updated.
-        pixel_size_um = CAMERA_PIXEL_SIZE_UM[CAMERA_SENSOR] / (
-            TUBE_LENS_MM / (OBJECTIVES[objective]["tube_lens_f_mm"] / OBJECTIVES[objective]["magnification"])
-        )
-        self.trackingController.update_pixel_size(pixel_size_um)
-        print("pixel size is " + str(pixel_size_um) + " μm")
 
     def update_pixel_size(self):
         objective = self.objectiveStore.current_objective
@@ -12847,7 +12741,7 @@ class WellplateCalibration(QDialog):
         self.stage.move_y(dy)
 
     def toggleClickToMove(self, state):
-        if state == Qt.Checked:
+        if checkbox_state_is_checked(state):
             self.live_viewer.signal_calibration_viewer_click.connect(self.viewerClicked)
         else:
             self.live_viewer.signal_calibration_viewer_click.disconnect(self.viewerClicked)
@@ -14508,7 +14402,7 @@ class SampleSettingsWidget(QFrame):
             json.dump(data, f)
 
 
-from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
+from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
 from mpl_toolkits.mplot3d import proj3d
 from scipy.interpolate import griddata
@@ -14739,7 +14633,7 @@ class WavelengthWidget(QWidget):
         layout.addWidget(self.spinbox)
 
         self.na_label = QLabel("N/A")
-        self.na_label.setStyleSheet("color: gray;")
+        theme.set_role(self.na_label, "note-gray")
         layout.addWidget(self.na_label)
 
         # Set initial state
@@ -14754,7 +14648,7 @@ class WavelengthWidget(QWidget):
             self.na_label.setVisible(True)
 
     def _on_checkbox_changed(self, state):
-        checked = state == Qt.Checked
+        checked = checkbox_state_is_checked(state)
         self.spinbox.setVisible(checked)
         self.na_label.setVisible(not checked)
 
@@ -14790,11 +14684,15 @@ class IlluminationChannelConfiguratorDialog(QDialog):
     COL_WAVELENGTH = 3
     COL_MAX_OUTPUT = 4
     COL_CALIBRATION = 5
+    COL_CALIBRATION_STATUS = 6
 
-    def __init__(self, config_repo, parent=None):
+    def __init__(self, config_repo, parent=None, engine_drive=None):
         super().__init__(parent)
         self._log = squid.logging.get_logger(self.__class__.__name__)
         self.config_repo = config_repo
+        # wavelength -> the laser engine line it drives (IlluminationController.engine_drive), for the status column;
+        # None: the channels are driven through the controller DAC
+        self._engine_drive = engine_drive
         self.illumination_config = None
         self.setWindowTitle("Illumination Channel Configurator")
         self.setMinimumSize(900, 500)
@@ -14811,14 +14709,22 @@ class IlluminationChannelConfiguratorDialog(QDialog):
             "Only change these settings when necessary."
         )
         warning_label.setWordWrap(True)
-        warning_label.setStyleSheet("color: #CC0000; font-weight: bold;")
+        theme.set_role(warning_label, "danger")
         layout.addWidget(warning_label)
 
         # Table for illumination channels
         self.table = QTableWidget()
-        self.table.setColumnCount(6)
+        self.table.setColumnCount(7)
         self.table.setHorizontalHeaderLabels(
-            ["Name", "Type", "Controller Port", "Wavelength (nm)", "Max Output", "Calibration File"]
+            [
+                "Name",
+                "Type",
+                "Controller Port",
+                "Wavelength (nm)",
+                "Max Output",
+                "Calibration File",
+                "Calibration Status",
+            ]
         )
         self.table.horizontalHeader().setStretchLastSection(True)
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
@@ -14925,6 +14831,26 @@ class IlluminationChannelConfiguratorDialog(QDialog):
             full_path = self._get_calibration_full_path(channel.intensity_calibration_file)
             calib_item = QTableWidgetItem(full_path)
             self.table.setItem(row, self.COL_CALIBRATION, calib_item)
+
+            # Calibration status (read-only): which file applies and whether it still fits this machine
+            status_item = QTableWidgetItem(self._calibration_status(channel))
+            status_item.setFlags(status_item.flags() & ~Qt.ItemIsEditable)
+            self.table.setItem(row, self.COL_CALIBRATION_STATUS, status_item)
+
+    def _calibration_status(self, channel) -> str:
+        if channel.wavelength_nm is None:
+            return ""
+        engine = self._engine_drive(channel.wavelength_nm) if self._engine_drive is not None else None
+        return calibration_status(
+            self.config_repo.machine_configs_path / CALIBRATIONS_DIR_NAME,
+            channel.intensity_calibration_file,
+            channel.wavelength_nm,
+            control._def.ILLUMINATION_INTENSITY_FACTOR,
+            channel.max_output,
+            controller_port=channel.controller_port,
+            source_code=self.illumination_config.get_source_code(channel),
+            engine=engine,
+        )
 
     def _on_type_changed(self, row, new_type):
         """Handle type change - update wavelength, max output and controller port defaults"""
@@ -15265,7 +15191,7 @@ class ControllerPortMappingDialog(QDialog):
             "USB ports are for LED matrix patterns, D ports are for lasers."
         )
         info_label.setWordWrap(True)
-        info_label.setStyleSheet("color: gray; font-style: italic;")
+        theme.set_role(info_label, "hint-gray")
         layout.addWidget(info_label)
 
         # Table for port mappings
@@ -15307,7 +15233,7 @@ class ControllerPortMappingDialog(QDialog):
             # Controller port (read-only)
             port_item = QTableWidgetItem(port)
             port_item.setFlags(port_item.flags() & ~Qt.ItemIsEditable)
-            port_item.setBackground(QColor(240, 240, 240))
+            port_item.setBackground(theme.manager().row_brush("row_disabled"))
             self.table.setItem(row, 0, port_item)
 
             # Source code (editable spinbox with N/A option)
@@ -15375,7 +15301,7 @@ class SourceCodeWidget(QWidget):
         layout.addWidget(self.spinbox)
 
         self.na_label = QLabel("N/A")
-        self.na_label.setStyleSheet("color: gray;")
+        theme.set_role(self.na_label, "note-gray")
         layout.addWidget(self.na_label)
 
         # Set initial state
@@ -15390,7 +15316,7 @@ class SourceCodeWidget(QWidget):
             self.na_label.setVisible(True)
 
     def _on_checkbox_changed(self, state):
-        checked = state == Qt.Checked
+        checked = checkbox_state_is_checked(state)
         self.spinbox.setVisible(checked)
         self.na_label.setVisible(not checked)
 
@@ -15447,15 +15373,14 @@ class RAMMonitorWidget(QWidget):
         self.label_available = self._create_value_label(fm.horizontalAdvance("888.8 GB"))
 
         # Separator and descriptor labels
-        separator_style = "color: #666;"
         self.label_separator1 = QLabel("|")
-        self.label_separator1.setStyleSheet(separator_style)
+        theme.set_role(self.label_separator1, "note")
         self.label_peak_label = QLabel("peak:")
-        self.label_peak_label.setStyleSheet(separator_style)
+        theme.set_role(self.label_peak_label, "note")
         self.label_separator2 = QLabel("|")
-        self.label_separator2.setStyleSheet(separator_style)
+        theme.set_role(self.label_separator2, "note")
         self.label_available_label = QLabel("available:")
-        self.label_available_label.setStyleSheet(separator_style)
+        theme.set_role(self.label_available_label, "note")
 
         layout.addWidget(self.label_icon)
         layout.addWidget(self.label_current)
@@ -15638,10 +15563,10 @@ class BackpressureMonitorWidget(QWidget):
         self.label_bytes = self._create_value_label(fm.horizontalAdvance("8888.8/8888.8 MB"))
 
         self.label_separator = QLabel("|")
-        self.label_separator.setStyleSheet("color: #666;")
+        theme.set_role(self.label_separator, "note")
 
         self.label_throttled = QLabel("")
-        self.label_throttled.setStyleSheet("color: #e74c3c; font-weight: bold;")
+        theme.set_role(self.label_throttled, "danger-soft")
 
         layout.addWidget(self.label_prefix)
         layout.addWidget(self.label_jobs)
@@ -16692,6 +16617,7 @@ class WarningErrorWidget(QWidget):
         self._handler = None
         self._poll_timer = None
         self._setup_ui()
+        self._restyle()
 
     def connect_handler(self, handler: "BufferingHandler"):
         """Connect to a logging handler and start polling for messages.
@@ -16770,12 +16696,6 @@ class WarningErrorWidget(QWidget):
         self.btn_expand.setFixedHeight(18)
         self.btn_expand.setMinimumWidth(32)  # Allow width to grow for longer text
         self.btn_expand.setCursor(Qt.PointingHandCursor)
-        self.btn_expand.setStyleSheet(
-            "QPushButton { background-color: #666; color: white; border-radius: 9px; "
-            "font-size: 11px; font-weight: bold; padding: 0px 6px; }"
-            "QPushButton:hover { background-color: #444; }"
-            "QPushButton:pressed { background-color: #222; }"
-        )
         self.btn_expand.clicked.connect(self._on_expand_clicked)
         self.btn_expand.setVisible(False)
 
@@ -16783,10 +16703,6 @@ class WarningErrorWidget(QWidget):
         self.btn_dismiss = QPushButton("✕")
         self.btn_dismiss.setFixedSize(18, 18)
         self.btn_dismiss.setCursor(Qt.PointingHandCursor)
-        self.btn_dismiss.setStyleSheet(
-            "QPushButton { background: transparent; border: none; color: #888; font-size: 14px; padding: 0px; }"
-            "QPushButton:hover { color: #000; }"
-        )
         self.btn_dismiss.clicked.connect(self.dismiss_current)
 
         layout.addWidget(self.label_icon)
@@ -16794,6 +16710,25 @@ class WarningErrorWidget(QWidget):
         layout.addWidget(self.btn_expand)
         layout.addWidget(self.btn_dismiss)
         layout.addStretch()  # Push everything to the left
+
+    def _restyle(self):
+        """Build the pill and dismiss button styles from the current theme's tokens, and repaint the message."""
+        t = theme.manager().tokens()
+        self.btn_expand.setStyleSheet(
+            f"QPushButton {{ background-color: {t.pill_bg}; color: white; border-radius: 9px; "
+            "font-size: 11px; font-weight: bold; padding: 0px 6px; }"
+            f"QPushButton:hover {{ background-color: {t.pill_hover}; }}"
+            f"QPushButton:pressed {{ background-color: {t.pill_pressed}; }}"
+        )
+        self.btn_dismiss.setStyleSheet(
+            f"QPushButton {{ background: transparent; border: none; color: {t.icon_button_fg}; font-size: 14px; "
+            "padding: 0px; }"
+            f"QPushButton:hover {{ color: {t.icon_button_hover_fg}; }}"
+        )
+        # The popup is transient (it closes when clicked outside): drop an open one rather than leave it stale.
+        self._cleanup_popup()
+        if self._messages:
+            self._update_display()
 
     def _on_expand_clicked(self):
         """Handle expand button click."""
@@ -16812,7 +16747,10 @@ class WarningErrorWidget(QWidget):
         self._cleanup_popup()
 
         self._popup = QFrame(self.window(), Qt.Popup | Qt.FramelessWindowHint)
-        self._popup.setStyleSheet("QFrame { background-color: white; border: 1px solid #aaa; border-radius: 6px; }")
+        t = theme.manager().tokens()
+        self._popup.setStyleSheet(
+            f"QFrame {{ background-color: {t.popup_bg}; border: 1px solid {t.popup_border}; border-radius: 6px; }}"
+        )
 
         popup_layout = QVBoxLayout(self._popup)
         popup_layout.setContentsMargins(0, 0, 0, 0)
@@ -16820,16 +16758,18 @@ class WarningErrorWidget(QWidget):
 
         # Header with title and Clear All button
         header = QWidget()
-        header.setStyleSheet("background-color: #f5f5f5; border-bottom: 1px solid #ddd;")
+        header.setStyleSheet(
+            f"background-color: {t.popup_header_bg}; border-bottom: 1px solid {t.popup_header_border};"
+        )
         header_layout = QHBoxLayout(header)
         header_layout.setContentsMargins(12, 8, 12, 8)
         header_label = QLabel(f"<b>Warnings & Errors</b> ({len(self._messages)})")
         btn_clear = QPushButton("Clear All")
         btn_clear.setCursor(Qt.PointingHandCursor)
         btn_clear.setStyleSheet(
-            "QPushButton { background-color: #e74c3c; color: white; border: none; "
+            f"QPushButton {{ background-color: {t.clear_bg}; color: white; border: none; "
             "border-radius: 4px; padding: 4px 12px; font-weight: bold; }"
-            "QPushButton:hover { background-color: #c0392b; }"
+            f"QPushButton:hover {{ background-color: {t.clear_hover}; }}"
         )
         btn_clear.clicked.connect(self._clear_all_from_popup)
         header_layout.addWidget(header_label)
@@ -16842,10 +16782,10 @@ class WarningErrorWidget(QWidget):
         scroll.setWidgetResizable(True)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
-        scroll.setStyleSheet("QScrollArea { border: none; background: white; }")
+        scroll.setStyleSheet(f"QScrollArea {{ border: none; background: {t.popup_bg}; }}")
 
         list_widget = QWidget()
-        list_widget.setStyleSheet("background: white;")
+        list_widget.setStyleSheet(f"background: {t.popup_bg};")
         list_layout = QVBoxLayout(list_widget)
         list_layout.setContentsMargins(0, 0, 0, 0)
         list_layout.setSpacing(0)
@@ -16899,10 +16839,11 @@ class WarningErrorWidget(QWidget):
         dt = msg["datetime"]
         msg_id = msg["id"]
 
+        t = theme.manager().tokens()
         item = QWidget()
         is_error = level >= logging.ERROR
-        bg_color = "#fef2f2" if is_error else "#fefce8"
-        item.setStyleSheet(f"background-color: {bg_color}; border-bottom: 1px solid #eee;")
+        bg_color = t.error_bg if is_error else t.warn_bg
+        item.setStyleSheet(f"background-color: {bg_color}; border-bottom: 1px solid {t.popup_row_border};")
 
         layout = QHBoxLayout(item)
         layout.setContentsMargins(12, 8, 12, 8)
@@ -16910,7 +16851,7 @@ class WarningErrorWidget(QWidget):
 
         # Level indicator
         icon_label = QLabel("⬤")
-        icon_color = "#dc2626" if is_error else "#ca8a04"
+        icon_color = t.error_icon_bg if is_error else t.warn_dot
         icon_label.setStyleSheet(f"color: {icon_color}; font-size: 8px;")
         icon_label.setFixedWidth(14)
         icon_label.setAlignment(Qt.AlignCenter)
@@ -16918,16 +16859,16 @@ class WarningErrorWidget(QWidget):
         # Date/Time - show full date and time
         time_str = dt.strftime("%m/%d %H:%M:%S")
         time_label = QLabel(time_str)
-        time_label.setStyleSheet("color: #666; font-size: 11px; font-family: monospace;")
+        time_label.setStyleSheet(f"color: {t.popup_time_fg}; font-size: 11px; font-family: monospace;")
         time_label.setFixedWidth(90)
 
         # Message (allow wrapping)
         core_msg = self._extract_core_message(message)
         if count > 1:
-            core_msg = f"{core_msg} <b style='color: #666;'>(×{count})</b>"
+            core_msg = f"{core_msg} <b style='color: {t.popup_time_fg};'>(×{count})</b>"
         msg_label = QLabel(core_msg)
         msg_label.setWordWrap(True)
-        msg_label.setStyleSheet("font-size: 12px; color: #333;")
+        msg_label.setStyleSheet(f"font-size: 12px; color: {t.popup_msg_fg};")
         msg_label.setTextFormat(Qt.RichText)
         msg_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
 
@@ -16936,8 +16877,9 @@ class WarningErrorWidget(QWidget):
         btn_dismiss.setFixedSize(20, 20)
         btn_dismiss.setCursor(Qt.PointingHandCursor)
         btn_dismiss.setStyleSheet(
-            "QPushButton { background: #ddd; border: none; color: #666; border-radius: 10px; font-size: 12px; }"
-            "QPushButton:hover { background: #ccc; color: #333; }"
+            f"QPushButton {{ background: {t.dismiss_bg}; border: none; color: {t.dismiss_fg}; border-radius: 10px; "
+            "font-size: 12px; }"
+            f"QPushButton:hover {{ background: {t.dismiss_hover_bg}; color: {t.dismiss_hover_fg}; }}"
         )
         btn_dismiss.clicked.connect(lambda checked, mid=msg_id: self._dismiss_by_id(mid))
 
@@ -17048,19 +16990,22 @@ class WarningErrorWidget(QWidget):
         is_error = level >= logging.ERROR
 
         # Colors
+        t = theme.manager().tokens()
         if is_error:
-            bg_color = "#fef2f2"
-            text_color = "#b91c1c"
+            bg_color = t.error_bg
+            text_color = t.error_fg
             icon_text = "✕"
             icon_style = (
-                "background-color: #dc2626; color: white; font-weight: bold; font-size: 12px; border-radius: 10px;"
+                f"background-color: {t.error_icon_bg}; color: white; font-weight: bold; font-size: 12px; "
+                "border-radius: 10px;"
             )
         else:
-            bg_color = "#fefce8"
-            text_color = "#a16207"
+            bg_color = t.warn_bg
+            text_color = t.warn_fg
             icon_text = "!"
             icon_style = (
-                "background-color: #eab308; color: white; font-weight: bold; font-size: 14px; border-radius: 10px;"
+                f"background-color: {t.warn_icon_bg}; color: white; font-weight: bold; font-size: 14px; "
+                "border-radius: 10px;"
             )
 
         self.setStyleSheet(f"background-color: {bg_color}; border-radius: 4px;")

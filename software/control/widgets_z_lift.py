@@ -32,6 +32,7 @@ from qtpy.QtWidgets import (
     QWidget,
 )
 
+import control.theme as theme
 import control.utils as utils
 import squid.logging
 from squid.stage.lift import LiftStage
@@ -39,7 +40,6 @@ from squid.stage.lift import LiftStage
 log = squid.logging.get_logger(__name__)
 
 _COL_FORMAT, _COL_HEIGHT = range(2)
-_TRIGGERED_STYLE = "background-color: #FFB0B0; border: 1px solid #A00; padding: 2px 6px; font-weight: bold;"
 
 
 class LiftMotionGuard(QObject):
@@ -67,7 +67,7 @@ class LiftMotionGuard(QObject):
         self._at_loading_position = False
         if stage_utils is not None:
             # signal_threaded_stage_move_started is emitted on the GUI thread before the toggle's thread starts,
-            # so the guard is busy before any of its motion; the "reached" signals arrive from that thread.
+            # so the guard is busy before any of its motion; the "reached" signals follow on the GUI thread too.
             stage_utils.signal_threaded_stage_move_started.connect(self._on_loading_started)
             stage_utils.signal_loading_position_reached.connect(self._on_loading_position_reached)
             stage_utils.signal_scanning_position_reached.connect(self._on_scanning_position_reached)
@@ -152,7 +152,7 @@ class LoadingPositionButton(QPushButton):
     def refresh(self, *_):
         at_loading = self.stage_utils.slide_position == "loading"
         self.setText("Move To Scanning Position" if at_loading else "Move To Loading Position")
-        self.setStyleSheet("background-color: #C2FFC2" if at_loading else "background-color: #C2C2FF")
+        theme.set_role(self, "action", on=at_loading)
         self.setEnabled(not self.motion_guard.busy)
 
     def _toggle(self):
@@ -219,7 +219,7 @@ class ZLiftWidget(QWidget):
         # Only the top sensor is shown, and only while triggered: the lift is at its upper limit. The bottom one is
         # the home sensor; both are in the position's tooltip.
         self.label_top_warning = QLabel("Top limit sensor triggered")
-        self.label_top_warning.setStyleSheet(_TRIGGERED_STYLE)
+        theme.set_role(self.label_top_warning, "alert-badge")
         self.label_top_warning.hide()
         readout = QHBoxLayout()
         readout.addWidget(QLabel("Lift"))

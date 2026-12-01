@@ -10,7 +10,7 @@ intentional divergences are written down rather than discovered:
   server-fix commit made it resolve through plate_transform_for and flipped
   the expectation here in the same diff (see
   test_server_parse_wells_applies_offset).
-* The plate-PNG renderer (widgets.py create_wellplate_image) is a plate-frame
+* The plate-PNG renderer (control.widgets create_wellplate_image) is a plate-frame
   display asset drawn offset-free; it is asserted at the pixel level when it
   is routed through the shared transform.
 

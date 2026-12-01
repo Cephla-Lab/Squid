@@ -13,6 +13,7 @@ from squid.abc import CameraAcquisitionMode, AbstractCamera, LightSourceHold
 from control.rcm_scan_trigger import ConfocalScanFailedError
 
 from control._def import *
+import control._def  # for settings that change while the program runs: read them as control._def.NAME
 from control.core.config.utils import apply_confocal_override
 from control.models import merge_channel_configs
 
@@ -103,15 +104,31 @@ class LiveController(QObject):
     def get_intensity_cap_percent(self, channel_config: Optional["AcquisitionChannel"]) -> float:
         """Maximum allowed illumination intensity (percent) for a channel.
 
-        Derived from the illumination channel's max_output (fraction of full
-        scale). Unknown channels or missing config fall back to 100%.
+        From the illumination channel's max_output (fraction of full scale), except that a channel with a new-format
+        calibration offers the full range: its ceiling is inside the lookup (design §6.2). Unknown channels or missing
+        config fall back to 100%.
         """
         if not channel_config:
             return 100.0
         ill_config = self._get_illumination_config()
         if not ill_config:
             return 100.0
-        return channel_config.get_max_output_percent(ill_config)
+        max_output_percent = channel_config.get_max_output_percent(ill_config)
+        wavelength = channel_config.get_illumination_wavelength(ill_config)
+        if wavelength is None:
+            return max_output_percent
+        return self.microscope.illumination_controller.get_intensity_cap_percent(wavelength, max_output_percent / 100.0)
+
+    def get_intensity_description(self, channel_config: Optional["AcquisitionChannel"]) -> Dict[str, object]:
+        """What a channel's intensity % means - power %, DAC % or the light source's own % - for the live controls
+        and the acquisition metadata."""
+        ill_config = self._get_illumination_config()
+        wavelength = None
+        if channel_config and ill_config:
+            wavelength = channel_config.get_illumination_wavelength(ill_config)
+        if wavelength is None:
+            return {"intensity_unit": "dac_percent"}
+        return self.microscope.illumination_controller.describe_intensity(wavelength)
 
     # ─────────────────────────────────────────────────────────────────────────────
     # Squid laser engine readiness (warn-only)
@@ -359,9 +376,9 @@ class LiveController(QObject):
                 else:
                     micro.set_illumination_led_matrix(
                         illumination_source,
-                        r=(intensity / 100) * LED_MATRIX_R_FACTOR,
-                        g=(intensity / 100) * LED_MATRIX_G_FACTOR,
-                        b=(intensity / 100) * LED_MATRIX_B_FACTOR,
+                        r=(intensity / 100) * control._def.LED_MATRIX_R_FACTOR,
+                        g=(intensity / 100) * control._def.LED_MATRIX_G_FACTOR,
+                        b=(intensity / 100) * control._def.LED_MATRIX_B_FACTOR,
                     )
         else:
             # Laser/fluorescence illumination
