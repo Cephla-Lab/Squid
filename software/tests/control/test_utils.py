@@ -19,6 +19,7 @@ def test_squid_repo_info():
 import cv2
 import numpy as np
 import pytest
+from scipy.ndimage import gaussian_filter
 from control._def import FocusMeasureOperator, SpotDetector
 from control.utils import find_spot_location, SpotDetectionMode, get_available_disk_space, threaded_operation_helper
 
@@ -276,6 +277,65 @@ def test_connected_components_filters_the_frame_before_it_looks_for_regions():
     x, _ = find_by_connected_components(image, filter_sigma=1, min_area=1, threshold=100)
 
     assert x == pytest.approx(522.0, abs=0.5)
+
+
+def scipys_filter(frame, sigma):
+    """The filter of the line profile, and of connected components as it was tested on the bench."""
+    return np.clip(gaussian_filter(frame.astype(float), sigma=sigma), 0, 255).astype(np.uint8)
+
+
+def noisy_frame(shape, dtype=np.uint8):
+    """A spot on noise, at up to 16 times the 8 bit range for a wider dtype."""
+    spot = blobs_image([(shape[1] / 2, shape[0] / 2, 1.0, 5.0, 5.0)], shape=shape)
+    noise = np.random.default_rng(0).integers(0, 12, shape)
+    scale = 1 if dtype == np.uint8 else 16
+    return (scale * np.minimum(0.9 * spot + noise, 255)).astype(dtype)
+
+
+@pytest.mark.parametrize(
+    "detector, calls_of_scipys_filter",
+    [(SpotDetector.LINE_PROFILE, 1), (SpotDetector.CONNECTED_COMPONENTS, 0)],
+    ids=["line_profile", "connected_components"],
+)
+def test_each_detector_has_its_filter(monkeypatch, detector, calls_of_scipys_filter):
+    """The line profile keeps scipy's filter, and so the results of the releases to the last digit.
+
+    Connected components filters every frame by default, so it has the faster one.
+    """
+    calls = []
+
+    def counted_filter(*args, **kwargs):
+        calls.append(args)
+        return gaussian_filter(*args, **kwargs)
+
+    monkeypatch.setattr(control.utils, "gaussian_filter", counted_filter)
+
+    assert find_spot_location(blobs_image([SPOT]), filter_sigma=1, detector=detector) is not None
+    assert len(calls) == calls_of_scipys_filter
+
+
+@pytest.mark.parametrize("sigma", [0.6, 1.0, 1.6, 2.5])
+@pytest.mark.parametrize("dtype", [np.uint8, np.uint16])
+def test_the_filter_of_connected_components_is_scipys_to_one_count(sigma, dtype):
+    """It has scipy's kernel and border in float32, so a pixel differs only where the two precisions truncate to
+    either side of a whole number."""
+    frame = noisy_frame((256, 1536), dtype)
+
+    filtered = control.utils._opencv_gaussian_filter(frame, sigma)
+
+    assert filtered.dtype == np.uint8
+    difference = np.abs(filtered.astype(int) - scipys_filter(frame, sigma).astype(int))
+    assert difference.max() <= 1
+    assert np.count_nonzero(difference) < 0.01 * difference.size
+
+
+def test_the_filter_of_connected_components_takes_a_frame_smaller_than_its_kernel():
+    """The kernel of a sigma of 12 is 97 px wide, and this frame 40 by 60."""
+    frame = noisy_frame((40, 60))
+
+    filtered = control.utils._opencv_gaussian_filter(frame, 12)
+
+    assert np.abs(filtered.astype(int) - scipys_filter(frame, 12).astype(int)).max() <= 1
 
 
 @pytest.mark.skip("Test debug plot backend conflicts with qt.")

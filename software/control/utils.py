@@ -425,7 +425,7 @@ def find_spot_location(
     if image is None or not isinstance(image, np.ndarray) or image.size == 0:
         raise ValueError("Invalid input image")
 
-    find_spot, default_params = _SPOT_DETECTORS[detector]
+    find_spot, default_params, filter_frame = _SPOT_DETECTORS[detector]
     p = dict(default_params)
     if params is not None:
         # A misspelled key would otherwise be ignored and its default used instead.
@@ -437,8 +437,7 @@ def find_spot_location(
     try:
         # Apply Gaussian filter if requested
         if filter_sigma is not None and filter_sigma > 0:
-            filtered = gaussian_filter(image.astype(float), sigma=filter_sigma)
-            image = np.clip(filtered, 0, 255).astype(np.uint8)
+            image = filter_frame(image, filter_sigma)
 
         return find_spot(image, mode, p, debug_plot)
 
@@ -713,7 +712,26 @@ def _show_connected_components_debug_plot(
     plt.show()
 
 
-# Each detector with its default parameters
+def _scipy_gaussian_filter(image: np.ndarray, sigma: float) -> np.ndarray:
+    """The frame filtered with a Gaussian, as uint8."""
+    return np.clip(gaussian_filter(image.astype(float), sigma=sigma), 0, 255).astype(np.uint8)
+
+
+def _opencv_gaussian_filter(image: np.ndarray, sigma: float) -> np.ndarray:
+    """The same filter in float32, several times faster on a frame of the focus camera.
+
+    It has the kernel and the border of scipy's, so a pixel differs only where the two precisions truncate to either
+    side of a whole number: by one count, in well under 1% of a frame.
+    """
+    radius = int(4.0 * sigma + 0.5)  # where scipy.ndimage.gaussian_filter cuts its kernel off
+    kernel_size = (2 * radius + 1, 2 * radius + 1)
+    filtered = cv2.GaussianBlur(image.astype(np.float32), kernel_size, sigma, borderType=cv2.BORDER_REFLECT)
+    return np.clip(filtered, 0, 255).astype(np.uint8)
+
+
+# Each detector with its default parameters and its Gaussian filter. The line profile keeps scipy's filter, and so
+# the results it had before there were two detectors, to the last digit. Connected components filters every frame by
+# default, so it has the faster one.
 _SPOT_DETECTORS = {
     SpotDetector.LINE_PROFILE: (
         _find_spot_by_line_profile,
@@ -726,6 +744,7 @@ _SPOT_DETECTORS = {
             "intensity_threshold": 0.1,  # Threshold for intensity filtering
             "spot_spacing": LASER_AF_SPOT_SPACING,  # Expected spacing between spots
         },
+        _scipy_gaussian_filter,
     ),
     SpotDetector.CONNECTED_COMPONENTS: (
         _find_spot_by_connected_components,
@@ -736,6 +755,7 @@ _SPOT_DETECTORS = {
             "row_tolerance": LASER_AF_CC_ROW_TOLERANCE,
             "max_aspect_ratio": LASER_AF_CC_MAX_ASPECT_RATIO,
         },
+        _opencv_gaussian_filter,
     ),
 }
 
