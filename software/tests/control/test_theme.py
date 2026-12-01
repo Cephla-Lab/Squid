@@ -95,7 +95,7 @@ def test_item_view_selection_is_the_solid_accent(tokens):
 
 @pytest.mark.parametrize("tokens", [theme.LIGHT, theme.DARK], ids=["light", "dark"])
 def test_spin_box_as_wide_as_a_button_shows_a_percentage_whole(qtbot, qapp, tokens, tmp_path):
-    # LiveControlWidget fixes the Illumination spin box to the Live/Autolevel button width (widgets.py).
+    # LiveControlWidget fixes the Illumination spin box to the Live/Autolevel button width (control.widgets).
     from qtpy.QtGui import QFont
     from qtpy.QtWidgets import QDoubleSpinBox, QHBoxLayout, QPushButton, QWidget
 

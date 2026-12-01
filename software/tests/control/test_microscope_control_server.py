@@ -517,6 +517,121 @@ def test_relative_z_goes_through_the_microscope():
     server.microscope.stage.move_z.assert_not_called()
 
 
+def test_an_optional_parameter_gets_the_schema_type_of_what_it_holds():
+    from typing import Any, Dict, List, Optional
+
+    from pydantic import Field
+
+    from control.microscope_control_server import schema_method
+
+    @schema_method
+    def _cmd_toy(
+        self,
+        number: Optional[float] = Field(None, description="n", ge=0),
+        whole: Optional[int] = Field(None, description="w"),
+        flag: Optional[bool] = Field(None, description="f"),
+        text: Optional[str] = Field(None, description="t"),
+        numbers: Optional[List[float]] = Field(None, description="l"),
+        newer: float | None = Field(None, description="the other way to write Optional[float]"),
+    ) -> Dict[str, Any]:
+        """Toy."""
+
+    parameters = _cmd_toy._schema["parameters"]
+
+    assert {name: info["type"] for name, info in parameters.items()} == {
+        "number": "number",
+        "whole": "integer",
+        "flag": "boolean",
+        "text": "string",
+        "numbers": "array",
+        "newer": "number",
+    }
+    assert parameters["numbers"]["items"] == {"type": "number"}
+    assert parameters["number"]["minimum"] == 0
+    assert _cmd_toy._schema["required"] == []
+
+
+def test_agents_are_told_that_coordinates_are_numbers_and_switches_are_booleans():
+    # The MCP bridge copies these types into each tool's input schema.
+    from control.microscope_control_server import MicroscopeControlServer
+
+    schemas = MicroscopeControlServer(MagicMock())._cmd_get_schemas()["schemas"]
+
+    def types(command):
+        return {name: info["type"] for name, info in schemas[command]["parameters"].items()}
+
+    # Every parameter by name: one that drops out of the schema is a control the agent loses.
+    assert types("move_to") == {"x_mm": "number", "y_mm": "number", "z_mm": "number", "blocking": "boolean"}
+    assert types("set_view_settings") == {
+        "save_downsampled_overview": "boolean",
+        "save_downsampled_well_images": "boolean",
+        "display_mosaic_view": "boolean",
+    }
+
+
+def _server_with_a_real_shaped_controller():
+    """A server whose controller and worker stand-ins have only what the real classes have."""
+    from unittest.mock import create_autospec
+
+    from control.core.multi_point_controller import MultiPointController
+    from control.core.multi_point_worker import MultiPointWorker
+
+    server = create_mock_server()
+    controller = create_autospec(MultiPointController, instance=True)
+    controller.multiPointWorker = create_autospec(MultiPointWorker, instance=True)
+    controller.experiment_ID = "plate_7"
+    controller.base_path = "/data"
+    server.multipoint_controller = controller
+    return server, controller
+
+
+def test_acquisition_status_reports_progress_while_a_run_is_in_progress():
+    server, controller = _server_with_a_real_shaped_controller()
+    progress = {
+        "current_timepoint": 2,
+        "total_timepoints": 5,
+        "fovs_done": 30,
+        "total_fovs": 96,
+        "images_acquired": 252,
+    }
+    controller.acquisition_in_progress.return_value = True
+    controller.acquisition_progress.return_value = progress
+
+    assert server._cmd_get_acquisition_status() == {
+        "in_progress": True,
+        "status": "running",
+        **progress,
+        "experiment_id": "plate_7",
+        "base_path": "/data",
+    }
+
+
+def test_acquisition_status_has_no_progress_when_nothing_runs():
+    server, controller = _server_with_a_real_shaped_controller()
+    controller.acquisition_in_progress.return_value = False
+    controller.acquisition_progress.return_value = None
+
+    assert server._cmd_get_acquisition_status() == {
+        "in_progress": False,
+        "status": "idle",
+        "experiment_id": "plate_7",
+        "base_path": "/data",
+    }
+
+
+def test_acquisition_status_is_never_idle_together_with_progress():
+    # A run that starts between the command's two questions: not in progress at the first, progress at the second.
+    server, controller = _server_with_a_real_shaped_controller()
+    progress = {"current_timepoint": 1, "total_timepoints": 1, "fovs_done": 0, "total_fovs": 4, "images_acquired": 0}
+    controller.acquisition_in_progress.return_value = False
+    controller.acquisition_progress.return_value = progress
+
+    result = server._cmd_get_acquisition_status()
+
+    assert (result["in_progress"], result["status"]) == (True, "running")
+    assert {key: result[key] for key in progress} == progress
+
+
 def test_abort_acquisition_asks_the_controller_to_abort():
     from unittest.mock import create_autospec
 

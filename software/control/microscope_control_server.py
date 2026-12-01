@@ -16,7 +16,8 @@ import socket
 import threading
 import time
 import traceback
-from typing import Any, Callable, Dict, List, Optional, TypedDict, get_type_hints
+import types
+from typing import Any, Callable, Dict, List, Optional, TypedDict, Union, get_args, get_origin, get_type_hints
 
 import squid.logging
 from control.core.acquisition_settings import apply_acquisition_settings, parse_wells
@@ -137,16 +138,13 @@ def schema_method(func: Callable) -> Callable:
         # Get type hint
         if param_name in hints:
             hint = hints[param_name]
-            # Handle Optional types (Union[X, None])
+            # Optional[X], also written X | None, is X for the schema. The member of the union that stands
+            # for None is the type NoneType, not the value None.
             actual_type = hint
-            if hasattr(hint, "__origin__"):
-                import typing
-
-                # Check for Optional (Union with None)
-                if hint.__origin__ is typing.Union:
-                    args = [a for a in hint.__args__ if a is not None]
-                    if len(args) == 1:
-                        actual_type = args[0]
+            if get_origin(hint) in (Union, types.UnionType):
+                members = [member for member in get_args(hint) if member is not type(None)]
+                if len(members) == 1:
+                    actual_type = members[0]
 
             # Map Python types to JSON Schema types
             if actual_type == float:
@@ -860,25 +858,24 @@ class MicroscopeControlServer:
 
     @schema_method
     def _cmd_get_acquisition_status(self) -> Dict[str, Any]:
-        """Get the status of the current acquisition including progress information."""
+        """Get the status of the current acquisition. While one runs: the time point (of how many), the FOVs
+        done in it (of how many), and the images acquired so far."""
         if not self.multipoint_controller:
             raise RuntimeError("MultiPointController not available")
 
-        in_progress = self.multipoint_controller.acquisition_in_progress()
+        # Progress first: it is only there while a run is in progress, so a run that starts between the two
+        # questions cannot be reported as idle together with its progress.
+        progress = self.multipoint_controller.acquisition_progress()
+        in_progress = progress is not None or self.multipoint_controller.acquisition_in_progress()
 
         result = {
             "in_progress": in_progress,
             "status": "running" if in_progress else "idle",
         }
 
-        # Add worker progress if available
-        if self.multipoint_controller.multiPointWorker:
-            worker = self.multipoint_controller.multiPointWorker
-            # The worker may have progress attributes we can check
-            if hasattr(worker, "current_fov_index"):
-                result["current_fov"] = worker.current_fov_index
-            if hasattr(worker, "total_fovs"):
-                result["total_fovs"] = worker.total_fovs
+        # current_timepoint, total_timepoints, fovs_done, total_fovs, images_acquired
+        if progress is not None:
+            result.update(progress)
 
         # Add experiment info if available
         if self.multipoint_controller.experiment_ID:

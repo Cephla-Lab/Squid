@@ -9,7 +9,7 @@ import yaml
 from datetime import datetime
 from enum import Enum
 from threading import Thread
-from typing import Any, Callable, Optional, Tuple
+from typing import Any, Callable, Dict, Optional, Tuple
 
 import numpy as np
 import pandas as pd
@@ -467,6 +467,16 @@ class MultiPointController:
             self._log.exception("Failed to stop per-acquisition logging")
         finally:
             self._per_acq_log_handler = None
+
+    def acquisition_progress(self) -> Optional[Dict[str, int]]:
+        """The running acquisition's progress (MultiPointWorker.progress), or None when none is running."""
+        worker = self.multiPointWorker  # read once: the end of a run sets it to None from another thread
+        if worker is None or not self.acquisition_in_progress():
+            return None
+        progress = worker.progress()
+        # A new run may have started between the reads above. Its worker is another one, and these counts
+        # are then those of the run before it.
+        return progress if self.multiPointWorker is worker else None
 
     def acquisition_in_progress(self):
         if self.thread and self.thread.is_alive() and self.multiPointWorker:
@@ -1374,6 +1384,16 @@ class MultiPointController:
                 "Laser Autofocus Not Ready - Please set the laser autofocus reference position before starting acquisition with laser AF enabled."
             )
             return False
+        if self.do_autofocus and not self.do_reflection_af:
+            # The name is free text in Preferences. Looked up only at the first autofocus, a wrong one would end
+            # the run there with an error.
+            name = control._def.MULTIPOINT_AUTOFOCUS_CHANNEL
+            if self.liveController.get_channel_by_name(self.objectiveStore.current_objective, name) is None:
+                self._log.error(
+                    f"Contrast autofocus is on, but its channel '{name}' is not a channel of this objective - "
+                    "set Autofocus Channel in Preferences, or turn contrast autofocus off."
+                )
+                return False
         if self.piezo_z_range_um is not None:
             if not self.use_piezo:
                 self._log.error(
