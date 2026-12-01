@@ -55,6 +55,7 @@ NoOpCallbacks = MultiPointControllerFunctions(
 # Local alias kept for diff stability. The shared helper now lives in
 # control.utils.serialize_for_yaml.
 from control.utils import serialize_for_yaml as _serialize_for_yaml  # noqa: E402
+from control.utils import release_freed_memory  # noqa: E402
 
 
 def _save_acquisition_yaml(
@@ -375,6 +376,9 @@ class MultiPointController:
         from control.core.backpressure import create_backpressure_values
 
         self._log.info("Pre-warming job runner subprocess...")
+        # The fork shares this process's pages with the child, which then keeps the old copy of every page
+        # this process rewrites: memory freed here but kept by the allocator would end up held twice.
+        release_freed_memory()
         # Create shared backpressure values for cross-process tracking
         self._prewarmed_bp_values = create_backpressure_values()
 
@@ -1278,9 +1282,15 @@ class MultiPointController:
         try:
             worker.run()
         finally:
-            if self._stage_motion_hold is hold:
-                self._log.error("The acquisition ended without reporting its end")
-                self._release_stage_after_run(after_failed_move=True)
+            try:
+                if self._stage_motion_hold is hold:
+                    self._log.error("The acquisition ended without reporting its end")
+                    self._release_stage_after_run(after_failed_move=True)
+            finally:
+                # What the run freed goes back to the OS: a hardware-sequenced burst is hundreds of frames,
+                # and the allocator would keep the process as large as the run's peak. Frames the GUI is
+                # still showing are not freed yet; those are caught before the next spare job runner is forked.
+                release_freed_memory()
 
     def _hold_stage_for_run(self) -> Optional[str]:
         """Take the stage-motion reservation for this run, then ask the start blocker. Returns why the run must not

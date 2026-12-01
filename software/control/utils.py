@@ -1,4 +1,5 @@
 import collections
+import ctypes
 import enum
 import errno
 import inspect
@@ -873,3 +874,21 @@ def build_6d_zarr_path(base_path: str, region_id: str) -> str:
         Path to zarr store: {base_path}/zarr/{region_id}/acquisition.zarr
     """
     return os.path.join(base_path, "zarr", str(region_id), "acquisition.zarr")
+
+
+def release_freed_memory() -> bool:
+    """Give the memory this process has freed back to the operating system. True if any was given back.
+
+    glibc keeps freed blocks of up to 32 MB for reuse wherever a block still in use lies above them in
+    the heap, so a process that held hundreds of frames for a while stays that large after freeing them.
+    The memory is reused by later allocations of this process, but no other process gets it - and a
+    subprocess forked meanwhile ends up with its own copy of it. malloc_trim() returns it. Other C
+    libraries (Windows, macOS, musl) either return freed memory themselves or have no such call: there
+    this does nothing.
+    """
+    if not sys.platform.startswith("linux"):
+        return False
+    try:
+        return bool(ctypes.CDLL("libc.so.6").malloc_trim(0))
+    except (OSError, AttributeError):
+        return False
