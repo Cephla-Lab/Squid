@@ -1439,6 +1439,9 @@ HARDWARE_TRIGGER_GLOBAL_RESET = False
 # ACTIVE LOW on both: the controller's ready input is pulled up, so an unplugged cable reads
 # HIGH, and HIGH has to mean NOT ready. With the setting off nothing changes -- the ToupCam
 # driver keeps driving GPIO1 (active high) in EDGE mode only, as it always has.
+# The driver asks the camera to confirm the line after setting it. A ToupCam model known to drive
+# GPIO1 as set without reporting it (camera_toupcam._GPIO1_SETTINGS_NOT_READ_BACK:
+# ITR10CMOS26000KMA) is set and not asked, so this switch is all it takes there too.
 CAMERA_TRIGGER_READY_OUTPUT = False
 
 

@@ -24,7 +24,7 @@ import pytest
 import control._def
 from control._def import HardwareTriggerMode
 from squid.abc import CameraAcquisitionMode, CameraError
-from squid.config import CameraConfig, CameraPixelFormat, CameraVariant
+from squid.config import CameraConfig, CameraPixelFormat, CameraVariant, ToupcamCameraModel
 import squid.logging
 
 import control.camera_toupcam as camera_toupcam
@@ -189,7 +189,7 @@ class FakeToupcamSdk:
         return 0
 
 
-def _make_toupcam(sdk, strobe_time_us=5000.0, trigger_delay_us=120.0):
+def _make_toupcam(sdk, strobe_time_us=5000.0, trigger_delay_us=120.0, camera_model=None):
     """A ToupcamCamera with only the SDK boundary faked.
 
     __init__ is skipped so every attribute the code under test touches is set here
@@ -197,6 +197,8 @@ def _make_toupcam(sdk, strobe_time_us=5000.0, trigger_delay_us=120.0):
     """
     cam = object.__new__(camera_toupcam.ToupcamCamera)
     cam._camera = sdk
+    # No model, as in a config that does not name one: the driver asks the camera to confirm what it set.
+    cam._config = types.SimpleNamespace(camera_model=camera_model)
     cam._log = squid.logging.get_logger("test_camera_global_reset.toupcam")
     cam._strobe_info = camera_toupcam.StrobeInfo(strobe_time_us=strobe_time_us, trigger_delay_us=trigger_delay_us)
     cam._exposure_time = 20.0
@@ -644,6 +646,52 @@ def test_toupcam_trigger_ready_output_direction_sdk_error_raises(monkeypatch):
 
     with pytest.raises(CameraError, match="trigger-ready output"):
         _make_toupcam(sdk)._set_acquisition_mode_imp(CameraAcquisitionMode.HARDWARE_TRIGGER)
+
+
+# What the ITR10CMOS26000KMA answers about GPIO1 whatever was written to it (bench 2026-11-23).
+_ITR10_GPIO1_ANSWERS = {(_GPIO1, _GET_DIR): 0, (_GPIO1, _GET_MODE): 0, (_GPIO1, _GET_INVERTER): 1}
+
+
+@pytest.mark.parametrize("trigger_mode", [HardwareTriggerMode.EDGE, HardwareTriggerMode.LEVEL])
+def test_toupcam_trigger_ready_output_is_set_and_not_asked_about_on_a_model_that_does_not_report_it(
+    monkeypatch, trigger_mode
+):
+    """The ITR10CMOS26000KMA drives GPIO1 as set but answers every read-back of the line the same whatever
+    was written: direction 0 after the write of 1 that made the controller's ready input follow the camera
+    (bench 2026-11-23). Asked, it could only refuse a line that works."""
+    _enable_global_reset(monkeypatch, enabled=False, trigger_mode=trigger_mode)
+    monkeypatch.setattr(control._def, "CAMERA_TRIGGER_READY_OUTPUT", True)
+    sdk = FakeToupcamSdk(io_readback=_ITR10_GPIO1_ANSWERS)
+    cam = _make_toupcam(sdk, camera_model=ToupcamCameraModel.ITR10CMOS26000KMA)
+
+    cam._set_acquisition_mode_imp(CameraAcquisitionMode.HARDWARE_TRIGGER)
+
+    ours = [(kind, value) for line, kind, value in sdk.io_control_calls if line == _GPIO1][-3:]
+    assert ours == [(_SET_DIR, _GPIODIR_OUTPUT), (_SET_MODE, _FRAME_TRIGGER_WAIT), (_SET_INVERTER, 1)]
+
+
+def test_toupcam_trigger_ready_output_write_error_raises_on_a_model_that_does_not_report_it(monkeypatch):
+    """Not asking is not the same as not checking: a write the camera refuses still stops the switch."""
+    _enable_global_reset(monkeypatch, enabled=False)
+    monkeypatch.setattr(control._def, "CAMERA_TRIGGER_READY_OUTPUT", True)
+    sdk = FakeToupcamSdk(
+        io_readback=_ITR10_GPIO1_ANSWERS, io_error={(_GPIO1, _SET_MODE): toupcam.HRESULTException(0x80004001)}
+    )
+    cam = _make_toupcam(sdk, camera_model=ToupcamCameraModel.ITR10CMOS26000KMA)
+
+    with pytest.raises(CameraError, match="trigger-ready output"):
+        cam._set_acquisition_mode_imp(CameraAcquisitionMode.HARDWARE_TRIGGER)
+
+
+def test_toupcam_other_models_are_still_asked_to_confirm_the_trigger_ready_output(monkeypatch):
+    """The same answers from a model not known for them are a camera that kept GPIO1 an input."""
+    _enable_global_reset(monkeypatch, enabled=False)
+    monkeypatch.setattr(control._def, "CAMERA_TRIGGER_READY_OUTPUT", True)
+    sdk = FakeToupcamSdk(io_readback=_ITR10_GPIO1_ANSWERS)
+    cam = _make_toupcam(sdk, camera_model=ToupcamCameraModel.ITR3CMOS26000KMA)
+
+    with pytest.raises(CameraError, match="direction"):
+        cam._set_acquisition_mode_imp(CameraAcquisitionMode.HARDWARE_TRIGGER)
 
 
 # --- ToupCam: an opt-in the camera cannot do stops it from opening ---------------------------
