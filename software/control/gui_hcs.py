@@ -725,7 +725,7 @@ class HighContentScreeningGui(QMainWindow):
                 accept_new_frame_fn=lambda: self.liveController_focus_camera.is_live
             )
             self.imageDisplayWindow_focus = core.ImageDisplayWindow(
-                liveController=self.liveController, show_LUT=False, autoLevels=False
+                liveController=self.liveController, show_LUT=False, autoLevels=False, refit_on_new_frame_size=True
             )
             self.displacementMeasurementController = core_displacement_measurement.DisplacementMeasurementController()
             self.laserAutofocusController = LaserAutofocusController(
@@ -1217,7 +1217,10 @@ class HighContentScreeningGui(QMainWindow):
                 self.liveController,
                 liveControlWidget=self.liveControlWidget,
             )
-            self.imageDisplayWindow_focus = core.ImageDisplayWindow(liveController=self.liveController)
+            # the focus camera switches between its detection strip and its whole sensor
+            self.imageDisplayWindow_focus = core.ImageDisplayWindow(
+                liveController=self.liveController, refit_on_new_frame_size=True
+            )
 
         self.imageDisplayWindow = self._create_live_image_display()
         if self.live_only_mode:

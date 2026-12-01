@@ -119,6 +119,23 @@ class LaserAutofocusController(QObject):
 
     def initialize_manual(self, config: LaserAFConfig) -> None:
         """Initialize laser autofocus with manual parameters."""
+        self._place_strip(config)
+        self.is_initialized = True
+
+        # Update cache if objective store and profile is available
+        if self.objectiveStore and self._current_profile and self.objectiveStore.current_objective:
+            updated_config = LaserAFConfig(**config.model_dump(warnings=False))
+            self._config_repo.save_laser_af_config(
+                self._current_profile, self.objectiveStore.current_objective, updated_config
+            )
+
+        # Re-emit has_reference so listeners stay in sync after config reloads
+        # (load_cached_configuration / on_settings_changed). Duplicate emits are fine —
+        # the signal is idempotent.
+        self.signal_reference_changed.emit(self.laser_af_properties.has_reference)
+
+    def _place_strip(self, config: LaserAFConfig) -> None:
+        """Take the settings of config, and put its detection strip on the camera."""
         # x_reference needs adjustment only if set
         x_ref_adjusted = config.x_reference - config.x_offset if config.x_reference is not None else None
         adjusted_config = config.model_copy(
@@ -143,20 +160,6 @@ class LaserAutofocusController(QObject):
                 self.laser_af_properties = self.laser_af_properties.model_copy(update={"has_reference": False})
 
         self._use_detection_strip()
-        self.is_initialized = True
-        self._announce_full_sensor_view(False)
-
-        # Update cache if objective store and profile is available
-        if self.objectiveStore and self._current_profile and self.objectiveStore.current_objective:
-            updated_config = LaserAFConfig(**config.model_dump(warnings=False))
-            self._config_repo.save_laser_af_config(
-                self._current_profile, self.objectiveStore.current_objective, updated_config
-            )
-
-        # Re-emit has_reference so listeners stay in sync after config reloads
-        # (load_cached_configuration / on_settings_changed). Duplicate emits are fine —
-        # the signal is idempotent.
-        self.signal_reference_changed.emit(self.laser_af_properties.has_reference)
 
     def load_cached_configuration(self):
         """Load configuration from the cache if available."""
@@ -196,6 +199,9 @@ class LaserAutofocusController(QObject):
         Returns:
             bool: True if initialization successful, False if any step fails
         """
+        # Initialized only once the calibration has succeeded: a failure on the way leaves the controller, and the
+        # saved profile, without a strip that nothing can be measured on.
+        self.is_initialized = False
         self._use_full_sensor()
 
         # The crop sizes have no control in the settings panel, so take them from the machine configuration.
@@ -243,27 +249,15 @@ class LaserAutofocusController(QObject):
         self.signal_reference_changed.emit(False)
         self._log.info(f"Laser spot location on the full sensor is ({int(x)}, {int(y)})")
 
-        self.initialize_manual(config)
+        self._place_strip(config)
 
-        # Calibrate pixel-to-um conversion
+        # Calibrate pixel-to-um conversion; it saves the profile when it succeeds
         if not self._calibrate_pixel_to_um():
             self._log.error("Failed to calibrate pixel-to-um conversion")
-            # the strip is on the camera, but without a calibration nothing can be measured on it
-            self.is_initialized = False
             return False
 
-        # Save configuration
-        if self._current_profile:
-            self._config_repo.save_laser_af_config(
-                self._current_profile, self.objectiveStore.current_objective, self.laser_af_properties
-            )
-
+        self.is_initialized = True
         return True
-
-    @property
-    def full_sensor_view(self) -> bool:
-        """True while the focus camera streams its whole sensor instead of the detection strip."""
-        return self._full_sensor_view
 
     def set_full_sensor_view(self, enabled: bool) -> None:
         """Stream the whole focus-camera sensor (to see where the reflections fall), or the strip again.
@@ -278,11 +272,14 @@ class LaserAutofocusController(QObject):
             self._use_full_sensor()
         elif self.is_initialized:
             self._use_detection_strip()
-        self._announce_full_sensor_view(enabled)
+        else:
+            # no strip has been placed yet: the camera stays as it is
+            self._full_sensor_view_is(False)
 
     def _use_full_sensor(self) -> None:
         width, height = self.camera.get_resolution()
         self.camera.set_region_of_interest(0, 0, width, height)
+        self._full_sensor_view_is(True)
 
     def _use_detection_strip(self) -> None:
         self.camera.set_region_of_interest(
@@ -291,8 +288,10 @@ class LaserAutofocusController(QObject):
             self.laser_af_properties.width,
             self.laser_af_properties.height,
         )
+        self._full_sensor_view_is(False)
 
-    def _announce_full_sensor_view(self, enabled: bool) -> None:
+    def _full_sensor_view_is(self, enabled: bool) -> None:
+        """Record what the camera streams now, and announce a change."""
         if enabled != self._full_sensor_view:
             self._full_sensor_view = enabled
             self.signal_full_sensor_view_changed.emit(enabled)
@@ -806,6 +805,8 @@ class LaserAutofocusController(QObject):
         Returns:
             Optional[np.ndarray]: The captured image, or None if capture failed
         """
+        self.set_full_sensor_view(False)
+
         try:
             with self._af_laser_on():
                 # send trigger, grab image and display image

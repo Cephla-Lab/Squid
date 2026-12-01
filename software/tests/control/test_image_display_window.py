@@ -728,36 +728,46 @@ def test_region_outline_survives_new_frames(image_display_window):
 
 
 @pytest.fixture
-def shown_window(qtbot):
-    """A window with a real viewport, so the view box has a size to fit frames into."""
-    win = ImageDisplayWindow()
-    qtbot.addWidget(win)
-    win.show()
-    qtbot.waitExposed(win)
-    return win
+def zoomed_on_a_strip(qtbot):
+    """A shown window (so the view box has a size to fit frames into), zoomed into a 1536 x 256 frame."""
+
+    def make(**options):
+        win = ImageDisplayWindow(**options)
+        qtbot.addWidget(win)
+        win.show()
+        qtbot.waitExposed(win)
+        win.display_image(np.zeros((256, 1536), dtype=np.uint8))
+        win._active_view().setRange(xRange=(100, 200), yRange=(100, 150), padding=0)
+        return win
+
+    return make
 
 
-def test_a_new_frame_size_refits_the_view(shown_window):
-    """Zoomed into the laser AF strip, switching to the full sensor must show the whole sensor."""
-    win = shown_window
-    win.display_image(np.zeros((256, 1536), dtype=np.uint8))
-    view = win._active_view()
-    view.setRange(xRange=(100, 200), yRange=(100, 150), padding=0)
+def test_a_new_frame_size_refits_the_view_of_a_window_that_asks_for_it(zoomed_on_a_strip):
+    """The focus display, zoomed into the laser AF strip: switching to the full sensor must show the whole sensor."""
+    win = zoomed_on_a_strip(refit_on_new_frame_size=True)
 
     win.display_image(np.zeros((1080, 1920), dtype=np.uint8))
 
-    (x0, x1), (y0, y1) = view.viewRange()
+    (x0, x1), (y0, y1) = win._active_view().viewRange()
     assert x0 <= 0 and x1 >= 1920
     assert y0 <= 0 and y1 >= 1080
 
 
-def test_same_size_frames_keep_the_zoom(shown_window):
-    win = shown_window
-    win.display_image(np.zeros((256, 1536), dtype=np.uint8))
-    view = win._active_view()
-    view.setRange(xRange=(100, 200), yRange=(100, 150), padding=0)
+def test_a_new_frame_size_keeps_the_zoom_of_other_windows(zoomed_on_a_strip):
+    """The main display also gets frames of another size, the crops of contrast autofocus: its zoom stays."""
+    win = zoomed_on_a_strip()
+
+    win.display_image(np.zeros((1080, 1920), dtype=np.uint8))
+
+    (x0, x1), _ = win._active_view().viewRange()
+    assert (x0, x1) == pytest.approx((100, 200), abs=1)
+
+
+def test_same_size_frames_keep_the_zoom(zoomed_on_a_strip):
+    win = zoomed_on_a_strip(refit_on_new_frame_size=True)
 
     win.display_image(np.ones((256, 1536), dtype=np.uint8))
 
-    (x0, x1), (y0, y1) = view.viewRange()
+    (x0, x1), _ = win._active_view().viewRange()
     assert (x0, x1) == pytest.approx((100, 200), abs=1)

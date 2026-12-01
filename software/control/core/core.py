@@ -896,10 +896,14 @@ class ImageDisplayWindow(QMainWindow):
         window_title="",
         show_LUT=False,
         autoLevels=False,
+        refit_on_new_frame_size=False,
     ):
         super().__init__()
         self._log = squid.logging.get_logger(self.__class__.__name__)
         self.liveController = liveController
+        # Show a frame of another size whole, whatever zoom was set on the size before. For a display whose camera
+        # switches between regions of its sensor; elsewhere the zoom is the user's and stays.
+        self.refit_on_new_frame_size = refit_on_new_frame_size
         self.contrastManager = contrastManager
         self.setWindowTitle(window_title)
         self.setWindowFlags(self.windowFlags() | Qt.CustomizeWindowHint)
@@ -931,7 +935,6 @@ class ImageDisplayWindow(QMainWindow):
 
         # Last frame as received (before any on-screen marking), for registration
         self._current_image: Optional[np.ndarray] = None
-        self._displayed_shape = None  # (rows, cols) of the frame on screen; a new size refits the view
 
         # Overlays on the live view: reference image during alignment, overexposure mask when toggled on
         self.alignment_reference_item: Optional[pg.ImageItem] = None
@@ -1084,9 +1087,7 @@ class ImageDisplayWindow(QMainWindow):
         # Outline of a sensor region in image pixels (the laser AF detection strip while the focus
         # camera shows its whole sensor); hidden until show_region_outline
         self.region_outline_item = QGraphicsRectItem()
-        outline_pen = pg.mkPen((255, 200, 0), width=2)
-        outline_pen.setCosmetic(True)  # 2 screen pixels at any zoom
-        self.region_outline_item.setPen(outline_pen)
+        self.region_outline_item.setPen(pg.mkPen((255, 200, 0), width=2))
         self.region_outline_item.setZValue(Z_REGION_OUTLINE)
         self.region_outline_item.hide()
         self._active_view().addItem(self.region_outline_item)
@@ -1811,6 +1812,7 @@ class ImageDisplayWindow(QMainWindow):
                 self.contrastManager.scale_contrast_limits(np.dtype(image.dtype))
             min_val, max_val = self.contrastManager.get_limits(channel_name, image.dtype)
 
+        size_before = self._image_size()
         self.graphics_widget.img.setImage(image, autoLevels=self.autoLevels, levels=(min_val, max_val))
 
         if not self.autoLevels:
@@ -1823,10 +1825,7 @@ class ImageDisplayWindow(QMainWindow):
         self.graphics_widget.img.updateImage()
         self._update_overlays()
 
-        if image.shape[:2] != self._displayed_shape:
-            # A different frame size (the focus camera switching between its strip and the whole
-            # sensor, a binning change) is shown whole, whatever zoom was set on the previous size.
-            self._displayed_shape = image.shape[:2]
+        if self.refit_on_new_frame_size and self._image_size() != size_before:
             self._active_view().autoRange()
 
         # Update pixel value based on last valid position

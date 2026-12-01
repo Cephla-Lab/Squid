@@ -3,13 +3,13 @@
 import pytest
 
 import control.microscope
+import tests.control.test_stubs as ts
 from control.core.core import QtStreamHandler
-from control.core.laser_auto_focus_controller import LaserAutofocusController
-from control.core.live_controller import LiveController
 from control.models import LaserAFConfig
 from control.widgets import LaserAutofocusSettingWidget
+from tests.control.test_laser_af_settings import STRIP as STRIP_REGION
 
-STRIP = LaserAFConfig(x_offset=800, y_offset=900, width=1536, height=256)
+STRIP = LaserAFConfig(**STRIP_REGION)
 
 
 @pytest.fixture(scope="module")
@@ -22,18 +22,10 @@ def scope():
 @pytest.fixture
 def rig(scope, qtbot, monkeypatch):
     """The settings widget on a controller that shares its live controller, as in the GUI."""
-    live = LiveController(microscope=scope, camera=scope.addons.camera_focus)
-    controller = LaserAutofocusController(
-        microcontroller=scope.low_level_drivers.microcontroller,
-        camera=scope.addons.camera_focus,
-        liveController=live,
-        stage=scope.stage,
-        piezo=scope.addons.piezo_stage,
-        objectiveStore=scope.objective_store,
-    )
+    controller = ts.get_test_laser_autofocus_controller(scope)
     # keep the test's settings out of the checkout's user profile
     monkeypatch.setattr(controller._config_repo, "save_laser_af_config", lambda *args: None)
-    widget = LaserAutofocusSettingWidget(QtStreamHandler(), live, controller)
+    widget = LaserAutofocusSettingWidget(QtStreamHandler(), controller.liveController, controller)
     qtbot.addWidget(widget)
     return widget, controller
 
