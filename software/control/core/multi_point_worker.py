@@ -755,12 +755,39 @@ class MultiPointWorker:
         except Exception as e:
             self._log.error(f"Error closing backpressure controller: {e}")
 
-    def discard(self) -> None:
-        """This worker will never run (the start failed after it was built): shut down the job runners it holds.
+    _KILLED_JOB_RUNNER_JOIN_S = 1.0
 
-        Nothing was dispatched to them, so there is nothing to wait for.
+    def discard(self) -> None:
+        """This worker will never run (the start failed after it was built): end the job runners it holds.
+
+        Nothing was dispatched to them, so there is nothing to finish and nothing to lose: each process is
+        killed. No thread is started for it (the start may have failed because none could be), and the only
+        wait is for a killed process to be gone.
+
+        Raises when a process is still alive after that. The worker keeps listing it, for its holder to end.
         """
-        self._finish_jobs(timeout_s=0)
+        still_alive = []
+        for job_class, job_runner in self._job_runners:
+            if job_runner is None:
+                continue
+            try:
+                job_runner.kill()
+                job_runner.join(timeout=self._KILLED_JOB_RUNNER_JOIN_S)
+            except Exception:
+                self._log.exception(f"Error killing the {job_class.__name__} job runner of a worker that never ran")
+            if job_runner.is_alive():
+                still_alive.append(job_class.__name__)
+                continue
+            try:
+                job_runner.shutdown(timeout_s=0)  # the process is gone: this only releases its queues
+            except Exception as e:
+                self._log.error(f"Error releasing the queues of the {job_class.__name__} job runner: {e}")
+        try:
+            self._backpressure.close()
+        except Exception as e:
+            self._log.error(f"Error closing backpressure controller: {e}")
+        if still_alive:
+            raise RuntimeError(f"Job runner processes still alive after kill: {', '.join(still_alive)}")
 
     def wait_till_operation_is_completed(self):
         self.microcontroller.wait_till_operation_is_completed()

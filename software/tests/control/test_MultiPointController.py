@@ -8,9 +8,11 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 import control._def
+import control.core.job_processing
 import control.microscope
 from control.core.multi_point_controller import MultiPointController
 from control.core.multi_point_utils import MultiPointControllerFunctions, AcquisitionParameters
+from control.core.multi_point_worker import MultiPointWorker
 
 import tests.control.test_stubs as ts
 
@@ -556,6 +558,14 @@ def _controller_with_a_prewarmed_job_runner(monkeypatch):
     return scope, tt, mpc, prewarmed
 
 
+def _controller_about_to_save(monkeypatch, tmp_path):
+    """A controller whose next run has a saving job, so the worker of that run takes the pre-warmed job runner."""
+    scope, tt, mpc, prewarmed = _controller_with_a_prewarmed_job_runner(monkeypatch)
+    mpc.set_base_path(str(tmp_path))
+    mpc.start_new_experiment("acquisition", add_timestamp=False)
+    return tt, mpc, prewarmed
+
+
 def _wait_for_job_runner_pids(expected):
     """The worker shuts its runners down in the background, so the processes take a moment to go."""
     deadline = time.time() + 20
@@ -585,9 +595,7 @@ def test_a_run_that_saves_nothing_leaves_the_prewarmed_job_runner_with_the_contr
 
 
 def test_a_run_that_saves_takes_the_prewarmed_job_runner_and_a_new_one_is_started(monkeypatch, tmp_path):
-    scope, tt, mpc, prewarmed = _controller_with_a_prewarmed_job_runner(monkeypatch)
-    mpc.set_base_path(str(tmp_path))
-    mpc.start_new_experiment("acquisition", add_timestamp=False)
+    tt, mpc, prewarmed = _controller_about_to_save(monkeypatch, tmp_path)
     before = _job_runner_pids()
 
     _run_to_the_end(mpc, tt)
@@ -600,9 +608,7 @@ def test_a_run_that_saves_takes_the_prewarmed_job_runner_and_a_new_one_is_starte
 
 
 def test_a_start_that_fails_after_the_worker_took_the_job_runner_shuts_that_runner_down(monkeypatch, tmp_path):
-    scope, tt, mpc, prewarmed = _controller_with_a_prewarmed_job_runner(monkeypatch)
-    mpc.set_base_path(str(tmp_path))
-    mpc.start_new_experiment("acquisition", add_timestamp=False)
+    tt, mpc, prewarmed = _controller_about_to_save(monkeypatch, tmp_path)
 
     before = _job_runner_pids()
     workers = []
@@ -622,6 +628,143 @@ def test_a_start_that_fails_after_the_worker_took_the_job_runner_shuts_that_runn
     assert _wait_for_job_runner_pids(expected) == expected
     assert mpc.multiPointWorker is None
     assert not mpc.acquisition_in_progress()
+
+
+def test_a_start_that_fails_for_lack_of_threads_still_ends_the_job_runner_the_worker_took(monkeypatch, tmp_path):
+    tt, mpc, prewarmed = _controller_about_to_save(monkeypatch, tmp_path)
+    before = _job_runner_pids()
+
+    # From the last step before the acquisition thread starts, the process can start no thread at all. Ending
+    # the job runners of the worker that never ran must not need one either.
+    real_start = threading.Thread.start
+    no_thread_left = threading.Event()
+
+    def start(thread):
+        if no_thread_left.is_set():
+            raise RuntimeError("can't start new thread")
+        real_start(thread)
+
+    monkeypatch.setattr(threading.Thread, "start", start)
+    mpc.callbacks = dataclasses.replace(mpc.callbacks, signal_acquisition_start=lambda params: no_thread_left.set())
+
+    try:
+        with pytest.raises(RuntimeError, match="can't start new thread"):
+            mpc.run_acquisition()
+    finally:
+        no_thread_left.clear()
+
+    expected = (before - {prewarmed.pid}) | {mpc._prewarmed_job_runner.pid}
+    assert _wait_for_job_runner_pids(expected) == expected
+
+
+def test_a_worker_whose_job_runners_could_not_be_ended_stays_with_the_controller_until_close(monkeypatch, tmp_path):
+    tt, mpc, prewarmed = _controller_about_to_save(monkeypatch, tmp_path)
+    before = _job_runner_pids()
+
+    def start_fails(params):
+        raise RuntimeError("the start callback failed")
+
+    def cannot_end_them(worker):
+        raise RuntimeError("a job runner is still alive")
+
+    mpc.callbacks = dataclasses.replace(mpc.callbacks, signal_acquisition_start=start_fails)
+    monkeypatch.setattr(MultiPointWorker, "discard", cannot_end_them)
+
+    with pytest.raises(RuntimeError, match="the start callback failed"):
+        mpc.run_acquisition()
+    mpc.close()
+
+    # close() ended the runner the worker still held, and the one warmed for the next run.
+    expected = before - {prewarmed.pid}
+    assert _wait_for_job_runner_pids(expected) == expected
+
+
+def test_discard_ends_every_job_runner_and_raises_while_one_outlives_its_kill():
+    # A process that survives a kill cannot be made for a test, so the two job runners are stand-ins.
+    class FirstJob:
+        pass
+
+    class SecondJob:
+        pass
+
+    survivor, gone = MagicMock(), MagicMock()
+    survivor.is_alive.return_value = True
+    gone.is_alive.return_value = False
+    worker = SimpleNamespace(
+        _job_runners=[(FirstJob, survivor), (SecondJob, gone), (SecondJob, None)],
+        _backpressure=MagicMock(),
+        _log=MagicMock(),
+        _KILLED_JOB_RUNNER_JOIN_S=0,
+    )
+
+    with pytest.raises(RuntimeError, match="FirstJob"):
+        MultiPointWorker.discard(worker)
+
+    survivor.kill.assert_called_once_with()
+    gone.kill.assert_called_once_with()  # the one after the survivor is ended all the same
+    gone.shutdown.assert_called_once_with(timeout_s=0)
+    survivor.shutdown.assert_not_called()  # its queues stay, with the process, for whoever ends it later
+    worker._backpressure.close.assert_called_once_with()
+
+
+def _close_the_controller_while_its_worker_is_built(monkeypatch, mpc):
+    """close() comes from another thread while run_acquisition() is building the worker."""
+    real_init = MultiPointWorker.__init__
+
+    def closed_meanwhile(worker, *args, **kwargs):
+        mpc.close()
+        real_init(worker, *args, **kwargs)
+
+    monkeypatch.setattr(MultiPointWorker, "__init__", closed_meanwhile)
+
+
+def test_a_controller_closed_while_its_worker_is_built_hands_over_a_job_runner_that_works(monkeypatch, tmp_path):
+    tt, mpc, prewarmed = _controller_about_to_save(monkeypatch, tmp_path)
+    before = _job_runner_pids()
+    _close_the_controller_while_its_worker_is_built(monkeypatch, mpc)
+
+    _run_to_the_end(mpc, tt)
+
+    assert mpc.last_end_reason == "completed"  # the job runner the worker took was alive: close() had not ended it
+    assert mpc._prewarmed_job_runner is None  # and a closed controller warms no other
+    expected = before - {prewarmed.pid}
+    assert _wait_for_job_runner_pids(expected) == expected
+
+
+def test_a_controller_closed_while_its_worker_is_built_does_not_keep_the_job_runner_that_comes_back(monkeypatch):
+    # With "Skip Saving" the worker takes no job runner, so the one it was offered comes back to the controller.
+    scope, tt, mpc, prewarmed = _controller_with_a_prewarmed_job_runner(monkeypatch)
+    mpc.set_skip_saving(True)
+    before = _job_runner_pids()
+    _close_the_controller_while_its_worker_is_built(monkeypatch, mpc)
+
+    _run_to_the_end(mpc, tt)
+
+    assert mpc._prewarmed_job_runner is None
+    expected = before - {prewarmed.pid}
+    assert _wait_for_job_runner_pids(expected) == expected
+
+
+def test_a_worker_that_cannot_be_built_ends_the_offered_job_runner_even_if_no_other_can_start(monkeypatch, tmp_path):
+    tt, mpc, prewarmed = _controller_about_to_save(monkeypatch, tmp_path)
+    before = _job_runner_pids()
+
+    def cannot_be_built(worker, *args, **kwargs):
+        raise RuntimeError("the worker cannot be built")
+
+    def cannot_start(runner):
+        raise OSError("no process can be started")
+
+    monkeypatch.setattr(MultiPointWorker, "__init__", cannot_be_built)
+    monkeypatch.setattr(control.core.job_processing.JobRunner, "start", cannot_start)
+
+    # The error of the worker is the one the caller sees, not the error of warming the next job runner.
+    with pytest.raises(RuntimeError, match="the worker cannot be built"):
+        mpc.run_acquisition()
+
+    assert mpc._prewarmed_job_runner is None  # not a runner that never started
+    expected = before - {prewarmed.pid}
+    assert _wait_for_job_runner_pids(expected) == expected
 
 
 def test_completed_run_reports_end_reason_and_image_count():
