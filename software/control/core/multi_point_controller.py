@@ -8,7 +8,7 @@ import time
 import yaml
 from datetime import datetime
 from enum import Enum
-from threading import Thread
+from threading import Lock, Thread
 from typing import Any, Callable, Dict, Optional, Tuple
 
 import numpy as np
@@ -216,6 +216,10 @@ class MultiPointController:
         # Pre-warm job runner subprocess at controller init (reduces acquisition start delay)
         # Backpressure values (tuple) are created here and shared with both the pre-warmed runner
         # and the BackpressureController in the worker, ensuring consistent tracking.
+        # The lock is for these three: run_acquisition() can be on the control server's thread while close() is on
+        # the GUI thread.
+        self._prewarmed_lock = Lock()
+        self._closed = False
         self._prewarmed_job_runner: Optional["JobRunner"] = None
         self._prewarmed_bp_values: Optional["BackpressureValues"] = None
         if control._def.Acquisition.USE_MULTIPROCESSING:
@@ -364,11 +368,12 @@ class MultiPointController:
         Also creates backpressure values that will be used by both the
         pre-warmed runner and the BackpressureController in the worker.
 
-        Known limitation: Pre-warming for the NEXT acquisition is started when
-        the worker of the CURRENT acquisition takes this one. If the user starts another acquisition before pre-warming
-        finishes (~1.2s), the worker will wait for the subprocess. This only
-        affects rapid-fire manual clicking; real workloads (full plate scans,
-        time-lapse with intervals >2s) are unaffected.
+        Known limitation: Pre-warming for the NEXT acquisition starts once the worker of the CURRENT one is
+        built (only then is it known whether the worker took this one). An acquisition that starts before the
+        next runner is ready (~1.2 s) finds it not ready: its worker shuts that runner down and starts its own,
+        which costs that start the warm-up time. This affects a short saving run followed at once by another
+        (rapid manual clicks, or the control server starting runs back to back), not the time points of one
+        acquisition, which share a worker.
         """
         from control.core.job_processing import JobRunner
         from control.core.backpressure import create_backpressure_values
@@ -409,25 +414,42 @@ class MultiPointController:
         Nothing is started here. A worker takes the runner only when it has a job for it; the caller then warms
         the next one (``_warm_next_job_runner``) or gives this one back (``_keep_prewarmed_job_runner``).
         """
-        taken = self._prewarmed_job_runner, self._prewarmed_bp_values
-        self._prewarmed_job_runner = None
-        self._prewarmed_bp_values = None
+        with self._prewarmed_lock:
+            taken = self._prewarmed_job_runner, self._prewarmed_bp_values
+            self._prewarmed_job_runner = None
+            self._prewarmed_bp_values = None
         return taken
 
     def _keep_prewarmed_job_runner(self, runner, bp_values) -> None:
         """Take back a job runner that no worker took: it stays warm for the next acquisition."""
         if runner is None:
             return
-        if self._prewarmed_job_runner is None:
-            self._prewarmed_job_runner = runner
-            self._prewarmed_bp_values = bp_values
-        else:
-            # Another one was warmed meanwhile, and one is enough. Kept, this one would be forgotten alive.
-            self._cleanup_prewarmed_runner(runner, context="given back when another was warm")
+        with self._prewarmed_lock:
+            kept = not self._closed and self._prewarmed_job_runner is None
+            if kept:
+                self._prewarmed_job_runner = runner
+                self._prewarmed_bp_values = bp_values
+        if not kept:
+            # The controller has one already, and one is enough; or it was closed, and close() will not come
+            # again to shut this one down. Kept, it would be forgotten alive.
+            self._cleanup_prewarmed_runner(runner, context="given back to a controller that has one or is closed")
 
     def _warm_next_job_runner(self) -> None:
-        if control._def.Acquisition.USE_MULTIPROCESSING and self._prewarmed_job_runner is None:
-            self._start_prewarmed_job_runner()
+        """Start the next pre-warmed job runner, unless the controller has one or was closed.
+
+        A failed start is logged and not raised: a warm runner only saves time, and the run that asked goes on.
+        """
+        # The process is started under the lock. close() on another thread then waits for one process start and
+        # finds the new runner; a start outside the lock would need a second check and a way to end the loser.
+        with self._prewarmed_lock:
+            if self._closed or self._prewarmed_job_runner is not None:
+                return
+            if not control._def.Acquisition.USE_MULTIPROCESSING:
+                return
+            try:
+                self._start_prewarmed_job_runner()
+            except Exception:
+                self._log.exception("Failed to warm a job runner for the next acquisition")
 
     def set_alignment_widget(self, alignment_widget):
         """Set the alignment widget for coordinate offset during acquisitions."""
@@ -1131,17 +1153,13 @@ class MultiPointController:
                     prewarmed_runner,
                     context="after worker creation failure",
                 )
-                try:
-                    self._warm_next_job_runner()
-                except Exception:
-                    # Not raised: the caller has to see why the worker could not be built.
-                    self._log.exception("Failed to warm a job runner for the next acquisition")
-                raise
-            if self.multiPointWorker.took_prewarmed_job_runner:
-                # The worker's now, to shut down when its run ends. Warm the next one.
                 self._warm_next_job_runner()
-            else:
+                raise
+            if not self.multiPointWorker.took_prewarmed_job_runner:
                 self._keep_prewarmed_job_runner(prewarmed_runner, prewarmed_bp_values)
+            # After a worker took the runner (it is the worker's now, to shut down when its run ends), and also
+            # when the controller had none to offer because an earlier start of one failed.
+            self._warm_next_job_runner()
 
             # Signal after worker creation so backpressure_controller is available
             self.callbacks.signal_acquisition_start(acquisition_params)
@@ -1447,16 +1465,20 @@ class MultiPointController:
                       Job runner processes have a separate timeout defined by
                       _PROCESS_TERMINATE_TIMEOUT_S.
         """
-        # Clean up pre-warmed job runner if it exists
-        if self._prewarmed_job_runner is not None:
+        # Clean up pre-warmed job runner if it exists. From here on none is kept or warmed: a start of an
+        # acquisition that is under way on another thread would otherwise leave one that nothing shuts down.
+        with self._prewarmed_lock:
+            self._closed = True
+            prewarmed_runner = self._prewarmed_job_runner
+            self._prewarmed_job_runner = None
+            self._prewarmed_bp_values = None
+        if prewarmed_runner is not None:
             self._log.info("Shutting down pre-warmed job runner...")
         self._cleanup_prewarmed_runner(
-            self._prewarmed_job_runner,
+            prewarmed_runner,
             timeout_s=self._PROCESS_TERMINATE_TIMEOUT_S,
             context="during close",
         )
-        self._prewarmed_job_runner = None
-        self._prewarmed_bp_values = None
 
         # Abort any running acquisition
         try:
