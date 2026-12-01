@@ -202,7 +202,7 @@ def test_tells_when_the_reasons_change_and_if_the_time_limit_passed(qtbot, sessi
         qtbot.waitUntil(lambda: sequence.timed_out, timeout=2000)
     stage.stopped = True
     qtbot.waitUntil(lambda: session.state is SessionState.HUMAN, timeout=2000)
-    session.hand_back({})
+    session.hand_back(dict)
     session.request_stop(SessionState.HUMAN, "take over")
     stage.stopped = False
     now[0] = 2000.0
