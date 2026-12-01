@@ -94,7 +94,7 @@ def make(setting, url, tmp_path, wait_s=15.0):
 
 def test_the_command_comes_from_the_setting_with_the_time_of_the_start():
     setting = 'python3 -m lab_notebook serve --run-dir "/data/my runs/run-{timestamp}" --request "Session from Squid"'
-    command = command_from_setting(setting, datetime(2026, 11, 13, 1, 9, 30))
+    command = command_from_setting(setting, datetime(2026, 11, 13, 1, 9, 30), windows=False)
     assert command == [
         "python3",
         "-m",
@@ -105,8 +105,8 @@ def test_the_command_comes_from_the_setting_with_the_time_of_the_start():
         "--request",
         "Session from Squid",
     ]
-    assert command_from_setting("", datetime(2026, 11, 13)) == []
-    assert command_from_setting("   ", datetime(2026, 11, 13)) == []
+    assert command_from_setting("", datetime(2026, 11, 13), windows=False) == []
+    assert command_from_setting("   ", datetime(2026, 11, 13), windows=False) == []
 
 
 def test_on_windows_the_command_line_goes_to_windows_as_it_is():
@@ -396,6 +396,7 @@ def test_squid_that_closes_during_the_start_starts_no_program(tmp_path):
             notebook.process.kill()
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX quotation rules: Windows gets the command line as it is")
 def test_a_setting_that_can_not_be_read_is_a_reason_that_names_the_setting(tmp_path):
     notebook, events = make(
         'python3 -m my_notebook --run-dir "/data/runs', f"http://127.0.0.1:{free_port()}/", tmp_path
