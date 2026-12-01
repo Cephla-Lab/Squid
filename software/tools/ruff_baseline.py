@@ -1,12 +1,17 @@
 """Hold ruff's findings to ruff_baseline.json: nothing new may appear, and what is fixed leaves the file.
 
-    python tools/ruff_baseline.py            check (what CI and pre-commit run)
-    python tools/ruff_baseline.py --prune    drop fixed findings from the baseline
-    python tools/ruff_baseline.py --rewrite  record today's findings; only for a change of ruff version
+    python tools/ruff_baseline.py                 check (what CI and pre-commit run)
+    python tools/ruff_baseline.py --prune         drop fixed findings from the baseline
+    python tools/ruff_baseline.py --move OLD NEW  code moved from file OLD to file NEW: its findings go with it
+    python tools/ruff_baseline.py --rewrite       record today's findings; only for a change of ruff version
 
 The rules are in pyproject.toml ([tool.ruff]). The baseline lists the findings the code already had when
 this check started, per file and without line numbers. Old code may stay as it is, and no file gains a new
 finding - not even a file that has old ones. The baseline only shrinks: fix a finding, prune, commit.
+
+Code that moves to another file (a renamed file, a class into a module of its own) takes its findings along
+with --move. It moves a finding only when OLD lost it and NEW has it, so it cannot add one. --rewrite accepts
+whatever ruff finds today; it is not the command for a rename.
 
 Only files git tracks count (a staged new file is tracked), so a scratch file never fails a commit. A file
 that a sparse checkout leaves out cannot be checked, so its baseline findings stay as they are.
@@ -106,6 +111,85 @@ def pruned(baseline: Baseline, now: List[Finding]) -> Baseline:
     return result
 
 
+def same_finding(one: str, other: str) -> bool:
+    """Whether two baseline entries are one finding, worded by ruff for two kinds of file.
+
+    In some files ruff adds advice after a semicolon. In an __init__.py, an unused import of one of the
+    project's own modules reads "... imported but unused; consider removing, adding to `__all__`, or using a
+    redundant alias".
+    """
+    shorter, longer = sorted((one, other), key=len)
+    return longer == shorter or longer.startswith(shorter + ";")
+
+
+def _beyond_the_baseline(new: List[New]) -> Dict[str, List[str]]:
+    """File -> the findings it has beyond the baseline, each as often as it is beyond."""
+    result: Dict[str, List[str]] = {}
+    for item in new:
+        result.setdefault(item.file, []).extend([item.key] * item.extra)
+    return result
+
+
+def _pairs(left: List[str], arrived: List[str]) -> List[Tuple[str, str]]:
+    """Each finding of `arrived` with the finding of `left` it is; a finding of `left` is used once."""
+    waiting = Counter(left)
+    pairs, reworded = [], []
+    # The same words first, for every finding: a reworded pair must not use up an entry that another
+    # finding matches word for word.
+    for key in sorted(arrived):
+        if waiting[key] > 0:
+            waiting[key] -= 1
+            pairs.append((key, key))
+        else:
+            reworded.append(key)
+    for key in reworded:
+        match = next((old for old in sorted(waiting) if waiting[old] > 0 and same_finding(old, key)), None)
+        if match is not None:
+            waiting[match] -= 1
+            pairs.append((match, key))
+    return sorted(pairs, key=lambda pair: pair[1])
+
+
+def moved(baseline: Baseline, now: List[Finding], old: str, new: str) -> Tuple[Baseline, List[Tuple[str, str]]]:
+    """The baseline after the findings that left `old` and are now in `new` went there, and those findings
+    as (worded in old, worded in new).
+
+    A finding `new` has that `old` did not give up stays out of the baseline: it is a new finding.
+    """
+    beyond, gone = compare(baseline, now)
+    pairs = _pairs(gone.get(old, []), _beyond_the_baseline(beyond).get(new, []))
+    result = {file: list(keys) for file, keys in baseline.items()}
+    for was, is_now in pairs:
+        result[old].remove(was)
+        result.setdefault(new, []).append(is_now)
+    return {file: sorted(keys) for file, keys in result.items() if keys}, pairs
+
+
+def likely_moves(new: List[New], fixed: Baseline) -> List[Tuple[str, str, int]]:
+    """(old file, new file, how many): findings that left one file while the same ones entered another."""
+    moves = []
+    for old, gone in fixed.items():
+        for file, arrived in _beyond_the_baseline(new).items():
+            count = len(_pairs(gone, arrived))
+            if count and file != old:
+                moves.append((old, file, count))
+    return moves
+
+
+def _count(number: int) -> str:
+    return f"{number} finding" if number == 1 else f"{number} findings"
+
+
+def move_report(moves: List[Tuple[str, str]], old: str, new: str) -> str:
+    lines = [f"Moved {_count(len(moves))} from {old} to {new}."]
+    reworded = [(was, is_now) for was, is_now in moves if was != is_now]
+    if reworded:
+        lines.append(f"ruff words {len(reworded)} of them differently there:")
+        for was, is_now in reworded:
+            lines.extend([f"  {was}", f"    -> {is_now}"])
+    return "\n".join(lines)
+
+
 def format_baseline(baseline: Baseline) -> str:
     """One finding per line, sorted, so that two branches that each fix something merge cleanly."""
     ordered = {file: sorted(keys) for file, keys in sorted(baseline.items()) if keys}
@@ -124,6 +208,10 @@ def fails(new: List[New], fixed: Baseline) -> bool:
 def report(new: List[New], fixed: Baseline, tool: str) -> str:
     """What to tell the developer. `tool` is the command that runs this file from where they are (this_tool)."""
     lines = []
+    for old, file, count in likely_moves(new, fixed):
+        lines.append(f"{_count(count)} left {old}, and the same {count} entered {file}.")
+        lines.append("If that code moved there, do not fix or prune: move its findings with it, then check again:")
+        lines.append(f"  {tool} --move {shlex.quote(old)} {shlex.quote(file)}")
     if new:
         lines.append(f"New ruff findings (not in {BASELINE_NAME}):")
         for item in new:
@@ -251,9 +339,17 @@ def main(argv: Optional[List[str]] = None) -> int:
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--prune", action="store_true", help="drop fixed findings from the baseline")
     mode.add_argument(
+        "--move",
+        nargs=2,
+        metavar=("OLD", "NEW"),
+        help=f"code moved from file OLD to file NEW: its findings go with it (files named as in {BASELINE_NAME})",
+    )
+    mode.add_argument(
         "--rewrite", action="store_true", help="record today's findings; only for a change of ruff version"
     )
     args = parser.parse_args(argv)
+    if args.move and args.move[0] == args.move[1]:
+        parser.error("--move needs two different files")
 
     root = args.root.resolve()
     baseline_file = root / BASELINE_NAME
@@ -278,6 +374,24 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.prune:
         baseline = pruned(baseline, now)
         baseline_file.write_text(format_baseline({**baseline, **unchecked}), encoding="utf-8")
+
+    if args.move:
+        old, new_file = args.move
+        baseline, moves = moved(baseline, now, old, new_file)
+        if not moves:
+            # Stop here. The usual report would say to prune the old file's findings, and that loses them.
+            print(f"Nothing to move: no finding left {old} and entered {new_file}.")
+            print(f"Name both files as {BASELINE_NAME} does: from {root}, with forward slashes.")
+            left_out = [name for name in (old, new_file) if name in hidden]
+            if left_out:
+                print(f"The sparse checkout leaves {' and '.join(left_out)} out, so the move cannot be checked here.")
+                print("Run it in a checkout that has both files.")
+            elif tracked is not None and new_file not in tracked.present:
+                print(f"git does not track {new_file}, and only tracked files are checked. Stage a new file first:")
+                print(f"  git add {shlex.quote(new_file)}")
+            return 1
+        baseline_file.write_text(format_baseline({**baseline, **unchecked}), encoding="utf-8")
+        print(move_report(moves, old, new_file))
 
     new, fixed = compare(baseline, now)
     if new or fixed:
