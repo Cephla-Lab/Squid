@@ -25,6 +25,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          # Two commits: on a pull request HEAD is the merge of the branch into its base, and HEAD^1 is that
+          # base. The last step compares the baseline with it.
+          fetch-depth: 2
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
@@ -36,3 +40,7 @@ jobs:
         run: python -m pytest tests/test_ruff_baseline.py --noconftest
       - name: No new ruff findings (software/ruff_baseline.json)
         run: python software/tools/ruff_baseline.py
+      - name: The baseline gained no entries against the base branch
+        # --rewrite and an edit by hand can add entries, and the step above would then pass.
+        if: github.event_name == 'pull_request'
+        run: python software/tools/ruff_baseline.py --added-since HEAD^1
