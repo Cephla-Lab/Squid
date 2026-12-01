@@ -139,6 +139,8 @@ def test_initialize_whose_calibration_fails_is_not_initialized_and_saves_nothing
     assert not succeeded
     assert not laser_af.is_initialized
     assert saved == []
+    # like an Initialize that finds no spot, it leaves the camera on the whole sensor
+    assert laser_af.camera.get_region_of_interest() == (0, 0, 1920, 1080)
 
 
 def test_initialize_that_finds_no_spot_is_not_initialized_and_shows_the_full_sensor(laser_af, initialize_on):
@@ -226,6 +228,33 @@ def test_capturing_an_image_returns_to_the_strip_first(on_the_strip, monkeypatch
     assert laser_af.get_image() is not None
     assert laser_af.camera.get_region_of_interest() == (800, 900, 1536, 256)
     assert seen == [True, False]
+
+
+def test_the_view_stays_on_the_whole_sensor_while_there_is_no_strip_to_return_to(laser_af, initialize_on):
+    """After an Initialize that failed, the camera is on the whole sensor. Asking for the strip changes nothing, and
+    says so, so that the box of the panel stays ticked."""
+    initialize_on(np.zeros((1080, 1920), dtype=np.uint8))
+    seen = []
+    laser_af.signal_full_sensor_view_changed.connect(seen.append)
+    try:
+        laser_af.set_full_sensor_view(False)
+    finally:
+        laser_af.signal_full_sensor_view_changed.disconnect(seen.append)
+
+    assert laser_af.camera.get_region_of_interest() == (0, 0, 1920, 1080)
+    assert seen == [True]
+
+
+def test_initialize_announces_the_view_again_when_it_was_on_the_whole_sensor_already(on_the_strip):
+    """The strip that its listeners outline is no longer the strip of an initialized controller."""
+    laser_af, seen = on_the_strip
+    laser_af.set_full_sensor_view(True)
+    laser_af.get_new_frame = lambda: np.zeros((1080, 1920), dtype=np.uint8)
+
+    assert not laser_af.initialize_auto()
+
+    assert not laser_af.is_initialized
+    assert seen == [True, True]
 
 
 def test_initializing_leaves_the_full_sensor_view(on_the_strip):

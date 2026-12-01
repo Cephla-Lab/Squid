@@ -72,3 +72,15 @@ def test_checkbox_follows_the_controller(rig):
     controller.initialize_manual(STRIP)
 
     assert not widget.full_sensor_checkbox.isChecked()
+
+
+def test_box_stays_ticked_while_the_controller_has_no_strip_to_return_to(rig):
+    """After an Initialize that failed, the camera is on the whole sensor and stays there."""
+    widget, controller = rig
+    controller.is_initialized = False
+    widget.full_sensor_checkbox.setChecked(True)
+
+    widget.full_sensor_checkbox.setChecked(False)
+
+    assert widget.full_sensor_checkbox.isChecked()
+    assert controller.camera.get_region_of_interest() == (0, 0, 1920, 1080)

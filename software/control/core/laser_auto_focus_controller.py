@@ -200,7 +200,9 @@ class LaserAutofocusController(QObject):
         # Initialized only once the calibration has succeeded: a failure on the way leaves the controller, and the
         # saved profile, without a strip that nothing can be measured on.
         self.is_initialized = False
-        self._use_full_sensor()
+        # Announced also when the camera was on the whole sensor already: the strip that the view's listeners outline
+        # is no longer the strip of an initialized controller.
+        self._use_full_sensor(announce_again=True)
 
         # The crop sizes have no control in the settings panel, so take them from the machine configuration.
         # A loaded profile still holds the sizes it was saved with.
@@ -255,6 +257,8 @@ class LaserAutofocusController(QObject):
         # Calibrate pixel-to-um conversion; it saves the profile when it succeeds
         if not self._calibrate_pixel_to_um():
             self._log.error("Failed to calibrate pixel-to-um conversion")
+            # like an Initialize that finds no spot, this one leaves the camera on the whole sensor
+            self._use_full_sensor()
             return False
 
         self.is_initialized = True
@@ -274,12 +278,14 @@ class LaserAutofocusController(QObject):
         elif self.is_initialized:
             self._use_detection_strip()
         else:
-            # no strip has been placed yet: the camera stays as it is
-            self._full_sensor_view_is(False)
+            # There is no strip to return to: the camera stays on the whole sensor, and whoever asked is told so.
+            self.signal_full_sensor_view_changed.emit(True)
 
-    def _use_full_sensor(self) -> None:
+    def _use_full_sensor(self, announce_again: bool = False) -> None:
         width, height = self.camera.get_resolution()
         self.camera.set_region_of_interest(0, 0, width, height)
+        if announce_again and self._full_sensor_view:
+            self.signal_full_sensor_view_changed.emit(True)
         self._full_sensor_view_is(True)
 
     def _use_detection_strip(self) -> None:
