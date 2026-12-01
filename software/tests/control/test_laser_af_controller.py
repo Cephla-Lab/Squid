@@ -52,6 +52,11 @@ class Hardware:
         return [event[1] for event in self.events if event[0] == "move"]
 
     @property
+    def saved_profiles(self):
+        """What the controller saved to the profile of its objective, oldest first."""
+        return [call.args[2] for call in self.profile_repo.save_laser_af_config.call_args_list]
+
+    @property
     def frame_positions_um(self):
         """Where z was at each frame."""
         return [event[1] for event in self.events if event[0] == "frame"]
@@ -94,19 +99,25 @@ class Hardware:
 
 @pytest.fixture
 def make_controller(monkeypatch):
-    def make(frames, with_piezo=True, start_z_um=START_Z_UM, **settings):
+    def make(frames, with_piezo=True, with_profile=False, start_z_um=START_Z_UM, **settings):
         hardware = Hardware(frames, start_z_um)
         monkeypatch.setattr(time, "sleep", lambda seconds: hardware.events.append(("sleep", seconds)))
-        no_profile = types.SimpleNamespace(
-            microscope=types.SimpleNamespace(config_repo=MagicMock(current_profile=None))
-        )
+        # a profile that has nothing saved for the objective yet, or no profile at all
+        hardware.profile_repo = MagicMock(current_profile="default" if with_profile else None)
+        hardware.profile_repo.get_laser_af_config.return_value = None
+        live_controller = types.SimpleNamespace(microscope=types.SimpleNamespace(config_repo=hardware.profile_repo))
         piezo = None
         if with_piezo:
             # the real piezo, so that a move out of its travel raises here as it does on an instrument
             piezo = PiezoStage(hardware, {"OBJECTIVE_PIEZO_RANGE_UM": PIEZO_RANGE_UM})
             piezo.adopt_position(start_z_um)
         controller = LaserAutofocusController(
-            microcontroller=hardware, camera=hardware, liveController=no_profile, stage=hardware, piezo=piezo
+            microcontroller=hardware,
+            camera=hardware,
+            liveController=live_controller,
+            stage=hardware,
+            piezo=piezo,
+            objectiveStore=types.SimpleNamespace(current_objective="20x") if with_profile else None,
         )
         controller.is_initialized = True
         controller.get_new_frame = hardware.next_frame
@@ -236,6 +247,19 @@ def test_z_returns_to_where_the_move_started_when_the_displacement_found_by_the_
     assert hardware.position == pytest.approx(START_Z_UM)
 
 
+def test_z_returns_to_where_the_move_started_when_the_move_to_the_target_raises_after_a_search(make_controller):
+    """Here the search has taken the piezo to the end of its travel, and the move to the target is past it."""
+    two_um_from_the_reference = spot_frame(REFERENCE_X_PX + 2 / PIXEL_TO_UM)
+    frames = [AT_REFERENCE, BLANK, two_um_from_the_reference]
+    controller, hardware = make_controller(frames, start_z_um=10.0, search_for_spot=True)
+    assert controller.set_reference()
+
+    with pytest.raises(ValueError, match="outside valid range"):
+        controller.move_to_target(0.0)
+
+    assert hardware.position == pytest.approx(10.0)
+
+
 def test_laser_is_off_after_a_move_fails_during_the_search(make_controller):
     controller, hardware = make_controller([BLANK], search_for_spot=True)
     hardware.move_error = TimeoutError("piezo did not respond")
@@ -352,6 +376,28 @@ def test_a_profile_with_a_reference_but_no_reference_image_has_no_reference(make
     assert not controller.laser_af_properties.has_reference
     assert not controller.move_to_target(0.0)
     assert hardware.events == []
+
+
+# --- what is saved to the profile ---
+
+
+def test_settings_applied_without_reinitialization_keep_the_reference_of_the_profile(make_controller):
+    """The profile has the reference x on the full sensor and the reference image. The controller has the x on its
+    detection strip, and the image apart."""
+    controller, hardware = make_controller([AT_REFERENCE], with_profile=True, x_offset=800.0)
+    assert controller.set_reference()
+    saved_with_the_reference = hardware.saved_profiles[-1]
+
+    controller.update_threshold_properties({"search_for_spot": True})
+
+    saved = hardware.saved_profiles[-1]
+    assert saved.search_for_spot
+    assert saved.has_reference
+    assert saved.x_reference == pytest.approx(800.0 + REFERENCE_X_PX, abs=0.5)
+    assert saved.reference_image is not None
+    assert saved.reference_image == saved_with_the_reference.reference_image
+    # and the controller goes on measuring from its own x
+    assert controller.laser_af_properties.x_reference == pytest.approx(REFERENCE_X_PX, abs=0.5)
 
 
 # --- the settings panel ---
