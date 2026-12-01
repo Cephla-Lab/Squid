@@ -343,6 +343,50 @@ def test_ci_compares_the_baseline_of_a_pull_request_with_its_base():
     assert step and step.group(1) == "python software/tools/ruff_baseline.py --added-since HEAD^1"
 
 
+HASATTR = "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason"
+
+
+def test_our_own_rule_reports_each_hasattr_call_and_nothing_else(tool):
+    source = (
+        "import sys\n"  # 1
+        "\n"
+        "class Stage:\n"  # 3
+        "    def speed(self, other):\n"
+        "        if hasattr(self, '_speed') and not hasattr(other, 'set_max_speed'):\n"  # 5: two calls
+        "            return getattr(other, 'speed', None)\n"  # 6: getattr is not this rule
+        "        note = 'hasattr(x, y) in a string'  # hasattr(x, y) in a comment\n"  # 7
+        "        return self.hasattr(other)\n"  # 8: a method of that name
+        "\n"
+        "FROZEN = hasattr(sys, 'frozen')  # noqa: SQ001 PyInstaller sets it\n"  # 10: marked
+        "ALSO = hasattr(sys, 'x')  # noqa: F401\n"  # 11: another rule's mark does not cover it
+    )
+
+    found = tool.own_findings(source, "/repo/software/control/stage.py")
+
+    line_5 = source.splitlines()[4]
+    second = line_5.index("hasattr", line_5.index("hasattr") + 1) + 1  # columns count from 1, as ruff's do
+    assert [(item["code"], item["location"]["row"], item["location"]["column"]) for item in found] == [
+        ("SQ001", 5, 12),
+        ("SQ001", 5, second),
+        ("SQ001", 11, 8),
+    ]
+    assert {f'{item["code"]} {item["message"]}' for item in found} == {HASATTR}
+    assert {item["filename"] for item in found} == {"/repo/software/control/stage.py"}
+
+
+def test_our_own_rules_leave_a_file_that_does_not_parse_to_ruff(tool):
+    assert tool.own_findings("def broken(:\n    hasattr(a, 'b')\n", "/repo/software/x.py") == []
+
+
+def test_every_rule_of_our_own_is_declared_in_pyproject(tool):
+    # ruff must know the codes to keep them in `# noqa`, and a new rule then changes pyproject.toml, which is
+    # what lets a pull request add that rule's findings to the baseline (--added-since).
+    declared = re.search(r"^external = \[(.*)\]$", (SOFTWARE / "pyproject.toml").read_text(encoding="utf-8"), re.M)
+
+    assert declared, "no `external = [...]` line in [tool.ruff.lint]"
+    assert sorted(re.findall(r'"(\w+)"', declared.group(1))) == sorted(tool.OWN_RULES)
+
+
 def test_the_baseline_file_has_one_finding_per_line_in_sorted_order(tool):
     text = tool.format_baseline({"b.py": [SYS_UNUSED, OS_UNUSED], "a.py": [JSON_UNUSED]})
 
@@ -534,6 +578,40 @@ def test_a_finding_missing_from_the_baseline_fails_and_names_its_line(tree):
 
     assert result.returncode == 1
     assert "mod.py:1:8: F401 `os` imported but unused" in result.stdout
+
+
+@needs_ruff
+def test_a_hasattr_in_product_code_is_a_finding_and_one_in_a_test_is_not(tree):
+    tree.write_module("def ready(stage):\n    return hasattr(stage, 'home')\n")
+    (tree.root / "tests").mkdir()
+    (tree.root / "tests" / "test_mod.py").write_text("def test_it():\n    assert hasattr(object, 'x')\n")
+
+    new = tree.run()
+    tree.write_baseline({"mod.py": [HASATTR]})
+    known = tree.run()
+    tree.write_module("def ready(stage):\n    return hasattr(stage, 'home') and hasattr(stage, 'zero')\n")
+    one_more = tree.run()
+
+    assert new.returncode == 1
+    assert f"mod.py:2:12: {HASATTR}" in new.stdout
+    assert "tests/test_mod.py" not in new.stdout
+    assert known.returncode == 0, known.stdout + known.stderr
+    assert one_more.returncode == 1
+    assert "1 new" in one_more.stdout
+
+
+@needs_ruff
+def test_our_own_rules_skip_the_files_ruff_is_told_to_skip(tree):
+    (tree.root / "pyproject.toml").write_text(
+        '[tool.ruff]\nextend-exclude = ["vendor"]\n\n[tool.ruff.lint]\nselect = ["F"]\n', encoding="utf-8"
+    )
+    tree.write_module("x = 1\n")
+    (tree.root / "vendor").mkdir()
+    (tree.root / "vendor" / "sdk.py").write_text("y = hasattr(object, 'x')\n", encoding="utf-8")
+
+    result = tree.run()
+
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 @needs_ruff
@@ -886,6 +964,24 @@ def test_a_file_name_outside_ascii_is_matched_whatever_the_locale(tree):
     assert result.returncode == 1, result.stdout + result.stderr
     assert "mod.py:1:8: F401 `os` imported but unused" in result.stdout
     assert "Fixed findings" not in result.stdout
+
+
+@needs_ruff
+def test_our_own_rules_read_a_file_with_a_name_outside_ascii_whatever_the_locale(tree):
+    # On Linux an ASCII locale makes Python encode file names as ASCII, and opening this name by its text
+    # fails. (macOS always uses UTF-8, so only Linux shows it.)
+    name = "\u9855\u5fae\u93e1.py"
+    (tree.root / name).write_text("ready = hasattr(object, 'home')\n", encoding="utf-8")
+    (tree.root / "ruff_baseline.json").write_text(
+        json.dumps({name: [HASATTR], "mod.py": [OS_UNUSED]}), encoding="utf-8"
+    )
+    tree.git("init", "-q")
+    tree.git("add", ".")
+    ascii_locale = {**os.environ, "LC_ALL": "C", "LANG": "C", "PYTHONUTF8": "0", "PYTHONCOERCECLOCALE": "0"}
+
+    result = tree.run(env=ascii_locale)
+
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 @needs_ruff

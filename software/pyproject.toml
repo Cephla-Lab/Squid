@@ -39,6 +39,9 @@ extend-exclude = [
 select = ["F"]
 # F405 (a name that may come from a star import) repeats F403 (the star import itself) at every use.
 ignore = ["F405"]
+# The rules of our own in tools/ruff_baseline.py (OWN_RULES). ruff does not run them; listed here, it accepts
+# their codes in `# noqa`. SQ001: a `hasattr` guard outside tests/.
+external = ["SQ001"]
 
 [tool.ruff.lint.per-file-ignores]
 # A test takes a fixture imported from another test module as a parameter of the same name. F811 reports
