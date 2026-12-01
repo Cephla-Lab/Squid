@@ -6,6 +6,7 @@ control to the agent (begin and hand back), because the protection must be in pl
 command.
 """
 
+import time
 from typing import Callable, List, Optional
 
 from qtpy.QtCore import QObject, Qt, QThread, Signal, Slot
@@ -18,10 +19,15 @@ from control.core.agent_session import AgentSession, AgentSessionRefused, Sessio
 
 REFUSAL_DIALOG_OPEN = "a dialog or a menu is open in Squid"
 REFUSAL_PANEL_LOCK = "could not lock the control panel"
+REFUSAL_STAGE_MOVES = "the stage is still moving"
 REFUSAL_CLOSING = "Squid is closing"
 REFUSAL_NO_ANSWER = "Squid did not answer"
 STOP_CAUSE_TAKE_OVER = "take over"
 STOP_CAUSE_DIALOG = "a dialog opened in Squid"
+# How long a change that gives the control to the agent waits for a move of the human to end (the same time as a
+# start of homing waits), and how often it asks the stage.
+STAGE_SETTLE_S = 0.5
+STAGE_POLL_S = 0.01
 
 
 class AgentSessionProtection(QObject):
@@ -38,12 +44,16 @@ class AgentSessionProtection(QObject):
         unlock_panel: Callable[[], None],
         blocker: Callable[[], Optional[str]],
         snapshot: Callable[[bool], dict],
+        stage_stopped: Callable[[], bool],
+        settle_s: float = STAGE_SETTLE_S,
         parent=None,
     ) -> None:
         """lock_panel() locks the control panel for the session and returns when the controller did it; it raises
         if the controller did not. unlock_panel() removes that lock. A second call of one of them changes nothing.
         blocker() says why the agent must not get the control now (or None); it can run on any thread.
-        snapshot(with_position) gives the microscope state for a handover."""
+        snapshot(with_position) gives the microscope state for a handover.
+        stage_stopped() is True only on new evidence of the hardware that no axis moves (AbstractStage.
+        reports_stopped). A change waits at most settle_s for it."""
         super().__init__(parent)
         self._log = squid.logging.get_logger(self.__class__.__name__)
         self._session = session
@@ -53,6 +63,8 @@ class AgentSessionProtection(QObject):
         self._lock_panel = lock_panel
         self._unlock_panel = unlock_panel
         self._snapshot = snapshot
+        self._stage_stopped = stage_stopped
+        self._settle_s = settle_s
         self._shut_down = False
 
         session.set_blocker(blocker)
@@ -143,6 +155,12 @@ class AgentSessionProtection(QObject):
             self._log.exception("Could not lock the control panel for the agent session")
             self.sync()
             return REFUSAL_PANEL_LOCK
+        # A move that the human started can still run: a Z scroll in the window does not wait for its end. No new
+        # one can start now (the shield and the panel lock are on), so the agent gets a stage that stopped, and a
+        # hand back reads its snapshot after the move.
+        if not self._stage_stops_in_time():
+            self.sync()
+            return REFUSAL_STAGE_MOVES
         try:
             if kind == "begin":
                 self._session.begin()
@@ -153,6 +171,14 @@ class AgentSessionProtection(QObject):
             return str(refusal)
         self.sync()
         return None
+
+    def _stage_stops_in_time(self) -> bool:
+        deadline = time.monotonic() + self._settle_s
+        while not self._stage_stopped():
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(STAGE_POLL_S)
+        return True
 
     # --- the human takes the control, or ends the session ---
 

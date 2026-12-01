@@ -2844,6 +2844,7 @@ class HighContentScreeningGui(QMainWindow):
             unlock_panel=lambda: self._panel_lock.remove(PANEL_LOCK_AGENT),
             blocker=self._agent_session_blocker,
             snapshot=snapshot,
+            stage_stopped=self.stage.reports_stopped,
             parent=self,
         )
 
@@ -2863,6 +2864,12 @@ class HighContentScreeningGui(QMainWindow):
         # the next one itself, and the input shield does not stop a start that the program makes.
         if self.workflowRunner is not None and self.workflowRunner.is_running():
             return "a workflow is running"
+        # The same for a fluidics protocol between two imaging rounds (also while it waits or is held), and for
+        # tracking between two frames: each one moves the stage or starts an acquisition by itself.
+        if self.fluidicsProtocolWidget is not None and self.fluidicsProtocolWidget.is_run_active():
+            return "a fluidics protocol is running"
+        if self.trackingController is not None and self.trackingController.is_active():
+            return "tracking is running"
         if (
             not self._is_simulation
             and not self._controller_can_lock_its_panel()

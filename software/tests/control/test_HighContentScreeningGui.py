@@ -1607,6 +1607,13 @@ def test_agent_session_begin_is_refused_when_the_microscope_is_not_free(qtbot, c
     gui.workflowRunner = SimpleNamespace(is_running=lambda: True)
     assert gui.run_agent_session_transition("begin") == "a workflow is running"
     gui.workflowRunner = None
+    # A fluidics protocol between two imaging rounds, and tracking between two frames: each one goes on by itself.
+    gui.fluidicsProtocolWidget = SimpleNamespace(is_run_active=lambda: True)
+    assert gui.run_agent_session_transition("begin") == "a fluidics protocol is running"
+    gui.fluidicsProtocolWidget = None
+    gui.trackingController = SimpleNamespace(is_active=lambda: True)
+    assert gui.run_agent_session_transition("begin") == "tracking is running"
+    gui.trackingController = None
     claim = gui.microscope.claim_stage_homing("TCP home")
     assert gui.run_agent_session_transition("begin") == "the stage is homing"
     claim.release_when_stopped()
