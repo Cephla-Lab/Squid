@@ -53,3 +53,8 @@ The program must answer `GET <agent_notebook_url>api/service` with a JSON object
 
 Squid uses this to tell the notebook from a different program that has the same port. Until the program is ready,
 it gives a different answer or none.
+
+The command must stay in the foreground: it runs as long as the notebook runs. A command that starts the notebook
+and ends before the page answers gives the message "ended with code 0", and Squid does not end that notebook when
+it closes. (After Squid saw the end of the command, the number of its process group can belong to a different
+program, so Squid sends no signal to it.)
