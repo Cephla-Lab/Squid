@@ -500,7 +500,7 @@ pixel_to_um_calibration_distance: 6.0
 # Detection parameters
 laser_af_range: 100.0
 laser_af_averaging_n: 3
-spot_detection_mode: dual_right
+spot_detection_mode: multi_right
 displacement_success_window_um: 1.0
 
 # Spot detection
@@ -523,6 +523,19 @@ reference_image: null
 reference_image_shape: null
 reference_image_dtype: null
 ```
+
+`spot_detection_mode` says which spot is tracked when the focus camera shows more than one:
+
+| Mode | Picks | Fails when |
+|---|---|---|
+| `single` | The only spot | There is more than one |
+| `multi_left` | The leftmost | |
+| `multi_right` | The rightmost | |
+| `multi_second_right` | The one immediately left of the rightmost | There is only one |
+
+`multi_left` and `multi_right` were named `dual_left` and `dual_right`. A profile or a machine `.ini` with a former name
+still loads, and a profile is saved with the new name. A release from before the rename does not read `multi_left`: it
+treats a profile saved with it as missing, so laser autofocus has to be initialized again for that objective.
 
 ---
 
