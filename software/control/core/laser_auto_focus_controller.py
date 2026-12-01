@@ -215,6 +215,10 @@ class LaserAutofocusController(QObject):
                 "has_reference": False,
             }
         )
+        # The reference is gone from here on, also when no spot is found below: its image, and its listeners' view
+        self.laser_af_properties.set_reference_image(None)
+        self.reference_crop = None
+        self.signal_reference_changed.emit(False)
 
         # update camera settings
         self.camera.set_exposure_time(self.laser_af_properties.focus_camera_exposure_time_ms)
@@ -237,17 +241,13 @@ class LaserAutofocusController(QObject):
             return False
         x, y = result
 
-        # Set up ROI around spot and clear reference
+        # Set up ROI around spot
         config = self.laser_af_properties.model_copy(
             update={
                 "x_offset": x - self.laser_af_properties.width / 2,
                 "y_offset": y - self.laser_af_properties.height / 2,
-                "has_reference": False,
             }
         )
-        self.reference_crop = None
-        config.set_reference_image(None)
-        self.signal_reference_changed.emit(False)
         self._log.info(f"Laser spot location on the full sensor is ({int(x)}, {int(y)})")
 
         self._place_strip(config)

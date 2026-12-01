@@ -88,7 +88,7 @@ def test_initialize_takes_the_crop_sizes_from_the_machine_config(laser_af, monke
 def initialize_on(laser_af, monkeypatch):
     """Run Initialize on an image of the whole sensor. Returns whether it succeeded and what it saved to the profile."""
 
-    def initialize(sensor, initialize_crop=None, resolution=None):
+    def initialize(sensor, initialize_crop=None, resolution=None, **settings):
         monkeypatch.setattr(control._def, "LASER_AF_CROP_WIDTH", 1024)
         monkeypatch.setattr(control._def, "LASER_AF_CROP_HEIGHT", 224)
         if initialize_crop is not None:
@@ -99,7 +99,7 @@ def initialize_on(laser_af, monkeypatch):
         saved = []
         monkeypatch.setattr(laser_af._config_repo, "save_laser_af_config", lambda *args: saved.append(args[-1]))
         laser_af.laser_af_properties = LaserAFConfig(
-            spot_detection_mode=SpotDetectionMode.SINGLE, laser_af_averaging_n=1
+            spot_detection_mode=SpotDetectionMode.SINGLE, laser_af_averaging_n=1, **settings
         )
         laser_af.get_new_frame = lambda: roi_frame(laser_af.camera, sensor)
         return laser_af.initialize_auto(), saved
@@ -237,14 +237,26 @@ def test_initializing_leaves_the_full_sensor_view(on_the_strip):
     assert seen == [True, False]
 
 
-def test_initialize_finds_the_spot_of_a_controller_that_has_a_reference(laser_af, monkeypatch):
+def test_initialize_finds_the_spot_of_a_controller_that_has_a_reference(initialize_on):
     """The reference x is on the strip of the last Initialize, and the search is on the whole sensor: a spot is not
     held against that reference."""
-    monkeypatch.setattr(laser_af._config_repo, "save_laser_af_config", lambda *args: None)
-    laser_af.laser_af_properties = LaserAFConfig(
-        spot_detection_mode=SpotDetectionMode.SINGLE, laser_af_averaging_n=1, x_reference=100.0, has_reference=True
-    )
     sensor = spots_image([(960.0, 1.0, 5.0)], shape=(1080, 1920), y_px=540)
-    laser_af.get_new_frame = lambda: roi_frame(laser_af.camera, sensor)
 
-    assert laser_af.initialize_auto()
+    succeeded, _ = initialize_on(sensor, x_reference=100.0, has_reference=True)
+
+    assert succeeded
+
+
+def test_initialize_that_finds_no_spot_tells_its_listeners_that_the_reference_is_gone(laser_af, initialize_on):
+    """Initialize clears the reference before it looks for the spot, so it says so before it can fail."""
+    changes = []
+    laser_af.signal_reference_changed.connect(changes.append)
+    try:
+        succeeded, _ = initialize_on(np.zeros((1080, 1920), dtype=np.uint8), x_reference=100.0, has_reference=True)
+    finally:
+        laser_af.signal_reference_changed.disconnect(changes.append)
+        laser_af.set_full_sensor_view(False)
+
+    assert not succeeded
+    assert not laser_af.laser_af_properties.has_reference
+    assert changes == [False]
