@@ -25,9 +25,7 @@ class _Stub(AcquisitionYAMLDropMixin):
         self.multipointController = MagicMock()
         live = self.multipointController.liveController
         live.is_confocal_mode.return_value = confocal_mode
-        live.get_channel_by_name.side_effect = lambda objective, name: (
-            MagicMock() if name in known_channels else None
-        )
+        live.get_channel_by_name.side_effect = lambda objective, name: (MagicMock() if name in known_channels else None)
         self.repo = live.microscope.config_repo
         self.repo.update_channel_setting.return_value = True
 

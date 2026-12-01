@@ -39,7 +39,6 @@ from control.utils import ensure_directory_exists, serialize_for_yaml
 from control.utils_channel import extract_wavelength_from_config_name
 import squid.logging
 
-
 PLATE_VIEW_MIN_VISIBLE_PIXELS = 50
 PLATE_VIEW_MAX_ZOOM_FACTOR = 50.0
 PLATE_BOUNDARIES_LAYER = "_plate_boundaries"
@@ -87,10 +86,14 @@ DISPLAY_MODE_LABELS = {
 def blit_tiles_to_canvas(
     canvas: np.ndarray,
     tiles: List[Tuple[np.ndarray, int, int]],
+    combine: str = "replace",
 ) -> None:
     """Blit tiles into canvas at given positions. Clips both negative and
     out-of-bounds offsets so a misplaced tile is dropped, never wrapped via
-    NumPy negative slicing."""
+    NumPy negative slicing. ``combine`` is "replace" (assign) or "max" (keep the
+    per-pixel maximum of canvas and tile)."""
+    if combine not in ("replace", "max"):
+        raise ValueError(f"Invalid combine mode: {combine!r}. Expected 'replace' or 'max'.")
     canvas_h, canvas_w = canvas.shape[:2]
     for tile, y_px, x_px in tiles:
         tile_h, tile_w = tile.shape[:2]
@@ -104,7 +107,12 @@ def blit_tiles_to_canvas(
         src_x_start = max(-x_px, 0)
         src_y_end = src_y_start + (dst_y_end - dst_y_start)
         src_x_end = src_x_start + (dst_x_end - dst_x_start)
-        canvas[dst_y_start:dst_y_end, dst_x_start:dst_x_end] = tile[src_y_start:src_y_end, src_x_start:src_x_end]
+        src = tile[src_y_start:src_y_end, src_x_start:src_x_end]
+        dst = canvas[dst_y_start:dst_y_end, dst_x_start:dst_x_end]
+        if combine == "max":
+            np.maximum(dst, src, out=dst)
+        else:
+            dst[...] = src
 
 
 class UnifiedMosaicWidget(QWidget):
@@ -122,6 +130,7 @@ class UnifiedMosaicWidget(QWidget):
     signal_coordinates_clicked = Signal(float, float)  # x_mm, y_mm (mosaic mode)
     signal_well_fov_clicked = Signal(str, int)  # well_id, fov_index (plate mode)
     signal_clear_viewer = Signal()
+    signal_view_saved = Signal(str)  # target dir, once its save is done (or failed); from the save executor's thread
     signal_layers_initialized = Signal()
     signal_shape_drawn = Signal(list)
     signal_mode_changed = Signal(object)  # DisplayMode
@@ -135,6 +144,8 @@ class UnifiedMosaicWidget(QWidget):
 
         self.mode = _load_last_view_mode()
         self.layers_initialized = False
+        self._pending_refresh = False  # a redraw was skipped while hidden; see _refresh_or_defer
+        self._pending_view_reset = False  # a canvas (re)allocation's view reset was skipped while hidden
         self.mosaic_dtype = None
         self.viewer_pixel_size_mm = None
 
@@ -282,11 +293,52 @@ class UnifiedMosaicWidget(QWidget):
         if PLATE_BOUNDARIES_LAYER in self.viewer.layers:
             self.viewer.layers.remove(self.viewer.layers[PLATE_BOUNDARIES_LAYER])
         if canvas_changed and self.mode == DisplayMode.PLATE:
-            self._fit_view_to_plate()
+            self._reset_view_or_defer(self._fit_view_to_plate)
 
     def _image_layers(self):
         """Iterate napari image layers, skipping shape/boundary overlays."""
         return [lyr for lyr in self.viewer.layers if lyr.name not in NON_IMAGE_LAYERS and hasattr(lyr, "data")]
+
+    def _refresh_or_defer(self, gl_call):
+        """Run a GL-touching call now, or once the tab is next shown.
+
+        Painting this napari/vispy canvas while its tab is hidden fails on PyQt6: the
+        hidden QOpenGLWidget has no valid framebuffer, which corrupts the shared GL
+        program and cascades into "Cannot SIZE object N" on later frames. Tile data is
+        written to the layers regardless (so saves stay correct); only the redraw waits
+        for showEvent, which replays every kind of deferred redraw at once.
+        """
+        if self.isVisible():
+            gl_call()
+        else:
+            self._pending_refresh = True
+
+    def _reset_view_or_defer(self, reset_call):
+        """Reset the camera now, or once the tab is next shown.
+
+        Only a canvas (re)allocation resets the view; ordinary tile redraws keep the user's pan/zoom, so
+        showEvent resets the view only when one of these was deferred, not after every deferred redraw.
+        """
+        if self.isVisible():
+            reset_call()
+        else:
+            self._pending_refresh = True
+            self._pending_view_reset = True
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self._pending_refresh:
+            self._pending_refresh = False
+            for lyr in self._image_layers():
+                lyr.refresh()
+            if self.mode == DisplayMode.PLATE:
+                self._draw_plate_boundaries()
+        if self._pending_view_reset:
+            self._pending_view_reset = False
+            if self.mode == DisplayMode.PLATE:
+                self._fit_view_to_plate()  # not resetView(): bypasses the plate zoom clamp
+            else:
+                self.resetView()
 
     def enable_shape_drawing(self, enable):
         """Set Manual-ROI drawing on/off. Idempotent: the upstream signal
@@ -452,6 +504,12 @@ class UnifiedMosaicWidget(QWidget):
         x_mm = update.x_mm
         y_mm = update.y_mm
         channel_name = update.channel_name
+        # The first z-plane of a FOV always replaces, so a new timepoint starts fresh.
+        combine = (
+            "max"
+            if control._def.MOSAIC_Z_PROJECTION is control._def.ZProjectionMode.MIP and update.z_index > 0
+            else "replace"
+        )
 
         # Pixel size drives every tile coordinate on the canvas, so all tiles
         # on one canvas must agree on it. The two modes reach that agreement
@@ -515,7 +573,7 @@ class UnifiedMosaicWidget(QWidget):
             self.viewer_extents[2] = min(self.viewer_extents[2], tl_x_mm)
             self.viewer_extents[3] = max(self.viewer_extents[3], tl_x_mm + image.shape[1] * self.viewer_pixel_size_mm)
             self.top_left_coordinate = [self.viewer_extents[0], self.viewer_extents[2]]
-            self._update_mosaic_layer(self.viewer.layers[channel_name], image, tl_x_mm, tl_y_mm, prev_top_left)
+            self._update_mosaic_layer(self.viewer.layers[channel_name], image, tl_x_mm, tl_y_mm, prev_top_left, combine)
         else:
             # well_origin_mm is None when the source acquisition isn't a plate
             # scan (anything other than Select Wells). We can't position the
@@ -534,9 +592,9 @@ class UnifiedMosaicWidget(QWidget):
             x_px = update.well_col * slot_w + fov_offset_x
 
             layer = self.viewer.layers[channel_name]
-            blit_tiles_to_canvas(layer.data, [(image, y_px, x_px)])
-            layer.refresh()
-            self._draw_plate_boundaries()
+            blit_tiles_to_canvas(layer.data, [(image, y_px, x_px)], combine)
+            self._refresh_or_defer(layer.refresh)
+            self._refresh_or_defer(self._draw_plate_boundaries)
             # The fit-the-whole-plate camera reset only fires when the canvas
             # is (re)allocated — in setPlateLayout when slot dims/coverage
             # change and in _create_channel_layer when a layer is created.
@@ -551,7 +609,7 @@ class UnifiedMosaicWidget(QWidget):
             if tuple(layer.contrast_limits) != tuple(new_limits):
                 layer.contrast_limits = new_limits
 
-    def _update_mosaic_layer(self, layer, image, tl_x_mm, tl_y_mm, prev_top_left):
+    def _update_mosaic_layer(self, layer, image, tl_x_mm, tl_y_mm, prev_top_left, combine="replace"):
         """Place tile on the mosaic canvas, expanding and shifting if extents grew."""
         mosaic_height = int(math.ceil((self.viewer_extents[1] - self.viewer_extents[0]) / self.viewer_pixel_size_mm))
         mosaic_width = int(math.ceil((self.viewer_extents[3] - self.viewer_extents[2]) / self.viewer_pixel_size_mm))
@@ -567,14 +625,14 @@ class UnifiedMosaicWidget(QWidget):
                 x_end = min(x_offset + lyr.data.shape[1], new_data.shape[1])
                 new_data[y_offset:y_end, x_offset:x_end] = lyr.data[: y_end - y_offset, : x_end - x_offset]
                 lyr.data = new_data
-            self.resetView()
             # Keep ROI vertices anchored to their stage-coordinate positions after the shift.
             self._update_shape_layer_position()
+            self._reset_view_or_defer(self.resetView)
 
         y_pos = int(math.floor((tl_y_mm - self.top_left_coordinate[0]) / self.viewer_pixel_size_mm))
         x_pos = int(math.floor((tl_x_mm - self.top_left_coordinate[1]) / self.viewer_pixel_size_mm))
-        blit_tiles_to_canvas(layer.data, [(image, y_pos, x_pos)])
-        layer.refresh()
+        blit_tiles_to_canvas(layer.data, [(image, y_pos, x_pos)], combine)
+        self._refresh_or_defer(layer.refresh)
 
     def _create_channel_layer(self, channel_name, reference_image):
         """Create a new napari image layer for a channel.
@@ -615,7 +673,7 @@ class UnifiedMosaicWidget(QWidget):
         # immediately sees the full plate; subsequent tiles preserve any
         # pan/zoom they've made since.
         if self.mode == DisplayMode.PLATE and self.num_rows > 0 and self.num_cols > 0:
-            self._fit_view_to_plate()
+            self._reset_view_or_defer(self._fit_view_to_plate)
 
     def _convert_image_dtype(self, image, target_dtype):
         """Convert image to target dtype with range scaling."""
@@ -943,6 +1001,8 @@ class UnifiedMosaicWidget(QWidget):
                 yaml.safe_dump(serialize_for_yaml(sidecar), f, sort_keys=False)
         except Exception:
             self._log.exception(f"Mosaic-view save failed for {target_dir}")
+        finally:
+            self.signal_view_saved.emit(target_dir)
 
     def _write_per_well_tiffs(self, target_dir: str, snapshot: dict, res_tag: str) -> None:
         """Plate-mode helper: crop each well's slot from the channel stack and

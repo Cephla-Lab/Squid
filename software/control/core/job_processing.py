@@ -86,6 +86,21 @@ class JobImage:
     image_array: Optional[np.array]
 
 
+@dataclass(frozen=True)
+class SaveSettings:
+    """The saving settings that can be changed while the software is running.
+
+    The values are read from control._def where this is created, and reach the saving subprocess
+    with each job.  Jobs must not read them from control._def: the subprocess has its own copy of
+    it, from when the subprocess was started.
+    """
+
+    file_saving_option: _def.FileSavingOption = field(default_factory=lambda: _def.FILE_SAVING_OPTION)
+    tiff_compression_level: int = field(default_factory=lambda: _def.TIFF_COMPRESSION_LEVEL)
+    zarr_chunk_mode: _def.ZarrChunkMode = field(default_factory=lambda: _def.ZARR_CHUNK_MODE)
+    zarr_compression: _def.ZarrCompression = field(default_factory=lambda: _def.ZARR_COMPRESSION)
+
+
 T = TypeVar("T")
 
 
@@ -95,6 +110,7 @@ class Job(abc.ABC, Generic[T]):
     capture_image: JobImage
 
     job_id: str = field(default_factory=lambda: str(uuid4()))
+    save_settings: SaveSettings = field(default_factory=SaveSettings)
 
     def image_array(self) -> np.array:
         if self.capture_image.image_array is not None:
@@ -163,7 +179,7 @@ class SaveImageJob(Job):
 
     def save_image(self, image: np.array, info: CaptureInfo, is_color: bool):
         # NOTE(imo): We silently fall back to individual image saving here.  We should warn or do something.
-        if _def.FILE_SAVING_OPTION == _def.FileSavingOption.MULTI_PAGE_TIFF:
+        if self.save_settings.file_saving_option == _def.FileSavingOption.MULTI_PAGE_TIFF:
             metadata = {
                 "z_level": info.z_index,
                 "channel": info.configuration.name,
@@ -200,6 +216,7 @@ class SaveImageJob(Job):
                     metadata=metadata,
                     description=description,
                     extratags=extratags,
+                    **utils_acquisition.tiff_compression_kwargs(self.save_settings.tiff_compression_level),
                 )
         else:
             saved_image = utils_acquisition.save_image(
@@ -208,6 +225,7 @@ class SaveImageJob(Job):
                 save_directory=info.save_directory,
                 config=info.configuration,
                 is_color=is_color,
+                tiff_compression_level=self.save_settings.tiff_compression_level,
             )
 
             if _def.MERGE_CHANNELS:
@@ -440,7 +458,7 @@ class ZarrWriterInfo:
 
         Returns:
             Tuple of (rows, cols, wells) where:
-            - rows: sorted unique row letters (e.g., ["A", "B", "C"])
+            - rows: unique row letters in plate order (e.g., ["A", "B", "C"])
             - cols: sorted unique column numbers (e.g., [1, 2, 3])
             - wells: list of (row, col) tuples for all wells
         """
@@ -454,7 +472,9 @@ class ZarrWriterInfo:
             cols_set.add(int(col_num))
             wells.append((row_letter, int(col_num)))
 
-        rows = sorted(rows_set)
+        # Sort by row index, not lexicographically: on a 1536-well plate "AA" is row 26
+        # and belongs after "Z", but sorts before "B" as a string.
+        rows = sorted(rows_set, key=utils.row_to_index)
         cols = sorted(cols_set)
         return rows, cols, wells
 
@@ -698,8 +718,8 @@ class SaveZarrJob(Job):
                 channel_names=self.zarr_writer_info.channel_names,
                 channel_colors=self.zarr_writer_info.channel_colors,
                 channel_wavelengths=self.zarr_writer_info.channel_wavelengths,
-                chunk_mode=_def.ZARR_CHUNK_MODE,
-                compression=_def.ZARR_COMPRESSION,
+                chunk_mode=self.save_settings.zarr_chunk_mode,
+                compression=self.save_settings.zarr_compression,
                 is_hcs=is_hcs or not use_6d_fov,  # 5D for HCS and non-HCS default
             )
             try:
@@ -915,11 +935,17 @@ class JobRunner(multiprocessing.Process):
         if self.is_alive():
             self.terminate()
             self.join(timeout=1.0)
-        # Clean up multiprocessing primitives to avoid semaphore leaks
-        self._input_queue.close()
-        self._input_queue.join_thread()
-        self._output_queue.close()
-        self._output_queue.join_thread()
+        # Clean up multiprocessing primitives to avoid semaphore leaks. cancel_join_thread()
+        # first: a Queue feeds its pipe from a background thread, and if the worker was
+        # terminated with unread data queued that thread is stuck in a write nobody will
+        # read, so join_thread() would wait forever (deterministic on Windows, where the
+        # write blocks once the pipe buffer fills). Both queues are being dropped, so
+        # discarding those bytes is fine.
+        # (Not named `queue`: that would shadow the queue module, which the except clause above needs.)
+        for mp_queue in (self._input_queue, self._output_queue):
+            mp_queue.cancel_join_thread()
+            mp_queue.close()
+            mp_queue.join_thread()
         # Clear references to allow garbage collection of Event and Value semaphores
         self._input_queue = None
         self._output_queue = None
