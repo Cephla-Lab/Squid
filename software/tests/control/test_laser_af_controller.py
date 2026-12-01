@@ -48,6 +48,9 @@ class Hardware:
         self.stage_travel_um = stage_travel_um
         # the next move stops after this much and raises, as a stage that times out on the way does
         self.fail_next_move_after_um = None
+        # a relative move of the stage lands this far off: the PI stage counts it from its last target, not from
+        # where it is
+        self.relative_move_error_um = 0.0
         # the last frame repeats
         self._frames = itertools.chain(frames, itertools.repeat(frames[-1]))
 
@@ -102,7 +105,10 @@ class Hardware:
         return types.SimpleNamespace(z_mm=self.position / 1000)
 
     def move_z(self, mm):
-        position_um = self.position + mm * 1000
+        self.move_z_to((self.position + self.relative_move_error_um) / 1000 + mm)
+
+    def move_z_to(self, mm):
+        position_um = mm * 1000
         if self.stage_travel_um is not None:
             position_um = min(max(position_um, self.stage_travel_um[0]), self.stage_travel_um[1])
         self._move_z_to(position_um)
@@ -247,6 +253,17 @@ def test_z_returns_to_where_the_move_started_when_a_move_of_the_stage_fails_part
     assert hardware.position == pytest.approx(1000.0)
 
 
+def test_the_search_of_a_stage_whose_relative_moves_land_off_returns_to_where_the_move_started(make_controller):
+    """The search and the return go to positions, so the error of a relative move does not add up."""
+    controller, hardware = make_controller([BLANK], with_piezo=False, start_z_um=1000.0, search_for_spot=True)
+    hardware.relative_move_error_um = 0.4
+
+    assert not controller.move_to_target(0.0)
+
+    assert hardware.frame_positions_um == [1000.0, 990.0, 980.0, 970.0, 1010.0, 1020.0]
+    assert hardware.position == pytest.approx(1000.0, abs=1e-6)
+
+
 def test_move_to_target_reaches_the_target_from_where_the_search_found_the_spot(make_controller):
     found_2_um_from_the_reference = spot_frame(REFERENCE_X_PX + 2 / PIXEL_TO_UM)
     # reference, then nothing where the move starts and at the first search position, the spot at the second
@@ -365,6 +382,48 @@ def test_z_returns_to_where_the_calibration_started_when_it_loses_the_spot(make_
     assert not controller._calibrate_pixel_to_um()
 
     assert hardware.position == pytest.approx(START_Z_UM)
+    assert not hardware.laser_is_on
+
+
+def test_a_calibration_that_the_end_of_the_travel_cuts_short_fails_and_returns_z(make_controller):
+    """The stage stops at the end of its travel, 15 um from the first position and not 20: the spots are not
+    the calibration distance apart."""
+    frames = [spot_frame(REFERENCE_X_PX - 6), spot_frame(REFERENCE_X_PX + 6)]
+    controller, hardware = make_controller(
+        frames,
+        with_piezo=False,
+        start_z_um=4995.0,
+        stage_travel_um=(0.0, 5000.0),
+        pixel_to_um_calibration_distance=20.0,
+    )
+
+    assert not controller._calibrate_pixel_to_um()
+
+    assert hardware.position == pytest.approx(4995.0)
+    assert controller.laser_af_properties.pixel_to_um == PIXEL_TO_UM
+
+
+def test_z_stays_when_a_calibration_at_the_end_of_the_travel_finds_no_spot(make_controller):
+    """The first calibration move is past the end of the travel, so z does not move, and is not moved back."""
+    controller, hardware = make_controller(
+        [BLANK], with_piezo=False, start_z_um=1000.0, stage_travel_um=(1000.0, 5000.0)
+    )
+
+    assert not controller._calibrate_pixel_to_um()
+
+    assert hardware.position == pytest.approx(1000.0)
+
+
+def test_z_returns_to_where_the_calibration_started_when_its_second_move_raises(make_controller):
+    """295 um of a 300 um piezo: the first position is in its travel, the second is past it."""
+    controller, hardware = make_controller(
+        [spot_frame(REFERENCE_X_PX - 6)], start_z_um=295.0, pixel_to_um_calibration_distance=20.0
+    )
+
+    with pytest.raises(ValueError, match="outside valid range"):
+        controller._calibrate_pixel_to_um()
+
+    assert hardware.position == pytest.approx(295.0)
     assert not hardware.laser_is_on
 
 

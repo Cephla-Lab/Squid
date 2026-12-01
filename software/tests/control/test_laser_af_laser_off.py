@@ -40,6 +40,24 @@ class FakeMicrocontroller:
         return bool(self.commands) and self.commands[-1] == "off"
 
 
+class Stage:
+    """A z stage that knows where it is, and records its relative moves."""
+
+    def __init__(self):
+        self.z_mm = 1.0
+        self.moves_mm = []
+
+    def get_pos(self):
+        return SimpleNamespace(z_mm=self.z_mm)
+
+    def move_z(self, mm):
+        self.moves_mm.append(mm)
+        self.z_mm += mm
+
+    def move_z_to(self, mm):
+        self.z_mm = mm
+
+
 def spot_frame(shape=(256, 1024), x_px=512.0, y_px=128):
     x = np.arange(shape[1])
     gx = np.exp(-((x - x_px) ** 2) / (2 * 5.0**2))
@@ -56,7 +74,7 @@ def make_controller(mcu):
         microcontroller=mcu,
         camera=camera,
         liveController=live,
-        stage=MagicMock(),
+        stage=Stage(),
         piezo=None,
         objectiveStore=None,
     )
@@ -158,7 +176,7 @@ def test_get_image_camera_error_sends_laser_off():
 def test_calibration_stage_error_sends_laser_off_and_propagates():
     mcu = FakeMicrocontroller()
     ctrl = make_controller(mcu)
-    ctrl.stage.move_z.side_effect = RuntimeError("stage fault")
+    ctrl.stage.move_z = MagicMock(side_effect=RuntimeError("stage fault"))
 
     with pytest.raises(RuntimeError, match="stage fault"):
         ctrl._calibrate_pixel_to_um()

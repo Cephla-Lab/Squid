@@ -14,6 +14,7 @@ import pytest
 from control._def import SpotDetectionMode
 from control.core.laser_auto_focus_controller import LaserAutofocusController
 from control.models import LaserAFConfig
+from tests.control.test_laser_af_laser_off import Stage
 
 FRAME_SHAPE = (256, 1024)
 SPOT_X_PX = 512.0
@@ -26,21 +27,6 @@ def spot_frame(x_px=SPOT_X_PX, shape=FRAME_SHAPE, y_px=SPOT_Y_PX):
     gx = np.exp(-((x - x_px) ** 2) / (2 * 5.0**2))
     gy = np.exp(-((np.arange(shape[0]) - y_px) ** 2) / (2 * 5.0**2))
     return np.round(255 * np.outer(gy, gx)).astype(np.uint8)
-
-
-class Stage:
-    """A z stage that knows where it is, and records its moves."""
-
-    def __init__(self):
-        self.z_mm = 1.0
-        self.moves_mm = []
-
-    def get_pos(self):
-        return SimpleNamespace(z_mm=self.z_mm)
-
-    def move_z(self, mm):
-        self.moves_mm.append(mm)
-        self.z_mm += mm
 
 
 def make_controller(frames):
@@ -136,6 +122,6 @@ def test_move_to_target_fails_and_moves_back_on_a_blank_verification_frame():
 
     assert not ctrl.move_to_target(0.0)
 
-    moves_mm = ctrl.stage.moves_mm
-    assert len(moves_mm) == 2
-    assert moves_mm[0] == pytest.approx(-moves_mm[1])
+    # one move to the target, then back to where z was
+    assert len(ctrl.stage.moves_mm) == 1
+    assert ctrl.stage.z_mm == pytest.approx(1.0)
