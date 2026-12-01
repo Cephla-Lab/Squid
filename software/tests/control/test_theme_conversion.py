@@ -5,8 +5,11 @@ from pathlib import Path
 LITERALS = ["#C2C2FF", "#C2FFC2", "color: #666", "color: gray", "#CC0000", "#e74c3c", "#fff3cd", "#FF6B6B", "#4a90d9"]
 LITERALS += ["#b00020", "#2e7d32", "color: green", "color: red", "#c0392b"]
 
+CONTROL = Path(__file__).resolve().parents[2] / "control"
+
 SCANNED = (
-    "widgets.py",
+    # Every module of the widgets package, so that a class stays checked when it moves into a module of its own.
+    *sorted(path.relative_to(CONTROL).as_posix() for path in (CONTROL / "widgets").rglob("*.py")),
     "gui_hcs.py",
     "laser_engine_widget.py",
     "laser_engine_v2_widget.py",
@@ -48,10 +51,9 @@ DEFERRED = {}
 
 
 def test_main_window_files_carry_no_role_literals():
-    root = Path(__file__).resolve().parents[2] / "control"
     offenders = []
     for name in SCANNED:
-        lines = (root / name).read_text(encoding="utf-8").splitlines()
+        lines = (CONTROL / name).read_text(encoding="utf-8").splitlines()
         exempt = set()
         for pattern in DEFERRED.get(name, []):
             exempt.update(_method_range(lines, pattern))
