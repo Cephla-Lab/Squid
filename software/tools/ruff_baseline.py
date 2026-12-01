@@ -30,6 +30,7 @@ that a sparse checkout leaves out cannot be checked, so its baseline findings st
 
 import argparse
 import ast
+import functools
 import json
 import os
 import re
@@ -316,6 +317,13 @@ OWN_RULES = {
         "`hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` "
         "and the reason"
     ),
+    # A setting of control/_def.py that another module assigns while the program runs (Preferences, the
+    # control server). `from control._def import NAME`, or `import *` and the bare name, binds the value of
+    # that moment: the reader never sees a later change.
+    "SQ002": (
+        "`{name}` is a copy of control._def.{name}, which the program changes while it runs: "
+        "read `control._def.{name}`"
+    ),
 }
 # A test may ask what an object has.
 OWN_RULES_LEAVE_OUT = ("tests/",)
@@ -329,33 +337,110 @@ def _marked(line: str, code: str) -> bool:
     return mark is not None and code in re.findall(r"[A-Z]+[0-9]+", mark.group(1))
 
 
-def own_findings(source: str, filename: str) -> List[dict]:
-    """What our own rules find in one file."""
+@functools.lru_cache(maxsize=None)
+def _parsed(source: str) -> Optional[ast.AST]:
     try:
-        tree = ast.parse(source)
+        return ast.parse(source)
     except (SyntaxError, ValueError):
-        return []  # ruff reports a file that does not parse
+        return None  # ruff reports a file that does not parse
+
+
+def _names_of_the_def_module(tree: ast.AST) -> Tuple[bool, Set[str]]:
+    """How a module refers to the control._def module: whether as `control._def`, and under which other
+    names (`import control._def as settings`, `from control import _def`)."""
+    dotted, others = False, set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "control._def" and alias.asname:
+                    others.add(alias.asname)
+                elif alias.name == "control._def":
+                    dotted = True
+        elif isinstance(node, ast.ImportFrom) and node.module == "control":
+            others.update(alias.asname or alias.name for alias in node.names if alias.name == "_def")
+    return dotted, others
+
+
+def _is_the_def_module_here(node: ast.AST, dotted: bool, others: Set[str]) -> bool:
+    if isinstance(node, ast.Name):
+        return node.id in others
+    return (
+        dotted
+        and isinstance(node, ast.Attribute)
+        and node.attr == "_def"
+        and isinstance(node.value, ast.Name)
+        and node.value.id == "control"
+    )
+
+
+def runtime_settings(sources: Dict[str, str]) -> Set[str]:
+    """The names of control/_def.py that a module assigns while the program runs, as `control._def.NAME = ...`.
+
+    `sources` is file name -> source text. control/_def.py sets its own names as plain names, which do not
+    count. A name given to setattr() by a variable cannot be known.
+    """
+    names: Set[str] = set()
+    for source in sources.values():
+        tree = _parsed(source)
+        if tree is None:
+            continue
+        dotted, others = _names_of_the_def_module(tree)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Store):
+                if _is_the_def_module_here(node.value, dotted, others):
+                    names.add(node.attr)
+            elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "setattr":
+                if len(node.args) == 3 and _is_the_def_module_here(node.args[0], dotted, others):
+                    if isinstance(node.args[1], ast.Constant) and isinstance(node.args[1].value, str):
+                        names.add(node.args[1].value)
+    return names
+
+
+def _stale_settings(tree: ast.AST, settings: Set[str]) -> List[Tuple[int, int, str]]:
+    """(row, column, name) of each copy of a runtime setting: where it is imported by name, and where its
+    bare name is read after `from control._def import *`."""
+    places, star = [], False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module == "control._def" and node.level == 0:
+            star = star or any(alias.name == "*" for alias in node.names)
+            places.extend(
+                (node.lineno, node.col_offset + 1, alias.name) for alias in node.names if alias.name in settings
+            )
+    if star:
+        # A name this module binds itself is its own, not the copy from the star import.
+        own = {node.id for node in ast.walk(tree) if isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load)}
+        own |= {node.arg for node in ast.walk(tree) if isinstance(node, ast.arg)}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id in settings - own:
+                places.append((node.lineno, node.col_offset + 1, node.id))
+    return places
+
+
+def own_findings(source: str, filename: str, settings: Set[str] = frozenset()) -> List[dict]:
+    """What our own rules find in one file. `settings` is runtime_settings() of the whole program."""
+    tree = _parsed(source)
+    if tree is None:
+        return []
     lines = source.splitlines()
-    places = sorted(
-        (node.lineno, node.col_offset + 1)
+    places = [
+        (node.lineno, node.col_offset + 1, "SQ001", OWN_RULES["SQ001"])
         for node in ast.walk(tree)
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "hasattr"
-    )
+    ]
+    places += [
+        (row, column, "SQ002", OWN_RULES["SQ002"].format(name=name))
+        for row, column, name in _stale_settings(tree, set(settings))
+    ]
     return [
-        {
-            "filename": filename,
-            "code": "SQ001",
-            "message": OWN_RULES["SQ001"],
-            "location": {"row": row, "column": column},
-        }
-        for row, column in places
-        if not _marked(lines[row - 1], "SQ001")
+        {"filename": filename, "code": code, "message": message, "location": {"row": row, "column": column}}
+        for row, column, code, message in sorted(places)
+        if not _marked(lines[row - 1], code)
     ]
 
 
 def run_own_rules(root: Path) -> List[dict]:
     """Our own rules on the Python files ruff checks, so that both skip the same vendor code."""
-    found: List[dict] = []
+    sources: Dict[str, str] = {}
     for name in _ruff_check(root, "--show-files").splitlines():
         path = Path(name)
         if path.suffix != ".py" or path.relative_to(root).as_posix().startswith(OWN_RULES_LEAVE_OUT):
@@ -363,8 +448,9 @@ def run_own_rules(root: Path) -> List[dict]:
         # Opened by the bytes of its name: ruff printed the name in UTF-8, and with an ASCII locale Python
         # on Linux cannot encode a name outside ASCII to open it.
         with open(name.encode("utf-8"), "rb") as file:
-            found.extend(own_findings(file.read().decode("utf-8", errors="replace"), name))
-    return found
+            sources[name] = file.read().decode("utf-8", errors="replace")
+    settings = runtime_settings(sources)
+    return [finding for name, source in sources.items() for finding in own_findings(source, name, settings)]
 
 
 def _git_dir(cwd: Optional[Path], env: Optional[Dict[str, str]]) -> Optional[str]:

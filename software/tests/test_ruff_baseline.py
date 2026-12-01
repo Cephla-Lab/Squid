@@ -374,6 +374,77 @@ def test_our_own_rule_reports_each_hasattr_call_and_nothing_else(tool):
     assert {item["filename"] for item in found} == {"/repo/software/control/stage.py"}
 
 
+def _stale(name: str) -> str:
+    return (
+        f"SQ002 `{name}` is a copy of control._def.{name}, which the program changes while it runs: "
+        f"read `control._def.{name}`"
+    )
+
+
+def test_the_runtime_settings_are_the_names_of_def_that_other_modules_assign(tool):
+    sources = {
+        "control/_def.py": "A = 1\nB = 2\nNOT_CHANGED = 3\n",
+        "control/widgets.py": (
+            "import control._def\n"
+            "def apply(value):\n"
+            "    control._def.A = value\n"
+            "    control._def.B += 1\n"
+            "    other.C = value\n"
+            "    print(control._def.NOT_CHANGED)\n"
+        ),
+        "control/server.py": (
+            "import control._def as settings\n"
+            "from control import _def\n"
+            "settings.D = 1\n"
+            "_def.E = 2\n"
+            "setattr(_def, 'F', 3)\n"
+            "setattr(_def, computed, 4)\n"
+            "self_like.G = 5\n"
+        ),
+    }
+
+    assert tool.runtime_settings(sources) == {"A", "B", "D", "E", "F"}
+
+
+def test_a_bare_name_from_the_star_import_of_a_runtime_setting_is_reported(tool):
+    source = (
+        "from control._def import *\n"  # 1
+        "import control._def\n"
+        "\n"
+        "LOCAL = 1\n"  # 4: this module's own name
+        "\n"
+        "def colour(PARAMETER):\n"  # 6
+        "    red = LED_R * 2\n"  # 7: a stale copy
+        "    green = control._def.LED_G\n"  # 8: the current value
+        "    return red, green, LOCAL, PARAMETER, NOT_CHANGED\n"  # 9
+        "\n"
+        "AT_START = LED_R  # noqa: SQ002 read once at start; a change needs a restart\n"  # 11
+    )
+
+    found = tool.own_findings(source, "/repo/software/control/live.py", {"LED_R", "LED_G", "LOCAL", "PARAMETER"})
+
+    assert [(item["code"], item["location"]["row"], item["location"]["column"]) for item in found] == [("SQ002", 7, 11)]
+    assert f'{found[0]["code"]} {found[0]["message"]}' == _stale("LED_R")
+
+
+def test_importing_a_runtime_setting_by_name_is_reported_at_the_import(tool):
+    source = "from control._def import LED_R, NOT_CHANGED\n\nx = LED_R\n"
+
+    found = tool.own_findings(source, "/repo/software/control/live.py", {"LED_R"})
+
+    assert [(item["code"], item["location"]["row"]) for item in found] == [("SQ002", 1)]
+    assert f'{found[0]["code"]} {found[0]["message"]}' == _stale("LED_R")
+
+
+def test_a_name_that_did_not_come_from_def_is_not_a_stale_setting(tool):
+    source = "LED_R = 3\n\ndef f():\n    return LED_R\n"
+    without_import = "def f():\n    return LED_R\n"
+
+    assert tool.own_findings(source, "/repo/software/x.py", {"LED_R"}) == []
+    assert tool.own_findings(without_import, "/repo/software/x.py", {"LED_R"}) == []
+    assert tool.own_findings("A = 1\n", "/repo/software/control/_def.py", {"A"}) == []
+
+
 def test_our_own_rules_leave_a_file_that_does_not_parse_to_ruff(tool):
     assert tool.own_findings("def broken(:\n    hasattr(a, 'b')\n", "/repo/software/x.py") == []
 
@@ -598,6 +669,32 @@ def test_a_hasattr_in_product_code_is_a_finding_and_one_in_a_test_is_not(tree):
     assert known.returncode == 0, known.stdout + known.stderr
     assert one_more.returncode == 1
     assert "1 new" in one_more.stdout
+
+
+@needs_ruff
+def test_a_stale_copy_of_a_runtime_setting_is_a_finding_across_files(tree):
+    # ruff's own star-import findings are switched off here: this test is about ours.
+    (tree.root / "pyproject.toml").write_text(
+        '[tool.ruff.lint]\nselect = ["F"]\nignore = ["F403", "F405"]\n', encoding="utf-8"
+    )
+    (tree.root / "control").mkdir()
+    (tree.root / "control" / "_def.py").write_text("LED_R = 1.0\nFIXED = 2\n", encoding="utf-8")
+    (tree.root / "control" / "preferences.py").write_text(
+        "import control._def\n\ndef apply(value):\n    control._def.LED_R = value\n", encoding="utf-8"
+    )
+    (tree.root / "control" / "live.py").write_text(
+        "from control._def import *\n\ndef red():\n    return LED_R * FIXED\n", encoding="utf-8"
+    )
+    tree.write_module("x = 1\n")
+
+    new = tree.run()
+    tree.write_baseline({"control/live.py": [_stale("LED_R")]})
+    known = tree.run()
+
+    assert new.returncode == 1
+    assert f"control/live.py:4:12: {_stale('LED_R')}" in new.stdout
+    assert "FIXED" not in new.stdout
+    assert known.returncode == 0, known.stdout + known.stderr
 
 
 @needs_ruff
