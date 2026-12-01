@@ -15,17 +15,17 @@ jobs:
   install-and-test:
     permissions:
       contents: read
-    name: Ubuntu ${{ matrix.ubuntu }} (${{ matrix.part }})
+    name: Ubuntu ${{ matrix.ubuntu }} (${{ matrix.part }}) probe ${{ matrix.probe }}
     # Each supported release installs with its own setup script on its own runner.
     runs-on: ubuntu-${{ matrix.ubuntu }}
     strategy:
       # Let every shard finish, so one run lists all the failures.
       fail-fast: false
       matrix:
-        ubuntu: ["22.04", "24.04"]
-        # The main suite split three ways by whole test file (tests/sharding.py), plus the GUI tests
-        # that need their own processes.
-        part: ["1/3", "2/3", "3/3", "gui"]
+        # PROBE (this branch only): the one shard that crashes, in nine variants (tests/conftest.py).
+        ubuntu: ["24.04"]
+        part: ["3/3"]
+        probe: ["plain", "log", "alone", "q1", "q2", "q3", "q4", "drop3", "last3"]
     env:
         DISPLAY: ":99.0"
         # 24.04's Python is externally managed (PEP 668): the pip calls in the steps below need this, as
@@ -77,6 +77,17 @@ jobs:
         env:
           SQUID_PYTEST_HARD_EXIT: "1"
           SQUID_TEST_SHARD: ${{ matrix.part }}
+          SQUID_PROBE: ${{ matrix.probe }}
+          SQUID_PROBE_LOG: ${{ runner.temp }}/squid_probe.log
+      - name: Print the probe log
+        if: always() && matrix.probe == 'log'
+        run: |
+          echo "===== threads that tests left behind ====="
+          grep -E "^  LEFT THREADS" "$RUNNER_TEMP/squid_probe.log" || true
+          echo "===== widgets left behind, per test file ====="
+          grep -E "^  LEFT WIDGETS" "$RUNNER_TEMP/squid_probe.log" | sed -E 's/^  LEFT WIDGETS by ([^:]+)::.*/\1/' | sort | uniq -c || true
+          echo "===== the last 80 lines ====="
+          tail -n 80 "$RUNNER_TEMP/squid_probe.log"
       - name: Run the GUI test in its own process
         if: matrix.part == 'gui'
         # Own invocation: the full-application GUI test leaves Qt/thread state
