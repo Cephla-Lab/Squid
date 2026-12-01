@@ -1288,7 +1288,10 @@ def test_gallery_is_wired_to_the_history_viewer_and_launcher(qtbot, confirm_exit
 
 def test_gallery_tab_is_shown_only_with_a_viewer(qtbot, confirm_exit_yes, monkeypatch):
     """Without the NDViewer tab or an ndviewer_light to start, the Gallery tab is hidden and the first-launch import
-    is not offered; both come once the Preferences make a viewer available, and the tab goes again with it."""
+    is not offered; both come once the Preferences make a viewer available, and the tab goes again with it.
+
+    "Enable NDViewer" is on here, without the submodule the tab needs: the empty folder of one that was never
+    fetched imports without error, so the tab used to be made and failed when used. Now it is not made."""
     import control.widgets_gallery
     from control.ndviewer_launcher import LauncherResolution
 
@@ -1296,15 +1299,14 @@ def test_gallery_tab_is_shown_only_with_a_viewer(qtbot, confirm_exit_yes, monkey
     found = LauncherResolution(["ndviewer-light"], "preference", "the location set in Preferences")
     resolutions = [none]
     monkeypatch.setattr(control.gui_hcs, "resolve_ndviewer_light", lambda preference="": resolutions[-1])
-    monkeypatch.setattr(control._def, "ENABLE_NDVIEWER", False)
+    monkeypatch.setattr(control._def, "ENABLE_NDVIEWER", True)
+    monkeypatch.setattr(control.widgets.NDViewerTab, "viewer_importable", staticmethod(lambda: False))
     offers = []
     monkeypatch.setattr(
         control.widgets_gallery.AcquisitionGalleryWidget, "offer_initial_import", lambda self: offers.append(self)
     )
 
-    scope = control.microscope.Microscope.build_from_global_config(True)
-    win = control.gui_hcs.HighContentScreeningGui(microscope=scope, is_simulation=True)
-    qtbot.add_widget(win)
+    win = _gui(qtbot)
     tabs, gallery = win.imageDisplayTabs, win.acquisitionGalleryWidget
     index = tabs.indexOf(gallery)
 
@@ -1337,26 +1339,21 @@ def test_gallery_tab_is_shown_only_with_a_viewer(qtbot, confirm_exit_yes, monkey
     assert offers == [gallery]
 
 
-@pytest.mark.parametrize("checked_out", [False, True])
-def test_ndviewer_tab_needs_the_checked_out_submodule(qtbot, confirm_exit_yes, monkeypatch, checked_out):
-    """With "Enable NDViewer" on, the NDViewer tab is made only when the ndviewer_light submodule is checked out:
-    the empty folder of one that was never fetched imports without error, and the tab then failed when used. The
-    NDViewer tab alone is viewer enough for the Gallery tab."""
+def test_ndviewer_tab_alone_is_viewer_enough_for_the_gallery_tab(qtbot, confirm_exit_yes, monkeypatch):
+    """With the NDViewer tab there, the Gallery tab is shown though no ndviewer_light can be started in a window."""
     from control.ndviewer_launcher import LauncherResolution
 
     none = LauncherResolution(None, "none", "ndviewer_light is not installed")
     monkeypatch.setattr(control.gui_hcs, "resolve_ndviewer_light", lambda preference="": none)
-    monkeypatch.setattr(control.gui_hcs, "submodule_checked_out", lambda: checked_out)
     monkeypatch.setattr(control._def, "ENABLE_NDVIEWER", True)
+    # CI does not fetch the submodule; making the tab imports nothing from it.
+    monkeypatch.setattr(control.widgets.NDViewerTab, "viewer_importable", staticmethod(lambda: True))
 
-    scope = control.microscope.Microscope.build_from_global_config(True)
-    win = control.gui_hcs.HighContentScreeningGui(microscope=scope, is_simulation=True)
-    qtbot.add_widget(win)
-    tabs, gallery = win.imageDisplayTabs, win.acquisitionGalleryWidget
+    win = _gui(qtbot)
+    tabs = win.imageDisplayTabs
 
-    assert (win.ndviewerTab is not None) == checked_out
-    assert ("NDViewer" in [tabs.tabText(i) for i in range(tabs.count())]) == checked_out
-    assert tabs.isTabVisible(tabs.indexOf(gallery)) == checked_out
+    assert win.ndviewerTab is not None
+    assert tabs.isTabVisible(tabs.indexOf(win.acquisitionGalleryWidget))
 
 
 def _preview_timing_gui(qtbot, monkeypatch, tmp_path):

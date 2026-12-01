@@ -817,7 +817,7 @@ class AcquisitionGalleryWidget(QWidget):
             return
         marker = IMPORT_OFFER_MARKER
         try:
-            if self._store.load() or os.path.exists(marker):
+            if os.path.exists(marker) or self._store.load():
                 return
             root = self._import_root_provider()
         except Exception:
@@ -861,22 +861,22 @@ class AcquisitionGalleryWidget(QWidget):
             self._offer_pending = False
             return
         marker = IMPORT_OFFER_MARKER
-        try:  # still pending until the marker is written: offer_initial_import called meanwhile does nothing
+        try:  # pending while the question is open: offer_initial_import called meanwhile does nothing
             answer = QMessageBox.question(
                 self,
                 "Add existing acquisitions?",
                 f"Add the acquisitions already in\n{root}\nto the history?",
                 QMessageBox.Yes | QMessageBox.No,
             )
-            try:
-                os.makedirs(os.path.dirname(os.path.abspath(marker)), exist_ok=True)
-                with open(marker, "w", encoding="utf-8") as f:
-                    f.write(f"offered {datetime.now().isoformat()}\n")
-            except OSError as e:
-                self._log.warning(f"Could not write {marker}: {e}")
-                self.status_label.setText(f"Could not write the history: {e}")
         finally:
             self._offer_pending = False
+        try:
+            os.makedirs(os.path.dirname(os.path.abspath(marker)), exist_ok=True)
+            with open(marker, "w", encoding="utf-8") as f:
+                f.write(f"offered {datetime.now().isoformat()}\n")
+        except OSError as e:
+            self._log.warning(f"Could not write {marker}: {e}")
+            self.status_label.setText(f"Could not write the history: {e}")
         if answer != QMessageBox.Yes:
             return
         if self._acquiring:

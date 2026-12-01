@@ -128,13 +128,7 @@ from control.widgets_slack import SlackSettingsDialog, load_slack_settings_from_
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from control.acquisition_history_recorder import AcquisitionHistoryRecorder
-from control.ndviewer_launcher import (
-    default_log_path,
-    launch_ndviewer_light,
-    read_log_tail,
-    resolve_ndviewer_light,
-    submodule_checked_out,
-)
+from control.ndviewer_launcher import default_log_path, launch_ndviewer_light, read_log_tail, resolve_ndviewer_light
 from squid.acquisition_history import HistoryStore, history_dir, normalize_folder
 from squid.version import software_version
 
@@ -1363,7 +1357,7 @@ class HighContentScreeningGui(QMainWindow):
             # NDV and napari both use vispy for OpenGL rendering. Initializing NDV first
             # can cause OpenGL context conflicts since both libraries share vispy state.
             self.ndviewerTab = None
-            if control._def.ENABLE_NDVIEWER and not submodule_checked_out():
+            if control._def.ENABLE_NDVIEWER and not widgets.NDViewerTab.viewer_importable():
                 self.log.warning(
                     "NDViewer tab unavailable: the ndviewer_light submodule is not checked out "
                     "(git submodule update --init software/control/ndviewer_light)"
@@ -1811,7 +1805,8 @@ class HighContentScreeningGui(QMainWindow):
             self.multipointController.signal_acquisition_progress.connect(self._on_gallery_acquisition_progress)
             self.multipointController.signal_region_progress.connect(self._on_gallery_region_progress)
             self.multipointController.acquisition_finished.connect(self._refresh_gallery_after_acquisition)
-            if self._gallery_tab_visible():  # else when a viewer is found (_update_gallery_tab_visibility)
+            # Not while the tab is hidden for lack of a viewer: _update_gallery_tab_visibility offers it then.
+            if self.imageDisplayTabs.isTabVisible(self.imageDisplayTabs.indexOf(gallery)):
                 QTimer.singleShot(0, gallery.offer_initial_import)
 
         self.recordTabWidget.currentChanged.connect(self.onTabChanged)
@@ -3787,15 +3782,6 @@ class HighContentScreeningGui(QMainWindow):
         self._refresh_ndviewer_launcher()
         self._update_gallery_tab_visibility()
 
-    def _gallery_tab_index(self) -> int:
-        """The Gallery tab's index, or -1 without one (live-only mode has no gallery and no display tabs)."""
-        gallery = self.acquisitionGalleryWidget
-        return self.imageDisplayTabs.indexOf(gallery) if gallery is not None else -1
-
-    def _gallery_tab_visible(self) -> bool:
-        index = self._gallery_tab_index()
-        return index >= 0 and self.imageDisplayTabs.isTabVisible(index)
-
     def _update_gallery_tab_visibility(self) -> None:
         """The Gallery tab is shown only while Squid has a viewer to open an acquisition with: the NDViewer tab,
         or an ndviewer_light it can start in a window. Without one the tab is hidden and the first-launch import
@@ -3804,9 +3790,9 @@ class HighContentScreeningGui(QMainWindow):
         Not called when the tab is shown (a tab must not vanish as the user opens it): a viewer that went away
         since startup disables Open in window, which says why."""
         gallery = self.acquisitionGalleryWidget
-        index = self._gallery_tab_index()
-        if index < 0:
+        if gallery is None:  # live-only mode: no gallery and no display tabs, and the Preferences still call this
             return
+        index = self.imageDisplayTabs.indexOf(gallery)
         launcher = self._ndviewer_launcher
         has_viewer = self.ndviewerTab is not None or (launcher is not None and launcher.command is not None)
         if has_viewer == self.imageDisplayTabs.isTabVisible(index):

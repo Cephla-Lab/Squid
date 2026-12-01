@@ -1,5 +1,6 @@
 import configparser
 import gc
+import importlib.util
 import io
 import os
 import json
@@ -353,6 +354,14 @@ class NDViewerTab(QWidget):
     """
 
     _PLACEHOLDER_WAITING = "NDViewer: waiting for an acquisition to start..."
+
+    @staticmethod
+    def viewer_importable(module: str = "control.ndviewer_light") -> bool:
+        """Whether the ndviewer_light that this tab imports once it has data to show is really there. A submodule
+        that was never fetched leaves an empty folder, and Python imports an empty folder without error (as a
+        namespace package, which has no file of origin), so trying the import does not tell the two apart."""
+        spec = importlib.util.find_spec(module)
+        return spec is not None and spec.origin is not None
 
     def __init__(self, parent=None):
         super().__init__(parent)
