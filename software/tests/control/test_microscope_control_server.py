@@ -567,3 +567,66 @@ def test_agents_are_told_that_coordinates_are_numbers_and_switches_are_booleans(
         "save_downsampled_well_images": "boolean",
         "display_mosaic_view": "boolean",
     }
+
+
+def _server_with_a_real_shaped_controller():
+    """A server whose controller and worker stand-ins have only what the real classes have."""
+    from unittest.mock import create_autospec
+
+    from control.core.multi_point_controller import MultiPointController
+    from control.core.multi_point_worker import MultiPointWorker
+
+    server = create_mock_server()
+    controller = create_autospec(MultiPointController, instance=True)
+    controller.multiPointWorker = create_autospec(MultiPointWorker, instance=True)
+    controller.experiment_ID = "plate_7"
+    controller.base_path = "/data"
+    server.multipoint_controller = controller
+    return server, controller
+
+
+def test_acquisition_status_reports_progress_while_a_run_is_in_progress():
+    server, controller = _server_with_a_real_shaped_controller()
+    progress = {
+        "current_timepoint": 2,
+        "total_timepoints": 5,
+        "fovs_done": 30,
+        "total_fovs": 96,
+        "images_acquired": 252,
+    }
+    controller.acquisition_in_progress.return_value = True
+    controller.acquisition_progress.return_value = progress
+
+    assert server._cmd_get_acquisition_status() == {
+        "in_progress": True,
+        "status": "running",
+        **progress,
+        "experiment_id": "plate_7",
+        "base_path": "/data",
+    }
+
+
+def test_acquisition_status_has_no_progress_when_nothing_runs():
+    server, controller = _server_with_a_real_shaped_controller()
+    controller.acquisition_in_progress.return_value = False
+    controller.acquisition_progress.return_value = None
+
+    assert server._cmd_get_acquisition_status() == {
+        "in_progress": False,
+        "status": "idle",
+        "experiment_id": "plate_7",
+        "base_path": "/data",
+    }
+
+
+def test_acquisition_status_is_never_idle_together_with_progress():
+    # A run that starts between the command's two questions: not in progress at the first, progress at the second.
+    server, controller = _server_with_a_real_shaped_controller()
+    progress = {"current_timepoint": 1, "total_timepoints": 1, "fovs_done": 0, "total_fovs": 4, "images_acquired": 0}
+    controller.acquisition_in_progress.return_value = False
+    controller.acquisition_progress.return_value = progress
+
+    result = server._cmd_get_acquisition_status()
+
+    assert (result["in_progress"], result["status"]) == (True, "running")
+    assert {key: result[key] for key in progress} == progress
