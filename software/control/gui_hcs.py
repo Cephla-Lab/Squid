@@ -292,6 +292,8 @@ class QtMultiPointController(MultiPointController, QObject):
             alignment_widget=alignment_widget,
         )
         QObject.__init__(self)
+        # Queued for the GUI thread behind the run's last frames (see the slot).
+        self.acquisition_finished.connect(self._release_freed_memory_behind_the_last_frames)
 
         self._napari_inited_for_this_acquisition = False
         # Cache of region_id → (well_row, well_col) so the per-tile parse_well_id
@@ -306,6 +308,14 @@ class QtMultiPointController(MultiPointController, QObject):
         self._ndviewer_region_idx_offset: list = []  # [0, 5, ...] region_idx -> flat FOV offset
         self._ndviewer_mode: NDViewerMode = NDViewerMode.INACTIVE  # Current viewer mode
         self._ndviewer_region_index_map: dict = {}  # {region_name: region_idx} for 6D mode
+
+    def _release_freed_memory_behind_the_last_frames(self):
+        """GUI thread. The run's last frames are still queued for this thread when the acquisition thread ends -
+        each one held by its queued image_to_display / napari_layers_update / mosaic_tile_update - so the release
+        there (MultiPointController._run_worker) comes too early for them: after a run that saves nothing, where
+        nothing throttles the hand-over, that is most of a burst. This slot is queued behind those frames, and
+        waits one more turn of the event loop for the other acquisition_finished slots."""
+        QTimer.singleShot(0, control.utils.release_freed_memory)
 
     def _signal_acquisition_preparing_fn(self):
         # Live and Snap must be locked before the run touches live or the camera. A run on another thread (the TCP
