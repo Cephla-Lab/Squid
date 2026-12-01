@@ -13,9 +13,10 @@ software/
 │   ├── cameras.yaml                      # Optional: camera registry
 │   ├── filter_wheels.yaml                # Optional: standalone filter wheels
 │   ├── hardware_bindings.yaml            # Optional: camera→wheel mappings
+│   ├── objectives.yaml                   # Optional: per-machine mounted objective list
 │   ├── confocal_config.yaml              # Optional: confocal settings + wheels
 │   ├── fluidics_config.yaml              # Optional: Squid-Fluidics FluidicsConfig (see docs/fluidics-protocol.md)
-│   └── intensity_calibrations/           # Optional: power calibration CSVs
+│   └── intensity_calibrations/           # Optional: power calibrations (Utils > Illumination Power Calibration)
 │
 └── user_profiles/                      # User preferences (per profile)
     └── {profile_name}/
@@ -110,7 +111,7 @@ channels:
 | `channels[].type` | `epi_illumination` (lasers) or `transillumination` (LED) |
 | `channels[].controller_port` | Port name (D1-D8 for lasers, USB1-USB8 for LED) |
 | `channels[].wavelength_nm` | Wavelength in nm (null for LED) |
-| `channels[].intensity_calibration_file` | CSV file in `intensity_calibrations/` |
+| `channels[].intensity_calibration_file` | File in `intensity_calibrations/` (written by the calibration dialog); `<λ>.csv` is used when this is unset or missing |
 | `channels[].excitation_filter_wheel` | Optional: name of excitation filter wheel |
 | `channels[].excitation_filter_position` | Optional: position in excitation filter wheel |
 
@@ -277,6 +278,50 @@ If `hardware_bindings.yaml` doesn't exist and the system has exactly one camera 
 - Multi-camera systems with separate emission wheels per camera
 - Systems where camera 1 should use a confocal wheel and camera 2 a standalone wheel
 - Any setup where automatic binding won't work correctly
+
+### objectives.yaml (Optional)
+
+The per-machine list of the objectives actually **mounted** on this microscope: one entry per
+changer slot (installed = mounted). When present, it replaces
+`objective_and_sample_formats/objectives.csv` and the .ini's `OBJECTIVE_TURRET_POSITIONS` /
+`XERYON_OBJECTIVE_SWITCHER_POS_1/2` as the runtime source of the objective list and changer slot
+maps for this machine.
+
+```yaml
+version: 1
+changer:
+  kind: nimotion_turret      # nimotion_turret | xeryon | none
+objectives:
+  - name: 4x                 # unique key: channel configs, laser AF configs and calibration key on it
+    magnification: 4
+    na: 0.13
+    tube_lens_f_mm: 180
+    slot: 1                  # 1..N, N from the changer kind's slot count; null for kind: none
+    model: ""                # optional, e.g. "Olympus PLN4X"
+    serial: ""                # optional
+  - {name: 10x, magnification: 10, na: 0.3, tube_lens_f_mm: 180, slot: 2}
+  - {name: 20x, magnification: 20, na: 0.8, tube_lens_f_mm: 180, slot: 3}
+```
+
+**Fields:**
+
+| Field | Description |
+|-------|-------------|
+| `version` | Schema version (currently `1`) |
+| `changer.kind` | `nimotion_turret`, `xeryon` or `none`; must agree with this machine's `USE_OBJECTIVE_TURRET` / `USE_XERYON` .ini flags |
+| `objectives[].name` | Unique (case-insensitively) identifier; becomes `channel_configs/<name>.yaml`'s file stem |
+| `objectives[].magnification`, `.na`, `.tube_lens_f_mm` | The objective's optics |
+| `objectives[].slot` | 1..N (N from the changer kind); omitted/null when `changer.kind` is `none` |
+| `objectives[].model`, `.serial` | Optional free text |
+
+**Usage:**
+- If `objectives.yaml` doesn't exist, the objective list and changer slot maps come from
+  `objectives.csv` and the machine .ini, exactly as before.
+- Edit through **Settings > Advanced > Objectives...** in the GUI, not by hand where possible: the
+  editor validates the file and copies channel settings for a newly added objective. A restart is
+  required to apply changes.
+- An invalid file stops startup with a message naming the file, the field and the fix.
+- See `machine_configs/objectives.yaml.example`.
 
 ---
 
@@ -454,20 +499,23 @@ pixel_to_um_calibration_distance: 6.0
 
 # Detection parameters
 laser_af_range: 100.0
-search_for_spot: true        # When an autofocus move finds no spot, search in z over laser_af_range
 laser_af_averaging_n: 3
-spot_detection_mode: multi_right   # single, multi_left, multi_right or multi_second_right
-displacement_success_window_pixels: 300.0   # Max distance of the spot from x_reference
+spot_detection_mode: multi_right
+displacement_success_window_pixels: 300.0
+search_for_spot: false
+search_range_down_um: 200.0
+search_range_up_um: 50.0
 
 # Spot detection
 spot_crop_size: 100
 correlation_threshold: 0.9
-cc_threshold: 8.0            # Intensity threshold for binarization
-cc_min_area: 5               # Pixels
-cc_max_area: 5000            # Pixels
-cc_row_tolerance: 50.0       # Max distance of the spot from the centre row, in pixels
-cc_max_aspect_ratio: 2.5     # Longer side over shorter side of the spot's bounding box
-filter_sigma: 1              # Gaussian filter before detection (0 for no filter)
+y_window: 96
+x_window: 20
+min_peak_width: 10.0
+min_peak_distance: 10.0
+min_peak_prominence: 0.25
+spot_spacing: 100.0
+filter_sigma: null
 
 # Camera settings
 focus_camera_exposure_time_ms: 0.2
@@ -479,11 +527,33 @@ reference_image_shape: null
 reference_image_dtype: null
 ```
 
-A file with a setting that is not listed here is not loaded, and laser autofocus starts uninitialized for
-that objective. This includes files saved before connected components spot detection, which have the
-line-profile settings (`displacement_success_window_um`, `y_window`, `x_window`, `min_peak_width`,
-`min_peak_distance`, `min_peak_prominence`, `spot_spacing`). Initialize laser autofocus and set the reference
-again; that saves a new file.
+`spot_detection_mode` says which spot is tracked when the focus camera shows more than one:
+
+| Mode | Picks | Fails when |
+|---|---|---|
+| `single` | The only spot | There is more than one |
+| `multi_left` | The leftmost | |
+| `multi_right` | The rightmost | |
+| `multi_second_right` | The one immediately left of the rightmost | There is only one |
+
+`multi_left` and `multi_right` were named `dual_left` and `dual_right`. A profile or a machine `.ini` with a former name
+still loads, and a profile is saved with the new name. A release from before the rename does not read `multi_left`: it
+treats a profile saved with it as missing, so laser autofocus has to be initialized again for that objective.
+
+`displacement_success_window_pixels`: a detected spot further than this from the reference x is not accepted. Profiles
+used to have `displacement_success_window_um`, which was never applied. A profile with it still loads, and is saved
+without it.
+
+`search_for_spot` (off by default; "Search in Z when Spot Not Found" in the panel) lets an autofocus move that finds no
+spot look for it in z:
+
+- It steps z by 10 µm: down to `search_range_down_um` below where the move started first, then up to
+  `search_range_up_um` above it. Up is toward the sample. With a piezo, the limits end at the piezo's travel.
+- It stops at the first position where a spot is within 14 µm of the reference, and the move goes on from there.
+- If no position has one, z returns to where the move started and the move fails.
+
+Reading the displacement (Measure Displacement, and the capture of a channel or region offset) never searches. A release
+from before these settings treats a profile saved with them as missing, like one saved with `multi_left`.
 
 ---
 
@@ -497,7 +567,7 @@ When a profile has no existing configs, the system auto-generates defaults:
    - Creates one acquisition channel per illumination channel
    - Sets display colors based on wavelength (fluorescence) or white (LED)
    - Uses default exposure (20ms), gain (10), intensity (20% fluorescence, 5% LED)
-   - Creates objective files for standard objectives (2x, 4x, 10x, 20x, 40x, 50x, 60x)
+   - Creates objective files for the machine's objective list (`control._def.OBJECTIVES`: `objectives.yaml` if present, otherwise `objectives.csv`)
 
 **Note**: Default generation is skipped if legacy XML configs exist (migration should run first).
 
@@ -541,8 +611,8 @@ This file captures the exact settings used, including:
    - Test changes before deploying
 
 2. **Keep intensity calibrations updated**
-   - Re-run calibration if laser power changes
-   - Store calibration CSVs in `machine_configs/intensity_calibrations/`
+   - Re-run Utils > Illumination Power Calibration after changing a light source, Max Output or the Illumination Intensity Factor (set in the machine's config file; Preferences only shows it)
+   - The channel editor's Calibration Status column says when a calibration no longer fits
 
 3. **Confocal config presence matters**
    - Create `confocal_config.yaml` only if confocal exists

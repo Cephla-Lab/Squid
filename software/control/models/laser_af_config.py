@@ -9,7 +9,7 @@ import base64
 from typing import List, Optional
 
 import numpy as np
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 import control._def as _def
 from control._def import SpotDetectionMode
@@ -45,10 +45,6 @@ class LaserAFConfig(BaseModel):
     laser_af_range: float = Field(
         default_factory=lambda: float(_def.LASER_AF_RANGE), description="Autofocus search range in um"
     )
-    search_for_spot: bool = Field(
-        default_factory=lambda: _def.LASER_AF_SEARCH_FOR_SPOT,
-        description="Search for the spot in z, over laser_af_range, when an autofocus move does not find it",
-    )
     laser_af_averaging_n: int = Field(
         default_factory=lambda: _def.LASER_AF_AVERAGING_N, description="Number of measurements to average"
     )
@@ -56,9 +52,23 @@ class LaserAFConfig(BaseModel):
         default_factory=lambda: SpotDetectionMode(_def.LASER_AF_SPOT_DETECTION_MODE),
         description="Spot detection mode",
     )
+    search_for_spot: bool = Field(
+        default_factory=lambda: _def.LASER_AF_SEARCH_FOR_SPOT,
+        description="Search for the spot in z when an autofocus move does not find it",
+    )
+    search_range_down_um: float = Field(
+        default_factory=lambda: float(_def.LASER_AF_SEARCH_RANGE_DOWN_UM),
+        ge=0,
+        description="How far below where the move started the search goes, in um",
+    )
+    search_range_up_um: float = Field(
+        default_factory=lambda: float(_def.LASER_AF_SEARCH_RANGE_UP_UM),
+        ge=0,
+        description="How far above where the move started the search goes, in um (up is toward the sample)",
+    )
     displacement_success_window_pixels: float = Field(
         default_factory=lambda: float(_def.DISPLACEMENT_SUCCESS_WINDOW_PIXELS),
-        description="Max displacement from reference x to accept detection (pixels)",
+        description="A spot further than this from the reference x is not accepted, in pixels",
     )
 
     # Spot detection
@@ -66,26 +76,26 @@ class LaserAFConfig(BaseModel):
     correlation_threshold: float = Field(
         default_factory=lambda: _def.CORRELATION_THRESHOLD, description="Correlation threshold"
     )
-    # Connected component spot detection parameters
-    cc_threshold: float = Field(
-        default_factory=lambda: float(_def.LASER_AF_CC_THRESHOLD), description="Intensity threshold for binarization"
+    y_window: int = Field(
+        default_factory=lambda: _def.LASER_AF_Y_WINDOW, description="Y window half-height for detection"
     )
-    cc_min_area: int = Field(
-        default_factory=lambda: _def.LASER_AF_CC_MIN_AREA, description="Minimum component area in pixels"
+    x_window: int = Field(
+        default_factory=lambda: _def.LASER_AF_X_WINDOW, description="X window half-width for detection"
     )
-    cc_max_area: int = Field(
-        default_factory=lambda: _def.LASER_AF_CC_MAX_AREA, description="Maximum component area in pixels"
+    min_peak_width: float = Field(
+        default_factory=lambda: float(_def.LASER_AF_MIN_PEAK_WIDTH), description="Minimum peak width"
     )
-    cc_row_tolerance: float = Field(
-        default_factory=lambda: float(_def.LASER_AF_CC_ROW_TOLERANCE),
-        description="Allowed deviation from expected row",
+    min_peak_distance: float = Field(
+        default_factory=lambda: float(_def.LASER_AF_MIN_PEAK_DISTANCE), description="Minimum distance between peaks"
     )
-    cc_max_aspect_ratio: float = Field(
-        default_factory=lambda: float(_def.LASER_AF_CC_MAX_ASPECT_RATIO),
-        description="Maximum aspect ratio for valid spot",
+    min_peak_prominence: float = Field(
+        default_factory=lambda: _def.LASER_AF_MIN_PEAK_PROMINENCE, description="Minimum peak prominence"
+    )
+    spot_spacing: float = Field(
+        default_factory=lambda: float(_def.LASER_AF_SPOT_SPACING), description="Expected spot spacing"
     )
     filter_sigma: Optional[float] = Field(
-        default_factory=lambda: _def.LASER_AF_FILTER_SIGMA, description="Gaussian filter sigma (0: no filter)"
+        default_factory=lambda: _def.LASER_AF_FILTER_SIGMA, description="Gaussian filter sigma (None to disable)"
     )
 
     # Camera settings
@@ -112,6 +122,14 @@ class LaserAFConfig(BaseModel):
 
     model_config = {"extra": "forbid"}
 
+    @model_validator(mode="before")
+    @classmethod
+    def _drop_the_success_window_in_um(cls, data):
+        """Profiles saved before the window was in pixels have it in um. It was never applied."""
+        if isinstance(data, dict) and "displacement_success_window_um" in data:
+            data = {key: value for key, value in data.items() if key != "displacement_success_window_um"}
+        return data
+
     def get_spot_detection_mode(self) -> SpotDetectionMode:
         """Get the SpotDetectionMode enum value."""
         return self.spot_detection_mode
@@ -119,16 +137,6 @@ class LaserAFConfig(BaseModel):
     def set_spot_detection_mode(self, mode: SpotDetectionMode) -> None:
         """Set the spot detection mode from enum."""
         self.spot_detection_mode = mode
-
-    def spot_detection_params(self) -> dict:
-        """Connected component parameters, keyed the way utils.find_spot_location takes them."""
-        return {
-            "threshold": self.cc_threshold,
-            "min_area": self.cc_min_area,
-            "max_area": self.cc_max_area,
-            "row_tolerance": self.cc_row_tolerance,
-            "max_aspect_ratio": self.cc_max_aspect_ratio,
-        }
 
     @property
     def reference_image_cropped(self) -> Optional[np.ndarray]:

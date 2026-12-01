@@ -1,12 +1,15 @@
 import collections
 import enum
+import errno
 import inspect
 import pathlib
+import re
 import sys
 import shutil
 import statistics
 import time
 import threading
+import uuid
 from dataclasses import dataclass
 
 import cv2
@@ -14,16 +17,18 @@ import git
 from numpy import square, mean
 import numpy as np
 from scipy.ndimage import label, gaussian_filter
+from scipy import signal
 from skimage.registration import phase_cross_correlation
 import os
 from typing import Optional, Tuple, List, Callable
 
 from control._def import (
-    LASER_AF_CC_THRESHOLD,
-    LASER_AF_CC_MIN_AREA,
-    LASER_AF_CC_MAX_AREA,
-    LASER_AF_CC_ROW_TOLERANCE,
-    LASER_AF_CC_MAX_ASPECT_RATIO,
+    LASER_AF_Y_WINDOW,
+    LASER_AF_X_WINDOW,
+    LASER_AF_MIN_PEAK_WIDTH,
+    LASER_AF_MIN_PEAK_DISTANCE,
+    LASER_AF_MIN_PEAK_PROMINENCE,
+    LASER_AF_SPOT_SPACING,
     SpotDetectionMode,
     FocusMeasureOperator,
 )
@@ -79,11 +84,9 @@ def crop_image(image, crop_width, crop_height):
 def calculate_focus_measure(image, method=FocusMeasureOperator.LAPE):
     image = to_grayscale(image)
     if method == FocusMeasureOperator.LAPE:
-        if image.dtype == np.uint16:
-            lap = cv2.Laplacian(image, cv2.CV_32F)
-        else:
-            lap = cv2.Laplacian(image, cv2.CV_16S)
-        focus_measure = mean(square(lap))
+        # float, not CV_16S: squaring an int16 Laplacian wraps around, which makes sharp 8-bit images score low
+        lap = cv2.Laplacian(image, cv2.CV_32F)
+        focus_measure = mean(square(lap, dtype=np.float64))
     elif method == FocusMeasureOperator.GLVA:
         focus_measure = np.std(image, axis=None)  # GLVA
     elif method == FocusMeasureOperator.TENENGRAD:
@@ -111,7 +114,12 @@ class FlipVariant(enum.Enum):
 
 
 def rotate_and_flip_image(image, rotate_image_angle: float, flip_image: Optional[FlipVariant]):
-    ret_image = image.copy()
+    """Returns a new C-contiguous array, never a view of `image` (callers may pass a view of driver memory).
+
+    Flips are taken as views and materialized by a single copy at the end, so a flip costs one pass over the
+    frame instead of a copy plus a flip (about 5 ms instead of 14 ms for a 3200x3200 16-bit frame).
+    """
+    ret_image = image
     if rotate_image_angle and rotate_image_angle != 0:
         """
         # ROTATE_90_CLOCKWISE
@@ -128,12 +136,14 @@ def rotate_and_flip_image(image, rotate_image_angle: float, flip_image: Optional
 
     if flip_image is not None:
         if flip_image == FlipVariant.VERTICAL:
-            ret_image = cv2.flip(ret_image, 0)
+            ret_image = ret_image[::-1]
         elif flip_image == FlipVariant.HORIZONTAL:
-            ret_image = cv2.flip(ret_image, 1)
+            ret_image = ret_image[:, ::-1]
         elif flip_image == FlipVariant.BOTH:
-            ret_image = cv2.flip(ret_image, -1)
+            ret_image = ret_image[::-1, ::-1]
 
+    if np.may_share_memory(ret_image, image) or not ret_image.flags.c_contiguous:
+        ret_image = ret_image.copy(order="C")
     return ret_image
 
 
@@ -228,6 +238,110 @@ def ensure_directory_exists(raw_string_path: str):
     path.mkdir(parents=True, exist_ok=True)
 
 
+def update_ini_text(text: str, updates: dict, comment: str):
+    """Set `updates` (key -> value) in the [GENERAL] section of an ini file's text, keeping every other line,
+    comment and the file's line endings. An existing key is replaced in place; missing keys are appended to
+    the end of [GENERAL] under `comment`. Returns (new_text, {key: (old_or_None, new)}).
+
+    Sections and keys are found the way ConfigParser finds them (which is how Squid reads the file back): the
+    section name is case-sensitive and may be followed by text (``[GENERAL] # note``), and a key may use ``=`` or
+    ``:``. Matching more loosely would edit a line Squid then ignores, or add a duplicate key it refuses to load."""
+    from configparser import ConfigParser
+
+    nl = "\r\n" if "\r\n" in text else "\n"
+    lines = text.replace("\r\n", "\n").split("\n")
+
+    def section_of(line):
+        mo = ConfigParser.SECTCRE.match(line.strip())
+        return mo.group("header") if mo else None
+
+    start = next((i for i, l in enumerate(lines) if section_of(l) == "GENERAL"), None)
+    if start is None:
+        raise ValueError("no [GENERAL] section in the ini")
+    end = next((i for i in range(start + 1, len(lines)) if section_of(lines[i]) is not None), len(lines))
+    options = {}  # lower-cased key -> (line index, old value), first occurrence wins
+    for i in range(start + 1, end):
+        if lines[i].lstrip().startswith(("#", ";")):
+            continue
+        mo = re.match(r"\s*(?P<key>.*?)\s*[=:]\s*(?P<value>.*)$", lines[i])
+        if mo:
+            options.setdefault(mo.group("key").lower(), (i, mo.group("value").strip()))
+    changes, missing = {}, []
+    for key, value in updates.items():
+        if key.lower() in options:
+            hit, old = options[key.lower()]
+            indent = lines[hit][
+                : len(lines[hit]) - len(lines[hit].lstrip())
+            ]  # an indent change can make it a continuation
+            lines[hit] = f"{indent}{key} = {value}"
+            changes[key] = (old, str(value))
+        else:
+            missing.append(key)
+            changes[key] = (None, str(value))
+    if missing:
+        insert_at = end
+        while insert_at > start + 1 and lines[insert_at - 1].strip() == "":
+            insert_at -= 1
+        block = [f"# {comment}"] + [f"{k} = {updates[k]}" for k in missing]
+        lines[insert_at:insert_at] = block
+    return nl.join(lines), changes
+
+
+def write_ini_atomically(config, path: str):
+    """Write a ConfigParser (or ready-made ini text) to path so that a failed write (a full disk, say) leaves the file as it was, rather than
+    emptied or cut off: the text goes to a temp file next to it, which then replaces it. Squid reads the machine ini
+    at start-up, so a half-written one stops it starting. A read-only file still raises PermissionError, as writing
+    it in place did (replacing it would succeed on Linux)."""
+    path = os.path.realpath(path)  # an ini reached through a symlink keeps the link
+    if os.path.exists(path) and not os.access(path, os.W_OK):
+        raise PermissionError(errno.EACCES, "Permission denied", path)
+    # A temp file of this save's own: a shared ini may be saved from another user or host at the same time. "x"
+    # creates it or fails, so this save never writes to, publishes or deletes another one's. (tempfile.mkstemp would
+    # make a new ini readable by its owner only; this gets the usual permissions.)
+    tmp_path = f"{path}.{uuid.uuid4().hex}.tmp"
+    f = open(tmp_path, "x")
+    try:
+        with f:
+            if os.path.exists(path):  # before the fsync below, so it covers these too
+                _give_the_access_of(path, tmp_path)
+            if isinstance(config, str):
+                f.write(config)
+            else:
+                config.write(f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+    # The new name itself only survives a power cut once its directory is synced (POSIX). The ini is replaced by now,
+    # so a failure here isn't reported as a failed save.
+    if hasattr(os, "O_DIRECTORY"):
+        try:
+            dir_fd = os.open(os.path.dirname(path), os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError:
+            pass
+
+
+def _give_the_access_of(path: str, new_path: str):
+    """Give new_path the group and permission bits of path, so a shared ini stays as usable to its other users as
+    writing it in place left it. The group goes only where this user may set it (a member of that group); otherwise
+    the file keeps this user's group, as any new file would."""
+    if hasattr(os, "chown"):  # POSIX
+        try:
+            os.chown(new_path, -1, os.stat(path).st_gid)
+        except OSError:
+            pass
+    shutil.copymode(path, new_path)  # after chown, which may clear setuid/setgid bits
+
+
 def serialize_for_yaml(obj):
     """Recursively convert objects into YAML/JSON-safe Python primitives.
 
@@ -268,38 +382,40 @@ def find_spot_location(
     filter_sigma: Optional[int] = None,
     debug_plot: bool = False,
 ) -> Optional[Tuple[float, float]]:
-    """Find the location of a spot in an image using connected components analysis.
+    """Find the location of a spot in an image.
 
     Args:
         image: Input grayscale image as numpy array
         mode: Which spot to detect when multiple spots are present
         params: Dictionary of parameters for spot detection. If None, default parameters will be used.
             Supported parameters:
-            - threshold (float): Intensity threshold for binarization (default: 8)
-            - min_area (int): Minimum component area in pixels (default: 5)
-            - max_area (int): Maximum component area in pixels (default: 5000)
-            - row_tolerance (float): Allowed deviation from expected row in pixels (default: 50)
-            - max_aspect_ratio (float): Maximum aspect ratio for valid spot (default: 2.5)
-        filter_sigma: Sigma for Gaussian filter, or None to skip filtering
-        debug_plot: If True, show debug plots
+            - y_window (int): Half-height of y-axis crop (default: 96)
+            - x_window (int): Half-width of centroid window (default: 20)
+            - min_peak_width (int): Minimum width of peaks (default: 10)
+            - min_peak_distance (int): Minimum distance between peaks (default: 10)
+            - min_peak_prominence (float): Minimum peak prominence, on the normalized 0-1 profile (default: 0.2)
+            - intensity_threshold (float): Threshold for intensity filtering (default: 0.1)
+            - spot_spacing (int): Expected spacing between spots for multi-spot modes (default: 100)
 
     Returns:
-        Optional[Tuple[float, float]]: (x, y) coordinates of spot centroid, or None if detection fails.
+        Optional[Tuple[float, float]]: (x,y) coordinates of selected spot, or None if detection fails
 
     Raises:
         ValueError: If image is invalid, params has an unsupported key, or mode is incompatible with detected spots
     """
     # Input validation
-    if image is None or not isinstance(image, np.ndarray) or image.size == 0:
+    if image is None or not isinstance(image, np.ndarray):
         raise ValueError("Invalid input image")
 
-    # Default parameters for connected component detection
+    # Default parameters
     default_params = {
-        "threshold": LASER_AF_CC_THRESHOLD,
-        "min_area": LASER_AF_CC_MIN_AREA,
-        "max_area": LASER_AF_CC_MAX_AREA,
-        "row_tolerance": LASER_AF_CC_ROW_TOLERANCE,
-        "max_aspect_ratio": LASER_AF_CC_MAX_ASPECT_RATIO,
+        "y_window": LASER_AF_Y_WINDOW,  # Half-height of y-axis crop
+        "x_window": LASER_AF_X_WINDOW,  # Half-width of centroid window
+        "min_peak_width": LASER_AF_MIN_PEAK_WIDTH,  # Minimum width of peaks
+        "min_peak_distance": LASER_AF_MIN_PEAK_DISTANCE,  # Minimum distance between peaks
+        "min_peak_prominence": LASER_AF_MIN_PEAK_PROMINENCE,  # Minimum peak prominence
+        "intensity_threshold": 0.1,  # Threshold for intensity filtering
+        "spot_spacing": LASER_AF_SPOT_SPACING,  # Expected spacing between spots
     }
 
     if params is not None:
@@ -312,182 +428,144 @@ def find_spot_location(
 
     try:
         # Apply Gaussian filter if requested
-        working_image = image
         if filter_sigma is not None and filter_sigma > 0:
-            filtered = gaussian_filter(working_image.astype(float), sigma=filter_sigma)
-            working_image = np.clip(filtered, 0, 255).astype(np.uint8)
+            filtered = gaussian_filter(image.astype(float), sigma=filter_sigma)
+            image = np.clip(filtered, 0, 255).astype(np.uint8)
 
-        # Quick check - if max intensity below threshold, no spot visible
-        if working_image.max() <= p["threshold"]:
-            raise ValueError("No spot detected: max intensity below threshold")
+        # Get the y position of the spots
+        y_intensity_profile = np.sum(image, axis=1)
+        if np.all(y_intensity_profile == 0):
+            raise ValueError("No spots detected in image")
 
-        # Binarize the image
-        binary = (working_image > p["threshold"]).astype(np.uint8)
+        peak_y = np.argmax(y_intensity_profile)
 
-        # Find connected components
-        num_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(binary, connectivity=8)
+        # Validate peak_y location
+        if peak_y < p["y_window"] or peak_y > image.shape[0] - p["y_window"]:
+            raise ValueError("Spot too close to image edge")
 
-        # Expected row position (center of image)
-        expected_row = working_image.shape[0] / 2.0
+        # Crop along the y axis
+        cropped_image = image[peak_y - p["y_window"] : peak_y + p["y_window"], :]
 
-        # Filter valid components and collect spot candidates
-        valid_spots = []
-        for i in range(1, num_labels):  # Skip background (label 0)
-            area = stats[i, cv2.CC_STAT_AREA]
-            cx, cy = centroids[i]
-            width = stats[i, cv2.CC_STAT_WIDTH]
-            height = stats[i, cv2.CC_STAT_HEIGHT]
+        # Get signal along x
+        x_intensity_profile = np.sum(cropped_image, axis=0)
 
-            # Size filter
-            if area < p["min_area"] or area > p["max_area"]:
-                continue
+        # Normalize intensity profile
+        x_intensity_profile = x_intensity_profile - np.min(x_intensity_profile)
+        x_intensity_profile = x_intensity_profile / np.max(x_intensity_profile)
 
-            # Row position filter
-            if abs(cy - expected_row) > p["row_tolerance"]:
-                continue
+        # Find all peaks
+        peaks = signal.find_peaks(
+            x_intensity_profile,
+            width=p["min_peak_width"],
+            distance=p["min_peak_distance"],
+            prominence=p["min_peak_prominence"],
+        )
+        peak_locations = peaks[0]
+        peak_properties = peaks[1]
 
-            # Aspect ratio filter (longer side over shorter side, so always >= 1)
-            if max(width, height) / min(width, height) > p["max_aspect_ratio"]:
-                continue
-
-            valid_spots.append({"label": i, "col": cx, "row": cy, "area": area})
-
-        if len(valid_spots) == 0:
-            raise ValueError("No valid spots detected after filtering")
-
-        # Sort spots by x-coordinate (column) for mode-based selection
-        valid_spots.sort(key=lambda s: s["col"])
+        if len(peak_locations) == 0:
+            raise ValueError("No peaks detected")
 
         # Handle different spot detection modes
         if mode == SpotDetectionMode.SINGLE:
-            if len(valid_spots) > 1:
-                raise ValueError(f"Found {len(valid_spots)} spots but expected single spot")
-            selected_spot = valid_spots[0]
+            if len(peak_locations) > 1:
+                raise ValueError(f"Found {len(peak_locations)} peaks but expected single peak")
+            peak_x = peak_locations[0]
         elif mode == SpotDetectionMode.MULTI_LEFT:
-            selected_spot = valid_spots[0]  # Leftmost
+            peak_x = peak_locations[0]
         elif mode == SpotDetectionMode.MULTI_RIGHT:
-            selected_spot = valid_spots[-1]  # Rightmost
+            peak_x = peak_locations[-1]
         elif mode == SpotDetectionMode.MULTI_SECOND_RIGHT:
-            if len(valid_spots) < 2:
-                raise ValueError(f"Found {len(valid_spots)} spot but expected at least two")
-            selected_spot = valid_spots[-2]  # Immediately left of the rightmost
+            if len(peak_locations) < 2:
+                raise ValueError(f"Found {len(peak_locations)} peak but expected at least two")
+            peak_x = peak_locations[-2]
         else:
             raise ValueError(f"Unknown spot detection mode: {mode}")
 
-        # Calculate intensity-weighted centroid for sub-pixel accuracy, within the component's bounding box
-        left, top, width, height = stats[selected_spot["label"], cv2.CC_STAT_LEFT : cv2.CC_STAT_AREA]
-        bounding_box = np.s_[top : top + height, left : left + width]
-        component_mask = labels[bounding_box] == selected_spot["label"]
-        y_coords, x_coords = np.nonzero(component_mask)
-        intensities = working_image[bounding_box][component_mask].astype(float)
-
-        # Subtract background (minimum intensity in component)
-        intensities = intensities - intensities.min()
-
-        sum_intensity = intensities.sum()
-        if sum_intensity == 0:
-            # Fall back to geometric centroid if all intensities are equal
-            centroid_x = selected_spot["col"]
-            centroid_y = selected_spot["row"]
-        else:
-            centroid_x = ((x_coords + left) * intensities).sum() / sum_intensity
-            centroid_y = ((y_coords + top) * intensities).sum() / sum_intensity
-
         if debug_plot:
-            _show_connected_components_debug_plot(
-                working_image, labels, valid_spots, selected_spot, centroid_x, centroid_y, p, mode
-            )
+            import matplotlib.pyplot as plt
 
-        return (centroid_x, centroid_y)
+            fig, (ax1, ax2, ax3) = plt.subplots(3, 1, figsize=(10, 8))
+
+            # Plot original image
+            ax1.imshow(image, cmap="gray")
+            ax1.axhline(y=peak_y, color="r", linestyle="--", label="Peak Y")
+            ax1.axhline(y=peak_y - p["y_window"], color="g", linestyle="--", label="Crop Window")
+            ax1.axhline(y=peak_y + p["y_window"], color="g", linestyle="--")
+            ax1.legend()
+            ax1.set_title("Original Image with Y-crop Lines")
+
+            # Plot Y intensity profile
+            ax2.plot(y_intensity_profile)
+            ax2.axvline(x=peak_y, color="r", linestyle="--", label="Peak Y")
+            ax2.axvline(x=peak_y - p["y_window"], color="g", linestyle="--", label="Crop Window")
+            ax2.axvline(x=peak_y + p["y_window"], color="g", linestyle="--")
+            ax2.legend()
+            ax2.set_title("Y Intensity Profile")
+
+            # Plot X intensity profile and detected peaks
+            ax3.plot(x_intensity_profile, label="Intensity Profile")
+            ax3.plot(peak_locations, x_intensity_profile[peak_locations], "x", color="r", label="All Peaks")
+
+            # Plot prominence for all peaks
+            for peak_idx, prominence in zip(peak_locations, peak_properties["prominences"]):
+                ax3.vlines(
+                    x=peak_idx,
+                    ymin=x_intensity_profile[peak_idx] - prominence,
+                    ymax=x_intensity_profile[peak_idx],
+                    color="g",
+                )
+
+            # Highlight selected peak
+            ax3.plot(peak_x, x_intensity_profile[peak_x], "o", color="yellow", markersize=10, label="Selected Peak")
+            ax3.axvline(x=peak_x, color="yellow", linestyle="--", alpha=0.5)
+
+            ax3.legend()
+            ax3.set_title(f"X Intensity Profile (Mode: {mode.name})")
+
+            plt.tight_layout()
+            plt.show()
+
+        # Calculate centroid in window around selected peak
+        return _calculate_spot_centroid(cropped_image, peak_x, peak_y, p)
 
     except (ValueError, NotImplementedError) as e:
         raise e
     except Exception:
-        _log.exception("Error in spot detection")
+        # TODO: this should not be a blank Exception catch, we should jsut return None above if we have a valid "no spots"
+        # case, and let exceptions raise otherwise.
+        _log.exception(f"Error in spot detection")
         return None
 
 
-def _show_connected_components_debug_plot(
-    image: np.ndarray,
-    labels: np.ndarray,
-    valid_spots: List[dict],
-    selected_spot: dict,
-    centroid_x: float,
-    centroid_y: float,
-    params: dict,
-    mode: SpotDetectionMode,
-) -> None:
-    """Show debug visualization for connected components spot detection."""
-    import matplotlib.pyplot as plt
+def _calculate_spot_centroid(cropped_image: np.ndarray, peak_x: int, peak_y: int, params: dict) -> Tuple[float, float]:
+    """Calculate precise centroid location in window around peak."""
+    h, w = cropped_image.shape
+    x, y = np.meshgrid(range(w), range(h))
 
-    num_labels = labels.max() + 1  # labels are 0 (background) to num_labels - 1
-    expected_row = image.shape[0] / 2.0
-    selected_mask = labels == selected_spot["label"]
+    # Crop region around the peak
+    intensity_window = cropped_image[:, peak_x - params["x_window"] : peak_x + params["x_window"]]
+    x_coords = x[:, peak_x - params["x_window"] : peak_x + params["x_window"]]
+    y_coords = y[:, peak_x - params["x_window"] : peak_x + params["x_window"]]
 
-    fig, axes = plt.subplots(2, 2, figsize=(14, 10))
+    # Process intensity values
+    intensity_window = intensity_window.astype(float)
+    intensity_window = intensity_window - np.amin(intensity_window)
+    if np.amax(intensity_window) > 0:  # Avoid division by zero
+        intensity_window[intensity_window / np.amax(intensity_window) < params["intensity_threshold"]] = 0
 
-    # Plot 1: Original image with centroid
-    ax1 = axes[0, 0]
-    ax1.imshow(image, cmap="gray")
-    ax1.axhline(y=expected_row, color="cyan", linestyle="--", alpha=0.5, label="Expected row")
-    ax1.axhline(y=expected_row - params["row_tolerance"], color="cyan", linestyle=":", alpha=0.3)
-    ax1.axhline(y=expected_row + params["row_tolerance"], color="cyan", linestyle=":", alpha=0.3)
-    ax1.plot(centroid_x, centroid_y, "r+", markersize=20, markeredgewidth=2, label="Detected centroid")
-    ax1.legend(loc="upper right")
-    ax1.set_title(f"Original Image (threshold={params['threshold']})")
+    # Calculate centroid
+    sum_intensity = np.sum(intensity_window)
+    if sum_intensity == 0:
+        raise ValueError("No significant intensity in centroid window")
 
-    # Plot 2: Binary mask
-    ax2 = axes[0, 1]
-    ax2.imshow(labels > 0, cmap="gray")
-    ax2.set_title(f"Binary Mask (threshold > {params['threshold']})")
+    centroid_x = np.sum(x_coords * intensity_window) / sum_intensity
+    centroid_y = np.sum(y_coords * intensity_window) / sum_intensity
 
-    # Plot 3: Connected components with labels
-    ax3 = axes[1, 0]
-    # Create colored label image
-    colored_labels = np.zeros((*labels.shape, 3), dtype=np.uint8)
-    colors = plt.cm.tab20(np.linspace(0, 1, max(num_labels, 20)))
-    for i in range(1, num_labels):
-        colored_labels[labels == i] = (colors[i % 20, :3] * 255).astype(np.uint8)
-    ax3.imshow(colored_labels)
-    # Mark valid spots
-    for spot in valid_spots:
-        ax3.plot(spot["col"], spot["row"], "go", markersize=8)
-    # Mark selected spot
-    ax3.plot(selected_spot["col"], selected_spot["row"], "r*", markersize=15, label="Selected")
-    ax3.legend(loc="upper right")
-    ax3.set_title(f"Connected Components ({num_labels-1} total, {len(valid_spots)} valid)")
+    # Convert back to original image coordinates
+    centroid_y = peak_y - params["y_window"] + centroid_y
 
-    # Plot 4: Zoomed view around selected spot
-    ax4 = axes[1, 1]
-    zoom_size = 100
-    x_center = int(centroid_x)
-    y_center = int(centroid_y)
-    x_start = max(0, x_center - zoom_size)
-    x_end = min(image.shape[1], x_center + zoom_size)
-    y_start = max(0, y_center - zoom_size)
-    y_end = min(image.shape[0], y_center + zoom_size)
-    zoomed = image[y_start:y_end, x_start:x_end]
-    ax4.imshow(zoomed, cmap="gray")
-    # Adjust centroid position for zoomed view
-    local_cx = centroid_x - x_start
-    local_cy = centroid_y - y_start
-    ax4.plot(local_cx, local_cy, "r+", markersize=20, markeredgewidth=2)
-    # Show component boundary
-    zoomed_mask = selected_mask[y_start:y_end, x_start:x_end]
-    ax4.contour(zoomed_mask, colors="yellow", linewidths=1)
-    ax4.set_title(f"Zoomed View - Mode: {mode.name}\nCentroid: ({centroid_x:.2f}, {centroid_y:.2f})")
-
-    # Add info text
-    spot_coords = ", ".join([f"({s['col']:.1f}, {s['row']:.1f})" for s in valid_spots])
-    info_text = (
-        f"Selected spot: area={selected_spot['area']}, intensity={image[selected_mask].mean():.1f}\n"
-        f"All valid spots: [{spot_coords}]"
-    )
-    fig.text(0.5, 0.02, info_text, ha="center", fontsize=9, family="monospace")
-
-    plt.tight_layout()
-    plt.subplots_adjust(bottom=0.1)
-    plt.show()
+    return (centroid_x, centroid_y)
 
 
 def get_squid_repo_state_description() -> Optional[str]:
@@ -712,6 +790,14 @@ def parse_well_id(well_id: str) -> Tuple[str, str]:
         else:
             number_part += char
     return (letter_part, number_part)
+
+
+def within_travel(x_mm: float, y_mm: float) -> bool:
+    """Is this XY inside the software travel limits? Read live: the limits
+    class is mutated at runtime (Preferences), and nothing below this layer
+    clamps an XY move - the firmware truncates silently."""
+    limits = control._def.SOFTWARE_POS_LIMIT
+    return limits.X_NEGATIVE <= x_mm <= limits.X_POSITIVE and limits.Y_NEGATIVE <= y_mm <= limits.Y_POSITIVE
 
 
 def row_to_index(row: str) -> int:

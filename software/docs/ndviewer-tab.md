@@ -30,6 +30,10 @@ If the tab doesn't appear, check the logs for import errors related to `ndviewer
    - **FOV**: Field of view
    - Internal NDV sliders for channel and z-slice
 
+### Opening saved runs from the Gallery
+
+The [Gallery tab](gallery-tab.md) keeps a history of past acquisitions. Its **Open in Squid** action loads a saved run's folder into this tab and switches to it, so the tab is not limited to the latest acquisition. It is unavailable while an acquisition is running, because the tab is showing the live run.
+
 ### Play Button Animation
 
 Both T and FOV sliders have play buttons (▶) for animated playback:
@@ -162,7 +166,7 @@ The `_ndviewer_region_fov_offset` dict maps region names to their starting flat 
 
 Check the application logs for errors. Common causes:
 - NDViewer disabled in Settings > Preferences > Views
-- Missing ndviewer_light submodule (run `git submodule update --init`)
+- Missing ndviewer_light submodule (run `git submodule update --init software/control/ndviewer_light`). The log then says "NDViewer tab unavailable: the ndviewer_light submodule is not checked out"
 - Import errors due to missing dependencies
 
 ### Images appear black
@@ -205,7 +209,7 @@ multipointController.ndviewer_end_zarr_acquisition.connect(ndviewerTab.end_zarr_
 
 ### Key Classes
 
-- `NDViewerTab` (widgets.py): Wrapper widget with placeholder and error handling
+- `NDViewerTab` (control.widgets): Wrapper widget with placeholder and error handling
 - `LightweightViewer` (ndviewer_light/core.py): Core viewer with push-based API
 - `MemoryBoundedLRUCache` (ndviewer_light/core.py): Memory-efficient plane cache
 
