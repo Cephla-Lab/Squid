@@ -3847,8 +3847,16 @@ class LaserAutofocusSettingWidget(QWidget):
         self.analog_gain_spinbox.setValue(self.laserAutofocusController.laser_af_properties.focus_camera_analog_gain)
         analog_gain_layout.addWidget(self.analog_gain_spinbox)
 
+        # Full-sensor view: see where every reflection falls, with the detection strip outlined
+        self.full_sensor_checkbox = QCheckBox("Show full sensor")
+        self.full_sensor_checkbox.setToolTip(
+            "Stream the whole focus camera sensor with the detection strip outlined.\n"
+            "Measurements and Initialize switch back to the strip on their own."
+        )
+
         # Add to live group
         live_layout.addWidget(self.btn_live)
+        live_layout.addWidget(self.full_sensor_checkbox)
         live_layout.addLayout(exposure_layout)
         live_layout.addLayout(analog_gain_layout)
         live_group.setLayout(live_layout)
@@ -3964,6 +3972,9 @@ class LaserAutofocusSettingWidget(QWidget):
         self.run_spot_detection_button.clicked.connect(self.run_spot_detection)
         self.initialize_button.clicked.connect(self.apply_and_initialize)
         self.characterization_checkbox.toggled.connect(self.toggle_characterization_mode)
+        self.full_sensor_checkbox.toggled.connect(self.laserAutofocusController.set_full_sensor_view)
+        # measurements and initialization put the strip back on their own; the box follows the controller
+        self.laserAutofocusController.signal_full_sensor_view_changed.connect(self.full_sensor_checkbox.setChecked)
 
     def _add_spinbox(
         self,
@@ -4010,6 +4021,9 @@ class LaserAutofocusSettingWidget(QWidget):
                 self.liveController.stop_live()
         finally:
             _sync_live_button(self, "Stop Live", "Start Live", self.run_spot_detection_button)
+            if not pressed:
+                # the full-sensor view is for looking at live frames; everything else runs on the strip
+                self.full_sensor_checkbox.setChecked(False)
 
     def stop_live(self):
         """Used for stopping live when switching to other tabs"""
@@ -4086,7 +4100,7 @@ class LaserAutofocusSettingWidget(QWidget):
         self.laserAutofocusController.set_laser_af_properties(updates)
         self.laserAutofocusController.initialize_auto()
         self.signal_apply_settings.emit()
-        self.update_threshold_button.setEnabled(True)
+        self.update_threshold_button.setEnabled(self.laserAutofocusController.is_initialized)
         self.update_calibration_label()
 
     def update_threshold_settings(self):

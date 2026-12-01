@@ -35,6 +35,7 @@ class LaserAutofocusController(QObject):
     signal_cross_correlation = Signal(float)
     signal_piezo_position_update = Signal()  # Signal to emit piezo position updates
     signal_reference_changed = Signal(bool)  # emitted with new has_reference state
+    signal_full_sensor_view_changed = Signal(bool)  # the focus camera now streams the whole sensor (True) / the strip
 
     def __init__(
         self,
@@ -56,6 +57,7 @@ class LaserAutofocusController(QObject):
         self.characterization_mode = control._def.LASER_AF_CHARACTERIZATION_MODE
 
         self.is_initialized = False
+        self._full_sensor_view = False
 
         # The sum of the z moves this controller has made, in um. A failed autofocus move returns z by the difference
         # since it started, whichever of the piezo and the stage it moves.
@@ -140,14 +142,9 @@ class LaserAutofocusController(QObject):
                 )
                 self.laser_af_properties = self.laser_af_properties.model_copy(update={"has_reference": False})
 
-        self.camera.set_region_of_interest(
-            self.laser_af_properties.x_offset,
-            self.laser_af_properties.y_offset,
-            self.laser_af_properties.width,
-            self.laser_af_properties.height,
-        )
-
+        self._use_detection_strip()
         self.is_initialized = True
+        self._announce_full_sensor_view(False)
 
         # Update cache if objective store and profile is available
         if self.objectiveStore and self._current_profile and self.objectiveStore.current_objective:
@@ -199,7 +196,7 @@ class LaserAutofocusController(QObject):
         Returns:
             bool: True if initialization successful, False if any step fails
         """
-        self.camera.set_region_of_interest(0, 0, 3088, 2064)
+        self._use_full_sensor()
 
         # The crop sizes have no control in the settings panel, so take them from the machine configuration.
         # A loaded profile still holds the sizes it was saved with.
@@ -251,6 +248,8 @@ class LaserAutofocusController(QObject):
         # Calibrate pixel-to-um conversion
         if not self._calibrate_pixel_to_um():
             self._log.error("Failed to calibrate pixel-to-um conversion")
+            # the strip is on the camera, but without a calibration nothing can be measured on it
+            self.is_initialized = False
             return False
 
         # Save configuration
@@ -260,6 +259,43 @@ class LaserAutofocusController(QObject):
             )
 
         return True
+
+    @property
+    def full_sensor_view(self) -> bool:
+        """True while the focus camera streams its whole sensor instead of the detection strip."""
+        return self._full_sensor_view
+
+    def set_full_sensor_view(self, enabled: bool) -> None:
+        """Stream the whole focus-camera sensor (to see where the reflections fall), or the strip again.
+
+        Measurements always run on the strip, because x_reference is relative to it: measuring the displacement,
+        setting the reference and initialization switch back on their own. Every change, including those, is
+        announced on signal_full_sensor_view_changed so the GUI stays in step.
+        """
+        if enabled == self._full_sensor_view:
+            return
+        if enabled:
+            self._use_full_sensor()
+        elif self.is_initialized:
+            self._use_detection_strip()
+        self._announce_full_sensor_view(enabled)
+
+    def _use_full_sensor(self) -> None:
+        width, height = self.camera.get_resolution()
+        self.camera.set_region_of_interest(0, 0, width, height)
+
+    def _use_detection_strip(self) -> None:
+        self.camera.set_region_of_interest(
+            self.laser_af_properties.x_offset,
+            self.laser_af_properties.y_offset,
+            self.laser_af_properties.width,
+            self.laser_af_properties.height,
+        )
+
+    def _announce_full_sensor_view(self, enabled: bool) -> None:
+        if enabled != self._full_sensor_view:
+            self._full_sensor_view = enabled
+            self.signal_full_sensor_view_changed.emit(enabled)
 
     def _calibrate_pixel_to_um(self) -> bool:
         """Calibrate pixel-to-um conversion.
@@ -354,6 +390,8 @@ class LaserAutofocusController(QObject):
         A search moves z and leaves it where it ends (see _search_for_spot_in_z): only move_to_target searches,
         and it returns z when the move fails.
         """
+        self.set_full_sensor_view(False)
+
         displacement_um = float("nan")
         try:
             with self._af_laser_on():
@@ -525,6 +563,8 @@ class LaserAutofocusController(QObject):
         if not self.is_initialized:
             self._log.error("Laser autofocus is not initialized, cannot set reference")
             return False
+
+        self.set_full_sensor_view(False)
 
         try:
             with self._af_laser_on():
@@ -713,10 +753,9 @@ class LaserAutofocusController(QObject):
                     continue
 
                 if use_center_crop is not None:
-                    x, y = (
-                        result[0] + (full_width - use_center_crop[0]) // 2,
-                        result[1] + (full_height - use_center_crop[1]) // 2,
-                    )
+                    # back to full-frame coordinates; the crop is clamped to the frame when it is larger
+                    crop_left, crop_top = utils.center_crop_origin(full_width, full_height, *use_center_crop)
+                    x, y = result[0] + crop_left, result[1] + crop_top
                 else:
                     x, y = result
 

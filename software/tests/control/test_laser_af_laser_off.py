@@ -51,6 +51,7 @@ def make_controller(mcu):
     live = SimpleNamespace(microscope=SimpleNamespace(config_repo=SimpleNamespace(current_profile=None)))
     camera = MagicMock()
     camera.read_frame.return_value = spot_frame()
+    camera.get_resolution.return_value = (1024, 256)  # Initialize asks the camera for the size of its sensor
     ctrl = LaserAutofocusController(
         microcontroller=mcu,
         camera=camera,
