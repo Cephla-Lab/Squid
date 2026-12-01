@@ -1151,8 +1151,16 @@ class MultiPointWorker:
         self._applied_config = None
         af_succeeded = self.perform_autofocus(region_id, fov)
         if not af_succeeded:
+            stage_z_mm = self.stage.get_pos().z_mm
+            if self.piezo is None:
+                current_z = f"z={stage_z_mm} [mm]"
+            else:
+                # The laser AF focuses with the piezo whenever the scope has one, so the stage z alone (0 on a
+                # stage with no z) does not say where this FOV is imaged. piezo.position is the tracked value,
+                # not a hardware read; the worker's z_piezo_um is stale here (re-read below) or not yet set.
+                current_z = f"piezo z={self.piezo.position:.2f} [um], stage z={stage_z_mm} [mm]"
             self._log.error(
-                f"Autofocus failed in acquire_at_position.  Continuing to acquire anyway using the current z position (z={self.stage.get_pos().z_mm} [mm])"
+                f"Autofocus failed in acquire_at_position.  Continuing to acquire anyway using the current z position ({current_z})"
             )
 
         if self.use_piezo:
@@ -1417,13 +1425,20 @@ class MultiPointWorker:
 
         Named per region and FOV, plus the channel for a per-stack re-AF, so one failure never overwrites another.
         """
+        image = self.laser_auto_focus_controller.image
+        if image is None:
+            self._log.warning(
+                f"Laser AF for region '{region_id}' FOV {fov} captured no focus-camera frame before it failed: "
+                "no focus-camera frame to save."
+            )
+            return
         try:
             file_ID = f"{region_id}_{fov:0{FILE_ID_PADDING}}"
             if channel_name:
                 file_ID += "_" + channel_name.replace(" ", "_")
             file_ID += "_focus_camera.bmp"
             saving_path = os.path.join(self.base_path, self.experiment_ID, str(self.time_point), file_ID)
-            iio.imwrite(saving_path, self.laser_auto_focus_controller.image)
+            iio.imwrite(saving_path, image)
         except Exception as e:
             self._log.warning(f"Could not save the laser AF focus-camera image for region '{region_id}': {e}")
 
