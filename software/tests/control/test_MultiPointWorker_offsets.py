@@ -29,6 +29,8 @@ class _Stub:
         self.z_piezo_um = 100.0
         self.liveController = MagicMock()
         self.liveController.trigger_mode = TriggerMode.SOFTWARE
+        self.camera = MagicMock()
+        self.camera.get_strobe_time.return_value = 0.0  # read only in hardware trigger mode
         self._current_z_offset_um = 0.0
         self._log = MagicMock()
         self.wait_till_operation_is_completed = MagicMock()
@@ -40,6 +42,7 @@ class _Stub:
     _laser_af_anchor = MultiPointWorker._laser_af_anchor
     _save_laser_af_diagnostic = MultiPointWorker._save_laser_af_diagnostic
     _move_z_for_offset = MultiPointWorker._move_z_for_offset
+    _piezo_settle_s = MultiPointWorker._piezo_settle_s
 
     def _apply_channel_z_offset(self, config, af_succeeded: bool = True):
         # Default af_succeeded=True so the common-case tests don't have to thread it;

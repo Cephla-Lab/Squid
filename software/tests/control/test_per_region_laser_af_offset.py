@@ -10,6 +10,7 @@ from unittest.mock import MagicMock
 
 from control.core.multi_point_utils import AcquisitionParameters, ScanPositionInformation
 from control.core.multi_point_controller import MultiPointController
+from control._def import TriggerMode
 from control.core.multi_point_worker import MultiPointWorker
 from control.widgets import FocusMapWidget
 
@@ -80,6 +81,10 @@ class _AFStub:
         self._log = MagicMock()
         self.laser_auto_focus_controller = MagicMock()
         self.laser_auto_focus_controller.move_to_target.return_value = move_result
+        # The anchor settles the piezo after the open-loop offset move: it reads the trigger mode and sleeps.
+        self.liveController = MagicMock()
+        self.liveController.trigger_mode = TriggerMode.SOFTWARE
+        self._sleep = MagicMock()
         self._laser_af_successes = 0
         self._laser_af_failures = 0
         # Only touched on the exception path:
@@ -88,6 +93,7 @@ class _AFStub:
         self.time_point = 0
 
     perform_autofocus = MultiPointWorker.perform_autofocus
+    _piezo_settle_s = MultiPointWorker._piezo_settle_s
 
 
 def test_perform_autofocus_uses_region_offset():
