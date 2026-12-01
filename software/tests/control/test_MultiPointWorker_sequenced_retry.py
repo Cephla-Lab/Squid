@@ -197,6 +197,43 @@ def test_a_burst_is_not_started_after_an_abort_was_requested():
     assert w.camera.stream_restarts == 0
 
 
+def _abort_while_the_burst_runs(w, status):
+    """The user aborts during the burst: the flag is clear when the burst starts and set once it runs."""
+    aborted = []
+    w.abort_requested_fn = lambda: bool(aborted)
+
+    def run(*args):
+        w.camera.emit(100, "z0")
+        aborted.append(True)
+
+    w.microcontroller.seq_run.side_effect = run
+    w.microcontroller.seq_status = status
+
+
+def test_a_burst_cancelled_by_the_users_abort_is_not_logged_as_a_failure():
+    """An abort cancels the running burst and nothing of it is saved - as designed, and what the user asked
+    for. Bench 2026-11-24: every abort left "burst failed and was discarded" in the log as a warning."""
+    w = _bare_worker()
+    _abort_while_the_burst_runs(w, SequencerStatus(SeqState.DONE, SeqError.CANCELED, 0, 1))
+
+    frames, reason = w._run_sequenced_burst(_captures(3), 1000, None)
+
+    assert frames is None and "CANCELED" in reason
+    assert w.camera.stream_restarts == 1, "the camera is resynchronized after an abort as after a failure"
+    assert not [call for call in w._log.warning.call_args_list if "failed" in str(call)]
+    assert [call for call in w._log.info.call_args_list if "abort" in str(call) and "nothing saved" in str(call)]
+
+
+def test_a_burst_that_fails_for_another_reason_during_an_abort_is_still_logged_as_a_failure():
+    w = _bare_worker()
+    _abort_while_the_burst_runs(w, SequencerStatus(SeqState.FAILED, SeqError.WAIT_TIMEOUT, 0, 1))
+
+    frames, reason = w._run_sequenced_burst(_captures(3), 1000, None)
+
+    assert frames is None
+    assert [call for call in w._log.warning.call_args_list if "failed and was discarded" in str(call)]
+
+
 class _WatchedFrame:
     """A camera frame whose release can be watched (SimpleNamespace takes no weak references)."""
 
