@@ -25,7 +25,7 @@ import pytest
 from control.core.multi_point_utils import CaptureInfo
 from control.core.multi_point_worker import MultiPointWorker
 from control.core.pending_captures import PendingCaptures
-from control.core.sequenced_acquisition import ControllerDidNotStop
+from control.core.sequenced_acquisition import ControllerDidNotStop, StackPlan
 from control.sequencer_program import SeqError, SeqState, SequencerStatus
 
 
@@ -257,6 +257,8 @@ def _stack_worker():
     w.do_reflection_af = w.do_autofocus = False
     w.piezo = MagicMock()
     w.piezo.range_um = 300
+    w.use_piezo = True
+    w._stack_plan = StackPlan.for_acquisition(nz=w.NZ, piezo_range_um=300, piezo_flip=False)
     w.stage = MagicMock()
     w._ask_user_to_intervene = MagicMock()
     w.handle_acquisition_abort = MagicMock()
@@ -290,6 +292,22 @@ def test_an_abort_after_a_failed_burst_still_puts_the_piezo_back():
     w._ask_user_to_intervene.assert_not_called()
 
 
+def test_a_failed_flat_burst_on_a_piezo_system_leaves_the_piezo_alone():
+    """A flat program never drives the piezo, so a failed burst has nothing to put back: no move, and the host's
+    piezo record stays what laser AF left. The controller is told a stack start of 0, which it ignores."""
+    w = _stack_worker()
+    w.NZ = 1
+    w._stack_plan = StackPlan.for_acquisition(nz=1, piezo_range_um=300, piezo_flip=False)
+    w._run_sequenced_burst = MagicMock(return_value=(None, "the controller reported an error"))
+
+    w._acquire_sequenced_stack("A1", "/tmp", 0)
+
+    w.piezo.move_to.assert_not_called()
+    assert w.z_piezo_um == 20.0
+    assert {c.args[1] for c in w._run_sequenced_burst.call_args_list} == {0}
+    w._ask_user_to_intervene.assert_called_once()
+
+
 def test_a_failed_burst_puts_the_piezo_back_at_the_stack_start():
     """The engine's fail() leaves the piezo at the last plane it commanded (only Done and a cancel return
     to the start) while the worker's cache says the stack start; every failed attempt moves it back there,
@@ -303,6 +321,8 @@ def test_a_failed_burst_puts_the_piezo_back_at_the_stack_start():
     w.do_reflection_af = w.do_autofocus = False
     w.piezo = MagicMock()
     w.piezo.range_um = 300
+    w.use_piezo = True
+    w._stack_plan = StackPlan.for_acquisition(nz=w.NZ, piezo_range_um=300, piezo_flip=False)
     w.stage = MagicMock()
     w._run_sequenced_burst = MagicMock(return_value=(None, "the controller reported an error"))
     w._ask_user_to_intervene = MagicMock()

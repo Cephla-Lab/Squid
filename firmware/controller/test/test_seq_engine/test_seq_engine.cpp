@@ -1129,6 +1129,68 @@ void test_ttl_only_program_never_touches_the_led_matrix(void) {
     TEST_ASSERT_FALSE(saw(hal, "led"));
 }
 
+// None stack axis: a flat program. Nothing moves, the stack_start is ignored (even a value no
+// piezo could reach), and z_settle_us is honoured once as the wait before the first exposure (a
+// laser-AF move may have just happened on the host's side; the host sends 0 without a piezo).
+void test_none_axis_program_fires_without_touching_any_axis(void) {
+    FakeHal hal;
+    SeqEngine e(hal);
+    SeqLoop l = good_loop();
+    l.stack_axis_type = (uint8_t)StackAxisType::None;
+    l.stack_axis_id = kNone;
+    l.dz = 0;
+    l.n_layers = 1;
+    l.z_settle_us = 50000;
+    l.return_to_start = 0;
+    l.n_channels = 2;
+    SeqChannel ch[2] = {good_channel(), good_channel()};
+    ch[0].intensity_dac = ch[1].intensity_dac = kNone;  // no intensity pre-arm: a dac call could only be the stack's
+    SeqCameraConfig cams[1] = {cam_level()};
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)SeqError::None, (uint8_t)e.load(l, ch, cams, 1).error);
+    TEST_ASSERT_TRUE(e.start(hal.now_us, 5000000, /*stack_start outside any piezo range=*/70000));
+    run_until(e, hal, 2000000);
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)SeqState::Done, (uint8_t)e.state());
+    TEST_ASSERT_EQUAL_UINT32(2, e.progress().frames_fired);
+    TEST_ASSERT_FALSE(saw(hal, "dac"));
+    TEST_ASSERT_FALSE(saw(hal, "move"));
+    TEST_ASSERT_EQUAL(2, (int)hal.plans.size());
+    TEST_ASSERT_TRUE(hal.plans[0].t_assert_us >= 50000);  // the settle gates the first exposure...
+    TEST_ASSERT_TRUE(hal.plans[0].t_assert_us <= 50200);  // ...and nothing else: no move to wait for (100 us quantum)
+    // ...and is re-armed at the next PREP (at the exposure's end) like a piezo program's, so a nonzero
+    // z_settle_us would gate every exposure; the host sends 0 for a flat program.
+    TEST_ASSERT_TRUE(hal.plans[1].t_assert_us >= hal.plans[0].t_illum_off_us + 50000);
+    TEST_ASSERT_TRUE(hal.plans[1].t_assert_us <= hal.plans[0].t_illum_off_us + 50200);
+}
+
+// The stack_start is ignored for None: a value no axis could reach never refuses the run.
+void test_none_axis_program_runs_again_from_any_stack_start(void) {
+    FakeHal hal;
+    SeqEngine e(hal);
+    SeqLoop l = good_loop();
+    l.stack_axis_type = (uint8_t)StackAxisType::None;
+    l.stack_axis_id = kNone;
+    l.dz = 0;
+    l.n_layers = 1;
+    l.z_settle_us = 0;
+    l.return_to_start = 0;
+    l.n_channels = 1;
+    SeqChannel ch[1] = {good_channel()};
+    ch[0].intensity_dac = kNone;  // no intensity pre-arm: a dac call could only be the stack's
+    SeqCameraConfig cams[1] = {cam_level()};
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)SeqError::None, (uint8_t)e.load(l, ch, cams, 1).error);
+    const int32_t starts[2] = {-5, INT32_MAX};
+    for (int i = 0; i < 2; i++) {
+        const uint32_t t0 = hal.now_us;
+        TEST_ASSERT_TRUE(e.start(hal.now_us, 5000000, starts[i]));
+        run_until(e, hal, hal.now_us + 1000000);
+        TEST_ASSERT_EQUAL_UINT8((uint8_t)SeqState::Done, (uint8_t)e.state());
+        TEST_ASSERT_EQUAL_UINT32(1, e.progress().frames_fired);
+        TEST_ASSERT_TRUE(hal.plans[i].t_assert_us - t0 <= 200);  // z_settle_us 0: the first tick (100 us quantum)
+    }
+    TEST_ASSERT_FALSE(saw(hal, "dac"));
+    TEST_ASSERT_FALSE(saw(hal, "move"));
+}
+
 int main(int, char**) {
     UNITY_BEGIN();
     RUN_TEST(test_single_frame_program_completes);
@@ -1175,5 +1237,7 @@ int main(int, char**) {
     RUN_TEST(test_led_matrix_is_turned_off_for_a_following_ttl_channel);
     RUN_TEST(test_led_matrix_is_off_when_the_run_ends);
     RUN_TEST(test_ttl_only_program_never_touches_the_led_matrix);
+    RUN_TEST(test_none_axis_program_fires_without_touching_any_axis);
+    RUN_TEST(test_none_axis_program_runs_again_from_any_stack_start);
     return UNITY_END();
 }

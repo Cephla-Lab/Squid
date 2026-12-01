@@ -167,6 +167,45 @@ void test_golden_program_bytes_match_the_host_mirror(void) {
     TEST_ASSERT_EQUAL_HEX16(0xB921, protocol::crc16_ccitt(buf, len));
 }
 
+// The flat golden: build()'s two channels and camera under a loop with no stack axis.
+static uint16_t build_flat(uint8_t* buf) {
+    const uint16_t len = build(buf, 2, 1);
+    SeqLoop l{};
+    l.stack_axis_type = (uint8_t)StackAxisType::None;
+    l.stack_axis_id = kNone;
+    l.dz = 0;
+    l.n_layers = 1;
+    l.z_settle_us = 0;
+    l.return_to_start = 0;
+    l.n_channels = 2;
+    memcpy(buf + kLoopOffset, &l, sizeof l);
+    return len;
+}
+
+void test_flat_program_bytes_match_the_host_mirror(void) {
+    static const char* kFlatHex =
+        "02010000404b4c0002ff0000000001000000000000000200ff0000000001ff00e80310270000010000000000"
+        "00000000ff0000000002ff01e903204e000001000000000064000000010001012c010000a861000000000000";
+    uint8_t buf[kStagingBytes];
+    const uint16_t len = build_flat(buf);
+    TEST_ASSERT_EQUAL_UINT16(88, len);
+    char hex[177];
+    for (uint16_t i = 0; i < len; i++) snprintf(hex + 2 * i, 3, "%02x", buf[i]);
+    TEST_ASSERT_EQUAL_STRING(kFlatHex, hex);
+    TEST_ASSERT_EQUAL_HEX16(0xCE65, protocol::crc16_ccitt(buf, len));  // == the host's FLAT_CRC16
+}
+
+void test_flat_program_parses_and_validates(void) {
+    uint8_t buf[kStagingBytes];
+    const uint16_t len = build_flat(buf);
+    ParsedProgram p;
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)SeqError::None, (uint8_t)parse_staging(buf, len, &p).error);
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)StackAxisType::None, p.loop.stack_axis_type);
+    TEST_ASSERT_EQUAL_UINT16(1, p.loop.n_layers);
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)SeqError::None,
+                            (uint8_t)validate(p.loop, p.channels, p.cams, p.n_cameras, 8, 8).error);
+}
+
 int main(int, char**) {
     UNITY_BEGIN();
     RUN_TEST(test_layout_constants);
@@ -177,5 +216,7 @@ int main(int, char**) {
     RUN_TEST(test_status_byte_packing);
     RUN_TEST(test_wire_numbers_are_frozen);
     RUN_TEST(test_golden_program_bytes_match_the_host_mirror);
+    RUN_TEST(test_flat_program_bytes_match_the_host_mirror);
+    RUN_TEST(test_flat_program_parses_and_validates);
     return UNITY_END();
 }

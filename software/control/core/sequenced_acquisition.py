@@ -138,6 +138,64 @@ def piezo_step_lsb(delta_um: float, range_um: float, flip: bool) -> int:
     return -step if flip else step
 
 
+@dataclasses.dataclass(frozen=True)
+class StackPlan:
+    """How one burst drives its z axis: the piezo through the program (PIEZO), or nothing at all (NONE).
+
+    Decided once per acquisition; the worker's burst path asks it instead of touching the piezo, so a
+    single plane runs as a flat burst on a system with or without a piezo.
+    """
+
+    axis: StackAxisType  # StackAxisType.NONE or StackAxisType.PIEZO
+    piezo_range_um: Optional[float]  # None: no piezo on the system
+    piezo_flip: bool
+
+    def __post_init__(self) -> None:
+        if self.axis is StackAxisType.PIEZO and self.piezo_range_um is None:
+            raise ValueError("a piezo stack plan needs the piezo range")
+
+    @classmethod
+    def for_acquisition(cls, *, nz: int, piezo_range_um: Optional[float], piezo_flip: bool) -> "StackPlan":
+        """NONE when nz == 1 (with or without a piezo); PIEZO otherwise, which needs the piezo range."""
+        return cls(StackAxisType.NONE if nz == 1 else StackAxisType.PIEZO, piezo_range_um, piezo_flip)
+
+    @property
+    def drives_piezo(self) -> bool:
+        """True when the program moves the piezo, so the host's piezo record follows the program and a failed
+        burst puts the piezo back. A flat program never touches it, with or without a piezo on the system."""
+        return self.axis is StackAxisType.PIEZO
+
+    def start_dac(self, start_um: Optional[float]) -> int:
+        """SEQ_RUN's stack start: 0 for NONE (the firmware ignores it), the piezo DAC code for PIEZO."""
+        if self.axis is StackAxisType.NONE:
+            return 0
+        if start_um is None:
+            raise ValueError("a piezo stack needs its start position")
+        return piezo_um_to_dac(start_um, self.piezo_range_um, self.piezo_flip)
+
+    def settle_us(self, z_settle_ms: float) -> int:
+        """The program's settle for the moves the program makes: the piezo settle before every layer for PIEZO,
+        0 for NONE, which moves nothing. A piezo the host moved before the burst (laser AF) is the host's to
+        settle, and the worker does (its _piezo_settle_s after every piezo move), with or without a piezo here."""
+        if self.axis is StackAxisType.NONE:
+            return 0
+        return round(z_settle_ms * 1000)
+
+    def dz_lsb(self, dz_um: float) -> int:
+        """The program's layer step: 0 for NONE, DAC counts for PIEZO."""
+        if self.axis is StackAxisType.NONE:
+            return 0
+        return piezo_step_lsb(dz_um, self.piezo_range_um, self.piezo_flip)
+
+    def z_offset_lsb(self, z_offset_um: float) -> int:
+        """A channel's z offset in the program: DAC counts for PIEZO; NONE has no axis to offset along."""
+        if self.axis is StackAxisType.NONE:
+            if z_offset_um != 0:
+                raise ValueError(f"a channel z offset ({z_offset_um} um) needs a stack axis; a flat program has none")
+            return 0
+        return piezo_step_lsb(z_offset_um, self.piezo_range_um, self.piezo_flip)
+
+
 def camera_record(*, use_ready_line: bool, strobe_delay_ms: float, readout_ms: float) -> SeqCameraSpec:
     """The camera record of a burst: LEVEL trigger, exposure = pulse width.
 
@@ -163,19 +221,21 @@ def build_program(
     *,
     n_layers: int,
     dz_um: float,
-    piezo_range_um: float,
-    piezo_flip: bool,
+    stack: StackPlan,
     z_settle_ms: float,
     intensity_factor: float,
     camera: SeqCameraSpec,
     wait_timeout_s: float,
     illum_lead_us: int = 0,
 ) -> SequencerProgram:
-    """The MCU program for one piezo z-stack: z outer, channels inner — the worker's nesting.
+    """The MCU program for one position: z outer, channels inner (the worker's nesting), where the
+    z axis is what `stack` says: the piezo for a z-stack, nothing for a single plane.
 
     illum_lead_us: every channel's light goes on this long before its exposure starts (the source's
     rise time; SEQUENCER_ILLUMINATION_LEAD_US).
     """
+    if stack.axis is StackAxisType.NONE and n_layers != 1:
+        raise ValueError("a flat (NONE) program has exactly one layer")
     channel_specs = []
     for channel in channels:
         if channel.source_code not in SOURCE_CODE_TO_PORT:
@@ -191,19 +251,19 @@ def build_program(
                 illum_ttl_mask=1 << port,
                 intensity_dac=port,
                 intensity=intensity_percent_to_dac(channel.dac_percent, intensity_factor),
-                z_offset=piezo_step_lsb(channel.z_offset_um, piezo_range_um, piezo_flip),
+                z_offset=stack.z_offset_lsb(channel.z_offset_um),
                 illum_lead_us=illum_lead_us,
             )
         )
     program = SequencerProgram(
         loop=SeqLoopSpec(
-            stack_axis_type=StackAxisType.PIEZO,
-            stack_axis_id=PIEZO_DAC_ID,
-            dz=piezo_step_lsb(dz_um, piezo_range_um, piezo_flip),
+            stack_axis_type=stack.axis,
+            stack_axis_id=PIEZO_DAC_ID if stack.axis is StackAxisType.PIEZO else NONE_ID,
+            dz=stack.dz_lsb(dz_um),
             n_layers=n_layers,
             order=Order.CHANNELS_INNER,
-            z_settle_us=round(z_settle_ms * 1000),
-            return_to_start=True,
+            z_settle_us=stack.settle_us(z_settle_ms),
+            return_to_start=stack.axis is StackAxisType.PIEZO,
         ),
         channels=channel_specs,
         cameras=[camera],
@@ -255,7 +315,8 @@ def ineligibility_reason(
         )
     if not trigger_is_hardware:
         return "the camera is not in hardware trigger mode"
-    if not use_piezo:
+    if nz > 1 and not use_piezo:
+        # A single plane needs no z axis at all (a flat program); a stack needs the piezo.
         return "the z-stack does not use the piezo (stepper z-stacks are not sequenced yet)"
     if nz > 1 and dz_um and piezo_range_um and piezo_step_lsb(dz_um, piezo_range_um, False) == 0:
         # The program carries the step in DAC counts, truncated toward zero (piezo_step_lsb): a step below one

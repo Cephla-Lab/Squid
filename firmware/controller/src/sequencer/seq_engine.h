@@ -39,7 +39,8 @@ class SeqEngine {
     ValidationResult load(const SeqLoop& loop, const SeqChannel* channels,
                           const SeqCameraConfig* cams, uint8_t n_cameras);
     // Run the loaded program from stack_axis_start (per FOV: usteps, or DAC LSB for a piezo
-    // stack). Returns false when nothing is loaded or a sequence is already running.
+    // stack; a None program ignores it). Returns false when nothing is loaded or a sequence is
+    // already running.
     bool start(uint32_t now_us, uint32_t wait_timeout_us, int32_t stack_axis_start);
     bool running() const;
     void cancel();  // finish current exposure, then wind down (never truncates)
@@ -58,11 +59,13 @@ class SeqEngine {
     int32_t stack_target_for(uint16_t layer, uint8_t ch) const;
     // True when every stack target of the run (and the start itself, which is also the
     // return_to_start target) lies inside the axis range. *bad_channel: offending channel,
-    // or 0xFF for the start position.
+    // or 0xFF for the start position. A None program has no axis: always true.
     bool stack_range_ok(int32_t start, uint8_t* bad_channel) const;
     void begin_prep(uint32_t k, uint32_t now_us);   // moves + DAC pre-arm + LED
     // Command the stack axis (piezo DAC write or stepper move) and arm the settle gate.
-    // Shared by PREP and the return-to-start move. False = move rejected.
+    // Shared by PREP and the return-to-start move. False = move rejected. A None program
+    // makes no HAL call and only arms the settle gate, at every PREP like a piezo program (the
+    // host sends z_settle_us = 0 for it).
     bool command_stack(int32_t target, uint32_t now_us);
     bool stack_settled(uint32_t now_us);  // in position (stepper) and z_settle_us elapsed
     void finish(uint32_t now_us);         // end of run or cancel: return move, then Done
