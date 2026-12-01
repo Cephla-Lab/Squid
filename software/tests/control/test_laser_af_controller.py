@@ -39,11 +39,15 @@ class Hardware:
     z is moved by a PiezoStage on this microcontroller, or by this stage in a controller made without a piezo.
     """
 
-    def __init__(self, frames, start_z_um=START_Z_UM):
+    def __init__(self, frames, start_z_um=START_Z_UM, stage_travel_um=None):
         self.events = []
         self.laser_is_on = False
         self.position = start_z_um
         self.move_error = None
+        # a stage that stops at the ends of its travel, as the PI stage does, instead of raising
+        self.stage_travel_um = stage_travel_um
+        # the next move stops after this much and raises, as a stage that times out on the way does
+        self.fail_next_move_after_um = None
         # the last frame repeats
         self._frames = itertools.chain(frames, itertools.repeat(frames[-1]))
 
@@ -76,6 +80,10 @@ class Hardware:
     def _move_z_to(self, position_um):
         if self.move_error is not None:
             raise self.move_error
+        if self.fail_next_move_after_um is not None:
+            self.position += self.fail_next_move_after_um
+            self.fail_next_move_after_um = None
+            raise TimeoutError("the stage did not finish its move")
         self.events.append(("move", round(position_um - self.position, 6)))
         self.position = round(position_um, 6)
 
@@ -94,13 +102,16 @@ class Hardware:
         return types.SimpleNamespace(z_mm=self.position / 1000)
 
     def move_z(self, mm):
-        self._move_z_to(self.position + mm * 1000)
+        position_um = self.position + mm * 1000
+        if self.stage_travel_um is not None:
+            position_um = min(max(position_um, self.stage_travel_um[0]), self.stage_travel_um[1])
+        self._move_z_to(position_um)
 
 
 @pytest.fixture
 def make_controller(monkeypatch):
-    def make(frames, with_piezo=True, with_profile=False, start_z_um=START_Z_UM, **settings):
-        hardware = Hardware(frames, start_z_um)
+    def make(frames, with_piezo=True, with_profile=False, start_z_um=START_Z_UM, stage_travel_um=None, **settings):
+        hardware = Hardware(frames, start_z_um, stage_travel_um)
         monkeypatch.setattr(time, "sleep", lambda seconds: hardware.events.append(("sleep", seconds)))
         # a profile that has nothing saved for the objective yet, or no profile at all
         hardware.profile_repo = MagicMock(current_profile="default" if with_profile else None)
@@ -194,6 +205,46 @@ def test_the_search_of_a_stage_covers_its_limits_and_does_not_wait_for_a_piezo(m
     assert (min(hardware.frame_positions_um), max(hardware.frame_positions_um)) == (800.0, 1050.0)
     assert hardware.position == pytest.approx(1000.0)
     assert SETTLE not in hardware.events
+
+
+def test_the_search_ends_at_the_end_of_the_travel_of_a_piezo_a_hair_less_than_a_step_from_it(make_controller):
+    controller, hardware = make_controller([BLANK], start_z_um=9.9999995, search_for_spot=True)
+
+    assert not controller.move_to_target(0.0)
+
+    assert min(hardware.frame_positions_um) == 0.0
+    assert hardware.position == pytest.approx(9.9999995)
+
+
+def test_the_search_of_a_stage_that_stops_at_the_end_of_its_travel_keeps_its_limits_and_returns(make_controller):
+    """The stage takes a move past its travel and stops at the end of it. The search goes by where z is, not by the
+    moves it asked for: it does not go on below, the upper limit is counted from where the move started, and z
+    returns there."""
+    controller, hardware = make_controller(
+        [BLANK],
+        with_piezo=False,
+        start_z_um=1000.0,
+        stage_travel_um=(900.0, 5000.0),
+        search_for_spot=True,
+        search_range_down_um=200.0,
+        search_range_up_um=50.0,
+    )
+
+    assert not controller.move_to_target(0.0)
+
+    assert (min(hardware.frame_positions_um), max(hardware.frame_positions_um)) == (900.0, 1050.0)
+    assert hardware.frame_positions_um.count(900.0) == 1
+    assert hardware.position == pytest.approx(1000.0)
+
+
+def test_z_returns_to_where_the_move_started_when_a_move_of_the_stage_fails_part_way(make_controller):
+    controller, hardware = make_controller([BLANK], with_piezo=False, start_z_um=1000.0, search_for_spot=True)
+    hardware.fail_next_move_after_um = -4.0
+
+    with pytest.raises(TimeoutError):
+        controller.move_to_target(0.0)
+
+    assert hardware.position == pytest.approx(1000.0)
 
 
 def test_move_to_target_reaches_the_target_from_where_the_search_found_the_spot(make_controller):

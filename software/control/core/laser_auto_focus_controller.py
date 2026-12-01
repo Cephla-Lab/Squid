@@ -23,6 +23,8 @@ import squid.logging
 # The z search of an autofocus move steps by this much, and takes a spot within a step and the margin of the reference.
 _SEARCH_STEP_UM = 10
 _SEARCH_ACCEPT_MARGIN_UM = 4
+# z has reached a position when it reads this close to it. A stage that stops at the end of its travel does not.
+_Z_REACHED_TOLERANCE_UM = 1.0
 
 
 class _AFLaserOnTimeout(TimeoutError):
@@ -58,10 +60,6 @@ class LaserAutofocusController(QObject):
 
         self.is_initialized = False
         self._full_sensor_view = False
-
-        # The sum of the z moves this controller has made, in um. A failed autofocus move returns z by the difference
-        # since it started, whichever of the piezo and the stage it moves.
-        self._z_moved_um = 0.0
 
         self.laser_af_properties = LaserAFConfig()
         self.reference_crop = None
@@ -415,22 +413,28 @@ class LaserAutofocusController(QObject):
         x, _ = centroid
         return (x - self.laser_af_properties.x_reference) * self.laser_af_properties.pixel_to_um
 
-    def _search_offsets_um(self) -> List[float]:
-        """Where the search looks, as distances from where z is: down to the lower limit first, then up to the
-        upper one. A piezo cannot leave its travel, so its limits end there."""
-        down_um = self.laser_af_properties.search_range_down_um
-        up_um = self.laser_af_properties.search_range_up_um
+    def _search_positions_um(self) -> Tuple[List[float], List[float]]:
+        """Where the search looks, below and above where z is, nearest first: a step apart, down to the lower limit
+        and up to the upper one. A piezo cannot leave its travel, so its limits end there."""
+        start_um = self._z_um()
+        lowest_um = start_um - self.laser_af_properties.search_range_down_um
+        highest_um = start_um + self.laser_af_properties.search_range_up_um
         if self.piezo is not None:
-            down_um = min(down_um, self.piezo.position)
-            up_um = min(up_um, self.piezo.range_um - self.piezo.position)
+            lowest_um = max(lowest_um, 0.0)
+            highest_um = min(highest_um, self.piezo.range_um)
 
-        def steps(limit_um: float) -> range:
-            return range(1, int((limit_um + 1e-6) // _SEARCH_STEP_UM) + 1)
+        def positions(direction: int, limit_um: float) -> List[float]:
+            # a step that ends within rounding of the limit ends on the limit, and none ends past it
+            steps = int((abs(limit_um - start_um) + 1e-6) // _SEARCH_STEP_UM)
+            stepped = (start_um + direction * _SEARCH_STEP_UM * i for i in range(1, steps + 1))
+            return [
+                max(position_um, limit_um) if direction < 0 else min(position_um, limit_um) for position_um in stepped
+            ]
 
-        return [-_SEARCH_STEP_UM * i for i in steps(down_um)] + [_SEARCH_STEP_UM * i for i in steps(up_um)]
+        return positions(-1, lowest_um), positions(1, highest_um)
 
     def _search_for_spot_in_z(self) -> float:
-        """Look for the spot at the positions of _search_offsets_um. The AF laser must already be on.
+        """Look for the spot at the positions of _search_positions_um, below first. The AF laser must already be on.
 
         The search stops at the first position where a spot is within a step and a margin of the reference: the
         autofocus move goes on from there. A spot further away is not the surface the reference was set on.
@@ -439,26 +443,34 @@ class LaserAutofocusController(QObject):
             float: the displacement in um measured where the search stopped, or float('nan') when no position has
                 such a spot. z stays where the search ended.
         """
-        offsets_um = self._search_offsets_um()
-        self._log.info(f"Starting the z search for the laser spot, at {offsets_um} um from here")
+        below_um, above_um = self._search_positions_um()
+        self._log.info(f"Starting the z search for the laser spot, at {below_um + above_um} um")
 
-        moved_um = 0.0
-        for offset_um in offsets_um:
-            self._move_z_and_settle(offset_um - moved_um)
-            moved_um = offset_um
+        for positions_um in (below_um, above_um):
+            for position_um in positions_um:
+                self._move_z_to(position_um)
+                if abs(self._z_um() - position_um) > _Z_REACHED_TOLERANCE_UM:
+                    self._log.warning(
+                        f"Z search: z stopped at {self._z_um():.1f} um on the way to {position_um:.1f} um, "
+                        "not searching further that way"
+                    )
+                    break
 
-            result = self._get_laser_spot_centroid()
-            if result is None:
-                self._log.info(f"Z search: no spot at {offset_um:+.0f} um")
-                continue
+                result = self._get_laser_spot_centroid()
+                if result is None:
+                    self._log.info(f"Z search: no spot at {position_um:.1f} um")
+                    continue
 
-            displacement_um = self._displacement_um(result)
-            if abs(displacement_um) <= _SEARCH_STEP_UM + _SEARCH_ACCEPT_MARGIN_UM:
-                self._log.info(f"Z search: spot found at {offset_um:+.0f} um, displacement {displacement_um:.1f} um")
-                return displacement_um
-            self._log.info(
-                f"Z search: the spot at {offset_um:+.0f} um is {displacement_um:.1f} um from the reference, not taken"
-            )
+                displacement_um = self._displacement_um(result)
+                if abs(displacement_um) <= _SEARCH_STEP_UM + _SEARCH_ACCEPT_MARGIN_UM:
+                    self._log.info(
+                        f"Z search: spot found at {position_um:.1f} um, displacement {displacement_um:.1f} um"
+                    )
+                    return displacement_um
+                self._log.info(
+                    f"Z search: the spot at {position_um:.1f} um is {displacement_um:.1f} um from the reference, "
+                    "not taken"
+                )
 
         self._log.warning("Spot not found during z search")
         return float("nan")
@@ -467,7 +479,8 @@ class LaserAutofocusController(QObject):
         """Move the stage to reach a target displacement from reference position.
 
         A move that fails, or raises, returns z to where it started: the search and the move to the target may
-        both have moved it.
+        both have moved it. It goes by where z is, not by the moves that were asked for, so a stage that stopped at
+        the end of its travel, or part way through a move that failed, returns too.
 
         Args:
             target_um: Target displacement in micrometers
@@ -481,18 +494,18 @@ class LaserAutofocusController(QObject):
             self._log.warning("Cannot move to target - reference not set")
             return False
 
-        z_moved_at_start_um = self._z_moved_um
+        start_z_um = self._z_um()
         try:
             succeeded = self._measure_and_move_to_target(target_um)
         except Exception:
             try:
-                self._move_z_and_settle(z_moved_at_start_um - self._z_moved_um)
+                self._move_z_to(start_z_um)
             except Exception:
                 self._log.exception("Failed to return z to where the autofocus move started")
             raise
         if not succeeded:
             # The acquisition goes on from here when autofocus fails.
-            self._move_z_and_settle(z_moved_at_start_um - self._z_moved_um)
+            self._move_z_to(start_z_um)
         return succeeded
 
     def _measure_and_move_to_target(self, target_um: float) -> bool:
@@ -527,7 +540,16 @@ class LaserAutofocusController(QObject):
             self.signal_piezo_position_update.emit()
         else:
             self.stage.move_z(um_to_move / 1000)
-        self._z_moved_um += um_to_move
+
+    def _z_um(self) -> float:
+        """Where z is, in um: the position of the piezo if there is one, else of the stage."""
+        if self.piezo is not None:
+            return self.piezo.position
+        return self.stage.get_pos().z_mm * 1000
+
+    def _move_z_to(self, z_um: float) -> None:
+        """Move z to a position, from where it is, and wait for the piezo to settle."""
+        self._move_z_and_settle(z_um - self._z_um())
 
     def _move_z_and_settle(self, um_to_move: float) -> None:
         """Move z, then wait for the piezo to settle before the next frame. No move for 0."""

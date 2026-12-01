@@ -28,6 +28,21 @@ def spot_frame(x_px=SPOT_X_PX, shape=FRAME_SHAPE, y_px=SPOT_Y_PX):
     return np.round(255 * np.outer(gy, gx)).astype(np.uint8)
 
 
+class Stage:
+    """A z stage that knows where it is, and records its moves."""
+
+    def __init__(self):
+        self.z_mm = 1.0
+        self.moves_mm = []
+
+    def get_pos(self):
+        return SimpleNamespace(z_mm=self.z_mm)
+
+    def move_z(self, mm):
+        self.moves_mm.append(mm)
+        self.z_mm += mm
+
+
 def make_controller(frames):
     """A controller with a reference set from a spot frame; get_new_frame then returns `frames` in turn."""
     live = SimpleNamespace(microscope=SimpleNamespace(config_repo=SimpleNamespace(current_profile=None)))
@@ -35,7 +50,7 @@ def make_controller(frames):
         microcontroller=MagicMock(),
         camera=MagicMock(),
         liveController=live,
-        stage=MagicMock(),
+        stage=Stage(),
         piezo=None,
         objectiveStore=None,
     )
@@ -121,6 +136,6 @@ def test_move_to_target_fails_and_moves_back_on_a_blank_verification_frame():
 
     assert not ctrl.move_to_target(0.0)
 
-    moves_mm = [c.args[0] for c in ctrl.stage.move_z.call_args_list]
+    moves_mm = ctrl.stage.moves_mm
     assert len(moves_mm) == 2
     assert moves_mm[0] == pytest.approx(-moves_mm[1])
