@@ -196,19 +196,36 @@ if __name__ == "__main__":
         app.aboutToQuit.connect(control_server.stop)
 
         def start_control_server_if_needed():
-            """Start the control server if not already running."""
+            """Start the control server if not already running. Raises OSError when it cannot take its port."""
             if not control_server.is_running():
                 control_server.start()
                 log.info(f"MCP control server started on {CONTROL_SERVER_HOST}:{CONTROL_SERVER_PORT}")
                 return True
             return False
 
+        def start_control_server_or_tell_the_user() -> bool:
+            """For a menu entry and for --start-server. True: the server runs after the call. False: it could not
+            start (a different program has its port), and the user got the reason."""
+            try:
+                start_control_server_if_needed()
+            except OSError as e:
+                log.error(f"The MCP control server could not start on {CONTROL_SERVER_HOST}:{CONTROL_SERVER_PORT}: {e}")
+                QMessageBox.warning(
+                    win,
+                    "MCP Control Server",
+                    f"The control server could not start on port {CONTROL_SERVER_PORT}: {e}.\n\n"
+                    "A different program can have the port (a second Squid, for example). "
+                    "Close that program and enable the server again.",
+                )
+                return False
+            return True
+
         # Load cached Anthropic API key for Claude Code
         load_claude_api_key_from_cache()
 
         # Auto-start server if --start-server flag is provided
         if args.start_server:
-            start_control_server_if_needed()
+            start_control_server_or_tell_the_user()
 
         # Add MCP menu items to Settings menu
         settings_menu = None
@@ -228,8 +245,9 @@ if __name__ == "__main__":
 
             def on_control_server_toggled(checked):
                 if checked:
-                    start_control_server_if_needed()
-                else:
+                    if not start_control_server_or_tell_the_user():
+                        control_server_action.setChecked(False)  # the entry shows what is true
+                elif control_server.is_running():
                     control_server.stop()
                     log.info("MCP control server stopped")
 
@@ -294,9 +312,10 @@ if __name__ == "__main__":
                         open_api_key_dialog()
                         api_key = control._def.ANTHROPIC_API_KEY
 
-                # Start control server if not running
-                if start_control_server_if_needed():
-                    control_server_action.setChecked(True)
+                # Start control server if not running. Claude Code needs it: with no server, do not launch.
+                if not start_control_server_or_tell_the_user():
+                    return
+                control_server_action.setChecked(True)
 
                 # Get the directory containing .mcp.json
                 working_dir = os.path.dirname(os.path.abspath(__file__))
