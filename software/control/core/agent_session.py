@@ -172,19 +172,22 @@ class AgentSession:
                 raise AgentSessionRefused("no agent session")
             if old is SessionState.HUMAN:
                 return old
-            if old is SessionState.AGENT:
-                self._state = SessionState.STOPPING
-                self._stop_target = then
-                self._stop_cause = cause
-                self._unlocked_anyway = False
-            elif then is SessionState.NONE:  # already stopping: an end wins over a take over
-                self._stop_target = SessionState.NONE
-                self._stop_cause = cause
-                return old
-            else:
-                return old
-        self._notify(old, SessionState.STOPPING)
+            self._stop_locked(then, cause)
+        if old is SessionState.AGENT:
+            self._notify(old, SessionState.STOPPING)
         return SessionState.STOPPING
+
+    def _stop_locked(self, then: SessionState, cause: str) -> None:
+        """The agent drives, or a stop is in progress: go to STOPPING with the target `then`. Called with the lock
+        held."""
+        if self._state is SessionState.AGENT:
+            self._state = SessionState.STOPPING
+            self._stop_target = then
+            self._stop_cause = cause
+            self._unlocked_anyway = False
+        elif then is SessionState.NONE:  # already stopping: an end wins over a take over
+            self._stop_target = SessionState.NONE
+            self._stop_cause = cause
 
     def finish_stop(self, snapshot: Optional[dict], unlocked_anyway: bool = False) -> SessionState:
         """The stop sequence calls this when nothing of the agent is in progress any more. snapshot is None if the
@@ -217,6 +220,9 @@ class AgentSession:
         self._notify(SessionState.HUMAN, SessionState.AGENT)
 
     def end(self) -> SessionState:
+        """End the session. Returns the state after: NONE when a human drove, STOPPING when the agent did (the
+        session then ends when its stop finishes). The state is read and changed under one lock: a stop that
+        finishes on a different thread at the same moment cannot come between, and leave a human who still drives."""
         with self._lock:
             old = self._state
             if old is SessionState.NONE:
@@ -224,10 +230,12 @@ class AgentSession:
             if old is SessionState.HUMAN:
                 self._state = SessionState.NONE
                 self._clear_session()
-        if old is SessionState.HUMAN:
-            self._notify(SessionState.HUMAN, SessionState.NONE)
-            return SessionState.NONE
-        return self.request_stop(SessionState.NONE, "end")
+            else:
+                self._stop_locked(SessionState.NONE, "end")
+            new = self._state
+        if new is not old:
+            self._notify(old, new)
+        return new
 
     def _clear_session(self) -> None:
         """Called with the lock held."""

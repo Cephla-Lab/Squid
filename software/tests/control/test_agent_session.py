@@ -24,6 +24,25 @@ def stopped_for_human(session: AgentSession, snapshot=None) -> AgentSession:
     return session
 
 
+class LockWithAGap:
+    """The lock of a session. Right after it is free for the first time, it runs one action: what a different
+    thread does in the moment between two locked steps of one method."""
+
+    def __init__(self, between) -> None:
+        self._lock = threading.Lock()
+        self._between = between
+
+    def __enter__(self):
+        self._lock.acquire()
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self._lock.release()
+        between, self._between = self._between, None
+        if between is not None:
+            between()
+
+
 def test_read_commands_and_session_commands():
     assert is_read_command("ping") and is_read_command("get_position") and not is_read_command("move_to")
     assert SESSION_COMMANDS == {"begin_agent_session", "take_over", "hand_back", "end_agent_session"}
@@ -120,6 +139,30 @@ def test_end_during_stopping_changes_the_target_and_end_from_human_is_direct():
     assert s.end() is SessionState.NONE
     with pytest.raises(AgentSessionRefused, match="no agent session"):
         s.end()
+
+
+def test_an_end_is_not_lost_when_the_stop_of_a_take_over_finishes_at_the_same_moment():
+    """The window finishes the stop of a take over on its thread while the control server ends the session on a
+    different one. The session ends: the caller of end() must not find a human who still drives."""
+    s = AgentSession()
+    s.begin()
+    s.request_stop(SessionState.HUMAN, "take over")
+    s._lock = LockWithAGap(lambda: s.finish_stop({}))
+    s.end()
+    assert s.state is SessionState.NONE and s.session_id is None
+
+
+def test_an_end_is_not_lost_when_a_whole_take_over_happens_at_the_same_moment():
+    s = AgentSession()
+    s.begin()
+
+    def take_over_and_finish():
+        s.request_stop(SessionState.HUMAN, "take over")
+        s.finish_stop({})
+
+    s._lock = LockWithAGap(take_over_and_finish)
+    assert s.end() is SessionState.STOPPING
+    assert s.state is SessionState.NONE and s.session_id is None
 
 
 def test_hand_back_stores_after_note_and_count():
