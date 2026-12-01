@@ -6,7 +6,7 @@ LITERALS = ["#C2C2FF", "#C2FFC2", "color: #666", "color: gray", "#CC0000", "#e74
 LITERALS += ["#b00020", "#2e7d32", "color: green", "color: red", "#c0392b"]
 
 SCANNED = (
-    "widgets.py",
+    "widgets/__init__.py",
     "gui_hcs.py",
     "laser_engine_widget.py",
     "laser_engine_v2_widget.py",
