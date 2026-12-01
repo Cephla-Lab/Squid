@@ -22,10 +22,12 @@ jobs:
       # Let every shard finish, so one run lists all the failures.
       fail-fast: false
       matrix:
-        # PROBE (this branch only): the one shard that crashes, in nine variants (tests/conftest.py).
+        # PROBE (this branch only), round 2. No Python file differs from the tree that crashes. The one shard
+        # that crashes runs three times as it is, with a native backtrace of every thread from the core dump,
+        # and twice with Python's automatic garbage collection switched off.
         ubuntu: ["24.04"]
         part: ["3/3"]
-        probe: ["plain", "log", "alone", "q1", "q2", "q3", "q4", "drop3", "last3"]
+        probe: ["core1", "core2", "core3", "nogc1", "nogc2"]
     env:
         DISPLAY: ":99.0"
         # 24.04's Python is externally managed (PEP 668): the pip calls in the steps below need this, as
@@ -65,29 +67,39 @@ jobs:
         # The setup script installs the latest tensorstore; CI keeps master's pinned version.
         # No numpy pin: this branch's stack (napari 0.7, opencv 5) needs NumPy 2.
         run: python3 -m pip install "tensorstore==0.1.78"
+      - name: Keep core dumps as files, and install gdb
+        run: |
+          sudo mkdir -p /tmp/cores && sudo chmod 777 /tmp/cores
+          sudo sysctl -w kernel.core_pattern=/tmp/cores/core.%e.%p
+          sudo apt-get install -y gdb
       - name: Run the tests
-        # SQUID_PYTEST_HARD_EXIT: belt-and-braces against segfaults during
-        # interpreter shutdown AFTER all tests pass (Qt destructor order vs
-        # Python GC — the same crash main_hcs.py avoids with os._exit()). The
-        # conftest hook hard-exits with pytest's real status once the session
-        # is complete, so real test failures still fail the step.
-        if: matrix.part != 'gui'
-        run: python3 -m pytest --ignore=tests/control/test_HighContentScreeningGui.py --ignore=tests/control/test_objective_swap_gui.py
+        # The command and its environment are those of the tree that crashes; only the core size limit is new.
+        if: startsWith(matrix.probe, 'core')
+        run: |
+          ulimit -c unlimited
+          python3 -m pytest --ignore=tests/control/test_HighContentScreeningGui.py --ignore=tests/control/test_objective_swap_gui.py
         working-directory: ./software
         env:
           SQUID_PYTEST_HARD_EXIT: "1"
           SQUID_TEST_SHARD: ${{ matrix.part }}
-          SQUID_PROBE: ${{ matrix.probe }}
-          SQUID_PROBE_LOG: ${{ runner.temp }}/squid_probe.log
-      - name: Print the probe log
-        if: always() && matrix.probe == 'log'
+      - name: Run the tests with automatic garbage collection off
+        if: startsWith(matrix.probe, 'nogc')
         run: |
-          echo "===== threads that tests left behind ====="
-          grep -E "^  LEFT THREADS" "$RUNNER_TEMP/squid_probe.log" || true
-          echo "===== widgets left behind, per test file ====="
-          grep -E "^  LEFT WIDGETS" "$RUNNER_TEMP/squid_probe.log" | sed -E 's/^  LEFT WIDGETS by ([^:]+)::.*/\1/' | sort | uniq -c || true
-          echo "===== the last 80 lines ====="
-          tail -n 80 "$RUNNER_TEMP/squid_probe.log"
+          ulimit -c unlimited
+          python3 -c "import gc, sys; gc.disable(); import pytest; sys.exit(pytest.main(['--ignore=tests/control/test_HighContentScreeningGui.py', '--ignore=tests/control/test_objective_swap_gui.py']))"
+        working-directory: ./software
+        env:
+          SQUID_PYTEST_HARD_EXIT: "1"
+          SQUID_TEST_SHARD: ${{ matrix.part }}
+      - name: Native backtrace of every thread, from the core dump
+        if: failure()
+        run: |
+          ls -la /tmp/cores || true
+          for core in /tmp/cores/core.*; do
+            [ -f "$core" ] || continue
+            echo "===== $core ====="
+            gdb -q -batch -ex "info threads" -ex "thread apply all bt 45" "$(readlink -f "$(command -v python3)")" "$core" 2>&1 | head -n 700
+          done
       - name: Run the GUI test in its own process
         if: matrix.part == 'gui'
         # Own invocation: the full-application GUI test leaves Qt/thread state
