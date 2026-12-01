@@ -322,6 +322,112 @@ def test_close_forces_the_end_of_a_notebook_that_ignores_the_request_when_its_wr
         kill_child(pid_file)
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="a process group of POSIX")
+def test_a_close_during_an_end_that_already_runs_waits_for_that_end(tmp_path, monkeypatch):
+    """A start that gave up ends the programs on its own thread, and Squid closes at that moment. The close must
+    not return before that end is done: Squid exits right after its close, and a notebook that ignores the request
+    to end would then stay, because the forced end was never sent."""
+    import control.agent_notebook_launcher as launcher
+
+    monkeypatch.setattr(launcher, "END_WAIT_S", 1.5)
+    port = free_port()
+    url = f"http://127.0.0.1:{port}/"
+    ignores = "import signal\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\n" + PAGE_PROGRAM
+    command, pid_file = wrapper_command(tmp_path, port, page_program=ignores)
+    notebook, events = make(command, url, tmp_path)
+    try:
+        assert notebook.open() is None
+        gave_up = threading.Thread(target=notebook._end_process)  # as the thread of a start that gave up
+        gave_up.start()
+        time.sleep(0.5)  # the wrapper ended at the request; the end waits for the notebook, which ignores it
+        notebook.close()
+        assert not notebook_answers(url)  # at the return of close(), with no wait
+        gave_up.join(10)
+    finally:
+        kill_child(pid_file)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="a process group of POSIX")
+def test_no_signal_goes_to_the_group_after_squid_took_the_exit_code_of_its_first_program(tmp_path, monkeypatch):
+    """While Squid has not taken the exit code of the program that it started, the number of its process group
+    cannot go to a different program. After it, it can. So the exit code is taken last, after each signal."""
+    import control.agent_notebook_launcher as launcher
+
+    monkeypatch.setattr(launcher, "END_WAIT_S", 0.5)
+    port = free_port()
+    url = f"http://127.0.0.1:{port}/"
+    ignores = "import signal\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\n" + PAGE_PROGRAM
+    command, pid_file = wrapper_command(tmp_path, port, page_program=ignores)
+    notebook, events = make(command, url, tmp_path)
+    try:
+        assert notebook.open() is None
+        order = []
+        killpg, wait = os.killpg, notebook.process.wait
+
+        def noted_killpg(pgid, sig):
+            order.append("signal")
+            return killpg(pgid, sig)
+
+        def noted_wait(*args, **kwargs):
+            code = wait(*args, **kwargs)
+            order.append("exit code")
+            return code
+
+        monkeypatch.setattr(launcher.os, "killpg", noted_killpg)
+        notebook.process.wait = noted_wait
+        notebook.close()
+        assert no_answer_within(url)
+        assert order.count("exit code") == 1 and order[-1] == "exit code", order
+        assert order.count("signal") == 2  # the request to end, and the forced end
+    finally:
+        kill_child(pid_file)
+
+
+def test_a_page_that_is_ready_when_squid_has_closed_is_not_opened(tmp_path, monkeypatch):
+    import control.agent_notebook_launcher as launcher
+
+    port = free_port()
+    url = f"http://127.0.0.1:{port}/"
+    (tmp_path / "page.py").write_text(PAGE_PROGRAM)
+    notebook, events = make(f'"{sys.executable}" "{tmp_path / "page.py"}" {port}', url, tmp_path)
+    runs = launcher.notebook_runs
+
+    def runs_and_squid_closes(address, *args, **kwargs):
+        ready = runs(address, *args, **kwargs)
+        if ready:
+            notebook.close()  # the person confirmed the exit of Squid while the page got ready
+        return ready
+
+    monkeypatch.setattr(launcher, "notebook_runs", runs_and_squid_closes)
+    reason = notebook.open()
+    assert reason is not None and "Squid closes" in reason
+    assert not [event for event in events if event.startswith("open ")]
+
+
+def test_an_address_that_sends_the_question_on_is_not_the_notebook(page_that_runs):
+    """A different program at the address can answer with a redirect to a notebook. It is not the notebook, and the
+    question does not follow it (a redirect with a body that does not end would hold the question)."""
+    port = free_port()
+
+    class SendsOn(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(302)
+            self.send_header("Location", page_that_runs + "api/service")
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", port), SendsOn)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        assert notebook_runs(page_that_runs)
+        assert not notebook_runs(f"http://127.0.0.1:{port}/")
+        assert notebook_answers(f"http://127.0.0.1:{port}/")  # a program is there
+    finally:
+        server.shutdown()
+
+
 def test_a_program_that_does_not_end_does_not_stop_the_close_of_squid(tmp_path, monkeypatch):
     # close() runs while Squid closes. A program that survives the forced end is reported, not raised: the rest
     # of the close of Squid (the hardware) must still run.
@@ -341,6 +447,8 @@ def test_a_program_that_does_not_end_does_not_stop_the_close_of_squid(tmp_path, 
             raise subprocess.TimeoutExpired("notebook", timeout)
 
     monkeypatch.setattr(launcher, "_end", lambda process, force: DoesNotEnd.signals.append(force))
+    monkeypatch.setattr(launcher, "_group_has_a_live_program", lambda pgid: True)
+    monkeypatch.setattr(launcher, "END_WAIT_S", 0.2)
     notebook = make("", f"http://127.0.0.1:{free_port()}/", tmp_path)[0]
     notebook.process = DoesNotEnd()
     notebook.close()  # no exception

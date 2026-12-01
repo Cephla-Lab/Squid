@@ -24,6 +24,8 @@ import urllib.request
 from datetime import datetime
 from typing import Callable, List, Optional, Union
 
+import psutil
+
 import squid.logging
 
 LOG_FILE_NAME = "agent_notebook.log"
@@ -31,6 +33,7 @@ SERVICE_PATH = "api/service"  # after the address of the page: what the program 
 NOTEBOOK_ROLE = "agent-notebook"
 SERVICE_ANSWER_MAX_BYTES = 64 * 1024  # the answer at api/service is a small JSON object
 START_WAIT_S = 20.0  # how long the program gets to answer at its page
+SQUID_CLOSES = "Squid closes: the page of the notebook was not opened."
 END_WAIT_S = 5.0  # how long the programs get to end when asked, and again after a forced end
 
 
@@ -61,10 +64,22 @@ def command_from_setting(
     return [part.replace("{timestamp}", stamp) for part in shlex.split(setting, posix=True)]
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """An answer that sends the question to a different address is an answer of a program that is not the notebook.
+    The question does not follow it: the address in it is not the address of the setting, and urllib reads the
+    whole body of such an answer first, with no time limit of its own."""
+
+    def redirect_request(self, *args, **kwargs):
+        return None  # urllib then gives the answer as an HTTPError
+
+
+_ask = urllib.request.build_opener(_NoRedirect).open
+
+
 def notebook_answers(url: str, timeout_s: float = 0.5) -> bool:
     """True when a program answers at the address of the page (with any HTTP status)."""
     try:
-        with urllib.request.urlopen(url, timeout=timeout_s):
+        with _ask(url, timeout=timeout_s):
             return True
     except urllib.error.HTTPError:
         return True
@@ -76,7 +91,7 @@ def notebook_runs(url: str, timeout_s: float = 0.5) -> bool:
     """True only when the program at the address says that it is the notebook. A different program that answers
     there, and no answer, are both False."""
     try:
-        with urllib.request.urlopen(url.rstrip("/") + "/" + SERVICE_PATH, timeout=timeout_s) as response:
+        with _ask(url.rstrip("/") + "/" + SERVICE_PATH, timeout=timeout_s) as response:
             # The answer is a small JSON object. An answer that is longer, or that does not end in time, is not it.
             deadline = time.monotonic() + timeout_s
             body = b""
@@ -114,6 +129,8 @@ class AgentNotebook:
         # starts (then it does not start) or after (then close() ends it).
         self._lock = threading.Lock()
         self._closed = False
+        # One end of the programs at a time, and no look at the exit code of the program during it (_end_process).
+        self._ending = threading.Lock()
 
     def open(self) -> Optional[str]:
         """Open the page of the notebook. Squid starts the control server each time (the agent of the notebook
@@ -123,7 +140,7 @@ class AgentNotebook:
         Returns None, or the reason why there is no page (for a message to the user). It can take wait_s: do not
         call it on the GUI thread."""
         runs = notebook_runs(self._url)
-        if not runs and self.process is not None and self.process.poll() is None:
+        if not runs and self.process is not None and self._exit_code() is None:
             # The program that this Squid started runs and is busy. A second program would take its place here,
             # and the close of Squid would then not end the first one.
             return f"The notebook program that Squid started runs, but it does not answer at {self._url}. Try again."
@@ -164,17 +181,28 @@ class AgentNotebook:
                 return f"The notebook program could not start ({program}): {e}"
         deadline = time.monotonic() + self._wait_s
         while time.monotonic() < deadline:
-            code = self.process.poll()
+            if self._closed:
+                return SQUID_CLOSES
+            code = self._exit_code()
             if code is not None:
                 return self._failure(f"The notebook program ended with code {code}.")
             if notebook_runs(self._url):
-                self._open_page(self._url)
+                with self._lock:  # close() takes this lock for its flag: after it, no page opens
+                    if self._closed:
+                        return SQUID_CLOSES
+                    self._open_page(self._url)
                 return None
             time.sleep(0.2)
         self._end_process()
         return self._failure(
             f"The notebook page did not answer at {self._url} in {self._wait_s:g} s; the program was ended."
         )
+
+    def _exit_code(self) -> Optional[int]:
+        """The exit code of the program that Squid started, or None while it runs. Not during an end of the
+        programs: the look takes the exit code, and the end must be the one that takes it (_end_process)."""
+        with self._ending:
+            return self.process.poll()
 
     def _failure(self, text: str) -> str:
         tail = read_log_tail(self._log_path)
@@ -197,38 +225,59 @@ class AgentNotebook:
         starts the notebook and ends). On Windows only the program itself ends.
 
         A program whose end Squid saw before (open() gave its exit code) gets no signal: the number of its process
-        group can belong to a different program by now."""
-        process = self.process
-        if process is None or process.returncode is not None:
-            return
-        for force in (False, True):
-            _end(process, force)
-            if _ends_in(process, END_WAIT_S):
+        group can belong to a different program by now. For the same reason this takes the exit code of the
+        program LAST, after each signal: while the exit code is not taken, the system keeps the number.
+
+        One end at a time. A close of Squid that comes during an end on the thread of a start waits for it, so
+        Squid does not exit between the request to end and the forced end."""
+        with self._ending:
+            process = self.process
+            if process is None or process.returncode is not None:
                 return
-        # Reported, not raised: this runs while Squid closes, and the rest of its close must still run.
-        squid.logging.get_logger(__name__).error(
-            f"The notebook program (pid {process.pid}), or a program that it started, did not end after a forced end"
-        )
+            try:
+                for force in (False, True):
+                    _end(process, force)
+                    if _all_ended_in(process, END_WAIT_S):
+                        return
+                # Reported, not raised: this runs while Squid closes, and the rest of its close must still run.
+                squid.logging.get_logger(__name__).error(
+                    f"The notebook program (pid {process.pid}), or a program that it started, did not end after a "
+                    "forced end"
+                )
+            finally:
+                try:
+                    process.wait(timeout=1.0)  # the exit code: from here the number of the group is not ours
+                except subprocess.TimeoutExpired:
+                    pass  # it did not end: reported above
 
 
-def _ends_in(process: subprocess.Popen, timeout_s: float) -> bool:
-    """Wait at most timeout_s for the end of the program and, on Linux and macOS, of each program in its process
-    group. True when they all ended."""
-    deadline = time.monotonic() + timeout_s
-    try:
-        process.wait(timeout_s)
-    except subprocess.TimeoutExpired:
-        return False
-    if sys.platform == "win32":
-        return True
-    while True:
+def _group_has_a_live_program(pgid: int) -> bool:
+    """True while a program of the process group runs. A program that ended and whose exit code nobody took yet
+    (the system keeps it in its table) does not count."""
+    for pid in psutil.pids():
         try:
-            os.killpg(process.pid, 0)  # signal 0: only asks whether the group still has a program
-        except (ProcessLookupError, PermissionError):  # macOS: PermissionError for a group of ended programs
-            return True
+            if os.getpgid(pid) == pgid and psutil.Process(pid).status() != psutil.STATUS_ZOMBIE:
+                return True
+        except (ProcessLookupError, PermissionError, psutil.Error):
+            continue  # it ended in this moment, or it is a program of a different user
+    return False
+
+
+def _all_ended_in(process: subprocess.Popen, timeout_s: float) -> bool:
+    """Wait at most timeout_s until the program and, on Linux and macOS, each program of its process group ended.
+    On Linux and macOS it does not take the exit code of the program (see _end_process)."""
+    if sys.platform == "win32":
+        try:
+            process.wait(timeout_s)
+        except subprocess.TimeoutExpired:
+            return False
+        return True
+    deadline = time.monotonic() + timeout_s
+    while _group_has_a_live_program(process.pid):
         if time.monotonic() >= deadline:
             return False
         time.sleep(0.05)
+    return True
 
 
 def _end(process: subprocess.Popen, force: bool) -> None:
