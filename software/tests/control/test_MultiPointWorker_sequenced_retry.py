@@ -31,6 +31,11 @@ from control.core.sequenced_acquisition import ControllerDidNotStop
 from control.sequencer_program import SeqError, SeqState, SequencerStatus
 
 
+class _Frame(SimpleNamespace):
+    """A camera frame. A subclass, so that a test can watch one being released (SimpleNamespace itself takes no
+    weak references)."""
+
+
 class FakeCamera:
     """Delivers frames to the worker's callback, each stamped with the run of the stream it was read in.
 
@@ -48,7 +53,7 @@ class FakeCamera:
         return self.generation
 
     def emit(self, frame_id: int, origin: str, *, in_flight: bool = False) -> None:
-        frame = SimpleNamespace(frame_id=frame_id, frame=origin, stream_generation=self.generation)
+        frame = _Frame(frame_id=frame_id, frame=origin, stream_generation=self.generation)
         if in_flight:
             self.in_flight.append(frame)
         else:
@@ -234,15 +239,6 @@ def test_a_burst_that_fails_for_another_reason_during_an_abort_is_still_logged_a
     assert [call for call in w._log.warning.call_args_list if "failed and was discarded" in str(call)]
 
 
-class _WatchedFrame:
-    """A camera frame whose release can be watched (SimpleNamespace takes no weak references)."""
-
-    def __init__(self, frame_id: int, stream_generation: int):
-        self.frame_id = frame_id
-        self.frame = f"frame {frame_id}"
-        self.stream_generation = stream_generation
-
-
 def test_a_finished_burst_is_held_by_its_caller_alone():
     """A burst is hundreds of full frames. Once _run_sequenced_burst has returned it, nothing in the worker may
     still hold it: the caller hands it to the dispatcher and drops it, and that has to free the frames.
@@ -250,11 +246,7 @@ def test_a_finished_burst_is_held_by_its_caller_alone():
     w = _bare_worker()
     w.microcontroller.seq_status = SequencerStatus(SeqState.DONE, SeqError.NONE, 0, 3)
 
-    def run(*args):
-        for i in range(3):
-            w._image_callback(_WatchedFrame(100 + i, w.camera.generation))
-
-    w.microcontroller.seq_run.side_effect = run
+    w.microcontroller.seq_run.side_effect = lambda *args: [w.camera.emit(100 + i, f"z{i}") for i in range(3)]
 
     frames, reason = w._run_sequenced_burst(_captures(3), 1000, None)
     assert reason is None and len(frames) == 3

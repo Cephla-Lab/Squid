@@ -1647,13 +1647,11 @@ class MultiPointWorker:
             self._pending_captures.drop_remaining()
             self._ready_for_next_trigger.set()
 
-        reason = burst_failure_reason(
-            self.microcontroller.seq_status, expected=len(captures), received=len(collected), first_gap=first_gap
-        )
+        status = self.microcontroller.seq_status
+        reason = burst_failure_reason(status, expected=len(captures), received=len(collected), first_gap=first_gap)
         if reason is None and run_error is not None:
             reason = f"the controller reported an error: {run_error}"
         if reason is not None:
-            status = self.microcontroller.seq_status
             cancelled_by_abort = self.abort_requested_fn() and status is not None and status.error == SeqError.CANCELED
             return self._discard_failed_burst(reason, cancelled_by_abort=cancelled_by_abort)
         return collected, None
