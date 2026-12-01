@@ -728,7 +728,7 @@ class LaserAutofocusController(QObject):
             remove_background: Remove the background with a top-hat filter before detection
             use_center_crop: (width, height) of a crop around the centre of the frame to detect in
             on_strip: The frame is the detection strip, where the spot is near the centre row. False for the search
-                on the whole sensor, where it can be on any row.
+                of Initialize, in a crop of the whole sensor, where it can be on any row.
 
         Returns:
             Optional[Tuple[float, float]]: (x,y) coordinates of spot centroid, or None if detection fails

@@ -3922,10 +3922,10 @@ class LaserAutofocusSettingWidget(QWidget):
         self._add_spinbox(line_profile_layout, "Filter Sigma:", "filter_sigma", 0, 100, 1, allow_none=True)
 
         connected_components_layout = QVBoxLayout()
-        self._add_spinbox(connected_components_layout, "Threshold (0-255):", "cc_threshold", 0, 255, 0)
+        self._add_spinbox(connected_components_layout, "Threshold (0-255):", "cc_threshold", 0, 255, 1)
         self._add_spinbox(connected_components_layout, "Min Area (pixels):", "cc_min_area", 1, 100000, 0)
         self._add_spinbox(connected_components_layout, "Max Area (pixels):", "cc_max_area", 1, 10000000, 0, 1000)
-        self._add_spinbox(connected_components_layout, "Row Tolerance (pixels):", "cc_row_tolerance", 1, 2000, 0)
+        self._add_spinbox(connected_components_layout, "Row Tolerance (pixels):", "cc_row_tolerance", 1, 2000, 1)
         self._add_spinbox(connected_components_layout, "Max Aspect Ratio:", "cc_max_aspect_ratio", 1.0, 100.0, 1, 0.5)
         self._add_spinbox(connected_components_layout, "Filter Sigma (0: none):", "cc_filter_sigma", 0, 100, 1)
 

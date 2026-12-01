@@ -578,8 +578,8 @@ The connected-components detector:
 2. Takes the connected regions of pixels brighter than `cc_threshold` (of 255).
 3. Accepts a region as a spot if its area is between `cc_min_area` and `cc_max_area` pixels, its centre is within
    `cc_row_tolerance` rows of the centre row of the detection strip, and the longer side of its bounding box is at most
-   `cc_max_aspect_ratio` times the shorter. Initialize looks for the spot on the whole sensor, and does not check the
-   row there.
+   `cc_max_aspect_ratio` times the shorter. Initialize looks for the spot in a crop around the centre of the whole
+   sensor (`initialize_crop_width` by `initialize_crop_height`), and does not check the row there.
 4. Picks among the spots by `spot_detection_mode`, and returns the intensity-weighted centroid of that region.
 
 With this detector, the alignment check after an autofocus move filters the two crops it compares with
@@ -590,8 +590,9 @@ The threshold is a brightness, not a share of the brightest pixel. A spot bright
 into one region larger than `cc_max_area` is not accepted, and a smaller region beside it can be picked instead: lower
 the exposure of the focus camera, or raise `cc_max_area`.
 
-A machine's `.ini` sets the detector and the settings that a new profile starts with, as for the other laser AF settings:
-`laser_af_spot_detector`, and `laser_af_cc_threshold` to `laser_af_cc_filter_sigma`.
+A machine's `.ini` sets the values that the connected-components settings start with, as for the other laser AF
+settings: `laser_af_cc_threshold` to `laser_af_cc_filter_sigma`. It does not choose the detector, which is `line_profile`
+until connected components is chosen in the panel for an objective.
 
 A profile saved before there were two detectors names none, and keeps the line profile and its settings. A release from
 before `spot_detector` treats a profile saved with it as missing, like one saved with `multi_left`.

@@ -134,6 +134,17 @@ def test_initialize_keeps_the_settings_of_the_detector_that_is_not_chosen(make_p
     assert (applied.y_window, applied.min_peak_width, applied.cc_max_area) == (80, 8.0, 9000)
 
 
+def test_initialize_does_not_round_settings_that_were_not_edited(make_panel):
+    """Initialize applies what every box shows, also for the detector that is not chosen."""
+    panel = make_panel(cc_threshold=7.5, cc_row_tolerance=30.5, cc_max_aspect_ratio=2.5, cc_filter_sigma=1.5)
+
+    panel.apply_and_initialize()
+
+    applied = panel.laserAutofocusController.laser_af_properties
+    assert (applied.cc_threshold, applied.cc_row_tolerance) == (7.5, 30.5)
+    assert (applied.cc_max_aspect_ratio, applied.cc_filter_sigma) == (2.5, 1.5)
+
+
 @pytest.mark.parametrize("detector", list(SpotDetector))
 def test_run_spot_detection_uses_the_chosen_detector_with_the_settings_as_entered(make_panel, monkeypatch, detector):
     """The button tries the settings in the panel, before Initialize applies them."""

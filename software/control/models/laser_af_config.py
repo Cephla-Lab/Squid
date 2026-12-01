@@ -76,9 +76,10 @@ class LaserAFConfig(BaseModel):
     correlation_threshold: float = Field(
         default_factory=lambda: _def.CORRELATION_THRESHOLD, description="Correlation threshold"
     )
+    # Not a machine default like the settings around it: a profile saved before there were two detectors names none,
+    # and keeps the line profile that its reference was set with.
     spot_detector: SpotDetector = Field(
-        default_factory=lambda: SpotDetector(_def.LASER_AF_SPOT_DETECTOR),
-        description="How the spots are found: line_profile or connected_components",
+        SpotDetector.LINE_PROFILE, description="How the spots are found: line_profile or connected_components"
     )
     # Settings of the line-profile detector
     y_window: int = Field(
@@ -172,7 +173,7 @@ class LaserAFConfig(BaseModel):
 
         Args:
             on_strip: The frame is the detection strip, which Initialize centres on the spot. If False, the frame is
-                the whole sensor, where the spot can be on any row.
+                the whole sensor or a crop of it, where the spot can be on any row.
         """
         if self.spot_detector is SpotDetector.CONNECTED_COMPONENTS:
             return {

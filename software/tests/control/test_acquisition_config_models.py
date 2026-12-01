@@ -726,7 +726,7 @@ class TestLaserAFConfig:
         assert config.min_peak_distance == float(_def.LASER_AF_MIN_PEAK_DISTANCE)
         assert config.spot_spacing == float(_def.LASER_AF_SPOT_SPACING)
         assert config.filter_sigma == _def.LASER_AF_FILTER_SIGMA
-        assert config.spot_detector == SpotDetector(_def.LASER_AF_SPOT_DETECTOR)
+        assert config.spot_detector == SpotDetector.LINE_PROFILE
         assert config.cc_threshold == float(_def.LASER_AF_CC_THRESHOLD)
         assert config.cc_min_area == _def.LASER_AF_CC_MIN_AREA
         assert config.cc_max_area == _def.LASER_AF_CC_MAX_AREA
@@ -795,18 +795,19 @@ class TestLaserAFConfig:
         assert LaserAFConfig().spot_detector == SpotDetector.LINE_PROFILE
         assert LaserAFConfig(spot_detector="connected_components").spot_detector == SpotDetector.CONNECTED_COMPONENTS
 
-    def test_laser_af_config_takes_the_detector_of_a_new_profile_from_the_machine_configuration(self, monkeypatch):
-        """laser_af_spot_detector in a machine's .ini sets LASER_AF_SPOT_DETECTOR."""
+    def test_laser_af_config_takes_no_detector_from_the_machine_configuration(self, monkeypatch):
+        """A machine's .ini has defaults for the settings of the detectors, not for which detector. A profile saved
+        before there were two names none: a machine default would change the detector under its reference."""
         import control._def as _def
 
-        monkeypatch.setattr(_def, "LASER_AF_SPOT_DETECTOR", "connected_components")
+        monkeypatch.setattr(_def, "LASER_AF_SPOT_DETECTOR", "connected_components", raising=False)
         monkeypatch.setattr(_def, "LASER_AF_CC_MAX_AREA", 9000)
 
-        config = LaserAFConfig()
+        saved_before_there_were_two = LaserAFConfig(x_reference=760.0, has_reference=True)
 
-        assert (config.spot_detector, config.cc_max_area) == (SpotDetector.CONNECTED_COMPONENTS, 9000)
-        # a profile that names its detector keeps it
-        assert LaserAFConfig(spot_detector="line_profile").spot_detector == SpotDetector.LINE_PROFILE
+        assert saved_before_there_were_two.spot_detector == SpotDetector.LINE_PROFILE
+        assert LaserAFConfig().spot_detector == SpotDetector.LINE_PROFILE
+        assert saved_before_there_were_two.cc_max_area == 9000
 
     def test_laser_af_config_rejects_unknown_detector(self):
         with pytest.raises(ValidationError):

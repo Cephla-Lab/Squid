@@ -1104,9 +1104,10 @@ LASER_AF_MIN_PEAK_PROMINENCE = 0.20
 LASER_AF_SPOT_SPACING = 100
 SHOW_LEGACY_DISPLACEMENT_MEASUREMENT_WINDOWS = False
 LASER_AF_FILTER_SIGMA = None
-# The spot detector, and the settings of the connected-components one. The settings above, from LASER_AF_Y_WINDOW to
-# LASER_AF_FILTER_SIGMA, are those of the line-profile detector.
-LASER_AF_SPOT_DETECTOR = SpotDetector.LINE_PROFILE.value
+# The settings of the connected-components spot detector. Those above, from LASER_AF_Y_WINDOW to
+# LASER_AF_FILTER_SIGMA, are of the line-profile detector. Which detector is used is a setting of each profile, chosen
+# in the laser AF panel, and has no default here: a profile saved before there were two names none, and a machine
+# default would change the detector under the reference it was set with.
 LASER_AF_CC_THRESHOLD = 8  # a pixel brighter than this (of 255) belongs to a region
 LASER_AF_CC_MIN_AREA = 5  # a region is a spot if its area is between these, in pixels
 LASER_AF_CC_MAX_AREA = 20000
