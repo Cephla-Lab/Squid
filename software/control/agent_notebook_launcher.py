@@ -31,6 +31,7 @@ SERVICE_PATH = "api/service"  # after the address of the page: what the program 
 NOTEBOOK_ROLE = "agent-notebook"
 SERVICE_ANSWER_MAX_BYTES = 64 * 1024  # the answer at api/service is a small JSON object
 START_WAIT_S = 20.0  # how long the program gets to answer at its page
+END_WAIT_S = 5.0  # how long the programs get to end when asked, and again after a forced end
 
 
 def default_log_path() -> str:
@@ -192,22 +193,42 @@ class AgentNotebook:
 
     def _end_process(self) -> None:
         """End the program. On Linux and macOS the programs that it started end too: they are in its process
-        group (it starts in a session of its own). On Windows only the program itself ends."""
+        group (it starts in a session of its own), also when the program itself ended before them (a wrapper that
+        starts the notebook and ends). On Windows only the program itself ends.
+
+        A program whose end Squid saw before (open() gave its exit code) gets no signal: the number of its process
+        group can belong to a different program by now."""
         process = self.process
-        if process is None or process.poll() is not None:
+        if process is None or process.returncode is not None:
             return
-        _end(process, force=False)
+        for force in (False, True):
+            _end(process, force)
+            if _ends_in(process, END_WAIT_S):
+                return
+        # Reported, not raised: this runs while Squid closes, and the rest of its close must still run.
+        squid.logging.get_logger(__name__).error(
+            f"The notebook program (pid {process.pid}), or a program that it started, did not end after a forced end"
+        )
+
+
+def _ends_in(process: subprocess.Popen, timeout_s: float) -> bool:
+    """Wait at most timeout_s for the end of the program and, on Linux and macOS, of each program in its process
+    group. True when they all ended."""
+    deadline = time.monotonic() + timeout_s
+    try:
+        process.wait(timeout_s)
+    except subprocess.TimeoutExpired:
+        return False
+    if sys.platform == "win32":
+        return True
+    while True:
         try:
-            process.wait(5.0)
-        except subprocess.TimeoutExpired:
-            _end(process, force=True)
-            try:
-                process.wait(5.0)
-            except subprocess.TimeoutExpired:
-                # Reported, not raised: this runs while Squid closes, and the rest of its close must still run.
-                squid.logging.get_logger(__name__).error(
-                    f"The notebook program (pid {process.pid}) did not end after a forced end"
-                )
+            os.killpg(process.pid, 0)  # signal 0: only asks whether the group still has a program
+        except (ProcessLookupError, PermissionError):  # macOS: PermissionError for a group of ended programs
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
 
 
 def _end(process: subprocess.Popen, force: bool) -> None:
@@ -219,5 +240,5 @@ def _end(process: subprocess.Popen, force: bool) -> None:
         return
     try:
         os.killpg(process.pid, signal.SIGKILL if force else signal.SIGTERM)
-    except ProcessLookupError:
-        pass  # each program of the group has ended already
+    except (ProcessLookupError, PermissionError):
+        pass  # each program of the group has ended already (macOS gives PermissionError while they wait to be reaped)

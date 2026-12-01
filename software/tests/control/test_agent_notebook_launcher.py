@@ -228,36 +228,98 @@ def test_a_command_that_can_not_start_is_a_reason_not_an_exception(tmp_path):
     assert "could not start" in reason and "no-such-program-for-the-notebook" in reason
 
 
+def wrapper_command(tmp_path, port, page_program=PAGE_PROGRAM, end_when=None):
+    """The command can be a wrapper (a script, an environment runner) that starts the notebook as its own child.
+    This one waits for its child, or ends when the file end_when is there. Returns (the command, the file that gets
+    the pid of the child)."""
+    pid_file = tmp_path / "child.pid"
+    (tmp_path / "page.py").write_text(page_program)
+    then = f"while not os.path.exists({str(end_when)!r}): time.sleep(0.05)\n" if end_when else "child.wait()\n"
+    (tmp_path / "wrapper.py").write_text(
+        "import os, subprocess, sys, time\n"
+        f"child = subprocess.Popen([sys.executable, {str(tmp_path / 'page.py')!r}, sys.argv[1]])\n"
+        f"open({str(pid_file)!r}, 'w').write(str(child.pid))\n" + then
+    )
+    return f'"{sys.executable}" "{tmp_path / "wrapper.py"}" {port}', pid_file
+
+
+def no_answer_within(url, seconds=10.0) -> bool:
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline and notebook_answers(url):
+        time.sleep(0.1)
+    return not notebook_answers(url)
+
+
+def kill_child(pid_file) -> None:
+    if pid_file.exists():
+        try:
+            os.kill(int(pid_file.read_text()), signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+
+def ps_state(pid: int) -> str:
+    """The state of a process as ps shows it ("Z": it has ended, and its parent has not asked for its exit code)."""
+    import subprocess
+
+    return subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="a process group of POSIX")
 def test_close_ends_the_programs_that_the_notebook_program_started(tmp_path):
-    # The command can be a wrapper (a script, an environment runner) that starts the notebook as its own child.
     port = free_port()
     url = f"http://127.0.0.1:{port}/"
-    pid_file = tmp_path / "child.pid"
-    (tmp_path / "page.py").write_text(PAGE_PROGRAM)
-    (tmp_path / "wrapper.py").write_text(
-        "import subprocess, sys\n"
-        f"child = subprocess.Popen([sys.executable, {str(tmp_path / 'page.py')!r}, sys.argv[1]])\n"
-        f"open({str(pid_file)!r}, 'w').write(str(child.pid))\n"
-        "child.wait()\n"
-    )
-    notebook, events = make(f'"{sys.executable}" "{tmp_path / "wrapper.py"}" {port}', url, tmp_path)
-    child_pid = None
+    command, pid_file = wrapper_command(tmp_path, port)
+    notebook, events = make(command, url, tmp_path)
     try:
         assert notebook.open() is None
-        child_pid = int(pid_file.read_text())
         notebook.close()
         assert notebook.process.poll() is not None
-        deadline = time.monotonic() + 10
-        while time.monotonic() < deadline and notebook_answers(url):
-            time.sleep(0.1)
-        assert not notebook_answers(url)  # the notebook itself ended too
+        assert no_answer_within(url)  # the notebook itself ended too
     finally:
-        if child_pid is not None:
-            try:
-                os.kill(child_pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+        kill_child(pid_file)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="a process group of POSIX")
+def test_close_ends_the_notebook_of_a_wrapper_that_ended_after_the_start(tmp_path):
+    # The wrapper ends after the page answers. The notebook stays in the process group that Squid started.
+    port = free_port()
+    url = f"http://127.0.0.1:{port}/"
+    may_end = tmp_path / "may_end"
+    command, pid_file = wrapper_command(tmp_path, port, end_when=may_end)
+    notebook, events = make(command, url, tmp_path)
+    try:
+        assert notebook.open() is None
+        may_end.touch()
+        # The wrapper has ended; Squid has not asked for its exit code yet (ps shows it as a zombie, "Z").
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and not ps_state(notebook.process.pid).startswith("Z"):
+            time.sleep(0.05)
+        assert ps_state(notebook.process.pid).startswith("Z")
+        notebook.close()
+        assert no_answer_within(url)
+    finally:
+        kill_child(pid_file)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="a process group of POSIX")
+def test_close_forces_the_end_of_a_notebook_that_ignores_the_request_when_its_wrapper_ends_at_it(tmp_path, monkeypatch):
+    # The wrapper ends at the request to end, at once; the notebook that it started ignores the request. Squid
+    # waits for each program of the group, not only for the wrapper, and then forces the end.
+    import control.agent_notebook_launcher as launcher
+
+    monkeypatch.setattr(launcher, "END_WAIT_S", 0.5)
+    port = free_port()
+    url = f"http://127.0.0.1:{port}/"
+    ignores = "import signal\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\n" + PAGE_PROGRAM
+    command, pid_file = wrapper_command(tmp_path, port, page_program=ignores)
+    notebook, events = make(command, url, tmp_path)
+    try:
+        assert notebook.open() is None
+        notebook.close()
+        assert no_answer_within(url)
+    finally:
+        kill_child(pid_file)
 
 
 def test_a_program_that_does_not_end_does_not_stop_the_close_of_squid(tmp_path, monkeypatch):
@@ -269,6 +331,7 @@ def test_a_program_that_does_not_end_does_not_stop_the_close_of_squid(tmp_path, 
 
     class DoesNotEnd:
         pid = 1  # not used: the test replaces the two calls that would signal it
+        returncode = None  # as for a Popen that runs
         signals = []
 
         def poll(self):
