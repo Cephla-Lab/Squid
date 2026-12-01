@@ -627,13 +627,18 @@ def test_toupcam_trigger_ready_output_makes_gpio1_an_output_first(monkeypatch, t
     ]
 
 
-def test_toupcam_trigger_ready_output_direction_readback_mismatch_raises(monkeypatch):
+@pytest.mark.parametrize(
+    "camera_model", [None, ToupcamCameraModel.ITR3CMOS26000KMA], ids=["no model named", "a model that reports"]
+)
+def test_toupcam_trigger_ready_output_direction_readback_mismatch_raises(monkeypatch, camera_model):
+    """Every model but the ones known not to report GPIO1 is asked, and direction 0 is a line left an input."""
     _enable_global_reset(monkeypatch, enabled=False)
     monkeypatch.setattr(control._def, "CAMERA_TRIGGER_READY_OUTPUT", True)
     sdk = FakeToupcamSdk(io_readback={(_GPIO1, _GET_DIR): 0})  # the camera keeps GPIO1 an input
+    cam = _make_toupcam(sdk, camera_model=camera_model)
 
     with pytest.raises(CameraError, match="direction"):
-        _make_toupcam(sdk)._set_acquisition_mode_imp(CameraAcquisitionMode.HARDWARE_TRIGGER)
+        cam._set_acquisition_mode_imp(CameraAcquisitionMode.HARDWARE_TRIGGER)
 
     # Not configured as trigger-ready on a line that is not driving.
     assert _last_written(sdk, _GPIO1, _SET_INVERTER) is None
@@ -680,17 +685,6 @@ def test_toupcam_trigger_ready_output_write_error_raises_on_a_model_that_does_no
     cam = _make_toupcam(sdk, camera_model=ToupcamCameraModel.ITR10CMOS26000KMA)
 
     with pytest.raises(CameraError, match="trigger-ready output"):
-        cam._set_acquisition_mode_imp(CameraAcquisitionMode.HARDWARE_TRIGGER)
-
-
-def test_toupcam_other_models_are_still_asked_to_confirm_the_trigger_ready_output(monkeypatch):
-    """The same answers from a model not known for them are a camera that kept GPIO1 an input."""
-    _enable_global_reset(monkeypatch, enabled=False)
-    monkeypatch.setattr(control._def, "CAMERA_TRIGGER_READY_OUTPUT", True)
-    sdk = FakeToupcamSdk(io_readback=_ITR10_GPIO1_ANSWERS)
-    cam = _make_toupcam(sdk, camera_model=ToupcamCameraModel.ITR3CMOS26000KMA)
-
-    with pytest.raises(CameraError, match="direction"):
         cam._set_acquisition_mode_imp(CameraAcquisitionMode.HARDWARE_TRIGGER)
 
 
