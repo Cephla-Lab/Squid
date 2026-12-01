@@ -8093,7 +8093,7 @@ class FlexibleMultiPointWidget(AcquisitionYAMLDropMixin, _ApplyChannelOffsetMixi
             self.multipointController.run_acquisition()
         else:
             # This must eventually propagate through and call out acquisition_finished.
-            self.multipointController.request_abort_aquisition()
+            self.multipointController.request_abort_acquisition()
 
     def load_last_used_locations(self):
         if self.last_used_locations is None or len(self.last_used_locations) == 0:
@@ -10479,7 +10479,7 @@ class WellplateMultiPointWidget(
         else:
             # This must eventually propagate through and call our aquisition_is_finished, or else we'll be left
             # in an odd state.
-            self.multipointController.request_abort_aquisition()
+            self.multipointController.request_abort_acquisition()
 
     def _set_ui_acquisition_running(self, nz: int, delta_z_um: float, set_button_checked: bool = False):
         """Update UI to reflect that acquisition is running.

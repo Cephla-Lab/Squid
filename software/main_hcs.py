@@ -474,7 +474,7 @@ if __name__ == "__main__":
         mpc = getattr(win, "multipointController", None)
         if mpc is not None and mpc.acquisition_in_progress():
             log.info("Acquisition in progress at shutdown; requesting abort before exit.")
-            mpc.request_abort_aquisition()
+            mpc.request_abort_acquisition()
             if getattr(mpc, "thread", None) is not None:
                 mpc.thread.join(timeout=15.0)
                 if mpc.thread.is_alive():
