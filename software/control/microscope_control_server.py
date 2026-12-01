@@ -16,7 +16,8 @@ import socket
 import threading
 import time
 import traceback
-from typing import Any, Callable, Dict, List, Optional, TypedDict, get_type_hints
+import types
+from typing import Any, Callable, Dict, List, Optional, TypedDict, Union, get_args, get_origin, get_type_hints
 
 import squid.logging
 from control.core.acquisition_settings import apply_acquisition_settings, parse_wells
@@ -137,16 +138,13 @@ def schema_method(func: Callable) -> Callable:
         # Get type hint
         if param_name in hints:
             hint = hints[param_name]
-            # Handle Optional types (Union[X, None])
+            # Optional[X], also written X | None, is X for the schema. The member of the union that stands
+            # for None is the type NoneType, not the value None.
             actual_type = hint
-            if hasattr(hint, "__origin__"):
-                import typing
-
-                # Check for Optional (Union with None)
-                if hint.__origin__ is typing.Union:
-                    args = [a for a in hint.__args__ if a is not None]
-                    if len(args) == 1:
-                        actual_type = args[0]
+            if get_origin(hint) in (Union, types.UnionType):
+                members = [member for member in get_args(hint) if member is not type(None)]
+                if len(members) == 1:
+                    actual_type = members[0]
 
             # Map Python types to JSON Schema types
             if actual_type == float:

@@ -124,6 +124,169 @@ def test_pruning_drops_what_is_fixed_and_adds_nothing(tool):
     assert tool.pruned(baseline, now) == {"a.py": [SYS_UNUSED]}
 
 
+def test_moving_takes_the_findings_of_a_renamed_file_to_its_new_name(tool):
+    baseline = {"old.py": [OS_UNUSED, SYS_UNUSED], "other.py": [JSON_UNUSED]}
+    now = tool.findings(
+        [
+            _ruff("new.py", "F401", "`os` imported but unused", row=1),
+            _ruff("new.py", "F401", "`sys` imported but unused", row=2),
+            _ruff("other.py", "F401", "`json` imported but unused", row=1),
+        ],
+        ROOT,
+    )
+
+    after, moves = tool.moved(baseline, now, "old.py", "new.py")
+
+    assert after == {"new.py": [OS_UNUSED, SYS_UNUSED], "other.py": [JSON_UNUSED]}
+    assert moves == [(OS_UNUSED, OS_UNUSED), (SYS_UNUSED, SYS_UNUSED)]
+    assert tool.compare(after, now) == ([], {})
+
+
+def test_moving_does_not_accept_a_finding_the_old_file_never_had(tool):
+    baseline = {"old.py": [OS_UNUSED]}
+    now = tool.findings(
+        [
+            _ruff("new.py", "F401", "`os` imported but unused", row=1),
+            _ruff("new.py", "F401", "`json` imported but unused", row=2),
+        ],
+        ROOT,
+    )
+
+    after, _ = tool.moved(baseline, now, "old.py", "new.py")
+    new, fixed = tool.compare(after, now)
+
+    assert after == {"new.py": [OS_UNUSED]}
+    assert _summary(new) == [("new.py", JSON_UNUSED, 1, ["2:8"])]
+    assert fixed == {}
+
+
+def test_moving_part_of_a_file_leaves_the_findings_that_stayed(tool):
+    baseline = {"big.py": [OS_UNUSED, SYS_UNUSED]}
+    now = tool.findings(
+        [
+            _ruff("big.py", "F401", "`os` imported but unused", row=1),
+            _ruff("part.py", "F401", "`sys` imported but unused", row=1),
+        ],
+        ROOT,
+    )
+
+    after, moves = tool.moved(baseline, now, "big.py", "part.py")
+
+    assert after == {"big.py": [OS_UNUSED], "part.py": [SYS_UNUSED]}
+    assert moves == [(SYS_UNUSED, SYS_UNUSED)]
+
+
+def test_a_finding_the_old_file_still_has_is_not_moved(tool):
+    # Code that was copied, not moved: the copy is a new finding.
+    baseline = {"a.py": [OS_UNUSED]}
+    now = tool.findings(
+        [_ruff(name, "F401", "`os` imported but unused", row=1) for name in ("a.py", "b.py")],
+        ROOT,
+    )
+
+    after, moves = tool.moved(baseline, now, "a.py", "b.py")
+
+    assert (after, moves) == (baseline, [])
+    assert _summary(tool.compare(after, now)[0]) == [("b.py", OS_UNUSED, 1, ["1:8"])]
+
+
+def test_moving_takes_no_more_of_a_repeated_finding_than_the_old_file_had(tool):
+    message = "f-string without any placeholders"
+    baseline = {"old.py": [f"F541 {message}", f"F541 {message}"]}
+    now = tool.findings([_ruff("new.py", "F541", message, row=row) for row in (3, 8, 12)], ROOT)
+
+    after, moves = tool.moved(baseline, now, "old.py", "new.py")
+    new, fixed = tool.compare(after, now)
+
+    assert after == {"new.py": [f"F541 {message}", f"F541 {message}"]}
+    assert len(moves) == 2
+    assert [(item.file, item.extra) for item in new] == [("new.py", 1)]
+    assert fixed == {}
+
+
+# In an __init__.py, ruff adds this advice to an unused import of one of the project's own modules.
+IN_A_PACKAGE = "; consider removing, adding to `__all__`, or using a redundant alias"
+OWN_UNUSED = "F401 `control.utils.format_well_id` imported but unused"
+
+
+def test_a_moved_finding_may_gain_the_advice_ruff_adds_in_the_new_file(tool):
+    baseline = {"control/widgets.py": [OWN_UNUSED]}
+    message = f"`control.utils.format_well_id` imported but unused{IN_A_PACKAGE}"
+    now = tool.findings([_ruff("control/widgets/__init__.py", "F401", message, row=1)], ROOT)
+
+    after, moves = tool.moved(baseline, now, "control/widgets.py", "control/widgets/__init__.py")
+
+    assert after == {"control/widgets/__init__.py": [OWN_UNUSED + IN_A_PACKAGE]}
+    assert moves == [(OWN_UNUSED, OWN_UNUSED + IN_A_PACKAGE)]
+    assert tool.compare(after, now) == ([], {})
+
+
+def test_a_reworded_move_does_not_use_up_an_entry_that_another_finding_matches_word_for_word(tool):
+    # One import three ways in a package file: at the top (package advice), in a function (no advice), in a
+    # try block (availability advice). The plain finding must take the try-block entry and leave the
+    # package-advice entry to the finding with the same words.
+    plain = "F401 `control.utils` imported but unused"
+    in_a_try = plain + "; consider using `importlib.util.find_spec` to test for availability"
+    baseline = {"old/__init__.py": [plain + IN_A_PACKAGE, in_a_try]}
+    now = tool.findings(
+        [
+            _ruff("new/__init__.py", "F401", "`control.utils` imported but unused", row=5),
+            _ruff("new/__init__.py", "F401", f"`control.utils` imported but unused{IN_A_PACKAGE}", row=1),
+        ],
+        ROOT,
+    )
+
+    after, moves = tool.moved(baseline, now, "old/__init__.py", "new/__init__.py")
+
+    assert after == {"new/__init__.py": [plain, plain + IN_A_PACKAGE]}
+    assert set(moves) == {(in_a_try, plain), (plain + IN_A_PACKAGE, plain + IN_A_PACKAGE)}
+    assert tool.compare(after, now) == ([], {})
+
+
+@pytest.mark.parametrize(
+    "one, other, same",
+    [
+        (OS_UNUSED, OS_UNUSED, True),
+        (OWN_UNUSED, OWN_UNUSED + IN_A_PACKAGE, True),
+        (OWN_UNUSED + IN_A_PACKAGE, OWN_UNUSED, True),
+        (OS_UNUSED, SYS_UNUSED, False),
+        (OS_UNUSED, OS_UNUSED + " in this module", False),
+        ("F401 `os` imported but unused", "F811 `os` imported but unused", False),
+        ("F821 Undefined name `a`", "F821 Undefined name `ab`", False),
+    ],
+)
+def test_two_wordings_are_one_finding_only_when_one_adds_advice_to_the_other(tool, one, other, same):
+    assert tool.same_finding(one, other) is same
+
+
+def test_the_report_gives_the_move_command_when_findings_left_one_file_and_entered_another(tool):
+    baseline = {"control/widgets.py": [OS_UNUSED, OWN_UNUSED]}
+    now = tool.findings(
+        [
+            _ruff("control/widgets/__init__.py", "F401", "`os` imported but unused", row=1),
+            _ruff(
+                "control/widgets/__init__.py",
+                "F401",
+                f"`control.utils.format_well_id` imported but unused{IN_A_PACKAGE}",
+                row=2,
+            ),
+        ],
+        ROOT,
+    )
+
+    text = tool.report(*tool.compare(baseline, now), "python tools/ruff_baseline.py")
+
+    assert "python tools/ruff_baseline.py --move control/widgets.py control/widgets/__init__.py" in text
+    assert "2 findings left control/widgets.py" in text
+
+
+def test_the_report_does_not_offer_a_move_for_unrelated_findings(tool):
+    baseline = {"a.py": [OS_UNUSED]}
+    now = tool.findings([_ruff("b.py", "F401", "`json` imported but unused", row=1)], ROOT)
+
+    assert "--move" not in tool.report(*tool.compare(baseline, now), "python tools/ruff_baseline.py")
+
+
 def test_the_baseline_file_has_one_finding_per_line_in_sorted_order(tool):
     text = tool.format_baseline({"b.py": [SYS_UNUSED, OS_UNUSED], "a.py": [JSON_UNUSED]})
 
@@ -286,6 +449,88 @@ def test_rewrite_records_the_findings_of_now(tree):
 
     assert rewriting.returncode == 0, rewriting.stdout + rewriting.stderr
     assert tree.baseline() == {"mod.py": [OS_UNUSED]}
+    assert after.returncode == 0, after.stdout + after.stderr
+
+
+@needs_ruff
+def test_moving_a_renamed_file_passes_the_check_and_accepts_nothing(tree):
+    tree.write_baseline({"mod.py": [OS_UNUSED]})
+    (tree.root / "mod.py").rename(tree.root / "renamed.py")
+
+    before = tree.run()
+    moving = tree.run("--move", "mod.py", "renamed.py")
+    after = tree.run()
+
+    assert before.returncode == 1
+    assert "--move mod.py renamed.py" in before.stdout
+    assert moving.returncode == 0, moving.stdout + moving.stderr
+    assert tree.baseline() == {"renamed.py": [OS_UNUSED]}
+    assert after.returncode == 0, after.stdout + after.stderr
+
+
+@needs_ruff
+def test_moving_does_not_accept_a_new_finding_in_the_new_file(tree):
+    tree.write_baseline({"mod.py": [OS_UNUSED]})
+    (tree.root / "mod.py").unlink()
+    (tree.root / "renamed.py").write_text("import os\nimport json\n", encoding="utf-8")
+
+    result = tree.run("--move", "mod.py", "renamed.py")
+
+    assert result.returncode == 1
+    assert "renamed.py:2:8: F401 `json` imported but unused" in result.stdout
+    assert tree.baseline() == {"renamed.py": [OS_UNUSED]}
+
+
+@needs_ruff
+def test_a_move_that_moves_nothing_fails_and_leaves_the_baseline_file_alone(tree):
+    tree.write_baseline({"mod.py": [OS_UNUSED]})
+    untouched = (tree.root / "ruff_baseline.json").read_bytes()
+
+    (tree.root / "mod.py").rename(tree.root / "renamed.py")
+
+    result = tree.run("--move", "mod.py", "remaned.py")  # the new name mistyped
+
+    assert result.returncode == 1
+    assert "Nothing to move" in result.stdout
+    assert "--prune" not in result.stdout  # pruning now would lose the findings a right move would take along
+    assert (tree.root / "ruff_baseline.json").read_bytes() == untouched
+
+
+@needs_ruff
+def test_moving_to_a_file_git_does_not_track_yet_says_to_stage_it(tree):
+    # Only tracked files are checked, so a file renamed without `git mv` is not seen until it is staged.
+    tree.write_baseline({"mod.py": [OS_UNUSED]})
+    tree.git("init", "-q")
+    tree.git("add", ".")
+    (tree.root / "mod.py").rename(tree.root / "renamed.py")
+
+    unstaged = tree.run("--move", "mod.py", "renamed.py")
+    baseline_while_unstaged = tree.baseline()
+    tree.git("add", "-A")
+    staged = tree.run("--move", "mod.py", "renamed.py")
+
+    assert unstaged.returncode == 1
+    assert "git add renamed.py" in unstaged.stdout
+    assert baseline_while_unstaged == {"mod.py": [OS_UNUSED]}
+    assert staged.returncode == 0, staged.stdout + staged.stderr
+    assert tree.baseline() == {"renamed.py": [OS_UNUSED]}
+
+
+@needs_ruff
+def test_a_module_that_becomes_a_package_moves_with_the_wording_ruff_uses_there(tree):
+    helper_unused = "F401 `helper` imported but unused"
+    (tree.root / "helper.py").write_text("thing = 1\n", encoding="utf-8")
+    tree.write_module("import os\nimport helper\n")
+    tree.write_baseline({"mod.py": [helper_unused, OS_UNUSED]})
+    (tree.root / "mod").mkdir()
+    (tree.root / "mod.py").rename(tree.root / "mod" / "__init__.py")
+
+    moving = tree.run("--move", "mod.py", "mod/__init__.py")
+    after = tree.run()
+
+    assert moving.returncode == 0, moving.stdout + moving.stderr
+    assert tree.baseline() == {"mod/__init__.py": [helper_unused + IN_A_PACKAGE, OS_UNUSED]}
+    assert f"    -> {helper_unused}{IN_A_PACKAGE}" in moving.stdout
     assert after.returncode == 0, after.stdout + after.stderr
 
 
@@ -463,6 +708,19 @@ def test_rewriting_keeps_the_findings_of_a_file_that_a_sparse_checkout_hides(spa
 
     assert result.returncode == 0, result.stdout + result.stderr
     assert sparse_tree.baseline() == {"hidden.py": [SYS_UNUSED], "mod.py": [JSON_UNUSED]}
+
+
+@needs_ruff
+def test_moving_to_a_file_that_a_sparse_checkout_hides_says_so(sparse_tree):
+    # git tracks hidden.py, so "git add" would be the wrong advice.
+    (sparse_tree.root / "mod.py").unlink()
+
+    result = sparse_tree.run("--move", "mod.py", "hidden.py")
+
+    assert result.returncode == 1
+    assert "sparse checkout leaves hidden.py out" in result.stdout
+    assert "git add" not in result.stdout
+    assert sparse_tree.baseline() == {"hidden.py": [SYS_UNUSED], "mod.py": [OS_UNUSED]}
 
 
 @needs_ruff
