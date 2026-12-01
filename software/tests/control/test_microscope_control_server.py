@@ -630,3 +630,92 @@ def test_acquisition_status_is_never_idle_together_with_progress():
 
     assert (result["in_progress"], result["status"]) == (True, "running")
     assert {key: result[key] for key in progress} == progress
+
+
+def test_the_schema_types_follow_the_type_hints():
+    from typing import Any, Dict, List, Optional
+
+    from pydantic import Field
+
+    from control.microscope_control_server import schema_method
+
+    @schema_method
+    def _cmd_toy(
+        self,
+        a: float = Field(..., description="a", ge=0, le=10),
+        b: int = Field(1, description="b", ge=-5),
+        c: bool = Field(False, description="c"),
+        d: str = Field("x", description="d"),
+        e: List[str] = Field(None, description="e"),
+        f: List[int] = Field(None, description="f"),
+        g: Dict[str, Any] = Field(None, description="g"),
+        h: Optional[float] = Field(None, description="h", le=3),
+        i: List = Field(None, description="i"),
+        k: list = Field(None, description="k"),
+        m=Field(None, description="no hint"),
+    ) -> Dict[str, Any]:
+        """Toy."""
+
+    parameters = _cmd_toy._schema["parameters"]
+
+    assert {name: info["type"] for name, info in parameters.items()} == {
+        "a": "number",
+        "b": "integer",
+        "c": "boolean",
+        "d": "string",
+        "e": "array",
+        "f": "array",
+        "g": "object",
+        # Optional[X] is X for the schema.
+        "h": "number",
+        "i": "array",
+        "k": "string",
+        "m": "string",
+    }
+    assert {name: info["items"] for name, info in parameters.items() if "items" in info} == {
+        "e": {"type": "string"},
+        "f": {"type": "integer"},
+    }
+    limits = {name: (info.get("minimum"), info.get("maximum")) for name, info in parameters.items()}
+    assert {name: pair for name, pair in limits.items() if pair != (None, None)} == {
+        "a": (0, 10),
+        "b": (-5, None),
+        "h": (None, 3),
+    }
+
+
+def test_get_schemas_gives_the_schema_of_every_command():
+    from control.microscope_control_server import MicroscopeControlServer
+
+    server = MicroscopeControlServer(MagicMock())
+
+    schemas = server._cmd_get_schemas()["schemas"]
+
+    assert set(schemas) == set(server._commands)
+    assert schemas["move_to"] is server._cmd_move_to._schema
+
+
+def test_a_command_without_schema_method_stops_the_server_from_being_built():
+    # Without the decorator a command gets no schema, and a parameter the caller leaves out arrives as the
+    # Field object instead of its default.
+    from control.microscope_control_server import MicroscopeControlServer
+
+    class WithAnUndecoratedCommand(MicroscopeControlServer):
+        def _cmd_forgotten(self):
+            return {}
+
+    with pytest.raises(TypeError, match="_cmd_forgotten.*@schema_method"):
+        WithAnUndecoratedCommand(MagicMock())
+
+
+def test_the_widget_for_a_type_is_the_gui_attribute_also_when_that_tab_is_off():
+    from types import SimpleNamespace
+
+    server = create_mock_server()
+    wellplate = object()
+    # HighContentScreeningGui always has both attributes; a tab that is switched off is None.
+    server.gui = SimpleNamespace(wellplateMultiPointWidget=wellplate, flexibleMultiPointWidget=None)
+
+    assert server._get_widget_for_type("wellplate") is wellplate
+    assert server._get_widget_for_type("flexible") is None
+    assert server._get_widget_for_type("something else") is None
