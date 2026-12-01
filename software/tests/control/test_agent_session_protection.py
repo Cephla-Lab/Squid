@@ -74,14 +74,20 @@ def rig(qtbot, monkeypatch):
     session = AgentSession()
     r = SimpleNamespace(
         window=window, banner=banner, session=session, mpc=FakeController(), stage=FakeStage(), panel=Panel(),
-        blocker_reason=None, snapshots=[], snapshot_fails=False, now=0.0,
+        blocker_reason=None, snapshots=[], snapshot_fails=False, now=0.0, stage_moves=False, stage_answers=[],
+        asked=[],
     )  # fmt: skip
 
     def snapshot(with_position):
         if r.snapshot_fails:
             raise RuntimeError("the camera does not answer")
         r.snapshots.append(with_position)
+        r.asked.append("snapshot")
         return {"x_mm": 1.0 if with_position else None}
+
+    def stage_stopped():  # the answers of r.stage_answers first, then what r.stage_moves says
+        r.asked.append("stage")
+        return r.stage_answers.pop(0) if r.stage_answers else not r.stage_moves
 
     r.shield = InputShield(banner)
     r.stop = AgentSessionStopSequence(session, r.mpc, r.stage, snapshot, clock=lambda: r.now)
@@ -94,6 +100,8 @@ def rig(qtbot, monkeypatch):
         unlock_panel=r.panel.unlock,
         blocker=lambda: r.blocker_reason,
         snapshot=snapshot,
+        stage_stopped=stage_stopped,
+        settle_s=0.05,
         parent=window,
     )
     yield r
@@ -152,11 +160,38 @@ def test_a_refusal_after_the_protection_takes_the_protection_off_again(rig):
     rig.protection = AgentSessionProtection(
         session=rig.session, banner=rig.banner, shield=rig.shield, stop_sequence=rig.stop,
         lock_panel=rig.panel.lock, unlock_panel=rig.panel.unlock, blocker=lambda: next(answers),
-        snapshot=lambda with_position: {}, parent=rig.window,
+        snapshot=lambda with_position: {}, stage_stopped=lambda: True, parent=rig.window,
     )  # fmt: skip
     assert rig.protection.transition("begin") == "an acquisition is running"
     assert rig.session.state is SessionState.NONE and not rig.shield.is_active()
     assert rig.panel.calls == ["lock", "unlock"]
+
+
+def test_the_agent_gets_no_control_while_a_move_of_the_human_still_runs(rig):
+    """A Z scroll in the window does not wait for the end of its move. With the shield and the panel lock on, no new
+    move of the human can start; the agent gets the control when the stage stopped, and not before."""
+    rig.stage_moves = True
+    assert rig.protection.transition("begin") == "the stage is still moving"
+    assert rig.session.state is SessionState.NONE and not rig.shield.is_active()
+    assert rig.panel.calls == ["lock", "unlock"]
+    rig.stage_moves = False
+    begin(rig)
+    assert protected(rig)
+
+
+def test_a_move_that_ends_during_the_short_wait_does_not_refuse_the_agent(rig):
+    rig.stage_answers = [False, False, True]
+    begin(rig)
+    assert rig.asked == ["stage", "stage", "stage"] and protected(rig)
+
+
+def test_a_hand_back_reads_its_snapshot_after_the_stage_stopped(rig, qtbot):
+    begin(rig)
+    take_over_and_wait(rig, qtbot)
+    rig.asked.clear()
+    rig.stage_answers = [False, True]
+    assert rig.protection.transition("hand_back", "one organism") is None
+    assert rig.asked == ["stage", "stage", "snapshot"]
 
 
 def test_begin_two_times_keeps_the_protection_of_the_first(rig):
