@@ -209,7 +209,7 @@ multipointController.ndviewer_end_zarr_acquisition.connect(ndviewerTab.end_zarr_
 
 ### Key Classes
 
-- `NDViewerTab` (widgets.py): Wrapper widget with placeholder and error handling
+- `NDViewerTab` (control.widgets): Wrapper widget with placeholder and error handling
 - `LightweightViewer` (ndviewer_light/core.py): Core viewer with push-based API
 - `MemoryBoundedLRUCache` (ndviewer_light/core.py): Memory-efficient plane cache
 
