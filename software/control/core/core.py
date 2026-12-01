@@ -506,11 +506,19 @@ class TrackingController(QObject):
         self.flag_AF_enabled = False
         self.flag_save_image = False
         self.flag_stop_tracking_requested = False
+        self._active = False  # see is_active()
 
         self.pixel_size_um = None
         self.objective = None
 
+    def is_active(self) -> bool:
+        """True from the start of tracking until its worker ended and the mode of before is set again. In that
+        time tracking moves the stage, changes the light and triggers the camera by itself. A plain read: for any
+        thread."""
+        return self._active
+
     def start_tracking(self):
+        self._active = True
 
         # save pre-tracking configuration
         self._log.info("start tracking")
@@ -563,10 +571,12 @@ class TrackingController(QObject):
         self.thread.start()
 
     def _on_tracking_stopped(self):
-
-        # restore the previous selected mode
-        self.signal_current_configuration.emit(self.configuration_before_running_tracking)
-        self.liveController.set_microscope_mode(self.configuration_before_running_tracking)
+        try:
+            # restore the previous selected mode
+            self.signal_current_configuration.emit(self.configuration_before_running_tracking)
+            self.liveController.set_microscope_mode(self.configuration_before_running_tracking)
+        finally:
+            self._active = False
 
         # re-enable callback
         if self.camera_callback_was_enabled_before_tracking:
