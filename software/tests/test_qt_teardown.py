@@ -1,11 +1,14 @@
 """A widget that a test gave to qtbot is still there while pytest-qt tears the test down (tests/conftest.py)."""
 
 import gc
+import types
 import weakref
 
 import pytest
 from qtpy.QtCore import QTimer
 from qtpy.QtWidgets import QWidget
+
+from tests.conftest import _hold_the_widgets_qtbot_has
 
 
 class _WidgetInAReferenceCycle(QWidget):
@@ -61,3 +64,21 @@ def found_after_the_setup(qtbot):
 
 def test_a_widget_a_fixture_gave_to_qtbot_outlives_a_collection_after_the_setup(found_after_the_setup):
     assert found_after_the_setup == [True]
+
+
+def test_a_widget_that_qt_has_deleted_is_not_kept(qtbot):
+    # As when a test puts a registered widget into a parent that goes with the test function: Qt deletes the
+    # widget with its parent, and only the Python object is left. pytest-qt cannot close that one.
+    parent = QWidget()
+    deleted_with_its_parent = _WidgetInAReferenceCycle()
+    deleted_with_its_parent.setParent(parent)
+    still_there = _WidgetInAReferenceCycle()
+    qtbot.addWidget(still_there)
+    item = types.SimpleNamespace(
+        qt_widgets=[(weakref.ref(deleted_with_its_parent), None), (weakref.ref(still_there), None)]
+    )
+    del parent
+
+    _hold_the_widgets_qtbot_has(item)
+
+    assert item._squid_widgets_qtbot_has == [still_there]

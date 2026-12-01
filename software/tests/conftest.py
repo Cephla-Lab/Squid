@@ -77,7 +77,12 @@ def _hold_the_widgets_qtbot_has(item):
     that runs there deletes the widget under the handler that is running, and the handler returns into freed
     memory (a segmentation fault in pytest-qt's _process_events, seen in CI).
     """
-    item._squid_widgets_qtbot_has = [widget() for widget, _ in getattr(item, "qt_widgets", ())]
+    from qtpy.compat import isalive
+
+    widgets = [widget() for widget, _ in getattr(item, "qt_widgets", ())]
+    # Not one that Qt has deleted already (its parent went with the test function): only the Python object is
+    # left, and held here it would still be there for pytest-qt to close, which raises.
+    item._squid_widgets_qtbot_has = [widget for widget in widgets if widget is not None and isalive(widget)]
 
 
 # pytest-qt processes events in its own wrappers of these three hooks. trylast puts a wrapper inside pytest-qt's
