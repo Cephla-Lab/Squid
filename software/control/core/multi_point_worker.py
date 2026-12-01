@@ -81,6 +81,26 @@ def _z_steps_below_center(nz: int) -> int:
     return round((nz - 1) / 2.0)
 
 
+def _kill_job_runner(job_runner, name: str, log, join_s: float) -> None:
+    """End a job runner process that has nothing to finish: at once, and without starting a thread.
+
+    Its queues are released with release_after_kill(), never with shutdown() (see there why). After a kill
+    there is nothing more that anyone could do to the process, so one that is still alive after the wait is
+    reported and not kept.
+    """
+    try:
+        job_runner.kill()
+        job_runner.join(timeout=join_s)
+        if job_runner.is_alive():
+            log.error(f"The {name} job runner (pid {job_runner.pid}) is still alive {join_s} s after it was killed")
+    except Exception:
+        log.exception(f"Error killing the {name} job runner")
+    try:
+        job_runner.release_after_kill()
+    except Exception:
+        log.exception(f"Error releasing the queues of the {name} job runner")
+
+
 class MultiPointWorker:
     def __init__(
         self,
@@ -372,6 +392,10 @@ class MultiPointWorker:
                             prewarmed_job_runner.shutdown(timeout_s=1.0)
                         except Exception as e:
                             self._log.error(f"Error shutting down hung pre-warmed runner: {e}")
+                            # This worker took it and it is in no list: it is not left alive.
+                            _kill_job_runner(
+                                prewarmed_job_runner, "pre-warmed", self._log, self._KILLED_JOB_RUNNER_JOIN_S
+                            )
                         # Don't try to use pre-warmed runner again for subsequent job classes
                         can_use_prewarmed = False
 
@@ -780,31 +804,14 @@ class MultiPointWorker:
         Nothing was dispatched to them, so there is nothing to finish and nothing to lose: each process is
         killed. No thread is started for it (the start may have failed because none could be), and the only
         wait is for a killed process to be gone.
-
-        Raises when a process is still alive after that. The worker keeps listing it, for its holder to end.
         """
-        still_alive = []
         for job_class, job_runner in self._job_runners:
-            if job_runner is None:
-                continue
-            try:
-                job_runner.kill()
-                job_runner.join(timeout=self._KILLED_JOB_RUNNER_JOIN_S)
-            except Exception:
-                self._log.exception(f"Error killing the {job_class.__name__} job runner of a worker that never ran")
-            if job_runner.is_alive():
-                still_alive.append(job_class.__name__)
-                continue
-            try:
-                job_runner.shutdown(timeout_s=0)  # the process is gone: this only releases its queues
-            except Exception as e:
-                self._log.error(f"Error releasing the queues of the {job_class.__name__} job runner: {e}")
+            if job_runner is not None:
+                _kill_job_runner(job_runner, job_class.__name__, self._log, self._KILLED_JOB_RUNNER_JOIN_S)
         try:
             self._backpressure.close()
         except Exception as e:
             self._log.error(f"Error closing backpressure controller: {e}")
-        if still_alive:
-            raise RuntimeError(f"Job runner processes still alive after kill: {', '.join(still_alive)}")
 
     def wait_till_operation_is_completed(self):
         self.microcontroller.wait_till_operation_is_completed()

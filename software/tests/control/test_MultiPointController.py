@@ -768,11 +768,14 @@ def test_a_start_that_fails_for_lack_of_threads_still_ends_the_job_runner_the_wo
 
     # From the last step before the acquisition thread starts, the process can start no thread at all. Ending
     # the job runners of the worker that never ran must not need one either.
+    # Only for the thread that starts the run: a thread that an earlier test left at work (shutting a job runner
+    # down, say) still gets its threads.
     real_start = threading.Thread.start
     no_thread_left = threading.Event()
+    starter = threading.current_thread()
 
     def start(thread):
-        if no_thread_left.is_set():
+        if no_thread_left.is_set() and threading.current_thread() is starter:
             raise RuntimeError("can't start new thread")
         real_start(thread)
 
@@ -789,29 +792,43 @@ def test_a_start_that_fails_for_lack_of_threads_still_ends_the_job_runner_the_wo
     assert _wait_for_job_runner_pids(expected) == expected
 
 
-def test_a_worker_whose_job_runners_could_not_be_ended_stays_with_the_controller_until_close(monkeypatch, tmp_path):
+def test_a_start_that_fails_does_not_hang_on_a_lock_its_killed_job_runner_held(monkeypatch, tmp_path):
     tt, mpc, prewarmed = _controller_about_to_save(monkeypatch, tmp_path)
     before = _job_runner_pids()
+
+    # A process that is killed while it holds a lock it shares with its parent leaves that lock held for ever.
+    # The job runner takes the lock of its shutdown event on every turn of its loop; hold it here as a runner
+    # killed at that moment would have.
+    held = prewarmed._shutdown_event._cond
+    assert held.acquire(timeout=5)
 
     def start_fails(params):
         raise RuntimeError("the start callback failed")
 
-    def cannot_end_them(worker):
-        raise RuntimeError("a job runner is still alive")
-
     mpc.callbacks = dataclasses.replace(mpc.callbacks, signal_acquisition_start=start_fails)
-    monkeypatch.setattr(MultiPointWorker, "discard", cannot_end_them)
+    errors = []
 
-    with pytest.raises(RuntimeError, match="the start callback failed"):
-        mpc.run_acquisition()
-    mpc.close()
+    def start():
+        try:
+            mpc.run_acquisition()
+        except RuntimeError as error:
+            errors.append(error)
 
-    # close() ended the runner the worker still held, and the one warmed for the next run.
-    expected = before - {prewarmed.pid}
+    starting = threading.Thread(target=start, daemon=True)
+    try:
+        starting.start()
+        starting.join(20)
+        assert not starting.is_alive()  # the failed start came back: nothing waited for that lock
+    finally:
+        held.release()
+        starting.join(20)
+
+    assert [str(error) for error in errors] == ["the start callback failed"]
+    expected = (before - {prewarmed.pid}) | {mpc._prewarmed_job_runner.pid}
     assert _wait_for_job_runner_pids(expected) == expected
 
 
-def test_discard_ends_every_job_runner_and_raises_while_one_outlives_its_kill():
+def test_discard_kills_every_job_runner_and_shuts_none_down():
     # A process that survives a kill cannot be made for a test, so the two job runners are stand-ins.
     class FirstJob:
         pass
@@ -829,18 +846,120 @@ def test_discard_ends_every_job_runner_and_raises_while_one_outlives_its_kill():
         _KILLED_JOB_RUNNER_JOIN_S=0,
     )
 
-    with pytest.raises(RuntimeError, match="FirstJob"):
-        MultiPointWorker.discard(worker)
+    MultiPointWorker.discard(worker)  # no error: after a kill there is nothing more that anyone could do
 
-    survivor.kill.assert_called_once_with()
-    gone.kill.assert_called_once_with()  # the one after the survivor is ended all the same
-    gone.shutdown.assert_called_once_with(timeout_s=0)
-    survivor.shutdown.assert_not_called()  # its queues stay, with the process, for whoever ends it later
+    for runner in (survivor, gone):  # the one after the survivor is ended all the same
+        runner.kill.assert_called_once_with()
+        runner.release_after_kill.assert_called_once_with()
+        runner.shutdown.assert_not_called()  # it sets an event whose lock the killed process may have held
     worker._backpressure.close.assert_called_once_with()
+    assert ["FirstJob" in str(call) for call in worker._log.error.call_args_list] == [True]  # the survivor is reported
+
+
+def test_an_offered_job_runner_that_is_not_ready_and_cannot_be_shut_down_is_still_ended(monkeypatch, tmp_path):
+    tt, mpc, prewarmed = _controller_about_to_save(monkeypatch, tmp_path)
+    before = _job_runner_pids()
+
+    # Hung while warming up, as far as the worker can tell, and its shutdown fails.
+    def cannot_shut_down(timeout_s=1.0):
+        raise RuntimeError("the shutdown failed")
+
+    monkeypatch.setattr(prewarmed, "is_ready", lambda: False)
+    monkeypatch.setattr(prewarmed, "shutdown", cannot_shut_down)
+
+    _run_to_the_end(mpc, tt)
+
+    replacement = mpc._prewarmed_job_runner
+    assert replacement is not None and replacement is not prewarmed
+    # The worker took the runner, so it is the worker's to end. It started its own for the run and ended that too.
+    expected = (before - {prewarmed.pid}) | {replacement.pid}
+    assert _wait_for_job_runner_pids(expected) == expected
+
+
+def test_an_interrupt_while_the_worker_is_built_ends_the_offered_job_runner_and_warms_no_other(monkeypatch, tmp_path):
+    tt, mpc, prewarmed = _controller_about_to_save(monkeypatch, tmp_path)
+    before = _job_runner_pids()
+
+    def interrupted(worker, *args, **kwargs):
+        raise KeyboardInterrupt()
+
+    monkeypatch.setattr(MultiPointWorker, "__init__", interrupted)
+
+    with pytest.raises(KeyboardInterrupt):
+        mpc.run_acquisition()
+
+    assert mpc._prewarmed_job_runner is None  # the program is stopping: no process is started for a next run
+    expected = before - {prewarmed.pid}
+    assert _wait_for_job_runner_pids(expected) == expected
+
+
+def test_an_interrupt_while_the_next_job_runner_starts_does_not_leave_its_process_behind(monkeypatch, tmp_path):
+    tt, mpc, prewarmed = _controller_about_to_save(monkeypatch, tmp_path)
+    before = _job_runner_pids()
+
+    real_init = MultiPointWorker.__init__
+    real_start = control.core.job_processing.JobRunner.start
+    warming_the_next = threading.Event()
+
+    def init_then_mark(worker, *args, **kwargs):
+        real_init(worker, *args, **kwargs)
+        warming_the_next.set()  # the next job runner to start is the one the controller warms ahead
+
+    def start_then_interrupt(runner):
+        real_start(runner)
+        if warming_the_next.is_set():
+            warming_the_next.clear()
+            raise KeyboardInterrupt()  # Ctrl-C, when the process already runs
+
+    monkeypatch.setattr(MultiPointWorker, "__init__", init_then_mark)
+    monkeypatch.setattr(control.core.job_processing.JobRunner, "start", start_then_interrupt)
+
+    with pytest.raises(KeyboardInterrupt):
+        mpc.run_acquisition()
+    mpc.close()
+
+    expected = before - {prewarmed.pid}
+    assert _wait_for_job_runner_pids(expected) == expected
+
+
+def test_close_does_not_wait_for_a_job_runner_that_is_being_started(monkeypatch):
+    scope, tt, mpc, prewarmed = _controller_with_a_prewarmed_job_runner(monkeypatch)
+    before = _job_runner_pids()
+
+    # Empty the controller's place for a warm runner, as a worker that takes the runner does.
+    taken, _ = mpc._take_prewarmed_job_runner()
+    taken.shutdown(timeout_s=1.0)
+
+    real_start = control.core.job_processing.JobRunner.start
+    start_reached, go_on = threading.Event(), threading.Event()
+
+    def slow_start(runner):
+        start_reached.set()
+        assert go_on.wait(30)
+        real_start(runner)
+
+    monkeypatch.setattr(control.core.job_processing.JobRunner, "start", slow_start)
+
+    warming = threading.Thread(target=mpc._warm_next_job_runner, daemon=True)
+    warming.start()
+    assert start_reached.wait(10)
+    closing = threading.Thread(target=mpc.close, daemon=True)
+    closing.start()
+    closing.join(10)
+    closed_meanwhile = not closing.is_alive()
+    go_on.set()
+    warming.join(30)
+    closing.join(30)
+
+    assert closed_meanwhile
+    assert mpc._prewarmed_job_runner is None  # the runner that came up after close() is not kept
+    expected = before - {prewarmed.pid}
+    assert _wait_for_job_runner_pids(expected) == expected
 
 
 def _close_the_controller_while_its_worker_is_built(monkeypatch, mpc):
-    """close() comes from another thread while run_acquisition() is building the worker."""
+    """close() runs while run_acquisition() is building the worker: here on the same thread, from inside the
+    worker's constructor, which is the moment a close() on another thread could fall in."""
     real_init = MultiPointWorker.__init__
 
     def closed_meanwhile(worker, *args, **kwargs):

@@ -371,7 +371,8 @@ class MultiPointController:
         Also creates backpressure values that will be used by both the
         pre-warmed runner and the BackpressureController in the worker.
 
-        Does nothing with multiprocessing off, while one is warm already, and after close().
+        Does nothing with multiprocessing off, while one is warm already, and after close(). A runner is
+        stored only once its process runs.
 
         Known limitation: Pre-warming for the NEXT acquisition is started when
         the worker of the CURRENT acquisition takes this one.
@@ -388,17 +389,37 @@ class MultiPointController:
         with self._prewarmed_lock:
             if self._closed or self._prewarmed_job_runner is not None:
                 return
-            self._log.info("Pre-warming job runner subprocess...")
-            # Create shared backpressure values for cross-process tracking
-            bp_values = create_backpressure_values()
-            runner = JobRunner(
-                bp_pending_jobs=bp_values[0],
-                bp_pending_bytes=bp_values[1],
-                bp_capacity_event=bp_values[2],
-            )
+        self._log.info("Pre-warming job runner subprocess...")
+        # Create shared backpressure values for cross-process tracking
+        bp_values = create_backpressure_values()
+        runner = JobRunner(
+            bp_pending_jobs=bp_values[0],
+            bp_pending_bytes=bp_values[1],
+            bp_capacity_event=bp_values[2],
+        )
+        # The process starts outside the lock, so that close() never waits for it. By the time it is up,
+        # close() may have run: the runner is kept only if the controller is still open and has none.
+        kept = False
+        try:
             runner.start()
-            # Kept only once it runs: a runner that failed to start is not one to hand over or to shut down.
-            self._prewarmed_job_runner, self._prewarmed_bp_values = runner, bp_values
+            with self._prewarmed_lock:
+                if not self._closed and self._prewarmed_job_runner is None:
+                    self._prewarmed_job_runner, self._prewarmed_bp_values = runner, bp_values
+                    kept = True
+        except BaseException:
+            # The start failed, or an interrupt arrived when the process already ran. Unless the controller
+            # has it by now, the process is nobody's: it is not left alive.
+            with self._prewarmed_lock:
+                kept = self._prewarmed_job_runner is runner
+            if not kept:
+                try:
+                    if runner.is_alive():
+                        runner.kill()
+                except Exception:
+                    self._log.exception("Could not end a job runner whose start did not finish")
+            raise
+        if not kept:
+            self._cleanup_prewarmed_runner(runner, context="that was no longer wanted once it was up")
 
     def _take_prewarmed_job_runner(self) -> Tuple[Optional["JobRunner"], Optional["BackpressureValues"]]:
         """Hand the pre-warmed job runner and its backpressure values to the caller, whose they are from now
@@ -1148,18 +1169,19 @@ class MultiPointController:
                     prewarmed_bp_values=prewarmed_bp_values,
                     run_state_writer=self._run_state_writer,
                 )
-            except BaseException:
+            except BaseException as error:
                 # The worker may have set the runner up for this run before it failed, so it is not kept.
                 self._cleanup_prewarmed_runner(
                     prewarmed_runner,
                     context="after worker creation failure",
                 )
-                try:
-                    self._warm_next_job_runner()
-                except Exception:
-                    # Not raised: the caller has to see why the worker could not be built. Without a warm
-                    # runner the next run starts its own.
-                    self._log.exception("Failed to warm a job runner for the next acquisition")
+                if isinstance(error, Exception):  # not on an interrupt or an exit: the program is stopping
+                    try:
+                        self._warm_next_job_runner()
+                    except Exception:
+                        # Not raised: the caller has to see why the worker could not be built. Without a
+                        # warm runner the next run starts its own.
+                        self._log.exception("Failed to warm a job runner for the next acquisition")
                 raise
             created_worker = self.multiPointWorker
             if created_worker.took_prewarmed_job_runner:
@@ -1191,11 +1213,9 @@ class MultiPointController:
                 try:
                     created_worker.discard()
                 except Exception:
-                    # The worker stays this controller's, so that close() can end what it still holds.
                     self._log.exception("Failed to end the job runners of a worker that never ran")
-                else:
-                    if self.multiPointWorker is created_worker:
-                        self.multiPointWorker = None
+                if self.multiPointWorker is created_worker:
+                    self.multiPointWorker = None
             if not thread_started:
                 self._release_stage_after_run(after_failed_move=start_raised)
                 # Acquisition never launched a worker — close out the breadcrumb so the
