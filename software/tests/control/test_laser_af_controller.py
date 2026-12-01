@@ -1,0 +1,410 @@
+"""LaserAutofocusController, driving hardware fakes that record what they are told to do."""
+
+import itertools
+import math
+import time
+import types
+from unittest.mock import MagicMock
+
+import numpy as np
+import pytest
+
+import control._def
+from control._def import SpotDetectionMode
+from control.core.laser_auto_focus_controller import LaserAutofocusController
+from control.models import LaserAFConfig
+from control.widgets import LaserAutofocusSettingWidget
+
+REFERENCE_X_PX = 760.0
+PIXEL_TO_UM = 0.2
+START_Z_UM = 150.0
+BLANK = np.zeros((256, 1536), dtype=np.uint8)
+SETTLE = ("sleep", control._def.MULTIPOINT_PIEZO_DELAY_MS / 1000)
+
+
+def spot_frame(x_px):
+    """A spot on the centre row of an otherwise black frame."""
+    y, x = np.ogrid[: BLANK.shape[0], : BLANK.shape[1]]
+    spot = 200 * np.exp(-((x - x_px) ** 2 + (y - BLANK.shape[0] / 2) ** 2) / (2 * 5.0**2))
+    return np.round(spot).astype(np.uint8)
+
+
+AT_REFERENCE = spot_frame(REFERENCE_X_PX)
+
+
+class Hardware:
+    """The microcontroller, focus camera and z drive of one controller, and the record of what they did.
+
+    The z drive is the piezo, or the stage of a controller made without a piezo.
+    """
+
+    range_um = 300.0  # of the piezo
+
+    def __init__(self, frames, start_z_um=START_Z_UM):
+        self.events = []
+        self.laser_is_on = False
+        self.position = start_z_um
+        self.move_error = None
+        # the last frame repeats
+        self._frames = itertools.chain(frames, itertools.repeat(frames[-1]))
+
+    @property
+    def moves_um(self):
+        return [event[1] for event in self.events if event[0] == "move"]
+
+    @property
+    def frame_positions_um(self):
+        """Where z was at each frame."""
+        return [event[1] for event in self.events if event[0] == "frame"]
+
+    def turn_on_AF_laser(self):
+        self.laser_is_on = True
+
+    def turn_off_AF_laser(self):
+        self.laser_is_on = False
+
+    def wait_till_operation_is_completed(self):
+        pass
+
+    def move_relative(self, um):
+        if self.move_error is not None:
+            raise self.move_error
+        self.events.append(("move", round(um, 6)))
+        self.position = round(self.position + um, 6)
+
+    def enable_callbacks(self, enabled):
+        pass
+
+    def set_region_of_interest(self, x, y, width, height):
+        pass
+
+    def next_frame(self):
+        self.events.append(("frame", self.position))
+        return next(self._frames)
+
+    # the stage of a controller without a piezo
+    def get_pos(self):
+        return types.SimpleNamespace(z_mm=self.position / 1000)
+
+    def move_z(self, mm):
+        self.move_relative(mm * 1000)
+
+
+@pytest.fixture
+def make_controller(monkeypatch):
+    def make(frames, with_piezo=True, start_z_um=START_Z_UM, **settings):
+        hardware = Hardware(frames, start_z_um)
+        monkeypatch.setattr(time, "sleep", lambda seconds: hardware.events.append(("sleep", seconds)))
+        no_profile = types.SimpleNamespace(
+            microscope=types.SimpleNamespace(config_repo=MagicMock(current_profile=None))
+        )
+        controller = LaserAutofocusController(
+            microcontroller=hardware,
+            camera=hardware,
+            liveController=no_profile,
+            stage=hardware,
+            piezo=hardware if with_piezo else None,
+        )
+        controller.is_initialized = True
+        controller.get_new_frame = hardware.next_frame
+        controller.laser_af_properties = LaserAFConfig(
+            **{
+                "x_reference": REFERENCE_X_PX,
+                "pixel_to_um": PIXEL_TO_UM,
+                "has_reference": True,
+                "spot_detection_mode": SpotDetectionMode.SINGLE,
+                "laser_af_averaging_n": 1,
+                "laser_af_range": 30.0,
+                "search_range_down_um": 30.0,
+                "search_range_up_um": 20.0,
+                **settings,
+            }
+        )
+        return controller, hardware
+
+    return make
+
+
+# --- the z search of an autofocus move ---
+
+
+def test_the_search_is_off_unless_the_profile_turns_it_on():
+    config = LaserAFConfig()
+
+    assert config.search_for_spot is False
+    assert (config.search_range_down_um, config.search_range_up_um) == (200.0, 50.0)
+
+
+def test_reading_the_displacement_leaves_z_alone_when_there_is_no_spot(make_controller):
+    controller, hardware = make_controller([BLANK], search_for_spot=True)
+
+    assert math.isnan(controller.measure_displacement())
+    assert hardware.moves_um == []
+
+
+@pytest.mark.parametrize("search_for_spot", [True, False])
+def test_move_to_target_searches_for_the_spot_only_when_the_setting_is_on(make_controller, search_for_spot):
+    controller, hardware = make_controller([BLANK], search_for_spot=search_for_spot)
+
+    assert not controller.move_to_target(0.0)
+    assert bool(hardware.moves_um) == search_for_spot
+    assert hardware.position == pytest.approx(START_Z_UM)
+
+
+def test_the_search_goes_down_to_its_lower_limit_then_up_to_its_upper_limit(make_controller):
+    controller, hardware = make_controller(
+        [BLANK], search_for_spot=True, search_range_down_um=30.0, search_range_up_um=20.0
+    )
+
+    assert not controller.move_to_target(0.0)
+
+    # the frame where the move starts, then 10 um steps: 30 um down, 20 um up
+    assert hardware.frame_positions_um == [150.0, 140.0, 130.0, 120.0, 160.0, 170.0]
+    assert hardware.position == pytest.approx(START_Z_UM)
+
+
+def test_the_search_stays_within_the_travel_of_the_piezo(make_controller):
+    controller, hardware = make_controller(
+        [BLANK], search_for_spot=True, search_range_down_um=200.0, search_range_up_um=500.0
+    )
+
+    assert not controller.move_to_target(0.0)
+
+    assert min(hardware.frame_positions_um) == 0.0
+    assert max(hardware.frame_positions_um) == Hardware.range_um
+
+
+def test_the_search_of_a_stage_covers_its_limits_and_does_not_wait_for_a_piezo(make_controller):
+    controller, hardware = make_controller(
+        [BLANK],
+        with_piezo=False,
+        start_z_um=1000.0,
+        search_for_spot=True,
+        search_range_down_um=200.0,
+        search_range_up_um=50.0,
+    )
+
+    assert not controller.move_to_target(0.0)
+
+    assert (min(hardware.frame_positions_um), max(hardware.frame_positions_um)) == (800.0, 1050.0)
+    assert hardware.position == pytest.approx(1000.0)
+    assert SETTLE not in hardware.events
+
+
+def test_move_to_target_reaches_the_target_from_where_the_search_found_the_spot(make_controller):
+    found_2_um_from_the_reference = spot_frame(REFERENCE_X_PX + 2 / PIXEL_TO_UM)
+    # reference, then nothing where the move starts and at the first search position, the spot at the second
+    frames = [AT_REFERENCE, BLANK, BLANK, found_2_um_from_the_reference, AT_REFERENCE]
+    controller, hardware = make_controller(frames, search_for_spot=True)
+    assert controller.set_reference()
+
+    assert controller.move_to_target(0.0)
+    assert hardware.moves_um == [-10.0, -10.0, -2.0]
+
+
+def test_the_search_passes_over_a_spot_that_is_not_near_the_reference(make_controller):
+    """A spot more than a step and 4 um from the reference is not the surface the reference was set on."""
+    twenty_um_from_the_reference = spot_frame(REFERENCE_X_PX + 20 / PIXEL_TO_UM)
+    frames = [AT_REFERENCE, BLANK, twenty_um_from_the_reference, BLANK]
+    controller, hardware = make_controller(frames, search_for_spot=True)
+    assert controller.set_reference()
+
+    assert not controller.move_to_target(0.0)
+
+    assert len(hardware.frame_positions_um) == 1 + 1 + 5  # the reference, the start of the move, every position
+    assert hardware.position == pytest.approx(START_Z_UM)
+
+
+def test_z_returns_to_where_the_move_started_when_the_alignment_check_fails_after_a_search(make_controller):
+    found_2_um_from_the_reference = spot_frame(REFERENCE_X_PX + 2 / PIXEL_TO_UM)
+    # a spot 15 px from the reference correlates with the reference crop, but poorly
+    not_aligned = spot_frame(REFERENCE_X_PX + 15)
+    frames = [AT_REFERENCE, BLANK, found_2_um_from_the_reference, not_aligned]
+    controller, hardware = make_controller(frames, search_for_spot=True)
+    assert controller.set_reference()
+
+    assert not controller.move_to_target(0.0)
+
+    assert hardware.moves_um == [-10.0, -2.0, 12.0]
+    assert hardware.position == pytest.approx(START_Z_UM)
+
+
+def test_z_returns_to_where_the_move_started_when_the_displacement_found_by_the_search_is_out_of_range(
+    make_controller,
+):
+    ten_um_from_the_reference = spot_frame(REFERENCE_X_PX + 10 / PIXEL_TO_UM)
+    frames = [AT_REFERENCE, BLANK, ten_um_from_the_reference]
+    controller, hardware = make_controller(frames, search_for_spot=True, laser_af_range=5.0)
+    assert controller.set_reference()
+
+    assert not controller.move_to_target(0.0)
+
+    assert hardware.position == pytest.approx(START_Z_UM)
+
+
+def test_laser_is_off_after_a_move_fails_during_the_search(make_controller):
+    controller, hardware = make_controller([BLANK], search_for_spot=True)
+    hardware.move_error = TimeoutError("piezo did not respond")
+
+    with pytest.raises(TimeoutError):
+        controller.move_to_target(0.0)
+
+    assert not hardware.laser_is_on
+
+
+# --- the piezo settles before a frame is read ---
+
+
+def test_piezo_settles_after_every_move_of_a_search_and_after_it_returns(make_controller):
+    controller, hardware = make_controller([BLANK], search_for_spot=True)
+
+    controller.move_to_target(0.0)
+
+    moves = [index for index, event in enumerate(hardware.events) if event[0] == "move"]
+    assert moves
+    assert all(hardware.events[index + 1] == SETTLE for index in moves)
+
+
+def test_piezo_settles_between_the_move_to_the_target_and_the_frame_of_the_alignment_check(make_controller):
+    five_um_from_the_reference = spot_frame(REFERENCE_X_PX + 5 / PIXEL_TO_UM)
+    controller, hardware = make_controller([AT_REFERENCE, five_um_from_the_reference, AT_REFERENCE])
+    assert controller.set_reference()
+
+    assert controller.move_to_target(0.0)
+
+    assert hardware.events[-3:] == [("move", -5.0), SETTLE, ("frame", START_Z_UM - 5.0)]
+
+
+def test_calibration_of_a_stage_does_not_wait_for_a_piezo(make_controller):
+    two_px_per_um = [spot_frame(REFERENCE_X_PX - 6), spot_frame(REFERENCE_X_PX + 6)]
+    controller, hardware = make_controller(two_px_per_um, with_piezo=False, pixel_to_um_calibration_distance=6.0)
+
+    assert controller._calibrate_pixel_to_um()
+
+    assert hardware.moves_um == [-3.0, 6.0, -3.0]
+    assert SETTLE not in hardware.events
+
+
+# --- frames that cannot be read ---
+
+
+def test_displacement_comes_from_the_frames_that_were_read_when_the_last_read_fails(make_controller):
+    ten_px_from_the_reference = spot_frame(REFERENCE_X_PX + 10)
+    frames = [ten_px_from_the_reference, ten_px_from_the_reference, None]
+    controller, _ = make_controller(frames, laser_af_averaging_n=3)
+
+    assert controller.measure_displacement() == pytest.approx(10 * PIXEL_TO_UM, abs=0.05)
+
+
+def test_displacement_is_nan_when_no_frame_can_be_read(make_controller):
+    controller, hardware = make_controller([None])
+
+    assert math.isnan(controller.measure_displacement())
+    assert not hardware.laser_is_on
+
+
+# --- a detection is accepted within the success window of the reference, in pixels ---
+
+
+@pytest.mark.parametrize("window_px, accepted", [(300.0, False), (500.0, True)])
+def test_a_spot_is_accepted_within_the_success_window_of_the_reference(make_controller, window_px, accepted):
+    four_hundred_px_from_the_reference = spot_frame(REFERENCE_X_PX + 400)
+    controller, _ = make_controller(
+        [four_hundred_px_from_the_reference], displacement_success_window_pixels=window_px, laser_af_range=1000.0
+    )
+
+    displacement_um = controller.measure_displacement()
+
+    if accepted:
+        assert displacement_um == pytest.approx(400 * PIXEL_TO_UM, abs=0.05)
+    else:
+        assert math.isnan(displacement_um)
+
+
+def test_the_laser_af_range_does_not_decide_whether_a_spot_is_accepted(make_controller):
+    """It is the limit of an autofocus move. A reading of the displacement reports a spot beyond it."""
+    forty_um_from_the_reference = spot_frame(REFERENCE_X_PX + 40 / PIXEL_TO_UM)
+    controller, hardware = make_controller([forty_um_from_the_reference], laser_af_range=30.0)
+
+    assert controller.measure_displacement() == pytest.approx(40.0, abs=0.05)
+    assert not controller.move_to_target(0.0)
+    assert hardware.moves_um == []
+
+
+# --- a profile that says it has a reference, without the image of it ---
+
+
+def test_a_profile_with_a_reference_but_no_reference_image_has_no_reference(make_controller):
+    controller, hardware = make_controller([AT_REFERENCE])
+    profile = LaserAFConfig(x_reference=REFERENCE_X_PX, has_reference=True)
+    assert profile.reference_image is None
+
+    controller.initialize_manual(profile)
+
+    assert not controller.laser_af_properties.has_reference
+    assert not controller.move_to_target(0.0)
+    assert hardware.events == []
+
+
+# --- the settings panel ---
+
+
+@pytest.fixture
+def settings_widget(make_controller, qtbot):
+    controller, _ = make_controller([BLANK], search_for_spot=True, search_range_down_um=120.0, search_range_up_um=40.0)
+    widget = LaserAutofocusSettingWidget(MagicMock(), MagicMock(), controller)
+    qtbot.addWidget(widget)
+    return widget, controller
+
+
+def test_search_settings_show_the_saved_values(settings_widget):
+    widget, controller = settings_widget
+    assert widget.search_for_spot_checkbox.isChecked()
+    assert widget.spinboxes["search_range_down_um"].value() == 120.0
+    assert widget.spinboxes["search_range_up_um"].value() == 40.0
+
+    controller.laser_af_properties = controller.laser_af_properties.model_copy(
+        update={"search_for_spot": False, "search_range_down_um": 80.0, "search_range_up_um": 10.0}
+    )
+    widget.update_values()
+
+    assert not widget.search_for_spot_checkbox.isChecked()
+    assert widget.spinboxes["search_range_down_um"].value() == 80.0
+    assert widget.spinboxes["search_range_up_um"].value() == 10.0
+
+
+def _change_the_search_settings_and_the_success_window(widget):
+    widget.search_for_spot_checkbox.setChecked(False)
+    widget.spinboxes["search_range_down_um"].setValue(90.0)
+    widget.spinboxes["search_range_up_um"].setValue(15.0)
+    widget.spinboxes["displacement_success_window_pixels"].setValue(250.0)
+
+
+def _search_settings_and_success_window(controller):
+    properties = controller.laser_af_properties
+    return (
+        properties.search_for_spot,
+        properties.search_range_down_um,
+        properties.search_range_up_um,
+        properties.displacement_success_window_pixels,
+    )
+
+
+def test_search_settings_and_success_window_are_applied_without_reinitialization(settings_widget):
+    widget, controller = settings_widget
+
+    _change_the_search_settings_and_the_success_window(widget)
+    widget.update_threshold_settings()
+
+    assert _search_settings_and_success_window(controller) == (False, 90.0, 15.0, 250.0)
+    assert controller.is_initialized
+
+
+def test_search_settings_and_success_window_are_applied_on_initialize(settings_widget, monkeypatch):
+    widget, controller = settings_widget
+    monkeypatch.setattr(controller, "initialize_auto", lambda: True)
+
+    _change_the_search_settings_and_the_success_window(widget)
+    widget.apply_and_initialize()
+
+    assert _search_settings_and_success_window(controller) == (False, 90.0, 15.0, 250.0)

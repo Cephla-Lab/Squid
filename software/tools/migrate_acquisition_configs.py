@@ -412,7 +412,6 @@ def convert_laser_af_json_to_yaml(json_path: Path) -> Optional[LaserAFConfig]:
         "laser_af_range": data.get("laser_af_range", 100.0),
         "laser_af_averaging_n": data.get("laser_af_averaging_n", 3),
         "spot_detection_mode": data.get("spot_detection_mode", "multi_right"),
-        "displacement_success_window_um": data.get("displacement_success_window_um", 1.0),
         "spot_crop_size": data.get("spot_crop_size", 100),
         "correlation_threshold": data.get("correlation_threshold", 0.9),
         "y_window": data.get("y_window", 96),

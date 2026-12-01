@@ -354,6 +354,26 @@ class TestConfigRepositoryProfileConfigs:
         reopened.set_profile("default")
         assert reopened.get_laser_af_config("20x").spot_detection_mode == SpotDetectionMode.MULTI_LEFT
 
+    def test_laser_af_config_saved_before_the_search_and_the_success_window_in_pixels(
+        self, repo_with_profile, temp_dir
+    ):
+        """It loads with the search off, and is saved without the success window in um, which was never applied."""
+        path = temp_dir / "user_profiles" / "default" / "laser_af_configs" / "20x.yaml"
+        path.write_text(LASER_AF_PROFILE_SAVED_WITH_DUAL_LEFT)
+        assert "displacement_success_window_um" in path.read_text()
+
+        config = repo_with_profile.get_laser_af_config("20x")
+        assert config is not None
+        assert config.search_for_spot is False
+        assert (config.search_range_down_um, config.search_range_up_um) == (200.0, 50.0)
+
+        repo_with_profile.save_laser_af_config("default", "20x", config)
+
+        saved = yaml.safe_load(path.read_text())
+        assert "displacement_success_window_um" not in saved
+        assert saved["displacement_success_window_pixels"] == 300.0
+        assert saved["search_for_spot"] is False
+
 
 class TestConfigRepositoryCacheManagement:
     """Tests for cache management."""

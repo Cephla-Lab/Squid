@@ -501,7 +501,10 @@ pixel_to_um_calibration_distance: 6.0
 laser_af_range: 100.0
 laser_af_averaging_n: 3
 spot_detection_mode: multi_right
-displacement_success_window_um: 1.0
+displacement_success_window_pixels: 300.0
+search_for_spot: false
+search_range_down_um: 200.0
+search_range_up_um: 50.0
 
 # Spot detection
 spot_crop_size: 100
@@ -536,6 +539,21 @@ reference_image_dtype: null
 `multi_left` and `multi_right` were named `dual_left` and `dual_right`. A profile or a machine `.ini` with a former name
 still loads, and a profile is saved with the new name. A release from before the rename does not read `multi_left`: it
 treats a profile saved with it as missing, so laser autofocus has to be initialized again for that objective.
+
+`displacement_success_window_pixels`: a detected spot further than this from the reference x is not accepted. Profiles
+used to have `displacement_success_window_um`, which was never applied. A profile with it still loads, and is saved
+without it.
+
+`search_for_spot` (off by default; "Search in Z when Spot Not Found" in the panel) lets an autofocus move that finds no
+spot look for it in z:
+
+- It steps z by 10 µm: down to `search_range_down_um` below where the move started first, then up to
+  `search_range_up_um` above it. Up is toward the sample. With a piezo, the limits end at the piezo's travel.
+- It stops at the first position where a spot is within 14 µm of the reference, and the move goes on from there.
+- If no position has one, z returns to where the move started and the move fails.
+
+Reading the displacement (Measure Displacement, and the capture of a channel or region offset) never searches. A release
+from before these settings treats a profile saved with them as missing, like one saved with `multi_left`.
 
 ---
 

@@ -714,7 +714,10 @@ class TestLaserAFConfig:
         assert config.min_peak_prominence == _def.LASER_AF_MIN_PEAK_PROMINENCE
         assert config.focus_camera_exposure_time_ms == float(_def.FOCUS_CAMERA_EXPOSURE_TIME_MS)
         assert config.focus_camera_analog_gain == float(_def.FOCUS_CAMERA_ANALOG_GAIN)
-        assert config.displacement_success_window_um == _def.DISPLACEMENT_SUCCESS_WINDOW_UM
+        assert config.displacement_success_window_pixels == float(_def.DISPLACEMENT_SUCCESS_WINDOW_PIXELS)
+        assert config.search_for_spot is _def.LASER_AF_SEARCH_FOR_SPOT
+        assert config.search_range_down_um == float(_def.LASER_AF_SEARCH_RANGE_DOWN_UM)
+        assert config.search_range_up_um == float(_def.LASER_AF_SEARCH_RANGE_UP_UM)
         assert config.spot_crop_size == _def.SPOT_CROP_SIZE
         assert config.pixel_to_um_calibration_distance == _def.PIXEL_TO_UM_CALIBRATION_DISTANCE
         assert config.y_window == _def.LASER_AF_Y_WINDOW
@@ -775,6 +778,17 @@ class TestLaserAFConfig:
     def test_laser_af_config_rejects_unknown_mode(self):
         with pytest.raises(ValidationError):
             LaserAFConfig(spot_detection_mode="dual_centre")
+
+    def test_laser_af_config_reads_a_profile_with_the_success_window_in_um_and_drops_it(self):
+        """The window in um was saved in every profile and was never applied. The one in pixels is."""
+        config = LaserAFConfig(displacement_success_window_um=1.0)
+
+        assert config.displacement_success_window_pixels == 300.0
+        assert "displacement_success_window_um" not in config.model_dump()
+
+    def test_laser_af_config_rejects_a_setting_it_does_not_know(self):
+        with pytest.raises(ValidationError):
+            LaserAFConfig(displacement_success_window=1.0)
 
 
 class TestMergeChannelConfigs:
