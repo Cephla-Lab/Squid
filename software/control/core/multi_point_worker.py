@@ -140,6 +140,9 @@ class MultiPointWorker:
         self.dt = acquisition_parameters.deltat
 
         self.do_autofocus = acquisition_parameters.do_autofocus
+        # The contrast autofocus channel, taken when the run starts. Preferences can change the setting while
+        # a run is in progress; that change is for the next run, not for this one.
+        self._autofocus_channel_name = control._def.MULTIPOINT_AUTOFOCUS_CHANNEL
         self.do_reflection_af = acquisition_parameters.do_reflection_autofocus
         self.use_piezo = acquisition_parameters.use_piezo
         self.apply_channel_offset = acquisition_parameters.apply_channel_offset
@@ -614,7 +617,7 @@ class MultiPointWorker:
         configs = list(self.selected_configurations)
         if self.do_autofocus and not self.do_reflection_af:
             config_af = self.liveController.get_channel_by_name(
-                self.objectiveStore.current_objective, MULTIPOINT_AUTOFOCUS_CHANNEL
+                self.objectiveStore.current_objective, self._autofocus_channel_name
             )
             if config_af is not None:
                 configs.append(config_af)
@@ -1321,7 +1324,7 @@ class MultiPointWorker:
                 and (self.do_autofocus)
                 and (self.af_fov_count % Acquisition.NUMBER_OF_FOVS_PER_AF == 0)
             ):
-                configuration_name_AF = MULTIPOINT_AUTOFOCUS_CHANNEL
+                configuration_name_AF = self._autofocus_channel_name
                 config_AF = self.liveController.get_channel_by_name(
                     self.objectiveStore.current_objective, configuration_name_AF
                 )

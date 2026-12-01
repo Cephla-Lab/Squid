@@ -1365,6 +1365,16 @@ class MultiPointController:
                 "Laser Autofocus Not Ready - Please set the laser autofocus reference position before starting acquisition with laser AF enabled."
             )
             return False
+        if self.do_autofocus and not self.do_reflection_af:
+            # The name is free text in Preferences. Looked up only at the first autofocus, a wrong one would end
+            # the run there with an error.
+            name = control._def.MULTIPOINT_AUTOFOCUS_CHANNEL
+            if self.liveController.get_channel_by_name(self.objectiveStore.current_objective, name) is None:
+                self._log.error(
+                    f"Contrast autofocus is on, but its channel '{name}' is not a channel of this objective - "
+                    "set Autofocus Channel in Preferences, or turn contrast autofocus off."
+                )
+                return False
         if self.piezo_z_range_um is not None:
             if not self.use_piezo:
                 self._log.error(

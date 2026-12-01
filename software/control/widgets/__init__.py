@@ -178,6 +178,12 @@ def check_ram_available_with_error_dialog(
     return True
 
 
+# The largest LED matrix colour factor Preferences accepts. A factor above 1 raises one colour at low
+# intensities (a shipped configuration uses 1.8); the level sent to the controller is capped at full scale.
+# A control limited to 1.0 showed such a factor as 1.0, and any Save then wrote 1.0.
+LED_MATRIX_FACTOR_MAX = 10.0
+
+
 def get_last_used_saving_path() -> str:
     """Get the last used saving path from cache file, or return the default."""
     cache_file = "cache/last_saving_path.txt"
@@ -188,7 +194,7 @@ def get_last_used_saving_path() -> str:
                 return path
     except OSError:
         pass
-    return DEFAULT_SAVING_PATH
+    return control._def.DEFAULT_SAVING_PATH
 
 
 def save_last_used_saving_path(path: str) -> None:
@@ -1524,7 +1530,7 @@ class PreferencesDialog(QDialog):
         self.flexible_multipoint_checkbox.setChecked(
             self._get_config_bool("GENERAL", "enable_flexible_multipoint", True)
         )
-        layout.addRow("Enable Flexible Multipoint:", self.flexible_multipoint_checkbox)
+        layout.addRow("Enable Flexible Multipoint *:", self.flexible_multipoint_checkbox)
 
         # Z-stack order dropdown (Channel First / Z First) next to Nz in the acquisition tabs. Applies live.
         self.z_stack_order_dropdown_checkbox = QCheckBox()
@@ -1536,6 +1542,11 @@ class PreferencesDialog(QDialog):
             "Off, every acquisition started from the GUI runs Channel First."
         )
         layout.addRow("Z-stack Order Dropdown:", self.z_stack_order_dropdown_checkbox)
+
+        # Legend for restart indicator
+        legend_label = QLabel("* Requires software restart to take effect")
+        theme.set_role(legend_label, "hint")
+        layout.addRow(legend_label)
 
         self.tab_widget.addTab(tab, "Acquisition")
 
@@ -1805,19 +1816,19 @@ class PreferencesDialog(QDialog):
         hw_layout.addRow("Filter Wheel Completion Window *:", self.wheel_window_spinbox)
 
         self.led_r_factor = QDoubleSpinBox()
-        self.led_r_factor.setRange(0.0, 1.0)
+        self.led_r_factor.setRange(0.0, LED_MATRIX_FACTOR_MAX)
         self.led_r_factor.setSingleStep(0.1)
         self.led_r_factor.setValue(self._get_config_float("GENERAL", "led_matrix_r_factor", 1.0))
         hw_layout.addRow("LED Matrix R Factor:", self.led_r_factor)
 
         self.led_g_factor = QDoubleSpinBox()
-        self.led_g_factor.setRange(0.0, 1.0)
+        self.led_g_factor.setRange(0.0, LED_MATRIX_FACTOR_MAX)
         self.led_g_factor.setSingleStep(0.1)
         self.led_g_factor.setValue(self._get_config_float("GENERAL", "led_matrix_g_factor", 1.0))
         hw_layout.addRow("LED Matrix G Factor:", self.led_g_factor)
 
         self.led_b_factor = QDoubleSpinBox()
-        self.led_b_factor.setRange(0.0, 1.0)
+        self.led_b_factor.setRange(0.0, LED_MATRIX_FACTOR_MAX)
         self.led_b_factor.setSingleStep(0.1)
         self.led_b_factor.setValue(self._get_config_float("GENERAL", "led_matrix_b_factor", 1.0))
         hw_layout.addRow("LED Matrix B Factor:", self.led_b_factor)
@@ -1887,7 +1898,7 @@ class PreferencesDialog(QDialog):
 
         self.enable_tracking_checkbox = QCheckBox()
         self.enable_tracking_checkbox.setChecked(self._get_config_bool("GENERAL", "enable_tracking", False))
-        tracking_layout.addRow("Enable Tracking:", self.enable_tracking_checkbox)
+        tracking_layout.addRow("Enable Tracking *:", self.enable_tracking_checkbox)
 
         self.default_tracker_combo = QComboBox()
         self.default_tracker_combo.addItems(["csrt", "kcf", "mil", "tld", "medianflow", "mosse", "daSiamRPN"])
@@ -2109,6 +2120,11 @@ class PreferencesDialog(QDialog):
 
         gallery_group.content.addLayout(gallery_layout)
         layout.addWidget(gallery_group)
+
+        # Legend for restart indicator
+        legend_label = QLabel("* Requires software restart to take effect")
+        theme.set_role(legend_label, "hint")
+        layout.addWidget(legend_label)
 
         layout.addStretch()
         self.tab_widget.addTab(tab, "Views")
@@ -2851,7 +2867,8 @@ class PreferencesDialog(QDialog):
         old_val = self._get_config_bool("GENERAL", "enable_flexible_multipoint", True)
         new_val = self.flexible_multipoint_checkbox.isChecked()
         if old_val != new_val:
-            changes.append(("Enable Flexible Multipoint", str(old_val), str(new_val), False))
+            # The tab is made once, when the window is built.
+            changes.append(("Enable Flexible Multipoint *", str(old_val), str(new_val), True))
 
         old_val = self._get_config_bool("GENERAL", "enable_z_stack_order_selection", False)
         new_val = self.z_stack_order_dropdown_checkbox.isChecked()
@@ -3071,7 +3088,8 @@ class PreferencesDialog(QDialog):
         old_val = self._get_config_bool("GENERAL", "enable_tracking", False)
         new_val = self.enable_tracking_checkbox.isChecked()
         if old_val != new_val:
-            changes.append(("Enable Tracking", str(old_val), str(new_val), False))
+            # The tracking tab and controller are made once, when the window is built.
+            changes.append(("Enable Tracking *", str(old_val), str(new_val), True))
 
         old_val = self._get_config_value("TRACKING", "default_tracker", "csrt")
         new_val = self.default_tracker_combo.currentText()
