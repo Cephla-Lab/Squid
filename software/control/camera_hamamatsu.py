@@ -87,8 +87,17 @@ class HamamatsuCamera(AbstractCamera):
         self._read_thread_running = threading.Event()
         self._read_thread_running.clear()
 
+        # Held across every capture transition (stop_streaming, start_streaming) and by the read thread
+        # from its DCAM read through frame publication, so a read never straddles two captures.
+        # stop_streaming() leaves the read thread running, so nothing else keeps them apart.
+        # Taken after _trigger_lock, before _frame_lock.
+        self._capture_lock = threading.Lock()
         self._frame_lock = threading.Lock()
         self._current_frame: Optional[CameraFrame] = None
+        # frame_id = this base + the stamp DCAM counts from 0 at every cap_start (see _read_newest_frame).
+        self._frame_id_base = 1
+        # The number (from 0 at cap_start) of the newest frame delivered in this capture; see _frame_number().
+        self._last_frame_number = -1
         self._last_trigger_timestamp = 0
         self._trigger_sent = threading.Event()
 
@@ -96,6 +105,8 @@ class HamamatsuCamera(AbstractCamera):
 
         self._camera: Dcam = camera
         self._capabilities: HamamatsuCapabilities = capabilities
+        self._sensor_modes: Dict[str, int] = self._discover_sensor_modes()
+        self._sensor_mode_names_by_value: Dict[int, str] = {v: name for (name, v) in self._sensor_modes.items()}
         self._is_streaming = threading.Event()
 
         # We store exposure time so we don't need to worry about backing out strobe time from the
@@ -104,6 +115,9 @@ class HamamatsuCamera(AbstractCamera):
         # We just set it to some sane value to start.
         self._exposure_time_ms: int = 20
         self.set_exposure_time(self._exposure_time_ms)
+
+        if self._config.default_sensor_mode:
+            self.set_sensor_mode(self._config.default_sensor_mode)
 
     def close(self):
         self._cleanup_read_thread()
@@ -121,6 +135,57 @@ class HamamatsuCamera(AbstractCamera):
             return False
         return True
 
+    def _read_newest_frame(self) -> Optional[CameraFrame]:
+        """The newest frame in DCAM's ring buffer, numbered by the CAMERA's frame stamp.
+
+        The read loop takes the newest frame only. When two frames land between two reads the older
+        one is never seen, and when a frame lands between the wake-up and this read the newer one is
+        read twice. A host-side counter numbers both 1, 2, 3... as if nothing had happened; ids that
+        follow the camera's stamp leave a hole for the first and repeat for the second, so a consumer
+        that needs every frame in order (a hardware-sequenced burst) can tell.
+
+        DCAM counts the stamp from 0 at every cap_start; _frame_id_base keeps ids increasing across
+        restarts, and the very first id is still 1.
+        """
+        # Finish publishing an in-flight frame before a restart can rebase its IDs.
+        with self._capture_lock:
+            # The dcam driver handles setting the correct width and height, so we can use the
+            # np frame directly. buf_getframe(-1) is what buf_getlastframedata() calls; it also
+            # returns the DCAMBUF_FRAME that carries the stamp.
+            result = self._camera.buf_getframe(-1)
+            self._trigger_sent.clear()
+
+            if isinstance(result, bool):
+                self._log.error("Frame read resulted in boolean, must be an error.")
+                return None
+
+            frame_info, raw_frame = result
+            processed_frame = self._process_raw_frame(raw_frame)
+            with self._frame_lock:
+                camera_frame = CameraFrame(
+                    frame_id=self._frame_id_base + self._frame_number(int(frame_info.framestamp)),
+                    timestamp=time.time(),
+                    frame=processed_frame,
+                    frame_format=self.get_frame_format(),
+                    frame_pixel_format=self.get_pixel_format(),
+                )
+
+                self._current_frame = camera_frame
+            return camera_frame
+
+    def _frame_number(self, framestamp: int) -> int:
+        """The frame's number since cap_start, from the camera's framestamp.
+
+        The stamp is a 16-BIT counter on the ORCA-Fusion BT (bench 2026-09-21: 65535 -> 0 while DCAM's own
+        32-bit frame count went on to 65537), so it cannot be used as the number directly: after 65,536
+        frames in one capture - 45 minutes at 24 fps - ids would start over. Frames are read in order and
+        never more than a ring's worth apart, so the number is the last one plus the stamp's advance
+        modulo 2**16. An advance of 0 is the same frame read again, and keeps its number.
+        """
+        # NOTE: The caller must hold _frame_lock.
+        self._last_frame_number += (framestamp - self._last_frame_number) & 0xFFFF
+        return self._last_frame_number
+
     def _read_frames_when_available(self):
         self._log.info("Starting Hamamatsu read thread.")
         self._read_thread_running.set()
@@ -132,26 +197,9 @@ class HamamatsuCamera(AbstractCamera):
                 frame_ready = self._camera.wait_event(DCAMWAIT_CAPEVENT.FRAMEREADY, wait_time)
 
                 if frame_ready:
-                    # The dcam driver handles setting the correct width and height, so we can use the
-                    # np frame directly.
-                    raw_frame = self._camera.buf_getlastframedata()
-                    self._trigger_sent.clear()
-
-                    if isinstance(raw_frame, bool):
-                        self._log.error("Frame read resulted in boolean, must be an error.")
+                    camera_frame = self._read_newest_frame()
+                    if camera_frame is None:
                         continue
-
-                    processed_frame = self._process_raw_frame(raw_frame)
-                    with self._frame_lock:
-                        camera_frame = CameraFrame(
-                            frame_id=self._current_frame.frame_id + 1 if self._current_frame else 1,
-                            timestamp=time.time(),
-                            frame=processed_frame,
-                            frame_format=self.get_frame_format(),
-                            frame_pixel_format=self.get_pixel_format(),
-                        )
-
-                        self._current_frame = camera_frame
 
                     # Send the local copy of the frame to all the callbacks so we are sure they get this frame
                     self._propogate_frame(camera_frame)
@@ -165,33 +213,37 @@ class HamamatsuCamera(AbstractCamera):
         self._read_thread_running.clear()
 
     @staticmethod
-    def _last_dcam_error_string_direct(last_error: DCAMERR):
-
+    def _last_dcam_error_string_direct(last_error) -> str:
+        """'<code>:<NAME>' for a DCAMERR (or its raw integer code), '<code>:UNKNOWN_ERROR' for a code the
+        enum does not list."""
+        code = int(last_error)
         reverse_error_map = {enum_entry.value: enum_name for (enum_name, enum_entry) in DCAMERR.__members__.items()}
-
-        if last_error not in reverse_error_map:
-            return f"{last_error}:{reverse_error_map[last_error]}"
-        else:
-            return f"{last_error}:UNKNOWN_ERROR"
+        return f"{code}:{reverse_error_map.get(code, 'UNKNOWN_ERROR')}"
 
     def _last_dcam_error_string(self):
         return HamamatsuCamera._last_dcam_error_string_direct(self._camera.lasterr())
 
     def set_exposure_time(self, exposure_time_ms: float):
-        camera_exposure_time_s = exposure_time_ms / 1000.0
-        if self.get_acquisition_mode() == CameraAcquisitionMode.HARDWARE_TRIGGER:
-            strobe_time_ms = self.get_strobe_time()
-            camera_exposure_time_s += strobe_time_ms / 1000.0
-            if self._hw_set_strobe_delay_ms_fn:
-                self._log.debug(f"Setting hw strobe time to {strobe_time_ms} [ms]")
-                self._hw_set_strobe_delay_ms_fn(strobe_time_ms)
+        # Hold the trigger lock so DCAM prop_setvalue never runs concurrently with
+        # cap_firetrigger from the live trigger thread: that overlap deadlocks inside
+        # the DCAM SDK (GUI freezes on rapid exposure changes during live).
+        # send_trigger drops triggers while this is held; the lock is reentrant, so
+        # callers that already hold it (set_sensor_mode, set_region_of_interest) are fine.
+        with self._trigger_lock:
+            camera_exposure_time_s = exposure_time_ms / 1000.0
+            if self.get_acquisition_mode() == CameraAcquisitionMode.HARDWARE_TRIGGER:
+                strobe_time_ms = self.get_strobe_time()
+                camera_exposure_time_s += strobe_time_ms / 1000.0
+                if self._hw_set_strobe_delay_ms_fn:
+                    self._log.debug(f"Setting hw strobe time to {strobe_time_ms} [ms]")
+                    self._hw_set_strobe_delay_ms_fn(strobe_time_ms)
 
-        if not self._set_prop(DCAM_IDPROP.EXPOSURETIME, camera_exposure_time_s):
-            raise CameraError(f"Failed to set exposure time to {exposure_time_ms=} ({camera_exposure_time_s=} [s])")
+            if not self._set_prop(DCAM_IDPROP.EXPOSURETIME, camera_exposure_time_s):
+                raise CameraError(f"Failed to set exposure time to {exposure_time_ms=} ({camera_exposure_time_s=} [s])")
 
-        self._exposure_time_ms = exposure_time_ms
-        self._trigger_sent.clear()
-        return True
+            self._exposure_time_ms = exposure_time_ms
+            self._trigger_sent.clear()
+            return True
 
     def get_exposure_time(self) -> float:
         return self._exposure_time_ms
@@ -209,6 +261,56 @@ class HamamatsuCamera(AbstractCamera):
             raise CameraError("Failed to get strobe delay properties from camera")
 
         return (line_interval_s + trigger_delay_s) * 1000.0
+
+    # READOUTSPEED values for the ORCA-Fusion BT (C15440-20UP), slowest (best SNR)
+    # first. DCAM's own value texts are just the numbers, so we name the modes
+    # after Hamamatsu's documented scan modes.
+    _READOUTSPEED_NAMES = {1: "Ultra Quiet", 2: "Standard", 3: "Fast"}
+
+    def _discover_sensor_modes(self) -> Dict[str, int]:
+        # Squid's "sensor mode" maps to DCAM's READOUTSPEED property, and is
+        # unrelated to DCAM's own SENSORMODE property (area/subarray mode).
+        modes = {}
+        readout_speed_attr = self._camera.prop_getattr(DCAM_IDPROP.READOUTSPEED)
+        if readout_speed_attr is False:
+            self._log.info("READOUTSPEED is not supported on this model; sensor mode selection unavailable.")
+            return modes
+
+        # Clamp to >=1: a fractional valuestep in (0, 1) would int() down to 0 and
+        # crash range(). max(1, ...) also covers the 0/unset case identically to
+        # the old truthiness check, since int(0.0) == 0 -> max(1, 0) == 1.
+        step = max(1, int(readout_speed_attr.valuestep))
+        for value in range(int(readout_speed_attr.valuemin), int(readout_speed_attr.valuemax) + 1, step):
+            modes[self._READOUTSPEED_NAMES.get(value, str(value))] = value
+        return modes
+
+    def get_available_sensor_modes(self) -> Sequence[str]:
+        return list(self._sensor_modes.keys())
+
+    def get_sensor_mode(self) -> Optional[str]:
+        if not self._sensor_modes:
+            return None
+        value = self._camera.prop_getvalue(DCAM_IDPROP.READOUTSPEED)
+        if value is False:
+            raise CameraError("Failed to read READOUTSPEED from camera")
+        return self._sensor_mode_names_by_value.get(int(value))
+
+    def set_sensor_mode(self, mode: str):
+        if not self._sensor_modes:
+            raise NotImplementedError("Sensor mode selection is not supported by this camera model.")
+        if mode not in self._sensor_modes:
+            raise ValueError(f"Unknown sensor mode '{mode}'. Valid modes: {list(self._sensor_modes.keys())}")
+
+        # Hold the trigger lock (reentrant with _pause_streaming's) across the whole
+        # switch so racing triggers are dropped until the new readout speed AND the
+        # recalculated exposure/strobe are in effect, not just until streaming restarts.
+        with self._trigger_lock:
+            with self._pause_streaming():
+                if not self._set_prop(DCAM_IDPROP.READOUTSPEED, self._sensor_modes[mode]):
+                    raise CameraError(f"Failed to set sensor mode to '{mode}'")
+
+            # Force exposure + strobe delay recalculation, since readout speed changes the line interval.
+            self.set_exposure_time(self._exposure_time_ms)
 
     def set_frame_format(self, frame_format: CameraFrameFormat):
         if frame_format != CameraFrameFormat.RAW:
@@ -304,12 +406,17 @@ class HamamatsuCamera(AbstractCamera):
             self._log.debug("Already streaming, start_streaming is noop")
             return True
 
-        if not self._allocate_read_buffers():
-            self._log.error(f"Couldn't allocate read buffers for streaming: {self._last_dcam_error_string()}")
-            return False
-        if not self._camera.cap_start():
-            self._log.error(f"Failed to start streaming: {self._last_dcam_error_string()}")
-            return False
+        with self._capture_lock:
+            if not self._allocate_read_buffers():
+                self._log.error(f"Couldn't allocate read buffers for streaming: {self._last_dcam_error_string()}")
+                return False
+            with self._frame_lock:
+                # DCAM's frame stamp starts over at 0; ids must not.
+                self._frame_id_base = self._current_frame.frame_id + 1 if self._current_frame else 1
+                self._last_frame_number = -1  # and the numbering of this capture starts over with it
+            if not self._camera.cap_start():
+                self._log.error(f"Failed to start streaming: {self._last_dcam_error_string()}")
+                return False
 
         self._trigger_sent.clear()
         self._is_streaming.set()
@@ -334,18 +441,21 @@ class HamamatsuCamera(AbstractCamera):
 
     def stop_streaming(self):
         self._log.debug("Stopping Hamamatsu streaming.")
+        # Clear the flag before tearing down capture so get_ready_for_trigger()
+        # reports not-ready for the whole teardown, not just after it.
+        self._is_streaming.clear()
         success = True
-        if not self._camera.cap_stop():
-            self._log.error(f"Failed to stop camera streaming: {self._last_dcam_error_string()}")
-            success = False
+        with self._capture_lock:
+            if not self._camera.cap_stop():
+                self._log.error(f"Failed to stop camera streaming: {self._last_dcam_error_string()}")
+                success = False
 
-        if not self._camera.buf_release():
-            self._log.error(f"Failed to release camera buffers: {self._last_dcam_error_string()}")
-            success = False
+            if not self._camera.buf_release():
+                self._log.error(f"Failed to release camera buffers: {self._last_dcam_error_string()}")
+                success = False
 
         self._log.debug(f"Stopped with {success=}")
         self._trigger_sent.clear()
-        self._is_streaming.clear()
         return success
 
     def get_is_streaming(self):
@@ -430,7 +540,7 @@ class HamamatsuCamera(AbstractCamera):
         else:
             raise ValueError(f"Unknown dcam trigger source mode {dcam_mode=}")
 
-    def send_trigger(self, illumination_time: Optional[float] = None):
+    def _send_trigger_imp(self, illumination_time: Optional[float] = None):
         if self.get_acquisition_mode() == CameraAcquisitionMode.HARDWARE_TRIGGER and not self._hw_trigger_fn:
             raise CameraError("In HARDWARE_TRIGGER mode, but no hw trigger function given.")
 
@@ -450,44 +560,52 @@ class HamamatsuCamera(AbstractCamera):
             self._last_trigger_timestamp = time.time()
             self._trigger_sent.set()
 
-    def get_ready_for_trigger(self) -> bool:
+    def _get_ready_for_trigger_imp(self) -> bool:
+        # Not ready while streaming is stopped - callers skip and retry instead of
+        # triggering into a stopped stream. (A settings change in flight is already
+        # handled by AbstractCamera.get_ready_for_trigger before this runs.)
+        if not self.get_is_streaming():
+            return False
         if time.time() - self._last_trigger_timestamp > 1.5 * ((self.get_total_frame_time() + 4) / 1000.0):
             self._trigger_sent.clear()
         return not self._trigger_sent.is_set()
 
     def set_region_of_interest(self, offset_x: int, offset_y: int, width: int, height: int):
         # Numbers are in unbinned pixels. Supports C15440-20UP (ORCA-Fusion BT) only.
-        with self._pause_streaming():
-            roi_mode_on = self._camera.prop_setvalue(DCAM_IDPROP.SUBARRAYMODE, DCAMPROP.MODE.ON)
+        # Trigger lock held across the pause AND the strobe/exposure recalculation, as
+        # in set_sensor_mode.
+        with self._trigger_lock:
+            with self._pause_streaming():
+                roi_mode_on = self._camera.prop_setvalue(DCAM_IDPROP.SUBARRAYMODE, DCAMPROP.MODE.ON)
 
-            def fail(msg):
-                """
-                This is a helper for turning off roi mode if any of the sets below fail.
-                """
-                self._camera.prop_setvalue(DCAM_IDPROP.SUBARRAYMODE, DCAMPROP.MODE.OFF)
-                raise ValueError(msg)
+                def fail(msg):
+                    """
+                    This is a helper for turning off roi mode if any of the sets below fail.
+                    """
+                    self._camera.prop_setvalue(DCAM_IDPROP.SUBARRAYMODE, DCAMPROP.MODE.OFF)
+                    raise ValueError(msg)
 
-            if not roi_mode_on:
-                raise CameraError("Failed to turn on roi mode on camera, cannot set roi.")
+                if not roi_mode_on:
+                    raise CameraError("Failed to turn on roi mode on camera, cannot set roi.")
 
-            offset_x = control.utils.truncate_to_interval(offset_x, 4)
-            if not self._camera.prop_setvalue(DCAM_IDPROP.SUBARRAYHPOS, int(offset_x)):
-                fail("Could not set roi x offset.")
+                offset_x = control.utils.truncate_to_interval(offset_x, 4)
+                if not self._camera.prop_setvalue(DCAM_IDPROP.SUBARRAYHPOS, int(offset_x)):
+                    fail("Could not set roi x offset.")
 
-            width = control.utils.truncate_to_interval(width, 4)
-            if not self._camera.prop_setvalue(DCAM_IDPROP.SUBARRAYHSIZE, int(width)):
-                fail("Could not set roi width.")
+                width = control.utils.truncate_to_interval(width, 4)
+                if not self._camera.prop_setvalue(DCAM_IDPROP.SUBARRAYHSIZE, int(width)):
+                    fail("Could not set roi width.")
 
-            offset_y = control.utils.truncate_to_interval(offset_y, 4)
-            if not self._camera.prop_setvalue(DCAM_IDPROP.SUBARRAYVPOS, int(offset_y)):
-                fail("Could not set roi y offset.")
+                offset_y = control.utils.truncate_to_interval(offset_y, 4)
+                if not self._camera.prop_setvalue(DCAM_IDPROP.SUBARRAYVPOS, int(offset_y)):
+                    fail("Could not set roi y offset.")
 
-            height = control.utils.truncate_to_interval(height, 4)
-            if not self._camera.prop_setvalue(DCAM_IDPROP.SUBARRAYVSIZE, int(height)):
-                fail("Could not set roi height.")
+                height = control.utils.truncate_to_interval(height, 4)
+                if not self._camera.prop_setvalue(DCAM_IDPROP.SUBARRAYVSIZE, int(height)):
+                    fail("Could not set roi height.")
 
-        # Force exposure + strobe delay recalculation if needed
-        self.set_exposure_time(self.get_exposure_time())
+            # Force exposure + strobe delay recalculation if needed
+            self.set_exposure_time(self.get_exposure_time())
 
     def get_region_of_interest(self) -> Tuple[int, int, int, int]:
         return (

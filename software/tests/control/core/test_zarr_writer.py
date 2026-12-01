@@ -16,6 +16,7 @@ import pytest
 import squid.abc
 from control._def import ZarrChunkMode, ZarrCompression
 from control.core.job_processing import (
+    SaveSettings,
     CaptureInfo,
     JobImage,
     JobRunner,
@@ -28,6 +29,11 @@ from control.models import AcquisitionChannel, CameraSettings, IlluminationSetti
 
 # Skip all tests if tensorstore is not installed
 pytest.importorskip("tensorstore")
+
+
+def as_posix_path(path: str) -> str:
+    """The builders use os.path.join; compare path structure, not the OS separator."""
+    return path.replace(os.sep, "/")
 
 
 def make_test_capture_info(
@@ -370,6 +376,51 @@ class TestZarrWriter:
         assert channels[2]["label"] == "Brightfield"
         assert "emission_wavelength" not in channels[2]  # No wavelength for BF
 
+    def test_array_zarr_json_names_its_dimensions(self, temp_dir):
+        """OME-NGFF 0.5 requires dimension_names on the image array, matching the axes."""
+        from control.core.zarr_writer import ZarrAcquisitionConfig, ZarrWriter
+
+        output_path = os.path.join(temp_dir, "fov_0.ome.zarr", "0")
+        config = ZarrAcquisitionConfig(
+            output_path=output_path,
+            shape=(1, 2, 3, 32, 32),
+            dtype=np.uint16,
+            pixel_size_um=0.5,
+        )
+
+        writer = ZarrWriter(config)
+        writer.initialize()
+        writer.finalize()
+
+        with open(os.path.join(output_path, "zarr.json")) as f:
+            array_meta = json.load(f)
+        assert array_meta["node_type"] == "array"
+        assert array_meta["dimension_names"] == ["t", "c", "z", "y", "x"]
+
+    def test_multiscales_transforms_are_scale_or_translation(self, temp_dir):
+        """OME-NGFF 0.5 allows only scale and translation transforms; ngff-zarr rejects 'identity'."""
+        from control.core.zarr_writer import ZarrAcquisitionConfig, ZarrWriter
+
+        group_path = os.path.join(temp_dir, "fov_0.ome.zarr")
+        config = ZarrAcquisitionConfig(
+            output_path=os.path.join(group_path, "0"),
+            shape=(1, 2, 3, 32, 32),
+            dtype=np.uint16,
+            pixel_size_um=0.5,
+            z_step_um=1.5,
+        )
+
+        writer = ZarrWriter(config)
+        writer.initialize()
+        writer.finalize()
+
+        with open(os.path.join(group_path, "zarr.json")) as f:
+            multiscales = json.load(f)["attributes"]["ome"]["multiscales"][0]
+        dataset_transforms = multiscales["datasets"][0]["coordinateTransformations"]
+        for transforms in (multiscales.get("coordinateTransformations", []), dataset_transforms):
+            assert {t["type"] for t in transforms} <= {"scale", "translation"}
+        assert dataset_transforms == [{"type": "scale", "scale": [1.0, 1.0, 1.5, 0.5, 0.5]}]
+
 
 class TestHCSMetadata:
     """Tests for HCS plate metadata functions."""
@@ -413,6 +464,24 @@ class TestHCSMetadata:
         assert attrs["ome"]["plate"]["version"] == "0.5"
         assert attrs["ome"]["plate"]["name"] == "test_plate"
         assert len(attrs["ome"]["plate"]["wells"]) == 2
+
+    def test_write_plate_metadata_makes_each_row_a_group(self, temp_dir):
+        """Zarr v3 has no implicit groups: without row zarr.json, iohub finds no fields in the plate."""
+        from control.core.zarr_writer import write_plate_metadata
+
+        plate_path = os.path.join(temp_dir, "plate.ome.zarr")
+        write_plate_metadata(
+            plate_path=plate_path,
+            rows=["A", "C"],
+            cols=[1, 3],
+            wells=[("A", 1), ("C", 3)],
+        )
+
+        for row in ["A", "C"]:
+            with open(os.path.join(plate_path, row, "zarr.json")) as f:
+                row_meta = json.load(f)
+            assert row_meta["zarr_format"] == 3
+            assert row_meta["node_type"] == "group"
 
     def test_write_well_metadata(self, temp_dir):
         from control.core.zarr_writer import write_well_metadata
@@ -475,18 +544,18 @@ class TestZarrWriterInfo:
 
         # Test single-letter row
         path = info.get_output_path("A1", 0)
-        assert path == "/tmp/experiment/plate.ome.zarr/A/1/0/0"
+        assert as_posix_path(path) == "/tmp/experiment/plate.ome.zarr/A/1/0/0"
 
         path = info.get_output_path("A1", 2)
-        assert path == "/tmp/experiment/plate.ome.zarr/A/1/2/0"
+        assert as_posix_path(path) == "/tmp/experiment/plate.ome.zarr/A/1/2/0"
 
         # Test multi-digit column
         path = info.get_output_path("B12", 2)
-        assert path == "/tmp/experiment/plate.ome.zarr/B/12/2/0"
+        assert as_posix_path(path) == "/tmp/experiment/plate.ome.zarr/B/12/2/0"
 
         # Test double-letter row (e.g., AA, AB)
         path = info.get_output_path("AA3", 0)
-        assert path == "/tmp/experiment/plate.ome.zarr/AA/3/0/0"
+        assert as_posix_path(path) == "/tmp/experiment/plate.ome.zarr/AA/3/0/0"
 
     def test_zarr_writer_info_non_hcs_per_fov_output_path(self):
         """Test non-HCS default: per-FOV zarr files (OME-NGFF compliant)."""
@@ -501,12 +570,12 @@ class TestZarrWriterInfo:
         )
 
         # Each FOV gets its own zarr file - get_output_path returns ARRAY path (group + /0)
-        assert info.get_output_path("region_1", 0) == "/tmp/experiment/zarr/region_1/fov_0.ome.zarr/0"
-        assert info.get_output_path("region_1", 1) == "/tmp/experiment/zarr/region_1/fov_1.ome.zarr/0"
-        assert info.get_output_path("region_1", 2) == "/tmp/experiment/zarr/region_1/fov_2.ome.zarr/0"
+        assert as_posix_path(info.get_output_path("region_1", 0)) == "/tmp/experiment/zarr/region_1/fov_0.ome.zarr/0"
+        assert as_posix_path(info.get_output_path("region_1", 1)) == "/tmp/experiment/zarr/region_1/fov_1.ome.zarr/0"
+        assert as_posix_path(info.get_output_path("region_1", 2)) == "/tmp/experiment/zarr/region_1/fov_2.ome.zarr/0"
 
         # Different region
-        assert info.get_output_path("region_2", 0) == "/tmp/experiment/zarr/region_2/fov_0.ome.zarr/0"
+        assert as_posix_path(info.get_output_path("region_2", 0)) == "/tmp/experiment/zarr/region_2/fov_0.ome.zarr/0"
 
     def test_zarr_writer_info_non_hcs_6d_output_path(self):
         """Test non-HCS with 6D mode: single zarr per region (non-standard)."""
@@ -524,12 +593,12 @@ class TestZarrWriterInfo:
         path_fov0 = info.get_output_path("region_1", 0)
         path_fov1 = info.get_output_path("region_1", 1)
 
-        assert path_fov0 == "/tmp/experiment/zarr/region_1/acquisition.zarr"
-        assert path_fov1 == "/tmp/experiment/zarr/region_1/acquisition.zarr"
+        assert as_posix_path(path_fov0) == "/tmp/experiment/zarr/region_1/acquisition.zarr"
+        assert as_posix_path(path_fov1) == "/tmp/experiment/zarr/region_1/acquisition.zarr"
 
         # Different region
         path_region2 = info.get_output_path("region_2", 0)
-        assert path_region2 == "/tmp/experiment/zarr/region_2/acquisition.zarr"
+        assert as_posix_path(path_region2) == "/tmp/experiment/zarr/region_2/acquisition.zarr"
 
     def test_zarr_writer_info_get_fov_count(self):
         """Test get_fov_count returns correct counts for regions."""
@@ -1118,6 +1187,27 @@ class TestSixDimensionalSupport:
         assert attrs["_squid"]["structure"] == "6D-FTCZYX"
 
         writer.finalize()
+
+    def test_6d_array_names_its_dimensions_after_finalize(self, temp_dir):
+        """The 6D store is the array itself; finalize rewrites its zarr.json and must keep dimension_names."""
+        from control.core.zarr_writer import ZarrAcquisitionConfig, ZarrWriter
+
+        output_path = os.path.join(temp_dir, "acquisition.zarr")
+        config = ZarrAcquisitionConfig(
+            output_path=output_path,
+            shape=(2, 1, 1, 1, 32, 32),  # FOV, T, C, Z, Y, X
+            dtype=np.uint16,
+            pixel_size_um=1.0,
+            is_hcs=False,
+        )
+
+        writer = ZarrWriter(config)
+        writer.initialize()
+        writer.finalize()
+
+        with open(os.path.join(output_path, "zarr.json")) as f:
+            array_meta = json.load(f)
+        assert array_meta["dimension_names"] == ["fov", "t", "c", "z", "y", "x"]
 
     def test_6d_write_multiple_fovs(self, temp_dir):
         """Test writing to multiple FOV indices in a 6D dataset."""
@@ -1925,7 +2015,7 @@ class TestZarrPathConsistency:
         for well_id, fov, expected_group_path, expected_array_path in test_cases:
             # Utility returns GROUP path (for NDViewer/readers)
             group_path = build_hcs_zarr_fov_path(base_path, well_id, fov)
-            assert group_path == expected_group_path, (
+            assert as_posix_path(group_path) == expected_group_path, (
                 f"Group path mismatch for well={well_id}, fov={fov}: "
                 f"got={group_path}, expected={expected_group_path}"
             )
@@ -1939,7 +2029,7 @@ class TestZarrPathConsistency:
                 is_hcs=True,
             )
             writer_path = zarr_info.get_output_path(well_id, fov)
-            assert writer_path == expected_array_path, (
+            assert as_posix_path(writer_path) == expected_array_path, (
                 f"Writer path mismatch for well={well_id}, fov={fov}: "
                 f"writer={writer_path}, expected={expected_array_path}"
             )
@@ -1985,7 +2075,7 @@ class TestZarrPathConsistency:
         for region_id, fov, expected_group_path, expected_array_path in test_cases:
             # Utility returns GROUP path (for NDViewer/readers)
             group_path = build_per_fov_zarr_path(base_path, region_id, fov)
-            assert group_path == expected_group_path, (
+            assert as_posix_path(group_path) == expected_group_path, (
                 f"Group path mismatch for region={region_id}, fov={fov}: "
                 f"got={group_path}, expected={expected_group_path}"
             )
@@ -2000,7 +2090,7 @@ class TestZarrPathConsistency:
                 use_6d_fov=False,
             )
             writer_path = zarr_info.get_output_path(region_id, fov)
-            assert writer_path == expected_array_path, (
+            assert as_posix_path(writer_path) == expected_array_path, (
                 f"Writer path mismatch for region={region_id}, fov={fov}: "
                 f"writer={writer_path}, expected={expected_array_path}"
             )
@@ -2019,7 +2109,7 @@ class TestZarrPathConsistency:
         for region_id, expected_path in test_cases:
             # Test utility function directly
             util_path = build_6d_zarr_path(base_path, region_id)
-            assert util_path == expected_path, (
+            assert as_posix_path(util_path) == expected_path, (
                 f"Utility path mismatch for region={region_id}: " f"got={util_path}, expected={expected_path}"
             )
 
@@ -2054,3 +2144,30 @@ class TestZarrPathConsistency:
         for well_id, expected in test_cases:
             result = parse_well_id(well_id)
             assert result == expected, f"Failed for {well_id}: got {result}, expected {expected}"
+
+
+def test_save_zarr_job_uses_the_settings_it_carries(tmp_path, monkeypatch):
+    """The job runs in a subprocess whose control._def can predate a change made in Preferences."""
+    import control._def
+
+    monkeypatch.setattr(control._def, "ZARR_CHUNK_MODE", ZarrChunkMode.FULL_FRAME)
+    monkeypatch.setattr(control._def, "ZARR_COMPRESSION", ZarrCompression.FAST)
+    SaveZarrJob.clear_writers()
+
+    job = SaveZarrJob(
+        capture_info=make_test_capture_info(),
+        capture_image=JobImage(image_array=np.ones((512, 512), dtype=np.uint16)),
+        save_settings=SaveSettings(zarr_chunk_mode=ZarrChunkMode.TILED_256, zarr_compression=ZarrCompression.BEST),
+    )
+    job.zarr_writer_info = ZarrWriterInfo(
+        base_path=str(tmp_path), t_size=1, c_size=1, z_size=1, channel_names=["BF"], pixel_size_um=1.0
+    )
+    try:
+        job.run()
+    finally:
+        SaveZarrJob.clear_writers()
+
+    with open(tmp_path / "zarr" / "A1" / "fov_0.ome.zarr" / "zarr.json") as f:
+        written = json.load(f)["attributes"]["_squid"]
+    assert written["chunk_mode"] == ZarrChunkMode.TILED_256.value
+    assert written["compression"] == ZarrCompression.BEST.value

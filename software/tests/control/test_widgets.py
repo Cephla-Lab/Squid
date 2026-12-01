@@ -2,17 +2,27 @@ import logging
 import os
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
 import numpy as np
+import pandas as pd
 import pytest
 from qtpy.QtCore import Qt
+from qtpy.QtWidgets import QComboBox
 
 import control._def
 import control.microscope
 import control.widgets
 from control.core import core as core_module
-from control.widgets import check_ram_available_with_error_dialog, NDViewerTab, RecordingWidget, SurfacePlotWidget
+from control.core.scan_coordinates import ScanCoordinates
+from control.widgets import (
+    check_ram_available_with_error_dialog,
+    FocusMapWidget,
+    NDViewerTab,
+    RecordingWidget,
+    SurfacePlotWidget,
+)
 from squid.abc import CameraFrame, CameraFrameFormat
 from squid.config import CameraPixelFormat
 
@@ -2370,7 +2380,7 @@ class TestWarningErrorWidgetDroppedCount:
 
 @pytest.fixture
 def recording_widget(qtbot, tmp_path, monkeypatch):
-    # `widgets.py` imports DEFAULT_SAVING_PATH via `from control._def import *`, which binds a
+    # `control.widgets` imports DEFAULT_SAVING_PATH via `from control._def import *`, which binds a
     # separate name in the widgets module — both bindings must be patched.
     monkeypatch.setattr(control._def, "DEFAULT_SAVING_PATH", str(tmp_path))
     monkeypatch.setattr(control.widgets, "DEFAULT_SAVING_PATH", str(tmp_path))
@@ -2609,3 +2619,946 @@ class TestWarningErrorWidgetErrorExemptionWithDroppedCount:
 
         # But the error should be in the messages
         assert any(m["level"] == logging.ERROR for m in widget._messages)
+
+
+def _fake_wellplate_for_toggle(loaded: bool, scan_coordinates=None, cached_df=None):
+    fake = SimpleNamespace(
+        scanCoordinates=scan_coordinates if scan_coordinates is not None else MagicMock(),
+        navigationViewer=MagicMock(),
+        cached_loaded_coordinates_df=cached_df if cached_df is not None else MagicMock(),
+        cached_loaded_file_path="/tmp/coords.csv",
+        text_loaded_coordinates=MagicMock(),
+        btn_load_scan_coordinates=MagicMock(),
+        has_loaded_coordinates=loaded,
+        _log=MagicMock(),
+    )
+    fake._set_has_loaded_coordinates = lambda v: control.widgets.WellplateMultiPointWidget._set_has_loaded_coordinates(
+        fake, v
+    )
+    return fake
+
+
+def test_clear_loaded_coordinates_resets_state():
+    fake = _fake_wellplate_for_toggle(loaded=True)
+
+    control.widgets.WellplateMultiPointWidget.clear_loaded_coordinates(fake)
+
+    fake.scanCoordinates.clear_regions.assert_called_once()
+    fake.navigationViewer.clear_overlay.assert_called_once()
+    assert fake.cached_loaded_coordinates_df is None
+    assert fake.cached_loaded_file_path is None
+    fake.text_loaded_coordinates.clear.assert_called_once()
+    assert fake.has_loaded_coordinates is False
+    fake.btn_load_scan_coordinates.setText.assert_called_with("Load New Coords")
+
+
+def test_load_or_clear_click_clears_when_loaded():
+    fake = _fake_wellplate_for_toggle(loaded=True)
+    fake.clear_loaded_coordinates = MagicMock()
+
+    control.widgets.WellplateMultiPointWidget.on_load_or_clear_coordinates_clicked(fake)
+
+    fake.clear_loaded_coordinates.assert_called_once()
+
+
+def test_load_or_clear_click_opens_dialog_when_not_loaded():
+    fake = _fake_wellplate_for_toggle(loaded=False)
+    fake.load_coordinates = MagicMock()
+
+    with patch("control.widgets.QFileDialog.getOpenFileName", return_value=("/tmp/some.csv", "")):
+        control.widgets.WellplateMultiPointWidget.on_load_or_clear_coordinates_clicked(fake)
+
+    fake.load_coordinates.assert_called_once_with("/tmp/some.csv")
+
+
+def test_load_or_clear_click_cancelled_dialog_loads_nothing():
+    fake = _fake_wellplate_for_toggle(loaded=False)
+    fake.load_coordinates = MagicMock()
+
+    with patch("control.widgets.QFileDialog.getOpenFileName", return_value=("", "")):
+        control.widgets.WellplateMultiPointWidget.on_load_or_clear_coordinates_clicked(fake)
+
+    fake.load_coordinates.assert_not_called()
+
+
+def test_update_coordinates_leaves_loaded_plan_untouched():
+    # Regression: after an acquisition finished in Load Coordinates mode,
+    # acquisition_is_finished -> reset_coordinates -> update_coordinates fell into
+    # the Select Wells branch and silently replaced the loaded plan with regions
+    # derived from whatever wells were still ticked in the well selector — while
+    # the UI kept claiming the file was loaded. Loaded plans are owned by the
+    # load/restore/clear flow; update_coordinates must not touch them.
+    fake = SimpleNamespace(
+        tab_widget=None,
+        checkbox_xy=MagicMock(isChecked=MagicMock(return_value=True)),
+        combobox_xy_mode=MagicMock(currentText=MagicMock(return_value="Load Coordinates")),
+        entry_scan_size=MagicMock(),
+        entry_overlap=MagicMock(),
+        combobox_shape=MagicMock(),
+        scanCoordinates=MagicMock(),
+        has_loaded_coordinates=True,
+    )
+
+    fake._plan_is_loaded_file = lambda: control.widgets.WellplateMultiPointWidget._plan_is_loaded_file(fake)
+    control.widgets.WellplateMultiPointWidget.update_coordinates(fake)
+
+    fake.scanCoordinates.clear_regions.assert_not_called()
+    fake.scanCoordinates.set_well_coordinates.assert_not_called()
+
+
+def test_update_coordinates_derives_from_wells_when_no_plan_loaded():
+    # Re-applying an acquisition YAML recorded in Load Coordinates mode ticks wells
+    # and calls update_coordinates with no CSV plan loaded; regions must still be
+    # derived from the ticked wells (pre-existing behavior), not left stale.
+    fake = SimpleNamespace(
+        tab_widget=None,
+        checkbox_xy=MagicMock(isChecked=MagicMock(return_value=True)),
+        combobox_xy_mode=MagicMock(currentText=MagicMock(return_value="Load Coordinates")),
+        entry_scan_size=MagicMock(),
+        entry_overlap=MagicMock(),
+        combobox_shape=MagicMock(),
+        scanCoordinates=MagicMock(),
+        has_loaded_coordinates=False,
+    )
+
+    fake._plan_is_loaded_file = lambda: control.widgets.WellplateMultiPointWidget._plan_is_loaded_file(fake)
+    control.widgets.WellplateMultiPointWidget.update_coordinates(fake)
+
+    fake.scanCoordinates.set_well_coordinates.assert_called_once()
+
+
+def test_dead_save_clear_toggle_machinery_removed():
+    assert not hasattr(control.widgets.WellplateMultiPointWidget, "toggle_coordinate_controls")
+    assert not hasattr(control.widgets.WellplateMultiPointWidget, "on_save_or_clear_coordinates_clicked")
+
+
+def _scan_coordinates_for_test():
+    scope = control.microscope.Microscope.build_from_global_config(True)
+    return ScanCoordinates(scope.objective_store, scope.stage, scope.camera)
+
+
+def test_restore_cached_coordinates_invalid_cached_df_does_not_raise_and_warns():
+    # SOFTWARE_POS_LIMIT.Z_POSITIVE/Z_NEGATIVE are runtime-mutable, so a cached
+    # dataframe that validated at load time can fail validation on a later
+    # restore (e.g. mode switch away and back). restore_cached_coordinates is
+    # called from a Qt slot (on_xy_mode_changed), so it must not let the
+    # helper's ValueError propagate into the event loop.
+    sc = _scan_coordinates_for_test()
+    bad_z = control._def.SOFTWARE_POS_LIMIT.Z_POSITIVE + 1.0
+    bad_df = pd.DataFrame({"region": ["A1"], "x (mm)": [10.0], "y (mm)": [10.0], "z (mm)": [bad_z]})
+
+    fake = _fake_wellplate_for_toggle(loaded=False, scan_coordinates=sc, cached_df=bad_df)
+
+    with patch("control.widgets.QMessageBox.warning") as mock_warning:
+        control.widgets.WellplateMultiPointWidget.restore_cached_coordinates(fake)
+
+    mock_warning.assert_called_once()
+    fake._log.error.assert_called_once()
+    assert fake.has_loaded_coordinates is False
+
+
+def test_load_regions_with_z_column_builds_3tuples_and_list_centers():
+    sc = _scan_coordinates_for_test()
+    df = pd.DataFrame(
+        {
+            "region": ["A1", "A1", "B2"],
+            "x (mm)": [10.0, 10.5, 20.0],
+            "y (mm)": [10.0, 10.0, 20.0],
+            "z (mm)": [3.0, 3.0, 3.5],
+        }
+    )
+
+    fovs, z_dropped = control.widgets.load_coordinate_regions_from_dataframe(sc, df)
+
+    assert z_dropped is False
+    assert sc.region_fov_coordinates["A1"] == [(10.0, 10.0, 3.0), (10.5, 10.0, 3.0)]
+    assert sc.region_fov_coordinates["B2"] == [(20.0, 20.0, 3.5)]
+    assert sc.region_centers["A1"] == [10.25, 10.0]
+    assert isinstance(sc.region_centers["A1"], list)
+    assert fovs == sc.region_fov_coordinates
+
+
+def test_load_regions_registers_manual_shape_for_every_region():
+    # Enabling the focus map calls get_region_shape() on every region; a loaded region
+    # with no shape raised KeyError.
+    sc = _scan_coordinates_for_test()
+    df = pd.DataFrame({"region": ["A1", "A1", "left"], "x (mm)": [10.0, 10.5, 20.0], "y (mm)": [10.0, 10.0, 20.0]})
+
+    control.widgets.load_coordinate_regions_from_dataframe(sc, df)
+
+    assert sc.region_shapes == {"A1": "Manual", "left": "Manual"}
+
+
+def test_load_regions_without_z_column_builds_2tuples():
+    sc = _scan_coordinates_for_test()
+    df = pd.DataFrame({"region": ["A1"], "x (mm)": [10.0], "y (mm)": [10.0]})
+
+    fovs, z_dropped = control.widgets.load_coordinate_regions_from_dataframe(sc, df)
+
+    assert z_dropped is False
+    assert sc.region_fov_coordinates["A1"] == [(10.0, 10.0)]
+
+
+def test_load_regions_with_nan_z_drops_the_column():
+    sc = _scan_coordinates_for_test()
+    df = pd.DataFrame(
+        {"region": ["A1", "A1"], "x (mm)": [10.0, 10.5], "y (mm)": [10.0, 10.0], "z (mm)": [3.0, float("nan")]}
+    )
+
+    fovs, z_dropped = control.widgets.load_coordinate_regions_from_dataframe(sc, df)
+
+    assert z_dropped is True
+    assert sc.region_fov_coordinates["A1"] == [(10.0, 10.0), (10.5, 10.0)]
+
+
+def test_load_regions_with_numeric_string_z_loads_correctly():
+    # Hand-edited CSVs can yield an object-dtype z column; parseable values load.
+    sc = _scan_coordinates_for_test()
+    df = pd.DataFrame({"region": ["A1"], "x (mm)": [10.0], "y (mm)": [10.0], "z (mm)": ["3.0"]})
+
+    fovs, z_dropped = control.widgets.load_coordinate_regions_from_dataframe(sc, df)
+
+    assert z_dropped is False
+    assert sc.region_fov_coordinates["A1"] == [(10.0, 10.0, 3.0)]
+
+
+def test_load_regions_with_unparseable_z_drops_the_column():
+    # Non-numeric z text takes the same warn-and-load-XY-only path as empty cells.
+    sc = _scan_coordinates_for_test()
+    df = pd.DataFrame({"region": ["A1"], "x (mm)": [10.0], "y (mm)": [10.0], "z (mm)": ["not-a-number"]})
+
+    fovs, z_dropped = control.widgets.load_coordinate_regions_from_dataframe(sc, df)
+
+    assert z_dropped is True
+    assert sc.region_fov_coordinates["A1"] == [(10.0, 10.0)]
+
+
+def test_load_regions_with_out_of_range_z_raises():
+    sc = _scan_coordinates_for_test()
+    bad_z = control._def.SOFTWARE_POS_LIMIT.Z_POSITIVE + 1.0
+    df = pd.DataFrame({"region": ["A1"], "x (mm)": [10.0], "y (mm)": [10.0], "z (mm)": [bad_z]})
+
+    with pytest.raises(ValueError, match="z"):
+        control.widgets.load_coordinate_regions_from_dataframe(sc, df)
+
+
+def test_load_regions_missing_required_columns_raises():
+    sc = _scan_coordinates_for_test()
+    df = pd.DataFrame({"region": ["A1"], "x (mm)": [10.0]})
+
+    with pytest.raises(ValueError, match="region"):
+        control.widgets.load_coordinate_regions_from_dataframe(sc, df)
+
+
+def test_load_regions_mid_loop_conversion_failure_leaves_existing_regions_intact():
+    # A non-numeric cell in a later region must not wipe out regions that were
+    # already loaded successfully in a previous call.
+    sc = _scan_coordinates_for_test()
+    good_df = pd.DataFrame({"region": ["A1"], "x (mm)": [10.0], "y (mm)": [10.0]})
+    control.widgets.load_coordinate_regions_from_dataframe(sc, good_df)
+
+    bad_df = pd.DataFrame({"region": ["B2"], "x (mm)": ["not-a-number"], "y (mm)": [20.0]})
+
+    with pytest.raises(ValueError):
+        control.widgets.load_coordinate_regions_from_dataframe(sc, bad_df)
+
+    assert sc.region_fov_coordinates["A1"] == [(10.0, 10.0)]
+
+
+def test_parfocal_adjusted_z_mm_uses_xeryon_switcher_offset(monkeypatch):
+    monkeypatch.setattr(control._def, "USE_XERYON", True)
+    monkeypatch.setattr(control._def, "XERYON_OBJECTIVE_SWITCHER_POS_1", ["4x", "10x"])
+    monkeypatch.setattr(control._def, "XERYON_OBJECTIVE_SWITCHER_POS_2", ["20x", "40x"])
+    monkeypatch.setattr(control._def, "XERYON_OBJECTIVE_SWITCHER_POS_2_OFFSET_MM", 2)
+
+    # pos1 -> pos2: the changer parks the stage 2 mm lower for position-2 objectives.
+    assert control.widgets.parfocal_adjusted_z_mm("10x", "20x", 3.0) == pytest.approx(1.0)
+    # pos2 -> pos1: back up.
+    assert control.widgets.parfocal_adjusted_z_mm("20x", "10x", 1.0) == pytest.approx(3.0)
+    # Same position (either one): unchanged.
+    assert control.widgets.parfocal_adjusted_z_mm("20x", "40x", 1.0) == pytest.approx(1.0)
+    assert control.widgets.parfocal_adjusted_z_mm("4x", "10x", 3.0) == pytest.approx(3.0)
+    # Target == current: unmodified.
+    assert control.widgets.parfocal_adjusted_z_mm("20x", "20x", 1.0) == pytest.approx(1.0)
+
+
+def test_parfocal_adjusted_z_mm_is_noop_without_switcher(monkeypatch):
+    monkeypatch.setattr(control._def, "USE_XERYON", False)
+
+    assert control.widgets.parfocal_adjusted_z_mm("10x", "20x", 3.0) == pytest.approx(3.0)
+
+
+def test_coordinate_rows_for_save_stamps_default_z_and_keeps_existing_z():
+    fovs = {"A1": [(10.0, 10.0), (10.5, 10.0, 4.0)], "B2": [(20.0, 20.0)]}
+
+    df = control.widgets.coordinate_rows_for_save(fovs, 3.0)
+
+    assert list(df.columns) == ["region", "x (mm)", "y (mm)", "z (mm)"]
+    assert df["region"].tolist() == ["A1", "A1", "B2"]
+    assert df["z (mm)"].tolist() == [3.0, 4.0, 3.0]
+
+
+def test_save_load_round_trip_preserves_z():
+    sc = _scan_coordinates_for_test()
+    fovs = {"A1": [(10.0, 10.0), (10.5, 10.0)]}
+
+    df = control.widgets.coordinate_rows_for_save(fovs, 3.25)
+    control.widgets.load_coordinate_regions_from_dataframe(sc, df)
+
+    assert sc.region_fov_coordinates["A1"] == [(10.0, 10.0, 3.25), (10.5, 10.0, 3.25)]
+
+
+class _FocusMapNavigationStub:
+    """FocusMapWidget-ish object exposing just what goto_next_point / goto_selected_point use."""
+
+    def __init__(self, focus_points):
+        self.enabled = True
+        self.focus_points = focus_points
+        self.stage = MagicMock()
+        self.point_combo = QComboBox()
+        for region_id, x, y, z in focus_points:
+            self.point_combo.addItem(f"{region_id} ({x}, {y}, {z})")
+        # Mirrors FocusMapWidget.make_connections()
+        self.point_combo.currentIndexChanged.connect(self.goto_selected_point)
+
+    goto_next_point = FocusMapWidget.goto_next_point
+    goto_selected_point = FocusMapWidget.goto_selected_point
+
+
+def test_focus_map_goto_next_point_moves_stage_once_per_click(qtbot):
+    """Regression: setCurrentIndex emitted currentIndexChanged -> goto_selected_point, and then
+    goto_next_point called goto_selected_point again, so every click ran two full x/y/z moves."""
+    points = [("A1", 1.0, 2.0, 3.0), ("A1", 4.0, 5.0, 6.0), ("B2", 7.0, 8.0, 9.0)]
+    widget = _FocusMapNavigationStub(points)
+
+    for _, x, y, z in points[1:] + points[:1]:  # three clicks: 1, 2, then wrap back to 0
+        widget.stage.reset_mock()
+
+        widget.goto_next_point()
+
+        widget.stage.move_x_to.assert_called_once_with(x)
+        widget.stage.move_y_to.assert_called_once_with(y)
+        widget.stage.move_z_to.assert_called_once_with(z)
+
+
+def _wellplate_ui_fake(fit_ok=True, use_focus_map=False):
+    def widget(**kw):
+        m = MagicMock()
+        for name, value in kw.items():
+            getattr(m, name).return_value = value
+        return m
+
+    focus_map = MagicMock()
+    focus_map.fit_surface.return_value = fit_ok
+    fake = SimpleNamespace(
+        checkbox_xy=widget(isChecked=True),
+        scanCoordinates=MagicMock(),
+        combobox_z_mode=widget(currentText="Set Range"),
+        entry_minZ=widget(value=100.0),
+        entry_maxZ=widget(value=200.0),
+        entry_deltaZ=widget(value=1.5),
+        entry_NZ=widget(value=3),
+        combobox_z_order=widget(currentData="Z FIRST"),
+        entry_dt=widget(value=0.0),
+        entry_Nt=widget(value=1),
+        checkbox_useFocusMap=widget(isChecked=use_focus_map),
+        focusMapWidget=focus_map,
+        checkbox_usePiezo=widget(isChecked=False),
+        checkbox_withAutofocus=widget(isChecked=True),
+        checkbox_withReflectionAutofocus=widget(isChecked=False),
+        checkbox_z=widget(isChecked=True),
+        checkbox_laserAfPerStack=widget(isChecked=False),
+        laser_af_per_stack_to_start=lambda: False,
+        lineEdit_savingDir=widget(text="/tmp/saving"),
+        checkbox_skipSaving=widget(isChecked=False),
+        entry_scan_size=widget(value=2.0),
+        entry_overlap=widget(value=10.0),
+        combobox_xy_mode=widget(currentText="Load Coordinates"),
+        channel_sequence=widget(ordered_selected_names=["BF LED matrix full"]),
+        multipointController=MagicMock(),
+        stage=MagicMock(),
+        _log=MagicMock(),
+        set_coordinates_to_current_position=MagicMock(),
+    )
+    fake._push_set_z_range = lambda: control.widgets.WellplateMultiPointWidget._push_set_z_range(fake)
+    return fake
+
+
+def test_wellplate_configure_controller_from_ui_pushes_every_setting_without_starting(monkeypatch):
+    monkeypatch.setattr(control._def, "ENABLE_Z_STACK_ORDER_SELECTION", True)
+    fake = _wellplate_ui_fake()
+
+    assert control.widgets.WellplateMultiPointWidget.configure_controller_from_ui(fake) is None
+
+    mpc = fake.multipointController
+    mpc.set_z_range.assert_called_once_with(0.1, 0.2)
+    mpc.set_piezo_z_range_um.assert_called_once_with(None)  # a stepper range
+    mpc.set_focus_map.assert_called_once_with(None)
+    mpc.set_deltaZ.assert_called_once_with(1.5)
+    mpc.set_NZ.assert_called_once_with(3)
+    mpc.set_z_stack_order.assert_called_once_with("Z FIRST")
+    mpc.set_af_flag.assert_called_once_with(True)
+    mpc.set_base_path.assert_called_once_with("/tmp/saving")
+    mpc.set_widget_type.assert_called_once_with("wellplate")
+    mpc.set_xy_mode.assert_called_once_with("Load Coordinates")
+    mpc.set_selected_configurations.assert_called_once_with(["BF LED matrix full"])
+    mpc.start_new_experiment.assert_not_called()
+    mpc.run_acquisition.assert_not_called()
+    fake.scanCoordinates.sort_coordinates.assert_called_once()
+
+
+def test_wellplate_configure_controller_from_ui_reports_a_failed_focus_fit():
+    fake = _wellplate_ui_fake(fit_ok=False, use_focus_map=True)
+
+    problem = control.widgets.WellplateMultiPointWidget.configure_controller_from_ui(fake)
+
+    assert problem == "Failed to fit focus surface"
+    fake.multipointController.set_selected_configurations.assert_not_called()
+
+
+def test_flexible_set_ui_acquisition_running_marks_the_widget_running():
+    fake = SimpleNamespace(
+        is_current_acquisition_widget=False,
+        btn_startAcquisition=MagicMock(),
+        setEnabled_all=MagicMock(),
+        signal_acquisition_started=MagicMock(),
+        signal_acquisition_shape=MagicMock(),
+        emit_selected_channels=MagicMock(),
+    )
+
+    control.widgets.FlexibleMultiPointWidget._set_ui_acquisition_running(fake, 3, 1.5, set_button_checked=True)
+
+    assert fake.is_current_acquisition_widget is True
+    fake.setEnabled_all.assert_called_once_with(False)
+    fake.btn_startAcquisition.setChecked.assert_called_once_with(True)
+    fake.signal_acquisition_started.emit.assert_called_once_with(True)
+    fake.signal_acquisition_shape.emit.assert_called_once_with(3, 1.5)
+    fake.emit_selected_channels.assert_called_once()
+
+
+def test_flexible_set_acquisition_running_state_dispatches_like_the_wellplate_slot():
+    fake = SimpleNamespace(
+        _log=MagicMock(), _set_ui_acquisition_running=MagicMock(), acquisition_is_finished=MagicMock()
+    )
+
+    control.widgets.FlexibleMultiPointWidget.set_acquisition_running_state(fake, True, 3, 1.5)
+    fake._set_ui_acquisition_running.assert_called_once_with(3, 1.5, set_button_checked=True)
+
+    control.widgets.FlexibleMultiPointWidget.set_acquisition_running_state(fake, False)
+    fake.acquisition_is_finished.assert_called_once()
+
+
+def test_z_stack_order_choice_is_opt_in(monkeypatch):
+    # Off, the GUI acquires Channel First even if the hidden dropdown says Z First (e.g. after loading an
+    # acquisition YAML).
+    monkeypatch.setattr(control._def, "ENABLE_Z_STACK_ORDER_SELECTION", False)
+    fake = _wellplate_ui_fake()
+    control.widgets.WellplateMultiPointWidget.configure_controller_from_ui(fake)
+    fake.multipointController.set_z_stack_order.assert_called_once_with("CHANNEL FIRST")
+
+    monkeypatch.setattr(control._def, "ENABLE_Z_STACK_ORDER_SELECTION", True)
+    fake = _wellplate_ui_fake()
+    control.widgets.WellplateMultiPointWidget.configure_controller_from_ui(fake)
+    fake.multipointController.set_z_stack_order.assert_called_once_with("Z FIRST")
+
+
+def _wellplate_dz_row(qtbot):
+    """The Wellplate tab's dz/Nz row as the widget builds it: a layout on a parent, the Z-order dropdown
+    explicitly hidden when the choice is off (the real widget calls setVisible(ENABLE_Z_STACK_ORDER_SELECTION))."""
+    from qtpy.QtWidgets import QHBoxLayout, QSpinBox, QWidget
+
+    parent = QWidget()
+    qtbot.addWidget(parent)
+    layout = QHBoxLayout(parent)
+    entry_nz = QSpinBox()
+    combobox_z_order = QComboBox()
+    combobox_z_order.setVisible(control._def.ENABLE_Z_STACK_ORDER_SELECTION)
+    layout.addWidget(entry_nz)
+    layout.addWidget(combobox_z_order)
+    return SimpleNamespace(
+        parent=parent,  # qtbot keeps only a weak reference; the layout dies with the parent
+        dz_layout=layout,
+        entry_NZ=entry_nz,
+        combobox_z_order=combobox_z_order,
+        combobox_z_mode=MagicMock(currentText=MagicMock(return_value="From Bottom")),
+        toggle_z_range_controls=MagicMock(),
+    )
+
+
+def test_wellplate_z_checkbox_keeps_the_hidden_z_order_dropdown_hidden(qtbot, monkeypatch):
+    # Off: checking Z shows dz/Nz but must not reveal the dropdown, because the start path ignores it
+    # (test_z_stack_order_choice_is_opt_in) - a visible choice that does nothing is worse than none.
+    monkeypatch.setattr(control._def, "ENABLE_Z_STACK_ORDER_SELECTION", False)
+    fake = _wellplate_dz_row(qtbot)
+    control.widgets.WellplateMultiPointWidget.show_z_controls(fake, True)
+    assert not fake.entry_NZ.isHidden()
+    assert fake.combobox_z_order.isHidden()
+
+    # On: the dropdown follows the rest of the row
+    monkeypatch.setattr(control._def, "ENABLE_Z_STACK_ORDER_SELECTION", True)
+    fake = _wellplate_dz_row(qtbot)
+    control.widgets.WellplateMultiPointWidget.show_z_controls(fake, False)
+    assert fake.combobox_z_order.isHidden()
+    control.widgets.WellplateMultiPointWidget.show_z_controls(fake, True)
+    assert not fake.combobox_z_order.isHidden()
+
+
+def test_wellplate_z_order_dropdown_follows_the_preference_live(qtbot, monkeypatch):
+    """Preferences switches ENABLE_Z_STACK_ORDER_SELECTION at runtime; the tab re-applies the #762 rule."""
+    monkeypatch.setattr(control._def, "ENABLE_Z_STACK_ORDER_SELECTION", False)
+    fake = _wellplate_dz_row(qtbot)
+    fake.checkbox_z = MagicMock(isChecked=MagicMock(return_value=True))
+    fake._update_laser_af_per_stack_state = MagicMock()  # the "AF per stack" checkbox follows the same refresh
+
+    control.widgets.WellplateMultiPointWidget.update_z_order_dropdown_visibility(fake)
+    assert fake.combobox_z_order.isHidden()
+
+    monkeypatch.setattr(control._def, "ENABLE_Z_STACK_ORDER_SELECTION", True)
+    control.widgets.WellplateMultiPointWidget.update_z_order_dropdown_visibility(fake)
+    assert not fake.combobox_z_order.isHidden()
+
+    fake.checkbox_z.isChecked.return_value = False  # the z row is hidden with Z unchecked, the dropdown with it
+    control.widgets.WellplateMultiPointWidget.update_z_order_dropdown_visibility(fake)
+    assert fake.combobox_z_order.isHidden()
+
+
+def test_flexible_z_order_dropdown_follows_the_preference_live(monkeypatch):
+    fake = SimpleNamespace(combobox_z_order=MagicMock(), _update_laser_af_per_stack_state=MagicMock())
+
+    monkeypatch.setattr(control._def, "ENABLE_Z_STACK_ORDER_SELECTION", True)
+    control.widgets.FlexibleMultiPointWidget.update_z_order_dropdown_visibility(fake)
+    fake.combobox_z_order.setVisible.assert_called_with(True)
+
+    monkeypatch.setattr(control._def, "ENABLE_Z_STACK_ORDER_SELECTION", False)
+    control.widgets.FlexibleMultiPointWidget.update_z_order_dropdown_visibility(fake)
+    fake.combobox_z_order.setVisible.assert_called_with(False)
+
+
+# --- z-stacking config (From Bottom / From Center / From Top) reaching the controller ---------------------
+
+_WELLPLATE_Z_MODE_CASES = [
+    ("From Bottom", "FROM BOTTOM"),
+    ("From Center", "FROM CENTER"),
+    ("Set Range", "FROM BOTTOM"),  # an explicit range runs from Z-min up
+]
+
+
+@pytest.mark.parametrize("z_mode, expected", _WELLPLATE_Z_MODE_CASES)
+def test_wellplate_z_mode_maps_to_the_z_stacking_config(z_mode, expected):
+    assert control.widgets._z_stacking_config_for_z_mode(z_mode) == expected
+
+
+def test_every_wellplate_z_mode_in_the_dropdown_has_a_z_stacking_config():
+    for z_mode in control.widgets.WELLPLATE_Z_MODES:
+        assert control.widgets._z_stacking_config_for_z_mode(z_mode) in control._def.Z_STACKING_CONFIG_MAP.values()
+
+
+@pytest.mark.parametrize("z_mode, expected", _WELLPLATE_Z_MODE_CASES)
+def test_wellplate_configure_controller_from_ui_pushes_the_z_stacking_config(z_mode, expected):
+    fake = _wellplate_ui_fake()
+    fake.combobox_z_mode.currentText.return_value = z_mode
+    control.widgets.WellplateMultiPointWidget.configure_controller_from_ui(fake)
+    fake.multipointController.set_z_stacking_config.assert_called_once_with(expected)
+
+
+def _flexible_ui_fake(z_stacking_config="FROM CENTER"):
+    def widget(**kw):
+        m = MagicMock()
+        for name, value in kw.items():
+            getattr(m, name).return_value = value
+        return m
+
+    stage = MagicMock()
+    stage.get_pos.return_value.z_mm = 1.0
+    return SimpleNamespace(
+        entry_deltaZ=widget(value=1.5),
+        entry_NZ=widget(value=3),
+        combobox_z_stack=widget(currentData=z_stacking_config),
+        combobox_z_order=widget(currentData="CHANNEL FIRST"),
+        entry_dt=widget(value=0.0),
+        entry_Nt=widget(value=1),
+        checkbox_useFocusMap=widget(isChecked=False),
+        focusMapWidget=MagicMock(),
+        checkbox_usePiezo=widget(isChecked=False),
+        checkbox_withAutofocus=widget(isChecked=False),
+        checkbox_withReflectionAutofocus=widget(isChecked=False),
+        checkbox_laserAfPerStack=widget(isChecked=False),
+        laser_af_per_stack_to_start=lambda: False,
+        lineEdit_savingDir=widget(text="/tmp/saving"),
+        checkbox_skipSaving=widget(isChecked=False),
+        channel_sequence=widget(ordered_selected_names=["BF LED matrix full"]),
+        multipointController=MagicMock(),
+        stage=stage,
+        _log=MagicMock(),
+    )
+
+
+@pytest.mark.parametrize("z_stacking_config", ["FROM BOTTOM", "FROM CENTER"])
+def test_flexible_configure_controller_from_ui_pushes_the_z_stacking_config(z_stacking_config):
+    fake = _flexible_ui_fake(z_stacking_config=z_stacking_config)
+    control.widgets.FlexibleMultiPointWidget.configure_controller_from_ui(fake)
+    fake.multipointController.set_z_stacking_config.assert_called_once_with(z_stacking_config)
+
+
+@pytest.mark.parametrize(
+    "z_stacking_config, z_mode",
+    [
+        ("FROM BOTTOM", "From Bottom"),
+        ("FROM CENTER", "From Center"),
+        ("FROM TOP", "From Bottom"),  # not offered in the GUI (a YAML / the TCP server can still ask for it)
+    ],
+)
+def test_wellplate_yaml_drop_selects_the_z_mode_of_the_stacking_config(z_stacking_config, z_mode):
+    fake = MagicMock()
+    control.widgets.WellplateMultiPointWidget._apply_yaml_settings(
+        fake, _yaml_data(z_stacking_config=z_stacking_config)
+    )
+    fake.combobox_z_mode.setCurrentText.assert_called_with(z_mode)
+
+
+def _yaml_data(**overrides):
+    """A dropped acquisition YAML as the loader hands it to the tabs, with plain values where the handlers compare."""
+    fields = dict(
+        nx=1,
+        ny=1,
+        nz=3,
+        nt=1,
+        delta_x_mm=0.9,
+        delta_y_mm=0.9,
+        delta_z_um=1.0,
+        delta_t_s=0.0,
+        overlap_percent=10.0,
+        scan_size_mm=None,
+        scan_shape=None,
+        channel_names=[],
+        contrast_af=False,
+        laser_af=False,
+        use_piezo=False,
+        xy_mode="Select Wells",
+        wellplate_regions=None,
+        flexible_positions=None,
+        z_stack_order="CHANNEL FIRST",
+        z_stacking_config="FROM BOTTOM",
+        laser_af_per_stack=False,
+    )
+    fields.update(overrides)
+    return SimpleNamespace(**fields)
+
+
+def test_flexible_yaml_drop_selects_the_stacking_config():
+    fake = MagicMock()
+    yaml_data = _yaml_data(z_stacking_config="FROM CENTER")
+    control.widgets.FlexibleMultiPointWidget._apply_yaml_settings(fake, yaml_data)
+    fake.combobox_z_stack.findData.assert_called_with("FROM CENTER")
+    fake.combobox_z_stack.setCurrentIndex.assert_called_with(fake.combobox_z_stack.findData.return_value)
+
+
+def test_flexible_yaml_drop_falls_back_to_from_bottom_for_a_config_the_gui_does_not_offer():
+    fake = MagicMock()
+    control.widgets.FlexibleMultiPointWidget._apply_yaml_settings(fake, _yaml_data(z_stacking_config="FROM TOP"))
+    fake.combobox_z_stack.findData.assert_called_with("FROM BOTTOM")
+    fake.combobox_z_stack.setCurrentIndex.assert_called_with(fake.combobox_z_stack.findData.return_value)
+
+
+def test_from_top_is_not_offered_in_the_gui():
+    assert "From Top" not in control.widgets.WELLPLATE_Z_MODES
+    assert control.widgets._z_stacking_config_offered("FROM TOP") == "FROM BOTTOM"
+    assert control.widgets._z_stacking_config_offered("FROM CENTER") == "FROM CENTER"
+
+
+@pytest.mark.parametrize("z_mode", ["From Bottom", "From Center", "Set Range"])
+def test_wellplate_cache_restores_every_z_mode(tmp_path, monkeypatch, z_mode):
+    import yaml
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "cache").mkdir()
+    (tmp_path / "cache" / "multipoint_widget_config.yaml").write_text(yaml.safe_dump({"z_mode": z_mode}))
+    fake = MagicMock()
+    control.widgets.WellplateMultiPointWidget.load_multipoint_widget_config_from_cache(fake)
+    fake.combobox_z_mode.setCurrentText.assert_called_with(z_mode)
+
+
+def test_wellplate_dz_and_nz_mode_pushes_a_z_range_in_mm():
+    """dz is entered in um but the range is in mm, like the stage z (the range is exported to the acquisition YAML)."""
+    fake = _wellplate_ui_fake()
+    fake.combobox_z_mode.currentText.return_value = "From Center"
+    fake.stage.get_pos.return_value.z_mm = 1.0
+    fake.entry_deltaZ.value.return_value = 1.5
+    fake.entry_NZ.value.return_value = 3
+
+    control.widgets.WellplateMultiPointWidget.configure_controller_from_ui(fake)
+
+    (z_min, z_max), _ = fake.multipointController.set_z_range.call_args
+    assert (z_min, z_max) == (pytest.approx(1.0), pytest.approx(1.003))
+
+
+def test_wellplate_hiding_the_z_controls_keeps_the_z_mode():
+    """Unchecking Z (or start-up with Z off) must not reset the mode to From Bottom: the INI default or the
+    user's choice has to survive until Z is checked again."""
+    fake = MagicMock()
+    fake.dz_layout.count.return_value = 0
+    fake.z_min_layout.count.return_value = 0
+    fake.z_max_layout.count.return_value = 0
+    fake.stage.get_pos.return_value.z_mm = 1.0
+
+    control.widgets.WellplateMultiPointWidget.hide_z_controls(fake)
+
+    fake.entry_NZ.setValue.assert_called_once_with(1)
+    fake.combobox_z_mode.setCurrentText.assert_not_called()
+
+
+def test_wellplate_restoring_z_parameters_keeps_the_mode_until_one_was_stored():
+    """At start-up nothing has been stored yet: checking Z must not overwrite the mode the dropdown was
+    seeded with (the INI default or the cache) with a stored placeholder."""
+    fake = MagicMock()
+    fake.stored_z_params = dict(control.widgets.WellplateMultiPointWidget.INITIAL_STORED_Z_PARAMS)
+
+    control.widgets.WellplateMultiPointWidget.restore_z_parameters(fake)
+    fake.combobox_z_mode.setCurrentText.assert_not_called()
+
+    fake.stored_z_params["z_mode"] = "From Center"
+    control.widgets.WellplateMultiPointWidget.restore_z_parameters(fake)
+    fake.combobox_z_mode.setCurrentText.assert_called_once_with("From Center")
+
+
+def test_flexible_start_runs_dz_and_nz_from_the_current_z_with_no_piezo_range():
+    """The Flexible tab has no Set Z-range: locations keep their own z (Hongquan, 2026-10-31), the stack is
+    dz & Nz from the current z, and any piezo range left by the Wellplate tab is cleared."""
+    fake = _flexible_ui_fake(z_stacking_config="FROM CENTER")
+    fake.stage.get_pos.return_value.z_mm = 1.0
+    fake.entry_deltaZ.value.return_value = 1.5
+    fake.entry_NZ.value.return_value = 3
+
+    control.widgets.FlexibleMultiPointWidget.configure_controller_from_ui(fake)
+
+    (z_min, z_max), _ = fake.multipointController.set_z_range.call_args
+    assert (z_min, z_max) == (pytest.approx(1.0), pytest.approx(1.003))
+    fake.multipointController.set_piezo_z_range_um.assert_called_once_with(None)
+    fake.multipointController.set_z_stacking_config.assert_called_once_with("FROM CENTER")
+
+
+def test_flexible_tab_has_no_set_z_range_controls():
+    for name in (
+        "toggle_z_range_controls",
+        "set_z_min",
+        "set_z_max",
+        "update_Nz",
+        "init_z",
+        "update_z_min",
+        "update_z_max",
+    ):
+        assert not hasattr(control.widgets.FlexibleMultiPointWidget, name), name
+
+
+# --- Z First "AF per stack" checkbox: one rule for display and for the start path ---------------------------
+
+
+@pytest.mark.parametrize(
+    "choice_enabled, order, supported, laser_af, z_row, checked, expected",
+    [
+        (True, "Z FIRST", True, True, True, True, True),
+        (False, "Z FIRST", True, True, True, True, False),
+        (True, "CHANNEL FIRST", True, True, True, True, False),
+        (True, "Z FIRST", False, True, True, True, False),
+        (True, "Z FIRST", True, False, True, True, False),
+        (True, "Z FIRST", True, True, False, True, False),  # Wellplate Z unchecked (Review Focus 5)
+        (True, "Z FIRST", True, True, True, False, False),
+    ],
+)
+def test_laser_af_per_stack_starts_only_for_the_full_combination(
+    choice_enabled, order, supported, laser_af, z_row, checked, expected
+):
+    assert (
+        control.widgets._laser_af_per_stack_to_start(choice_enabled, order, supported, laser_af, z_row, checked)
+        is expected
+    )
+
+
+def test_wellplate_configure_controller_from_ui_pushes_the_per_stack_rule():
+    fake = _wellplate_ui_fake()
+    fake.laser_af_per_stack_to_start = lambda: True
+    control.widgets.WellplateMultiPointWidget.configure_controller_from_ui(fake)
+    fake.multipointController.set_laser_af_per_stack.assert_called_once_with(True)
+
+
+def test_flexible_configure_controller_from_ui_pushes_the_per_stack_rule():
+    fake = _flexible_ui_fake()
+    fake.laser_af_per_stack_to_start = lambda: True
+    control.widgets.FlexibleMultiPointWidget.configure_controller_from_ui(fake)
+    fake.multipointController.set_laser_af_per_stack.assert_called_once_with(True)
+
+
+def _per_stack_widgets(qtbot, cls):
+    """Real widgets on a parent kept in the namespace, with the mixin's methods bound (the _wellplate_dz_row
+    pattern); cls picks the tab whose _z_row_shown rule applies."""
+    import types
+
+    from qtpy.QtWidgets import QCheckBox, QWidget
+
+    parent = QWidget()
+    qtbot.addWidget(parent)
+    combobox_z_order = QComboBox(parent)
+    for order in control._def.Z_STACK_ORDERS:
+        combobox_z_order.addItem(order.title(), order)
+    fake = SimpleNamespace(
+        parent=parent,
+        combobox_z_order=combobox_z_order,
+        checkbox_withReflectionAutofocus=QCheckBox(parent),
+        checkbox_laserAfPerStack=QCheckBox(parent),
+        checkbox_z=QCheckBox(parent),
+        multipointController=MagicMock(),
+    )
+    for name in (
+        "_update_laser_af_per_stack_state",
+        "_laser_af_per_stack_shown",
+        "laser_af_per_stack_to_start",
+        "_z_row_shown",
+    ):
+        setattr(fake, name, types.MethodType(getattr(cls, name), fake))
+    parent.show()
+    return fake
+
+
+def test_per_stack_checkbox_state_follows_the_rule(qtbot, monkeypatch):
+    monkeypatch.setattr(control.widgets, "SUPPORT_LASER_AUTOFOCUS", True)
+    fake = _per_stack_widgets(qtbot, control.widgets.WellplateMultiPointWidget)
+    fake.checkbox_z.setChecked(True)
+    fake.combobox_z_order.setCurrentIndex(fake.combobox_z_order.findData("Z FIRST"))
+    fake.checkbox_laserAfPerStack.setChecked(True)
+
+    monkeypatch.setattr(control._def, "ENABLE_Z_STACK_ORDER_SELECTION", False)
+    fake._update_laser_af_per_stack_state()
+    assert fake.checkbox_laserAfPerStack.isHidden()
+    fake.multipointController.set_laser_af_per_stack.assert_called_with(False)
+
+    monkeypatch.setattr(control._def, "ENABLE_Z_STACK_ORDER_SELECTION", True)
+    fake.combobox_z_order.setCurrentIndex(fake.combobox_z_order.findData("CHANNEL FIRST"))
+    fake._update_laser_af_per_stack_state()
+    assert fake.checkbox_laserAfPerStack.isHidden()
+
+    fake.combobox_z_order.setCurrentIndex(fake.combobox_z_order.findData("Z FIRST"))
+    fake.checkbox_withReflectionAutofocus.setChecked(False)
+    fake._update_laser_af_per_stack_state()
+    assert not fake.checkbox_laserAfPerStack.isHidden() and not fake.checkbox_laserAfPerStack.isEnabled()
+    fake.multipointController.set_laser_af_per_stack.assert_called_with(False)
+
+    fake.checkbox_withReflectionAutofocus.setChecked(True)
+    fake._update_laser_af_per_stack_state()
+    assert fake.checkbox_laserAfPerStack.isEnabled()
+    fake.multipointController.set_laser_af_per_stack.assert_called_with(True)
+
+    fake.checkbox_z.setChecked(False)  # the Wellplate z row is hidden with Z unchecked (Review Focus 5)
+    fake._update_laser_af_per_stack_state()
+    assert fake.checkbox_laserAfPerStack.isHidden()
+    fake.multipointController.set_laser_af_per_stack.assert_called_with(False)
+
+
+def test_per_stack_checkbox_is_hidden_without_laser_af_support(qtbot, monkeypatch):
+    monkeypatch.setattr(control.widgets, "SUPPORT_LASER_AUTOFOCUS", False)
+    monkeypatch.setattr(control._def, "ENABLE_Z_STACK_ORDER_SELECTION", True)
+    fake = _per_stack_widgets(qtbot, control.widgets.FlexibleMultiPointWidget)
+    fake.combobox_z_order.setCurrentIndex(fake.combobox_z_order.findData("Z FIRST"))
+    fake.checkbox_withReflectionAutofocus.setChecked(True)
+    fake.checkbox_laserAfPerStack.setChecked(True)
+    fake._update_laser_af_per_stack_state()
+    assert fake.checkbox_laserAfPerStack.isHidden()
+    fake.multipointController.set_laser_af_per_stack.assert_called_with(False)
+
+
+def test_wellplate_yaml_drop_sets_the_per_stack_checkbox():
+    fake = MagicMock()
+    control.widgets.WellplateMultiPointWidget._apply_yaml_settings(
+        fake, _yaml_data(laser_af=True, z_stack_order="Z FIRST", laser_af_per_stack=True)
+    )
+    fake.checkbox_laserAfPerStack.setChecked.assert_called_with(True)
+    fake._update_laser_af_per_stack_state.assert_called()
+
+
+def test_flexible_yaml_drop_sets_the_per_stack_checkbox():
+    fake = MagicMock()
+    control.widgets.FlexibleMultiPointWidget._apply_yaml_settings(
+        fake, _yaml_data(laser_af=True, z_stack_order="Z FIRST", laser_af_per_stack=True)
+    )
+    fake.checkbox_laserAfPerStack.setChecked.assert_called_with(True)
+    fake._update_laser_af_per_stack_state.assert_called()
+
+
+def test_wellplate_cache_restores_laser_af_per_stack(tmp_path, monkeypatch):
+    import yaml
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "cache").mkdir()
+    (tmp_path / "cache" / "multipoint_widget_config.yaml").write_text(yaml.safe_dump({"laser_af_per_stack": True}))
+    fake = MagicMock()
+    fake.combobox_z_order.findData.return_value = 0  # the loader compares this index with 0 before our line
+    control.widgets.WellplateMultiPointWidget.load_multipoint_widget_config_from_cache(fake)
+    fake.checkbox_laserAfPerStack.setChecked.assert_called_with(True)
+
+
+def test_wellplate_cache_restore_shows_the_per_stack_checkbox_when_the_rule_says_so(qtbot, monkeypatch, tmp_path):
+    """Review finding: the loader restores Z, Z First and Laser AF with their signals blocked, so nothing re-applied
+    the rule and the checkbox stayed hidden until the user poked a control."""
+    import types
+
+    import yaml
+    from qtpy.QtWidgets import QCheckBox, QWidget
+
+    monkeypatch.setattr(control.widgets, "SUPPORT_LASER_AUTOFOCUS", True)
+    monkeypatch.setattr(control._def, "ENABLE_Z_STACK_ORDER_SELECTION", True)
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "cache").mkdir()
+    (tmp_path / "cache" / "multipoint_widget_config.yaml").write_text(
+        yaml.safe_dump({"z_enabled": True, "z_order": "Z FIRST", "laser_af": True, "laser_af_per_stack": False})
+    )
+    parent = QWidget()
+    qtbot.addWidget(parent)
+    fake = MagicMock()
+    fake.parent = parent
+    fake.combobox_z_order = QComboBox(parent)
+    for order in control._def.Z_STACK_ORDERS:
+        fake.combobox_z_order.addItem(order.title(), order)
+    fake.checkbox_withReflectionAutofocus = QCheckBox(parent)
+    fake.checkbox_laserAfPerStack = QCheckBox(parent)
+    fake.checkbox_z = QCheckBox(parent)
+    fake.multipointController = MagicMock()
+    cls = control.widgets.WellplateMultiPointWidget
+    for name in (
+        "_update_laser_af_per_stack_state",
+        "_laser_af_per_stack_shown",
+        "laser_af_per_stack_to_start",
+        "_z_row_shown",
+        "load_multipoint_widget_config_from_cache",
+    ):
+        setattr(fake, name, types.MethodType(getattr(cls, name), fake))
+    parent.show()
+    fake._update_laser_af_per_stack_state()  # construction: Z unchecked, Channel First -> hidden
+    assert fake.checkbox_laserAfPerStack.isHidden()
+
+    fake.load_multipoint_widget_config_from_cache()
+
+    assert fake._log.warning.call_args_list == []
+    assert fake.checkbox_z.isChecked() and fake.combobox_z_order.currentData() == "Z FIRST"
+    assert not fake.checkbox_laserAfPerStack.isHidden() and fake.checkbox_laserAfPerStack.isEnabled()
+
+
+def test_wellplate_enable_all_after_an_acquisition_reapplies_the_per_stack_rule():
+    """CodeRabbit on #776: setEnabled_all(True) at the end of a run enables every child widget, so the
+    "AF per stack" box came back enabled with Laser AF unchecked; the rule is re-applied instead."""
+    fake = MagicMock()
+    fake.findChildren.return_value = []
+    control.widgets.WellplateMultiPointWidget.setEnabled_all(fake, True)
+    fake._update_laser_af_per_stack_state.assert_called_once()
+
+    fake._update_laser_af_per_stack_state.reset_mock()
+    control.widgets.WellplateMultiPointWidget.setEnabled_all(fake, False)
+    fake._update_laser_af_per_stack_state.assert_not_called()
+
+
+def test_flexible_enable_all_disables_and_then_reapplies_the_per_stack_rule():
+    fake = MagicMock()
+    control.widgets.FlexibleMultiPointWidget.setEnabled_all(fake, False)
+    fake.checkbox_laserAfPerStack.setEnabled.assert_called_with(False)
+    fake._update_laser_af_per_stack_state.assert_not_called()
+
+    control.widgets.FlexibleMultiPointWidget.setEnabled_all(fake, True)
+    fake._update_laser_af_per_stack_state.assert_called_once()
