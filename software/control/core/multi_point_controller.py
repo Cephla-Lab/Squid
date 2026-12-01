@@ -404,6 +404,18 @@ class MultiPointController:
             except Exception as e:
                 self._log.error(f"Error shutting down pre-warmed runner {context}: {e}")
 
+    def _job_runner_for_acquisition(self) -> Tuple[Optional["JobRunner"], Optional["BackpressureValues"]]:
+        """The pre-warmed job runner for the acquisition about to start, or none if it saves nothing.
+
+        An acquisition that saves nothing runs no save jobs. Handed the spare, its worker would neither
+        use it nor shut it down (only runners that got a job class are), while a new spare was forked
+        behind it: one more subprocess left behind per such acquisition, each owning a copy of whatever
+        this process held when it was forked. The spare is left for the next acquisition instead.
+        """
+        if self.skip_saving:
+            return None, None
+        return self.get_prewarmed_job_runner()
+
     def get_prewarmed_job_runner(self) -> Tuple[Optional["JobRunner"], Optional["BackpressureValues"]]:
         """Get the pre-warmed job runner and its shared backpressure values.
 
@@ -1095,8 +1107,8 @@ class MultiPointController:
                 self._log.exception("Failed to record the acquisition start in the acquisition history")
 
             # Get pre-warmed job runner and its shared backpressure values
-            # (starts a new one warming for next acquisition)
-            prewarmed_runner, prewarmed_bp_values = self.get_prewarmed_job_runner()
+            # (starts a new one warming for next acquisition) - unless nothing will be saved
+            prewarmed_runner, prewarmed_bp_values = self._job_runner_for_acquisition()
 
             # Worker creation can fail - ensure runner is cleaned up on error
             try:
