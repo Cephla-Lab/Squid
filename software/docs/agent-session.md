@@ -88,9 +88,11 @@ The two states are in memory only.
 
 The agent gets the control only when the microscope is free. The error text says what is in the way:
 
-- `an acquisition is running`, `a workflow is running`, `the stage is homing`,
-  `an objective change is in progress`, `autofocus is running`, the stage is at the loading position, or the Z lift
-  is moving
+- `an acquisition is running`, `a workflow is running`, `a fluidics protocol is running`, `tracking is running`,
+  `the stage is homing`, `an objective change is in progress`, `autofocus is running`, the stage is at the loading
+  position, or the Z lift is moving
+- `the stage is still moving`: a move that a human started (a Z scroll, for example) did not end in half a second.
+  Ask again.
 - `a command is in progress` or `the console is running a line`
 - `a dialog or a menu is open in Squid`
 - `this controller cannot lock its control panel (firmware 1.8 or later is necessary)`, or
@@ -114,8 +116,9 @@ While the agent drives:
 
 - The window ignores clicks, keys, shortcuts, the wheel and drag-and-drop everywhere except on the banner. The
   widgets are not disabled, so the window still shows what the agent does.
-- The control panel (joystick and focus wheel) is locked. The lock is counted together with the locks of homing and
-  of the loading position: the end of a homing run inside a session does not unlock the panel.
+- The control panel of the Cephla controller (joystick and focus wheel) is locked. A stage that has a joystick of
+  its own (a Prior controller) is not locked by it: see the known limits. The lock is counted together with the
+  locks of homing and of the loading position: the end of a homing run inside a session does not unlock the panel.
 - The terminal console answers `Refused: the agent is driving` to each line (`Refused: a stop is in progress`
   during a stop, and `Refused: the control goes to the agent` while a hand back reads the microscope state).
 
@@ -164,6 +167,9 @@ Closing Squid asks for a confirmation, which is such a dialog: closing while the
   there. A menu item that opens a dialog causes a take over; another item acts at once.
 - Closing a window is not input that the window ignores: the close button of a Squid window or dialog still
   works while the agent drives. Closing a dialog that a command of the agent waits for answers that dialog.
+- A stage with a joystick of its own (a Prior controller) is not locked by the session: the panel lock is a
+  command of the Cephla controller only. An operator must not touch that joystick while the agent drives. The
+  locks of homing and of the loading position have the same limit.
 - In simulation the controller has no control panel, so a session begins with no panel lock. On a real controller
   with firmware older than 1.8 a session cannot begin, unless the setting below is on.
 
