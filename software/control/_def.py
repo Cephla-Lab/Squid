@@ -572,6 +572,17 @@ class SpotDetectionMode(Enum):
         return {"dual_left": cls.MULTI_LEFT, "dual_right": cls.MULTI_RIGHT}.get(value)
 
 
+class SpotDetector(Enum):
+    """How the laser autofocus spots are found on a focus camera frame.
+
+    LINE_PROFILE: sum the frame along y, and take the peaks of the profile along x
+    CONNECTED_COMPONENTS: take the connected regions of pixels brighter than a threshold
+    """
+
+    LINE_PROFILE = "line_profile"
+    CONNECTED_COMPONENTS = "connected_components"
+
+
 class FileSavingOption(Enum):
     """File saving options.
 
@@ -1093,6 +1104,15 @@ LASER_AF_MIN_PEAK_PROMINENCE = 0.20
 LASER_AF_SPOT_SPACING = 100
 SHOW_LEGACY_DISPLACEMENT_MEASUREMENT_WINDOWS = False
 LASER_AF_FILTER_SIGMA = None
+# The spot detector, and the settings of the connected-components one. The settings above, from LASER_AF_Y_WINDOW to
+# LASER_AF_FILTER_SIGMA, are those of the line-profile detector.
+LASER_AF_SPOT_DETECTOR = SpotDetector.LINE_PROFILE.value
+LASER_AF_CC_THRESHOLD = 8  # a pixel brighter than this (of 255) belongs to a region
+LASER_AF_CC_MIN_AREA = 5  # a region is a spot if its area is between these, in pixels
+LASER_AF_CC_MAX_AREA = 20000
+LASER_AF_CC_ROW_TOLERANCE = 50  # and its centre is within this many rows of the centre row of the detection strip
+LASER_AF_CC_MAX_ASPECT_RATIO = 2.5  # and the longer side of its bounding box is at most this many times the shorter
+LASER_AF_CC_FILTER_SIGMA = 1  # sigma of the Gaussian filter before detection, in pixels (0: no filter)
 LASER_AF_INITIALIZE_CROP_WIDTH = 1200
 LASER_AF_INITIALIZE_CROP_HEIGHT = 800
 
