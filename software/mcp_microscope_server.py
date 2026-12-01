@@ -111,6 +111,8 @@ def schema_to_mcp_tool(command_name: str, schema: dict) -> Tool:
             prop["minimum"] = param_info["minimum"]
         if "maximum" in param_info:
             prop["maximum"] = param_info["maximum"]
+        if "items" in param_info:
+            prop["items"] = param_info["items"]  # what a list holds
         properties[param_name] = prop
 
     return Tool(
