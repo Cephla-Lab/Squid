@@ -203,10 +203,12 @@ class LaserAFConfig(BaseModel):
     def alignment_filter_sigma(self) -> Optional[float]:
         """Sigma of the Gaussian filter of the two crops that the alignment check compares, or None for no filter.
 
-        Only with the connected-components detector. A reference image saved with the line-profile detector is not
-        filtered, and the crop compared with it has to be prepared the same way.
+        Only with the connected-components detector, which filters its frame the same way. With the line profile
+        the check compares the crops as they are, as it did before there were two detectors.
         """
-        return self.cc_filter_sigma if self.spot_detector is SpotDetector.CONNECTED_COMPONENTS else None
+        if self.spot_detector is SpotDetector.CONNECTED_COMPONENTS and self.cc_filter_sigma > 0:
+            return self.cc_filter_sigma
+        return None
 
     @property
     def reference_image_cropped(self) -> Optional[np.ndarray]:

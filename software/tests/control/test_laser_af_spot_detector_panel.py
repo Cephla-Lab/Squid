@@ -10,19 +10,31 @@ from control._def import SpotDetectionMode, SpotDetector
 from control.models import LaserAFConfig
 from control.widgets import LaserAutofocusSettingWidget
 
-LINE_PROFILE_SETTINGS = ["y_window", "x_window", "min_peak_width", "min_peak_distance", "min_peak_prominence"]
-CONNECTED_COMPONENTS_SETTINGS = [
-    "cc_threshold",
-    "cc_min_area",
-    "cc_max_area",
-    "cc_row_tolerance",
-    "cc_max_aspect_ratio",
-    "cc_filter_sigma",
-]
+SETTINGS = {
+    SpotDetector.LINE_PROFILE: {
+        "y_window",
+        "x_window",
+        "min_peak_width",
+        "min_peak_distance",
+        "min_peak_prominence",
+        "spot_spacing",
+        "filter_sigma",
+    },
+    SpotDetector.CONNECTED_COMPONENTS: {
+        "cc_threshold",
+        "cc_min_area",
+        "cc_max_area",
+        "cc_row_tolerance",
+        "cc_max_aspect_ratio",
+        "cc_filter_sigma",
+    },
+}
 
 
 @pytest.fixture
 def make_panel(qtbot):
+    """A panel on a controller that holds the settings it is given; the controller is panel.laserAutofocusController."""
+
     def make(**settings):
         controller = MagicMock()
         controller.laser_af_properties = LaserAFConfig(**settings)
@@ -33,15 +45,14 @@ def make_panel(qtbot):
         controller.set_laser_af_properties.side_effect = set_laser_af_properties
         panel = LaserAutofocusSettingWidget(MagicMock(), MagicMock(), controller)
         qtbot.addWidget(panel)
-        return panel, controller
+        return panel
 
     return make
 
 
-def shown_settings(panel):
-    return {
-        name for name, spinbox in panel.spinboxes.items() if not spinbox.isHidden() and not spinbox.parent().isHidden()
-    }
+def shown_detector_settings(panel):
+    """The settings of a detector that the panel shows: those of one detector, and none of the other."""
+    return {name for names in SETTINGS.values() for name in names if not panel.spinboxes[name].parent().isHidden()}
 
 
 def choose(panel, detector):
@@ -49,50 +60,37 @@ def choose(panel, detector):
 
 
 def test_panel_offers_both_detectors_and_shows_the_one_of_the_profile(make_panel):
-    panel, _ = make_panel()
+    panel = make_panel()
     combo = panel.spot_detector_combo
     assert [combo.itemData(index) for index in range(combo.count())] == list(SpotDetector)
     assert combo.currentData() == SpotDetector.LINE_PROFILE
 
-    panel, _ = make_panel(spot_detector=SpotDetector.CONNECTED_COMPONENTS)
+    panel = make_panel(spot_detector=SpotDetector.CONNECTED_COMPONENTS)
     assert panel.spot_detector_combo.currentData() == SpotDetector.CONNECTED_COMPONENTS
 
 
-@pytest.mark.parametrize(
-    "detector, its_settings, the_other_settings",
-    [
-        (SpotDetector.LINE_PROFILE, LINE_PROFILE_SETTINGS, CONNECTED_COMPONENTS_SETTINGS),
-        (SpotDetector.CONNECTED_COMPONENTS, CONNECTED_COMPONENTS_SETTINGS, LINE_PROFILE_SETTINGS),
-    ],
-)
-def test_panel_shows_the_settings_of_the_detector_of_the_profile(
-    make_panel, detector, its_settings, the_other_settings
-):
-    panel, _ = make_panel(spot_detector=detector)
+@pytest.mark.parametrize("detector", list(SpotDetector))
+def test_panel_shows_the_settings_of_the_detector_of_the_profile(make_panel, detector):
+    panel = make_panel(spot_detector=detector)
 
-    assert set(its_settings) <= shown_settings(panel)
-    assert not set(the_other_settings) & shown_settings(panel)
+    assert shown_detector_settings(panel) == SETTINGS[detector]
 
 
 def test_choosing_a_detector_shows_its_settings(make_panel):
-    panel, _ = make_panel()
+    panel = make_panel()
 
     choose(panel, SpotDetector.CONNECTED_COMPONENTS)
-
-    assert set(CONNECTED_COMPONENTS_SETTINGS) <= shown_settings(panel)
-    assert not set(LINE_PROFILE_SETTINGS) & shown_settings(panel)
+    assert shown_detector_settings(panel) == SETTINGS[SpotDetector.CONNECTED_COMPONENTS]
 
     choose(panel, SpotDetector.LINE_PROFILE)
-
-    assert set(LINE_PROFILE_SETTINGS) <= shown_settings(panel)
-    assert not set(CONNECTED_COMPONENTS_SETTINGS) & shown_settings(panel)
+    assert shown_detector_settings(panel) == SETTINGS[SpotDetector.LINE_PROFILE]
 
 
 def test_panel_shows_the_detector_and_settings_of_another_objective(make_panel):
     """update_values runs when the objective, and with it the profile, changes."""
-    panel, controller = make_panel()
+    panel = make_panel()
 
-    controller.laser_af_properties = LaserAFConfig(
+    panel.laserAutofocusController.laser_af_properties = LaserAFConfig(
         spot_detector=SpotDetector.CONNECTED_COMPONENTS, cc_max_area=9000, cc_filter_sigma=2.0
     )
     panel.update_values()
@@ -100,11 +98,12 @@ def test_panel_shows_the_detector_and_settings_of_another_objective(make_panel):
     assert panel.spot_detector_combo.currentData() == SpotDetector.CONNECTED_COMPONENTS
     assert panel.spinboxes["cc_max_area"].value() == 9000
     assert panel.spinboxes["cc_filter_sigma"].value() == 2.0
-    assert set(CONNECTED_COMPONENTS_SETTINGS) <= shown_settings(panel)
+    assert shown_detector_settings(panel) == SETTINGS[SpotDetector.CONNECTED_COMPONENTS]
 
 
 def test_initialize_applies_the_chosen_detector_and_its_settings(make_panel):
-    panel, controller = make_panel()
+    panel = make_panel()
+    controller = panel.laserAutofocusController
 
     choose(panel, SpotDetector.CONNECTED_COMPONENTS)
     panel.spinboxes["cc_threshold"].setValue(40)
@@ -126,19 +125,19 @@ def test_initialize_applies_the_chosen_detector_and_its_settings(make_panel):
 
 def test_initialize_keeps_the_settings_of_the_detector_that_is_not_chosen(make_panel):
     """Each detector has its own, so going back to one finds it as it was set up."""
-    panel, controller = make_panel(y_window=80, min_peak_width=8.0, cc_max_area=9000)
+    panel = make_panel(y_window=80, min_peak_width=8.0, cc_max_area=9000)
 
     choose(panel, SpotDetector.CONNECTED_COMPONENTS)
     panel.apply_and_initialize()
 
-    assert (controller.laser_af_properties.y_window, controller.laser_af_properties.min_peak_width) == (80, 8.0)
-    assert controller.laser_af_properties.cc_max_area == 9000
+    applied = panel.laserAutofocusController.laser_af_properties
+    assert (applied.y_window, applied.min_peak_width, applied.cc_max_area) == (80, 8.0, 9000)
 
 
 @pytest.mark.parametrize("detector", list(SpotDetector))
 def test_run_spot_detection_uses_the_chosen_detector_with_the_settings_as_entered(make_panel, monkeypatch, detector):
     """The button tries the settings in the panel, before Initialize applies them."""
-    panel, _ = make_panel(spot_detection_mode=SpotDetectionMode.MULTI_RIGHT)
+    panel = make_panel(spot_detection_mode=SpotDetectionMode.MULTI_RIGHT)
     frame = np.zeros((256, 1024), dtype=np.uint8)
     monkeypatch.setattr(panel, "illuminate_and_get_frame", lambda: frame)
     find_spot_location = MagicMock(return_value=(512.0, 128.0))
@@ -170,7 +169,7 @@ def test_run_spot_detection_does_not_hold_the_spot_to_the_centre_row_of_a_frame_
     make_panel, monkeypatch
 ):
     """Before Initialize the camera gives the whole sensor, and the spot is on any row of it."""
-    panel, _ = make_panel(spot_detector=SpotDetector.CONNECTED_COMPONENTS, height=256)
+    panel = make_panel(spot_detector=SpotDetector.CONNECTED_COMPONENTS, height=256)
     monkeypatch.setattr(panel, "illuminate_and_get_frame", lambda: np.zeros((2064, 3088), dtype=np.uint8))
     find_spot_location = MagicMock(return_value=(512.0, 128.0))
     monkeypatch.setattr(control.widgets.utils, "find_spot_location", find_spot_location)

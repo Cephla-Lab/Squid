@@ -668,9 +668,16 @@ class LaserAutofocusController(QObject):
         # (zero variance) give NaN, which is rejected below.
         with np.errstate(divide="ignore", invalid="ignore"):
             current_norm = self._normalized_spot_crop(current_image, int(self.laser_af_properties.x_reference))
+            reference_norm = self.reference_crop
+            filter_sigma = self.laser_af_properties.alignment_filter_sigma
+            if filter_sigma is not None:
+                # Both crops are filtered here, for the comparison. The reference image is kept as it was taken, so
+                # it does not depend on the detector and the filter that were set when it was.
+                current_norm = gaussian_filter(current_norm, sigma=filter_sigma)
+                reference_norm = gaussian_filter(reference_norm, sigma=filter_sigma)
 
             # Calculate normalized cross correlation
-            correlation = np.corrcoef(current_norm.ravel(), self.reference_crop.ravel())[0, 1]
+            correlation = np.corrcoef(current_norm.ravel(), reference_norm.ravel())[0, 1]
 
         self._log.info(f"Cross correlation with reference: {correlation:.3f}")
 
@@ -689,8 +696,7 @@ class LaserAutofocusController(QObject):
     def _normalized_spot_crop(self, image: np.ndarray, center_x: int) -> np.ndarray:
         """Crop spot_crop_size around center_x on the centre row, and normalize it.
 
-        The reference image and the crop that the alignment check compares with it both come from here, so the
-        cross correlation compares like with like.
+        The reference image and the crop that the alignment check compares with it both come from here.
         """
         half_size = self.laser_af_properties.spot_crop_size // 2
         center_y = int(image.shape[0] / 2)
@@ -700,9 +706,6 @@ class LaserAutofocusController(QObject):
         y_end = min(image.shape[0], center_y + half_size)
 
         crop = image[y_start:y_end, x_start:x_end].astype(np.float32)
-        filter_sigma = self.laser_af_properties.alignment_filter_sigma
-        if filter_sigma:
-            crop = gaussian_filter(crop, sigma=filter_sigma)
         return (crop - np.mean(crop)) / np.max(crop)
 
     def get_new_frame(self):

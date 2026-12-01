@@ -3904,8 +3904,6 @@ class LaserAutofocusSettingWidget(QWidget):
         spot_detector_layout = QHBoxLayout()
         spot_detector_layout.addWidget(QLabel("Spot Detector:"))
         self.spot_detector_combo = QComboBox()
-        for detector in SpotDetector:
-            self.spot_detector_combo.addItem(detector.value, detector)
         self.spot_detector_combo.setToolTip(
             "line_profile: the peaks of the frame summed along y.\n"
             "connected_components: the regions of pixels brighter than a threshold.\n"
@@ -3931,17 +3929,24 @@ class LaserAutofocusSettingWidget(QWidget):
         self._add_spinbox(connected_components_layout, "Max Aspect Ratio:", "cc_max_aspect_ratio", 1.0, 100.0, 1, 0.5)
         self._add_spinbox(connected_components_layout, "Filter Sigma (0: none):", "cc_filter_sigma", 0, 100, 1)
 
-        self._detector_settings = {}
-        for detector, detector_layout in (
-            (SpotDetector.LINE_PROFILE, line_profile_layout),
-            (SpotDetector.CONNECTED_COMPONENTS, connected_components_layout),
-        ):
-            detector_layout.setContentsMargins(0, 0, 0, 0)
-            self._detector_settings[detector] = QWidget()
-            self._detector_settings[detector].setLayout(detector_layout)
-            spot_detection_layout.addWidget(self._detector_settings[detector])
-        self.spot_detector_combo.currentIndexChanged.connect(self._show_the_settings_of_the_chosen_detector)
-        self._choose_spot_detector(self.laserAutofocusController.laser_af_properties.spot_detector)
+        # One page of settings for each detector, in the order of the box, which turns the pages
+        detector_settings = QStackedWidget()
+        detector_layouts = {
+            SpotDetector.LINE_PROFILE: line_profile_layout,
+            SpotDetector.CONNECTED_COMPONENTS: connected_components_layout,
+        }
+        for detector in SpotDetector:
+            self.spot_detector_combo.addItem(detector.value, detector)
+            detector_layouts[detector].setContentsMargins(0, 0, 0, 0)
+            detector_layouts[detector].addStretch()
+            page = QWidget()
+            page.setLayout(detector_layouts[detector])
+            detector_settings.addWidget(page)
+        spot_detection_layout.addWidget(detector_settings)
+        self.spot_detector_combo.currentIndexChanged.connect(detector_settings.setCurrentIndex)
+        self.spot_detector_combo.setCurrentIndex(
+            self.spot_detector_combo.findData(self.laserAutofocusController.laser_af_properties.spot_detector)
+        )
 
         # Spot detection mode combo box
         spot_mode_layout = QHBoxLayout()
@@ -4049,15 +4054,6 @@ class LaserAutofocusSettingWidget(QWidget):
         """Used for stopping live when switching to other tabs"""
         self.toggle_live(False)
 
-    def _choose_spot_detector(self, detector: SpotDetector) -> None:
-        self.spot_detector_combo.setCurrentIndex(self.spot_detector_combo.findData(detector))
-        # the index does not change, and the signal does not fire, when the detector is already the chosen one
-        self._show_the_settings_of_the_chosen_detector()
-
-    def _show_the_settings_of_the_chosen_detector(self) -> None:
-        for detector, settings in self._detector_settings.items():
-            settings.setVisible(detector is self.spot_detector_combo.currentData())
-
     def toggle_characterization_mode(self, state):
         self.laserAutofocusController.characterization_mode = state
 
@@ -4084,7 +4080,9 @@ class LaserAutofocusSettingWidget(QWidget):
         self.exposure_spinbox.setValue(self.laserAutofocusController.laser_af_properties.focus_camera_exposure_time_ms)
         self.analog_gain_spinbox.setValue(self.laserAutofocusController.laser_af_properties.focus_camera_analog_gain)
 
-        self._choose_spot_detector(self.laserAutofocusController.laser_af_properties.spot_detector)
+        self.spot_detector_combo.setCurrentIndex(
+            self.spot_detector_combo.findData(self.laserAutofocusController.laser_af_properties.spot_detector)
+        )
 
         # Update spot detection mode
         current_mode = self.laserAutofocusController.laser_af_properties.spot_detection_mode

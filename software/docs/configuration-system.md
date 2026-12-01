@@ -582,8 +582,9 @@ The connected-components detector:
    row there.
 4. Picks among the spots by `spot_detection_mode`, and returns the intensity-weighted centroid of that region.
 
-With this detector, the alignment check after an autofocus move compares crops filtered with `cc_filter_sigma`, the
-reference image included. With the line profile it compares them unfiltered, as it always has.
+With this detector, the alignment check after an autofocus move filters the two crops it compares with
+`cc_filter_sigma`. With the line profile it compares them as they are, as it always has. The reference image is saved
+unfiltered with either detector.
 
 The threshold is a brightness, not a share of the brightest pixel. A spot bright enough to join its scattered light
 into one region larger than `cc_max_area` is not accepted, and a smaller region beside it can be picked instead: lower

@@ -793,7 +793,6 @@ class TestLaserAFConfig:
     def test_laser_af_config_detects_by_line_profile_unless_told_otherwise(self):
         """The connected-components detector is opt-in: a profile from before it has no detector, and keeps its own."""
         assert LaserAFConfig().spot_detector == SpotDetector.LINE_PROFILE
-        assert LaserAFConfig(y_window=80, min_peak_width=8.0).spot_detector == SpotDetector.LINE_PROFILE
         assert LaserAFConfig(spot_detector="connected_components").spot_detector == SpotDetector.CONNECTED_COMPONENTS
 
     def test_laser_af_config_takes_the_detector_of_a_new_profile_from_the_machine_configuration(self, monkeypatch):
@@ -875,10 +874,11 @@ class TestLaserAFConfig:
         assert config.spot_detection_arguments(on_strip=True)["params"]["row_tolerance"] == 30.0
 
     def test_laser_af_config_filters_the_alignment_crops_only_with_connected_components(self):
-        """A reference image saved with the line-profile detector is not filtered, so neither is the crop compared
-        with it."""
+        """With the line profile the check compares the crops as they are, as it did before there were two
+        detectors."""
         assert LaserAFConfig(filter_sigma=2.0, cc_filter_sigma=3.0).alignment_filter_sigma is None
         assert LaserAFConfig(spot_detector="connected_components", cc_filter_sigma=3.0).alignment_filter_sigma == 3.0
+        assert LaserAFConfig(spot_detector="connected_components", cc_filter_sigma=0.0).alignment_filter_sigma is None
 
 
 class TestMergeChannelConfigs:

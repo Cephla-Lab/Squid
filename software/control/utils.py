@@ -425,7 +425,7 @@ def find_spot_location(
     if image is None or not isinstance(image, np.ndarray) or image.size == 0:
         raise ValueError("Invalid input image")
 
-    find_spot, default_params = _SPOT_DETECTORS[SpotDetector(detector)]
+    find_spot, default_params = _SPOT_DETECTORS[detector]
     p = dict(default_params)
     if params is not None:
         # A misspelled key would otherwise be ignored and its default used instead.
@@ -598,32 +598,27 @@ def _find_spot_by_connected_components(
     binary = (image > p["threshold"]).astype(np.uint8)
     num_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(binary, connectivity=8)
 
-    center_row = image.shape[0] / 2.0
-    spots = []
-    for label_index in range(1, num_labels):  # label 0 is the background
-        area = stats[label_index, cv2.CC_STAT_AREA]
-        width = stats[label_index, cv2.CC_STAT_WIDTH]
-        height = stats[label_index, cv2.CC_STAT_HEIGHT]
-        col, row = centroids[label_index]
-
-        if area < p["min_area"] or area > p["max_area"]:
-            continue
-        if p["row_tolerance"] is not None and abs(row - center_row) > p["row_tolerance"]:
-            continue
-        if max(width, height) / min(width, height) > p["max_aspect_ratio"]:
-            continue
-        spots.append({"label": label_index, "col": col, "row": row, "area": area})
-
-    if not spots:
+    # Which regions are spots, all regions at once: a frame of noise near the threshold has thousands.
+    # Row 0 of stats and centroids is the background.
+    areas = stats[1:, cv2.CC_STAT_AREA]
+    widths = stats[1:, cv2.CC_STAT_WIDTH]
+    heights = stats[1:, cv2.CC_STAT_HEIGHT]
+    is_spot = (areas >= p["min_area"]) & (areas <= p["max_area"])
+    if p["row_tolerance"] is not None:
+        is_spot &= np.abs(centroids[1:, 1] - image.shape[0] / 2.0) <= p["row_tolerance"]
+    is_spot &= np.maximum(widths, heights) / np.minimum(widths, heights) <= p["max_aspect_ratio"]
+    spot_labels = np.flatnonzero(is_spot) + 1
+    if spot_labels.size == 0:
         raise ValueError("No spots detected in image: no region has the area, row and shape of a spot")
 
-    spots.sort(key=lambda spot: spot["col"])
-    selected_spot = _pick_spot(spots, mode)
+    # from left to right
+    spot_labels = spot_labels[np.argsort(centroids[spot_labels, 0], kind="stable")]
+    selected_label = _pick_spot(spot_labels, mode)
 
     # Intensity-weighted centroid of the region, for sub-pixel accuracy, within its bounding box
-    left, top, width, height = stats[selected_spot["label"], cv2.CC_STAT_LEFT : cv2.CC_STAT_AREA]
+    left, top, width, height = stats[selected_label, cv2.CC_STAT_LEFT : cv2.CC_STAT_AREA]
     bounding_box = np.s_[top : top + height, left : left + width]
-    region = labels[bounding_box] == selected_spot["label"]
+    region = labels[bounding_box] == selected_label
     y_coords, x_coords = np.nonzero(region)
     intensities = image[bounding_box][region].astype(float)
     # The dimmest pixel of the region is taken as the background
@@ -632,13 +627,15 @@ def _find_spot_by_connected_components(
     sum_intensity = intensities.sum()
     if sum_intensity == 0:
         # A region of one brightness: its geometric centre
-        centroid_x, centroid_y = selected_spot["col"], selected_spot["row"]
+        centroid_x, centroid_y = centroids[selected_label]
     else:
         centroid_x = ((x_coords + left) * intensities).sum() / sum_intensity
         centroid_y = ((y_coords + top) * intensities).sum() / sum_intensity
 
     if debug_plot:
-        _show_connected_components_debug_plot(image, labels, spots, selected_spot, centroid_x, centroid_y, p, mode)
+        _show_connected_components_debug_plot(
+            image, labels, stats, centroids, spot_labels, selected_label, centroid_x, centroid_y, p, mode
+        )
 
     return (centroid_x, centroid_y)
 
@@ -646,8 +643,10 @@ def _find_spot_by_connected_components(
 def _show_connected_components_debug_plot(
     image: np.ndarray,
     labels: np.ndarray,
-    spots: List[dict],
-    selected_spot: dict,
+    stats: np.ndarray,
+    centroids: np.ndarray,
+    spot_labels: np.ndarray,
+    selected_label: int,
     centroid_x: float,
     centroid_y: float,
     params: dict,
@@ -658,7 +657,7 @@ def _show_connected_components_debug_plot(
 
     num_labels = labels.max() + 1  # labels are 0 (background) to num_labels - 1
     center_row = image.shape[0] / 2.0
-    selected_mask = labels == selected_spot["label"]
+    selected_mask = labels == selected_label
 
     fig, axes = plt.subplots(2, 2, figsize=(14, 10))
 
@@ -680,16 +679,14 @@ def _show_connected_components_debug_plot(
 
     # Plot 3: the regions, each in a colour
     ax3 = axes[1, 0]
-    colored_labels = np.zeros((*labels.shape, 3), dtype=np.uint8)
-    colors = plt.cm.tab20(np.linspace(0, 1, 20))
-    for label_index in range(1, num_labels):
-        colored_labels[labels == label_index] = (colors[label_index % 20, :3] * 255).astype(np.uint8)
+    colors = (plt.cm.tab20(np.linspace(0, 1, 20))[:, :3] * 255).astype(np.uint8)
+    colored_labels = colors[labels % 20]
+    colored_labels[labels == 0] = 0
     ax3.imshow(colored_labels)
-    for spot in spots:
-        ax3.plot(spot["col"], spot["row"], "go", markersize=8)
-    ax3.plot(selected_spot["col"], selected_spot["row"], "r*", markersize=15, label="Selected")
+    ax3.plot(centroids[spot_labels, 0], centroids[spot_labels, 1], "go", markersize=8, linestyle="none")
+    ax3.plot(*centroids[selected_label], "r*", markersize=15, label="Selected")
     ax3.legend(loc="upper right")
-    ax3.set_title(f"Regions ({num_labels - 1} in all, {len(spots)} accepted as spots)")
+    ax3.set_title(f"Regions ({num_labels - 1} in all, {len(spot_labels)} accepted as spots)")
 
     # Plot 4: zoomed view around the picked spot
     ax4 = axes[1, 1]
@@ -703,9 +700,10 @@ def _show_connected_components_debug_plot(
     ax4.contour(selected_mask[y_start:y_end, x_start:x_end], colors="yellow", linewidths=1)
     ax4.set_title(f"Zoomed View - Mode: {mode.name}\nCentroid: ({centroid_x:.2f}, {centroid_y:.2f})")
 
-    spot_coords = ", ".join(f"({spot['col']:.1f}, {spot['row']:.1f})" for spot in spots)
+    spot_coords = ", ".join(f"({col:.1f}, {row:.1f})" for col, row in centroids[spot_labels])
     info_text = (
-        f"Selected spot: area={selected_spot['area']}, intensity={image[selected_mask].mean():.1f}\n"
+        f"Selected spot: area={stats[selected_label, cv2.CC_STAT_AREA]}, "
+        f"intensity={image[selected_mask].mean():.1f}\n"
         f"All accepted spots: [{spot_coords}]"
     )
     fig.text(0.5, 0.02, info_text, ha="center", fontsize=9, family="monospace")

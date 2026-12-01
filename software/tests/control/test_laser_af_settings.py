@@ -8,6 +8,7 @@ import control.microscope
 import tests.control.test_stubs as ts
 from control._def import SpotDetectionMode, SpotDetector
 from control.models import LaserAFConfig
+from tests.control.test_utils import blobs_image
 
 SPOT_X_PX = 522.0  # 10 px right of the reference (512) = 2 um at 0.2 um/px
 
@@ -18,16 +19,6 @@ def spots_image(spots, shape=(256, 1024), y_px=128):
     profile = sum(amplitude * np.exp(-((x - x_px) ** 2) / (2 * sigma_px**2)) for x_px, amplitude, sigma_px in spots)
     gy = np.exp(-((np.arange(shape[0]) - y_px) ** 2) / (2 * 5.0**2))
     return np.round(255 * np.outer(gy, profile) / profile.max()).astype(np.uint8)
-
-
-def blobs_image(blobs, shape=(256, 1024)):
-    """blobs: (x_px, y_px, amplitude, sigma_x_px, sigma_y_px) for each one, the brightest at 255."""
-    y, x = np.ogrid[: shape[0], : shape[1]]
-    image = sum(
-        amplitude * np.exp(-((x - x_px) ** 2) / (2 * sigma_x_px**2) - ((y - y_px) ** 2) / (2 * sigma_y_px**2))
-        for x_px, y_px, amplitude, sigma_x_px, sigma_y_px in blobs
-    )
-    return np.round(255 * image / image.max()).astype(np.uint8)
 
 
 def roi_frame(camera, sensor):
@@ -71,37 +62,34 @@ def test_saved_peak_setting_reaches_spot_detection(laser_af, setting, saved_valu
 
 CENTER_ROW_PX = 128.0
 SPOT = (SPOT_X_PX, CENTER_ROW_PX, 1.0, 5.0, 5.0)
+SPOT_AMONG_BRIGHT_PIXELS = blobs_image([SPOT])
+SPOT_AMONG_BRIGHT_PIXELS[::16, ::64] = 255
 
 
 @pytest.mark.parametrize(
-    "setting, saved_value, blobs",
+    "setting, saved_value, image, other_settings",
     [
         # a second, weaker spot brighter than the default threshold (8) but dimmer than the saved one
-        ("cc_threshold", 100, [SPOT, (700.0, CENTER_ROW_PX, 0.3, 5.0, 5.0)]),
+        ("cc_threshold", 100, blobs_image([SPOT, (700.0, CENTER_ROW_PX, 0.3, 5.0, 5.0)]), {}),
         # a second, small spot larger than the default min area (5 px) but smaller than the saved one
-        ("cc_min_area", 200, [SPOT, (700.0, CENTER_ROW_PX, 1.0, 1.5, 1.5)]),
+        ("cc_min_area", 200, blobs_image([SPOT, (700.0, CENTER_ROW_PX, 1.0, 1.5, 1.5)]), {}),
         # a second spot smaller than the default max area (20000 px) but larger than the saved one
-        ("cc_max_area", 1000, [SPOT, (700.0, CENTER_ROW_PX, 1.0, 12.0, 12.0)]),
+        ("cc_max_area", 1000, blobs_image([SPOT, (700.0, CENTER_ROW_PX, 1.0, 12.0, 12.0)]), {}),
         # one spot farther from the centre row than the default row tolerance (50 px)
-        ("cc_row_tolerance", 100, [(SPOT_X_PX, CENTER_ROW_PX + 70, 1.0, 5.0, 5.0)]),
+        ("cc_row_tolerance", 100, blobs_image([(SPOT_X_PX, CENTER_ROW_PX + 70, 1.0, 5.0, 5.0)]), {}),
         # one spot more elongated than the default max aspect ratio (2.5)
-        ("cc_max_aspect_ratio", 5.0, [(SPOT_X_PX, CENTER_ROW_PX, 1.0, 20.0, 5.0)]),
+        ("cc_max_aspect_ratio", 5.0, blobs_image([(SPOT_X_PX, CENTER_ROW_PX, 1.0, 20.0, 5.0)]), {}),
         # single bright pixels, which are regions of their own unless the frame is filtered
-        ("cc_filter_sigma", 1.0, "spot and bright pixels"),
+        ("cc_filter_sigma", 1.0, SPOT_AMONG_BRIGHT_PIXELS, {"cc_threshold": 100.0, "cc_min_area": 1}),
     ],
 )
-def test_saved_connected_components_setting_reaches_spot_detection(laser_af, setting, saved_value, blobs):
+def test_saved_connected_components_setting_reaches_spot_detection(
+    laser_af, setting, saved_value, image, other_settings
+):
     """The other settings reject each image, so the measurement succeeds only if the saved value is used."""
-    settings = {"cc_filter_sigma": 0.0}
-    if blobs == "spot and bright pixels":
-        image = blobs_image([SPOT])
-        image[::16, ::64] = 255
-        settings.update(cc_threshold=100.0, cc_min_area=1)
-    else:
-        image = blobs_image(blobs)
     laser_af.get_new_frame = lambda: image
 
-    def measure(**changed):
+    def measure(**settings):
         laser_af.laser_af_properties = LaserAFConfig(
             x_reference=512.0,
             pixel_to_um=0.2,
@@ -109,7 +97,7 @@ def test_saved_connected_components_setting_reaches_spot_detection(laser_af, set
             spot_detection_mode=SpotDetectionMode.SINGLE,
             spot_detector=SpotDetector.CONNECTED_COMPONENTS,
             laser_af_averaging_n=1,
-            **{**settings, **changed},
+            **{"cc_filter_sigma": 0.0, **other_settings, **settings},
         )
         return laser_af.measure_displacement()
 

@@ -204,8 +204,10 @@ def blobs_image(blobs, shape=(256, 1024)):
 SPOT = (522.0, 128.0, 1.0, 5.0, 5.0)  # on the centre row of a 256 row frame
 
 
-def find_by_connected_components(image, mode=SpotDetectionMode.SINGLE, **params):
-    return find_spot_location(image, mode=mode, params=params, detector=SpotDetector.CONNECTED_COMPONENTS)
+def find_by_connected_components(image, filter_sigma=None, **params):
+    return find_spot_location(
+        image, params=params, filter_sigma=filter_sigma, detector=SpotDetector.CONNECTED_COMPONENTS
+    )
 
 
 def test_connected_components_centroid_is_the_centre_of_the_spot():
@@ -268,12 +270,10 @@ def test_connected_components_filters_the_frame_before_it_looks_for_regions():
     noise = np.random.default_rng(0).random(image.shape) > 0.999
     image[noise] = 255
     with pytest.raises(ValueError, match="spots"):
-        find_spot_location(image, params={"min_area": 1, "threshold": 100}, detector=SpotDetector.CONNECTED_COMPONENTS)
+        find_by_connected_components(image, min_area=1, threshold=100)
 
     # filtered, a single pixel of 255 is a peak of about 40
-    x, _ = find_spot_location(
-        image, params={"min_area": 1, "threshold": 100}, filter_sigma=1, detector=SpotDetector.CONNECTED_COMPONENTS
-    )
+    x, _ = find_by_connected_components(image, filter_sigma=1, min_area=1, threshold=100)
 
     assert x == pytest.approx(522.0, abs=0.5)
 

@@ -157,7 +157,7 @@ def test_alignment_check_with_connected_components_compares_filtered_crops():
 
 
 def test_alignment_check_with_the_line_profile_compares_the_crops_as_they_are():
-    """As before there were two detectors, also with a filter sigma: a reference image saved then is not filtered."""
+    """As before there were two detectors, also with a filter sigma for its detection."""
     ok, correlation = correlation_of_two_noisy_frames(**LINE_PROFILE_ON_A_NOISY_FRAME)
 
     assert not ok
@@ -173,3 +173,20 @@ def test_alignment_check_with_connected_components_and_no_filter_compares_the_cr
 
     # the two detectors place the reference within a pixel of each other, and so the crops
     assert correlation == pytest.approx(unfiltered, abs=0.02)
+
+
+def test_reference_image_is_kept_as_it_was_taken_whichever_detector_set_it():
+    """The check filters its crops when it compares them. A reference image does not depend on the detector and the
+    filter that were set when it was taken, so it stays good when they change."""
+    reference_frame = noisy_spot_frame(seed=0)
+
+    with_the_line_profile = make_controller([], reference_frame=reference_frame, **LINE_PROFILE_ON_A_NOISY_FRAME)
+    with_connected_components = make_controller(
+        [],
+        reference_frame=reference_frame,
+        spot_detector=SpotDetector.CONNECTED_COMPONENTS,
+        cc_threshold=30.0,
+        cc_filter_sigma=1.0,
+    )
+
+    np.testing.assert_array_equal(with_connected_components.reference_crop, with_the_line_profile.reference_crop)
