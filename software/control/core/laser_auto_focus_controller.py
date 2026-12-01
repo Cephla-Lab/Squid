@@ -207,6 +207,9 @@ class LaserAutofocusController(QObject):
                 "height": control._def.LASER_AF_CROP_HEIGHT,
                 "initialize_crop_width": control._def.LASER_AF_INITIALIZE_CROP_WIDTH,
                 "initialize_crop_height": control._def.LASER_AF_INITIALIZE_CROP_HEIGHT,
+                # The reference x is on the strip that this replaces: a spot found on the whole sensor is not to be
+                # held against it.
+                "has_reference": False,
             }
         )
 
@@ -266,28 +269,38 @@ class LaserAutofocusController(QObject):
             bool: True if calibration successful, False otherwise
         """
         # Calibrate pixel-to-um conversion: the spot at half the distance below where z is, then at half above
-        half_distance_um = self.laser_af_properties.pixel_to_um_calibration_distance / 2
-        moved_um = 0.0
+        distance_um = self.laser_af_properties.pixel_to_um_calibration_distance
+        start_z_um = self._z_um()
         first = second = None
+        separation_um = 0.0
         try:
             with self._af_laser_on():
-                self._move_z_and_settle(-half_distance_um)
-                moved_um = -half_distance_um
+                self._move_z_and_settle(-distance_um / 2)
+                first_z_um = self._z_um()
                 first = self._get_laser_spot_centroid()
 
                 if first is not None:
-                    self._move_z_and_settle(2 * half_distance_um)
-                    moved_um = half_distance_um
+                    self._move_z_and_settle(distance_um)
+                    separation_um = self._z_um() - first_z_um
                     second = self._get_laser_spot_centroid()
         except _AFLaserOnTimeout:
             self._log.exception("Failed to turn on AF laser before pixel to um calibration, cannot continue!")
             return False
+        except Exception:
+            self._return_z_after_an_error(start_z_um)
+            raise
 
-        # move back to initial position, also when the spot was lost
-        self._move_z_and_settle(-moved_um)
+        # move back to initial position, also when the calibration fails
+        self._move_z_to(start_z_um)
 
         if first is None or second is None:
             self._log.error(f"Failed to find laser spot during calibration (position {1 if first is None else 2})")
+            return False
+        if abs(separation_um - distance_um) > _Z_REACHED_TOLERANCE_UM:
+            self._log.error(
+                f"z moved {separation_um:.1f} um between the two calibration positions, not {distance_um:.1f} um "
+                "(the end of its travel?), cannot calibrate"
+            )
             return False
         x0, x1 = first[0], second[0]
 
@@ -461,10 +474,7 @@ class LaserAutofocusController(QObject):
         try:
             succeeded = self._measure_and_move_to_target(target_um)
         except Exception:
-            try:
-                self._move_z_to(start_z_um)
-            except Exception:
-                self._log.exception("Failed to return z to where the autofocus move started")
+            self._return_z_after_an_error(start_z_um)
             raise
         if not succeeded:
             # The acquisition goes on from here when autofocus fails.
@@ -511,8 +521,27 @@ class LaserAutofocusController(QObject):
         return self.stage.get_pos().z_mm * 1000
 
     def _move_z_to(self, z_um: float) -> None:
-        """Move z to a position, from where it is, and wait for the piezo to settle."""
-        self._move_z_and_settle(z_um - self._z_um())
+        """Move z to a position, and wait for the piezo to settle. No move when z reads that position.
+
+        This is a move to a position, not by the distance to it: a relative move of some stages counts from their
+        last target, not from where they are.
+        """
+        if self._z_um() == z_um:
+            return
+        if self.piezo is not None:
+            self.piezo.move_to(z_um)
+            self.signal_piezo_position_update.emit()
+            time.sleep(control._def.MULTIPOINT_PIEZO_DELAY_MS / 1000)
+        else:
+            self.stage.move_z_to(z_um / 1000)
+
+    def _return_z_after_an_error(self, z_um: float) -> None:
+        """Move z back to a position while an error is being raised: a failure of this move is logged, so that it
+        does not replace that error."""
+        try:
+            self._move_z_to(z_um)
+        except Exception:
+            self._log.exception("Failed to return z to where it was")
 
     def _move_z_and_settle(self, um_to_move: float) -> None:
         """Move z, then wait for the piezo to settle before the next frame. No move for 0."""
