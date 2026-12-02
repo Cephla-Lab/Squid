@@ -444,10 +444,13 @@ def test_the_stage_is_held_from_the_move_to_loading_until_it_is_back_at_scanning
     dialog.stage.move_y_to.side_effect = lambda *a, **k: seen.append(reservation.holder)
 
     _to_loading(qtbot, dialog)
+    on_the_way_there, seen[:] = list(seen), []
     at_loading = reservation.holder
     _back_to_scanning(qtbot, dialog)
 
-    assert seen == [LOADING_MOVE, MOVING_BACK]
+    assert on_the_way_there and set(on_the_way_there) == {LOADING_MOVE}
+    # (back by the scanning position, then to the XY the stage left from: more than one Y move)
+    assert seen and set(seen) == {MOVING_BACK}
     assert at_loading == AT_LOADING
     assert reservation.holder is None
 
