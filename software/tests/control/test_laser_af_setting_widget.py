@@ -133,7 +133,7 @@ def test_initialize_places_a_strip_of_the_size_in_the_panel(rig):
 @pytest.mark.parametrize(
     "entered, placed",
     [
-        ((1001, 100), (1000, 192)),  # a width the camera takes, and twice the y window (96) in height
+        ((1001, 100), (1000, 224)),  # a width the camera takes, and a height with room for the y window (96)
         ((4000, 3000), (1920, 1080)),  # the sensor of the simulated focus camera
     ],
 )

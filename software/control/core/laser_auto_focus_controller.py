@@ -25,6 +25,10 @@ _SEARCH_STEP_UM = 10
 _SEARCH_ACCEPT_MARGIN_UM = 4
 # z has reached a position when it reads this close to it. A stage that stops at the end of its travel does not.
 _Z_REACHED_TOLERANCE_UM = 1.0
+# Rows that the detection strip has beyond the y window, above and below. Spot detection refuses a spot closer than
+# the y window to the top or the bottom of its frame, and the spot is not exactly on the centre row of the strip:
+# the strip starts on an even row.
+_STRIP_ROWS_BEYOND_Y_WINDOW = 16
 
 
 class _AFLaserOnTimeout(TimeoutError):
@@ -237,10 +241,16 @@ class LaserAutofocusController(QObject):
         self._place_strip(self.laser_af_properties.model_copy(update=self._strip_around(x, y)))
 
         # Calibrate pixel-to-um conversion; it saves the profile when it succeeds
-        if not self._calibrate_pixel_to_um():
+        calibrated = False
+        try:
+            calibrated = self._calibrate_pixel_to_um()
+        finally:
+            if not calibrated:
+                # Like an Initialize that finds no spot, one whose calibration fails, or raises, leaves the camera on
+                # the whole sensor.
+                self._use_full_sensor()
+        if not calibrated:
             self._log.error("Failed to calibrate pixel-to-um conversion")
-            # like an Initialize that finds no spot, this one leaves the camera on the whole sensor
-            self._use_full_sensor()
             return False
 
         self.is_initialized = True
@@ -251,13 +261,13 @@ class LaserAutofocusController(QObject):
         centred on the spot, as far as the camera and spot detection can use it.
 
         - It lies on the sensor. A camera refuses a region that does not, and stays on the one it had.
-        - It is at least twice the y window tall. Spot detection refuses a spot that is closer than the y window to
-          the top or the bottom of its frame.
+        - It is tall enough for the y window. Spot detection refuses a spot that is closer than the y window to the
+          top or the bottom of its frame, and the spot need not be on the centre row.
         """
         sensor_width, sensor_height = self.camera.get_resolution()
         settings = self.laser_af_properties
         width = min(settings.width, sensor_width)
-        height = min(max(settings.height, 2 * settings.y_window), sensor_height)
+        height = min(max(settings.height, 2 * (settings.y_window + _STRIP_ROWS_BEYOND_Y_WINDOW)), sensor_height)
         if (width, height) != (settings.width, settings.height):
             self._log.warning(
                 f"A detection strip of {settings.width} x {settings.height} px cannot be used on a sensor of "
@@ -416,6 +426,12 @@ class LaserAutofocusController(QObject):
         self.set_full_sensor_view(False)
 
         displacement_um = float("nan")
+        if self._full_sensor_view:
+            # There is no strip to go back to, and the reference x is on a strip: a spot on the whole sensor is not
+            # to be compared with it.
+            self._log.error("Laser autofocus is not initialized, cannot measure the displacement")
+            self.signal_displacement_um.emit(displacement_um)
+            return displacement_um
         try:
             with self._af_laser_on():
                 # get laser spot location

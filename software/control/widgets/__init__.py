@@ -3877,7 +3877,7 @@ class LaserAutofocusSettingWidget(QWidget):
         self._add_spinbox(non_threshold_layout, "Detection Strip Height (pixels):", "height", 16, 10000, 0, 2)
         self.spinboxes["height"].setToolTip(
             "Height of the region of the focus camera that laser autofocus reads, set by Initialize.\n"
-            "Initialize makes it at least twice the Y Window, which spot detection needs around the spot."
+            "Initialize makes it tall enough for the Y Window, which spot detection needs above and below the spot."
         )
         self._add_spinbox(non_threshold_layout, "Spot Crop Size (pixels):", "spot_crop_size", 1, 500, 0)
         self._add_spinbox(

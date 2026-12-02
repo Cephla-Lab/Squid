@@ -168,21 +168,65 @@ def test_initialize_places_no_strip_larger_than_the_sensor(laser_af, initialize_
 
 
 @pytest.mark.parametrize(
-    "y_window, height, strip",
+    "y_window, height, spot_y, strip",
     [
-        (96, 100, (448, 444, 1024, 192)),  # the detector refuses a spot less than 96 rows from the top or the bottom
-        (20, 100, (448, 490, 1024, 100)),
+        # spot detection refuses a spot less than 96 rows from the top or the bottom of its frame
+        (96, 100, 540, (448, 428, 1024, 224)),
+        # the strip starts on an even row, so this spot is a row below its centre row
+        (96, 100, 541, (448, 428, 1024, 224)),
+        (20, 100, 540, (448, 490, 1024, 100)),
     ],
 )
-def test_initialize_places_a_strip_tall_enough_for_the_y_window(laser_af, initialize_on, y_window, height, strip):
-    """On a strip shorter than twice the y window, spot detection refuses every spot as too close to the edge."""
-    sensor = spots_image([(960.0, 1.0, 5.0)], shape=(1080, 1920), y_px=540)
+def test_initialize_places_a_strip_tall_enough_for_the_y_window(
+    laser_af, initialize_on, y_window, height, spot_y, strip
+):
+    """On a strip of twice the y window, spot detection accepts a spot on the centre row only: the strip has 16 rows
+    more on each side."""
+    sensor = spots_image([(960.0, 1.0, 5.0)], shape=(1080, 1920), y_px=spot_y)
 
     succeeded, saved = initialize_on(sensor, height=height, y_window=y_window)
 
     assert succeeded
     assert laser_af.camera.get_region_of_interest() == strip
     assert saved[-1].height == strip[3]
+
+
+def test_initialize_whose_calibration_raises_leaves_the_whole_sensor_on(laser_af, initialize_on, monkeypatch):
+    """As when the calibration fails. Its z moves can raise, as a piezo move out of its travel does."""
+
+    def out_of_travel():
+        raise ValueError("the move is out of the travel")
+
+    monkeypatch.setattr(laser_af, "_calibrate_pixel_to_um", out_of_travel)
+    sensor = spots_image([(960.0, 1.0, 5.0)], shape=(1080, 1920), y_px=540)
+    seen = []
+    laser_af.signal_full_sensor_view_changed.connect(seen.append)
+    try:
+        with pytest.raises(ValueError, match="out of the travel"):
+            initialize_on(sensor)
+    finally:
+        laser_af.signal_full_sensor_view_changed.disconnect(seen.append)
+
+    assert not laser_af.is_initialized
+    assert laser_af.camera.get_region_of_interest() == (0, 0, 1920, 1080)
+    assert seen[-1] is True
+
+
+def test_no_displacement_is_measured_on_the_whole_sensor(laser_af, initialize_on):
+    """After an Initialize that failed there is no strip, and the reference x that is left is on the strip that was:
+    a spot on the whole sensor is not compared with it."""
+    succeeded, _ = initialize_on(np.zeros((1080, 1920), dtype=np.uint8), x_reference=100.0, pixel_to_um=0.2)
+    assert not succeeded
+    frames_read = []
+
+    def spot_10_px_from_the_reference():
+        frames_read.append(1)
+        return spots_image([(110.0, 1.0, 5.0)], shape=(1080, 1920), y_px=540)
+
+    laser_af.get_new_frame = spot_10_px_from_the_reference
+
+    assert np.isnan(laser_af.measure_displacement())
+    assert frames_read == []
 
 
 def test_initialize_whose_calibration_fails_is_not_initialized_and_saves_nothing(laser_af, initialize_on, monkeypatch):
