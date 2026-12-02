@@ -4112,13 +4112,18 @@ class LaserAutofocusSettingWidget(QWidget):
             "has_reference": False,
         }
         self.laserAutofocusController.set_laser_af_properties(updates)
-        self.laserAutofocusController.initialize_auto()
-        # Initialize fits the strip to the sensor and to spot detection: show the size it placed
-        for dimension in ("width", "height"):
-            self.spinboxes[dimension].setValue(getattr(self.laserAutofocusController.laser_af_properties, dimension))
-        self.signal_apply_settings.emit()
-        self.update_threshold_button.setEnabled(self.laserAutofocusController.is_initialized)
-        self.update_calibration_label()
+        try:
+            self.laserAutofocusController.initialize_auto()
+        finally:
+            # Also when Initialize raises: the panel shows the state that the controller is left in.
+            # Initialize fits the strip to the sensor and to spot detection: show the size it placed
+            for dimension in ("width", "height"):
+                self.spinboxes[dimension].setValue(
+                    getattr(self.laserAutofocusController.laser_af_properties, dimension)
+                )
+            self.signal_apply_settings.emit()
+            self.update_threshold_button.setEnabled(self.laserAutofocusController.is_initialized)
+            self.update_calibration_label()
 
     def update_threshold_settings(self):
         self.laserAutofocusController.update_threshold_properties(self._threshold_settings())

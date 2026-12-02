@@ -45,6 +45,29 @@ def test_failed_initialize_leaves_the_apply_button_disabled(rig, monkeypatch):
     assert not widget.update_threshold_button.isEnabled()
 
 
+def test_initialize_that_raises_leaves_the_apply_button_disabled(rig, monkeypatch):
+    """Its calibration can raise, as on a piezo move out of its travel. The controller is left uninitialized, and
+    the panel must not offer to save settings on top of the calibration of the Initialize before."""
+    widget, controller = rig
+    controller.initialize_manual(STRIP)
+    widget.update_values()
+    assert widget.update_threshold_button.isEnabled()
+    told = []
+    widget.signal_apply_settings.connect(lambda: told.append(controller.is_initialized))
+
+    def out_of_travel():
+        raise ValueError("the move is out of the travel")
+
+    monkeypatch.setattr(controller, "initialize_auto", out_of_travel)
+
+    with pytest.raises(ValueError, match="out of the travel"):
+        widget.apply_and_initialize()
+
+    assert not controller.is_initialized
+    assert not widget.update_threshold_button.isEnabled()
+    assert told == [False]
+
+
 def test_full_sensor_checkbox_drives_the_camera(rig):
     widget, controller = rig
     controller.initialize_manual(STRIP)

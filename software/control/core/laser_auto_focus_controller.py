@@ -696,7 +696,9 @@ class LaserAutofocusController(QObject):
         self.load_cached_configuration()
         if not self.is_initialized:
             self.signal_reference_changed.emit(False)
-            self._use_full_sensor()
+            # Announced also when the camera was on the whole sensor already: the strip that the view's listeners
+            # outline was the strip of the one that was left.
+            self._use_full_sensor(announce_again=True)
 
     def _verify_spot_alignment(self) -> Tuple[bool, np.array]:
         """Verify laser spot alignment using cross-correlation with reference image.

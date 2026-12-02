@@ -381,6 +381,20 @@ def test_an_objective_without_saved_settings_starts_from_the_defaults(on_the_str
     assert seen == [True]
 
 
+def test_an_objective_without_saved_settings_is_announced_when_the_whole_sensor_was_on_already(
+    on_the_strip, monkeypatch
+):
+    """The strip that the view's listeners outline was the strip of the objective that was left."""
+    laser_af, seen = on_the_strip
+    laser_af.set_full_sensor_view(True)
+    monkeypatch.setattr(laser_af._config_repo, "get_laser_af_config", lambda *args, **kwargs: None)
+
+    laser_af.on_settings_changed()
+
+    assert not laser_af.is_initialized
+    assert seen == [True, True]
+
+
 def test_initialize_announces_the_view_again_when_it_was_on_the_whole_sensor_already(on_the_strip):
     """The strip that its listeners outline is no longer the strip of an initialized controller."""
     laser_af, seen = on_the_strip
