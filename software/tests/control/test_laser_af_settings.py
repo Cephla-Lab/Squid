@@ -302,6 +302,41 @@ def test_the_view_stays_on_the_whole_sensor_while_there_is_no_strip_to_return_to
     assert seen == [True]
 
 
+def test_loading_saved_settings_writes_nothing_to_the_profile(laser_af, monkeypatch):
+    """A profile is written when settings are saved, not when it is read at start or on a change of objective."""
+    written = []
+    monkeypatch.setattr(laser_af._config_repo, "save_laser_af_config", lambda *args: written.append(args))
+    monkeypatch.setattr(laser_af._config_repo, "get_laser_af_config", lambda *args, **kwargs: LaserAFConfig(**STRIP))
+
+    laser_af.on_settings_changed()
+
+    assert laser_af.is_initialized
+    assert laser_af.camera.get_region_of_interest() == (800, 900, 1536, 256)
+    assert written == []
+
+
+def test_an_objective_without_saved_settings_starts_from_the_defaults(on_the_strip, monkeypatch):
+    """Not from the settings of the objective that was left: its strip, its reference and its calibration are not
+    this objective's. The camera goes to the whole sensor, as there is no strip."""
+    laser_af, seen = on_the_strip
+    laser_af.laser_af_properties = laser_af.laser_af_properties.model_copy(update={"laser_af_range": 55.0})
+    laser_af.reference_crop = spots_image([(SPOT_X_PX, 1.0, 5.0)])
+    monkeypatch.setattr(laser_af._config_repo, "get_laser_af_config", lambda *args, **kwargs: None)
+    references = []
+    laser_af.signal_reference_changed.connect(references.append)
+    try:
+        laser_af.on_settings_changed()
+    finally:
+        laser_af.signal_reference_changed.disconnect(references.append)
+
+    assert not laser_af.is_initialized
+    assert laser_af.laser_af_properties.model_dump() == LaserAFConfig().model_dump()
+    assert laser_af.reference_crop is None
+    assert references == [False]
+    assert laser_af.camera.get_region_of_interest() == (0, 0, 1920, 1080)
+    assert seen == [True]
+
+
 def test_initialize_announces_the_view_again_when_it_was_on_the_whole_sensor_already(on_the_strip):
     """The strip that its listeners outline is no longer the strip of an initialized controller."""
     laser_af, seen = on_the_strip

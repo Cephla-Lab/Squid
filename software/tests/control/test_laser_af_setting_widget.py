@@ -99,6 +99,25 @@ def test_the_panel_shows_the_strip_size_of_the_settings(rig):
     assert (widget.spinboxes["width"].value(), widget.spinboxes["height"].value()) == (1024, 224)
 
 
+def test_the_panel_shows_the_defaults_for_an_objective_without_saved_settings(rig, monkeypatch):
+    """As the GUI does on a change of objective: the controller takes the settings of the new one, then the panel."""
+    widget, controller = rig
+    controller.initialize_manual(STRIP.model_copy(update={"width": 800, "height": 400, "laser_af_range": 55.0}))
+    widget.update_values()
+    assert (widget.spinboxes["width"].value(), widget.spinboxes["laser_af_range"].value()) == (800, 55.0)
+    monkeypatch.setattr(controller._config_repo, "get_laser_af_config", lambda *args, **kwargs: None)
+
+    controller.on_settings_changed()
+    widget.update_values()
+
+    defaults = LaserAFConfig()
+    assert widget.spinboxes["width"].value() == defaults.width
+    assert widget.spinboxes["height"].value() == defaults.height
+    assert widget.spinboxes["laser_af_range"].value() == defaults.laser_af_range
+    assert not widget.update_threshold_button.isEnabled()
+    assert widget.full_sensor_checkbox.isChecked()  # the camera has no strip: it is on the whole sensor
+
+
 def test_initialize_places_a_strip_of_the_size_in_the_panel(rig):
     widget, controller = rig
     controller.get_new_frame = lambda: roi_frame(controller.camera, SENSOR)

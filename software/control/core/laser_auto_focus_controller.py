@@ -116,16 +116,13 @@ class LaserAutofocusController(QObject):
             self._log.exception("Turning off AF laser timed out, laser may still be on!")
 
     def initialize_manual(self, config: LaserAFConfig) -> None:
-        """Initialize laser autofocus with manual parameters."""
+        """Take saved settings: their strip goes on the camera, with their calibration and their reference.
+
+        Nothing is written to the profile here. It is written when settings are saved (Initialize, Set Reference,
+        Apply without Re-initialization), not when it is read.
+        """
         self._place_strip(config)
         self.is_initialized = True
-
-        # Update cache if objective store and profile is available
-        if self.objectiveStore and self._current_profile and self.objectiveStore.current_objective:
-            updated_config = LaserAFConfig(**config.model_dump(warnings=False))
-            self._config_repo.save_laser_af_config(
-                self._current_profile, self.objectiveStore.current_objective, updated_config
-            )
 
         # Re-emit has_reference so listeners stay in sync after config reloads
         # (load_cached_configuration / on_settings_changed). Duplicate emits are fine —
@@ -160,7 +157,7 @@ class LaserAutofocusController(QObject):
         self._use_detection_strip()
 
     def load_cached_configuration(self):
-        """Load configuration from the cache if available."""
+        """Take the saved settings of the current objective, if the profile has any."""
         if not self._current_profile:
             return
 
@@ -672,13 +669,18 @@ class LaserAutofocusController(QObject):
         return True
 
     def on_settings_changed(self) -> None:
-        """Handle objective change or profile load event.
+        """The objective or the profile changed: take the saved settings of the new one.
 
-        This method is called when the objective changes. It resets the initialization
-        status and loads the cached configuration for the new objective.
+        One that has no settings yet starts from the defaults of the machine configuration, with no strip and no
+        reference: the settings of the one that was left are not its own.
         """
         self.is_initialized = False
+        self.laser_af_properties = LaserAFConfig()
+        self.reference_crop = None
         self.load_cached_configuration()
+        if not self.is_initialized:
+            self.signal_reference_changed.emit(False)
+            self._use_full_sensor()
 
     def _verify_spot_alignment(self) -> Tuple[bool, np.array]:
         """Verify laser spot alignment using cross-correlation with reference image.
