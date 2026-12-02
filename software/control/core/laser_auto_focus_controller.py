@@ -204,19 +204,11 @@ class LaserAutofocusController(QObject):
         # is no longer the strip of an initialized controller.
         self._use_full_sensor(announce_again=True)
 
-        # The crop sizes have no control in the settings panel, so take them from the machine configuration.
-        # A loaded profile still holds the sizes it was saved with.
-        self.laser_af_properties = self.laser_af_properties.model_copy(
-            update={
-                "width": control._def.LASER_AF_CROP_WIDTH,
-                "height": control._def.LASER_AF_CROP_HEIGHT,
-                "initialize_crop_width": control._def.LASER_AF_INITIALIZE_CROP_WIDTH,
-                "initialize_crop_height": control._def.LASER_AF_INITIALIZE_CROP_HEIGHT,
-                # The reference x is on the strip that this replaces: a spot found on the whole sensor is not to be
-                # held against it.
-                "has_reference": False,
-            }
-        )
+        # The sizes of the strip and of the search area are the settings'. The machine configuration gives only their
+        # defaults, for an objective that has no settings yet.
+        # The reference x is on the strip that this Initialize replaces: a spot found on the whole sensor is not to
+        # be held against it.
+        self.laser_af_properties = self.laser_af_properties.model_copy(update={"has_reference": False})
         # The reference is gone from here on, also when no spot is found below: its image, and its listeners' view
         self.laser_af_properties.set_reference_image(None)
         self.reference_crop = None
@@ -243,16 +235,9 @@ class LaserAutofocusController(QObject):
             return False
         x, y = result
 
-        # Set up ROI around spot
-        config = self.laser_af_properties.model_copy(
-            update={
-                "x_offset": x - self.laser_af_properties.width / 2,
-                "y_offset": y - self.laser_af_properties.height / 2,
-            }
-        )
         self._log.info(f"Laser spot location on the full sensor is ({int(x)}, {int(y)})")
 
-        self._place_strip(config)
+        self._place_strip(self.laser_af_properties.model_copy(update=self._strip_around(x, y)))
 
         # Calibrate pixel-to-um conversion; it saves the profile when it succeeds
         if not self._calibrate_pixel_to_um():
@@ -263,6 +248,31 @@ class LaserAutofocusController(QObject):
 
         self.is_initialized = True
         return True
+
+    def _strip_around(self, x: float, y: float) -> dict:
+        """The region of the detection strip for a spot at (x, y) of the sensor: of the size in the settings and
+        centred on the spot, as far as the camera and spot detection can use it.
+
+        - It lies on the sensor. A camera refuses a region that does not, and stays on the one it had.
+        - It is at least twice the y window tall. Spot detection refuses a spot that is closer than the y window to
+          the top or the bottom of its frame.
+        """
+        sensor_width, sensor_height = self.camera.get_resolution()
+        settings = self.laser_af_properties
+        width = min(settings.width, sensor_width)
+        height = min(max(settings.height, 2 * settings.y_window), sensor_height)
+        if (width, height) != (settings.width, settings.height):
+            self._log.warning(
+                f"A detection strip of {settings.width} x {settings.height} px cannot be used on a sensor of "
+                f"{sensor_width} x {sensor_height} px with a y window of {settings.y_window} px: "
+                f"placing one of {width} x {height} px."
+            )
+        return {
+            "width": width,
+            "height": height,
+            "x_offset": min(max(x - width / 2, 0), sensor_width - width),
+            "y_offset": min(max(y - height / 2, 0), sensor_height - height),
+        }
 
     def set_full_sensor_view(self, enabled: bool) -> None:
         """Stream the whole focus-camera sensor (to see where the reflections fall), or the strip again.

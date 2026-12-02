@@ -60,23 +60,16 @@ def test_saved_peak_setting_reaches_spot_detection(laser_af, setting, saved_valu
 
 
 def test_initialize_takes_the_crop_sizes_from_the_machine_config(laser_af, monkeypatch):
-    """A loaded profile carries the crop sizes it was saved with; Initialize must use the .ini ones."""
+    """For an objective that has no settings yet: the .ini gives the defaults, of the strip and of the search area."""
     monkeypatch.setattr(control._def, "LASER_AF_CROP_WIDTH", 1024)
-    # tall enough for spot detection's y window (96 rows either side of the spot), and not the saved 256
+    # tall enough for spot detection's y window (96 rows either side of the spot), and not the stock 256
     monkeypatch.setattr(control._def, "LASER_AF_CROP_HEIGHT", 224)
     monkeypatch.setattr(control._def, "LASER_AF_INITIALIZE_CROP_WIDTH", 2800)
     monkeypatch.setattr(control._def, "LASER_AF_INITIALIZE_CROP_HEIGHT", 1800)
     # keep the simulated calibration out of the checkout's user profile
     monkeypatch.setattr(laser_af._config_repo, "save_laser_af_config", lambda *args: None)
-    laser_af.laser_af_properties = LaserAFConfig(
-        width=1536,
-        height=256,
-        initialize_crop_width=1200,
-        initialize_crop_height=800,
-        spot_detection_mode=SpotDetectionMode.SINGLE,
-        laser_af_averaging_n=1,
-    )
-    # outside the saved initialize crop (1200 x 800 around the sensor centre), inside the .ini one
+    laser_af.laser_af_properties = LaserAFConfig(spot_detection_mode=SpotDetectionMode.SINGLE, laser_af_averaging_n=1)
+    # outside the stock search area (1200 x 800 around the sensor centre), inside the .ini one
     sensor = spots_image([(604.0, 1.0, 5.0)], shape=(2064, 3088), y_px=401)
     laser_af.get_new_frame = lambda: roi_frame(laser_af.camera, sensor)
 
@@ -114,7 +107,8 @@ def test_initialize_searches_the_sensor_the_camera_reports(laser_af, initialize_
     succeeded, _ = initialize_on(sensor, initialize_crop=(4000, 3000), resolution=(4000, 3000))
 
     assert succeeded
-    assert laser_af.camera.get_region_of_interest() == (2984, 1388, 1024, 224)
+    # the strip centred on the spot would end 12 px past the sensor: it is moved in
+    assert laser_af.camera.get_region_of_interest() == (2976, 1388, 1024, 224)
 
 
 def test_initialize_finds_the_spot_when_the_initialize_crop_exceeds_the_sensor(laser_af, initialize_on):
@@ -126,6 +120,69 @@ def test_initialize_finds_the_spot_when_the_initialize_crop_exceeds_the_sensor(l
 
     assert succeeded
     assert laser_af.camera.get_region_of_interest() == (88, 288, 1024, 224)
+
+
+def test_initialize_takes_the_strip_and_the_search_area_from_the_settings(laser_af, initialize_on):
+    """The .ini sizes (a strip of 1024 x 224 and a search area of 1200 x 800 here) are only the defaults of an
+    objective that has no settings yet."""
+    # 60 px left of the search area of the .ini, which is 1200 x 800 around the centre of the 1920 x 1080 sensor
+    sensor = spots_image([(300.0, 1.0, 5.0)], shape=(1080, 1920), y_px=540)
+
+    succeeded, saved = initialize_on(
+        sensor, width=800, height=400, initialize_crop_width=1800, initialize_crop_height=1000
+    )
+
+    assert succeeded
+    assert laser_af.camera.get_region_of_interest() == (0, 340, 800, 400)
+    assert (saved[-1].width, saved[-1].height) == (800, 400)
+    assert (saved[-1].initialize_crop_width, saved[-1].initialize_crop_height) == (1800, 1000)
+
+
+@pytest.mark.parametrize(
+    "spot_x, spot_y, strip",
+    [
+        (300.0, 540, (0, 428, 1024, 224)),  # 512 px of strip do not fit left of the spot
+        (1800.0, 540, (896, 428, 1024, 224)),  # nor right of it
+        (960.0, 100, (448, 0, 1024, 224)),  # 112 rows do not fit above it
+    ],
+)
+def test_initialize_keeps_the_strip_on_the_sensor(laser_af, initialize_on, spot_x, spot_y, strip):
+    """A camera refuses a region that leaves its sensor, and stays on the one it had."""
+    sensor = spots_image([(spot_x, 1.0, 5.0)], shape=(1080, 1920), y_px=spot_y)
+
+    succeeded, saved = initialize_on(sensor, initialize_crop=(1920, 1080))  # search the whole sensor for the spot
+
+    assert succeeded
+    assert laser_af.camera.get_region_of_interest() == strip
+    assert (saved[-1].x_offset, saved[-1].y_offset) == strip[:2]
+
+
+def test_initialize_places_no_strip_larger_than_the_sensor(laser_af, initialize_on):
+    sensor = spots_image([(960.0, 1.0, 5.0)], shape=(1080, 1920), y_px=540)
+
+    succeeded, saved = initialize_on(sensor, width=4000, height=3000)
+
+    assert succeeded
+    assert laser_af.camera.get_region_of_interest() == (0, 0, 1920, 1080)
+    assert (saved[-1].width, saved[-1].height) == (1920, 1080)
+
+
+@pytest.mark.parametrize(
+    "y_window, height, strip",
+    [
+        (96, 100, (448, 444, 1024, 192)),  # the detector refuses a spot less than 96 rows from the top or the bottom
+        (20, 100, (448, 490, 1024, 100)),
+    ],
+)
+def test_initialize_places_a_strip_tall_enough_for_the_y_window(laser_af, initialize_on, y_window, height, strip):
+    """On a strip shorter than twice the y window, spot detection refuses every spot as too close to the edge."""
+    sensor = spots_image([(960.0, 1.0, 5.0)], shape=(1080, 1920), y_px=540)
+
+    succeeded, saved = initialize_on(sensor, height=height, y_window=y_window)
+
+    assert succeeded
+    assert laser_af.camera.get_region_of_interest() == strip
+    assert saved[-1].height == strip[3]
 
 
 def test_initialize_whose_calibration_fails_is_not_initialized_and_saves_nothing(laser_af, initialize_on, monkeypatch):

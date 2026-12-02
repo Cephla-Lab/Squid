@@ -3867,6 +3867,18 @@ class LaserAutofocusSettingWidget(QWidget):
         non_threshold_layout = QVBoxLayout()
 
         # Add non-threshold property spinboxes
+        # The detection strip: the region of the focus camera that Initialize centres on the spot. The steps are the
+        # ones its region is rounded down to. Initialize limits it to the sensor, and shows the size it placed.
+        self._add_spinbox(non_threshold_layout, "Detection Strip Width (pixels):", "width", 64, 10000, 0, 8)
+        self.spinboxes["width"].setToolTip(
+            "Width of the region of the focus camera that laser autofocus reads, set by Initialize.\n"
+            "The spot moves along it with z, so a narrower strip follows the spot over a shorter range."
+        )
+        self._add_spinbox(non_threshold_layout, "Detection Strip Height (pixels):", "height", 16, 10000, 0, 2)
+        self.spinboxes["height"].setToolTip(
+            "Height of the region of the focus camera that laser autofocus reads, set by Initialize.\n"
+            "Initialize makes it at least twice the Y Window, which spot detection needs around the spot."
+        )
         self._add_spinbox(non_threshold_layout, "Spot Crop Size (pixels):", "spot_crop_size", 1, 500, 0)
         self._add_spinbox(
             non_threshold_layout, "Calibration Distance (μm):", "pixel_to_um_calibration_distance", 0.1, 20.0, 2
@@ -4095,10 +4107,15 @@ class LaserAutofocusSettingWidget(QWidget):
             "filter_sigma": self.spinboxes["filter_sigma"].value(),
             "focus_camera_exposure_time_ms": self.exposure_spinbox.value(),
             "focus_camera_analog_gain": self.analog_gain_spinbox.value(),
+            "width": int(self.spinboxes["width"].value()),
+            "height": int(self.spinboxes["height"].value()),
             "has_reference": False,
         }
         self.laserAutofocusController.set_laser_af_properties(updates)
         self.laserAutofocusController.initialize_auto()
+        # Initialize fits the strip to the sensor and to spot detection: show the size it placed
+        for dimension in ("width", "height"):
+            self.spinboxes[dimension].setValue(getattr(self.laserAutofocusController.laser_af_properties, dimension))
         self.signal_apply_settings.emit()
         self.update_threshold_button.setEnabled(self.laserAutofocusController.is_initialized)
         self.update_calibration_label()

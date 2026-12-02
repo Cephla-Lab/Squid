@@ -1,4 +1,5 @@
-"""LaserAutofocusSettingWidget: the full-sensor live view, and the Apply button after Initialize."""
+"""LaserAutofocusSettingWidget: the full-sensor live view, the size of the detection strip, and the Apply button after
+Initialize."""
 
 import pytest
 
@@ -8,8 +9,11 @@ from control.core.core import QtStreamHandler
 from control.models import LaserAFConfig
 from control.widgets import LaserAutofocusSettingWidget
 from tests.control.test_laser_af_settings import STRIP as STRIP_REGION
+from tests.control.test_laser_af_settings import roi_frame, spots_image
 
 STRIP = LaserAFConfig(**STRIP_REGION)
+# one spot at the centre of the simulated focus camera's sensor
+SENSOR = spots_image([(960.0, 1.0, 5.0)], shape=(1080, 1920), y_px=540)
 
 
 @pytest.fixture(scope="module")
@@ -84,3 +88,44 @@ def test_box_stays_ticked_while_the_controller_has_no_strip_to_return_to(rig):
 
     assert widget.full_sensor_checkbox.isChecked()
     assert controller.camera.get_region_of_interest() == (0, 0, 1920, 1080)
+
+
+def test_the_panel_shows_the_strip_size_of_the_settings(rig):
+    widget, controller = rig
+    controller.laser_af_properties = controller.laser_af_properties.model_copy(update={"width": 1024, "height": 224})
+
+    widget.update_values()
+
+    assert (widget.spinboxes["width"].value(), widget.spinboxes["height"].value()) == (1024, 224)
+
+
+def test_initialize_places_a_strip_of_the_size_in_the_panel(rig):
+    widget, controller = rig
+    controller.get_new_frame = lambda: roi_frame(controller.camera, SENSOR)
+    widget.spinboxes["width"].setValue(1024)
+    widget.spinboxes["height"].setValue(224)
+
+    widget.initialize_button.click()
+
+    assert controller.is_initialized
+    assert controller.camera.get_region_of_interest() == (448, 428, 1024, 224)
+
+
+@pytest.mark.parametrize(
+    "entered, placed",
+    [
+        ((1001, 100), (1000, 192)),  # a width the camera takes, and twice the y window (96) in height
+        ((4000, 3000), (1920, 1080)),  # the sensor of the simulated focus camera
+    ],
+)
+def test_the_panel_shows_the_strip_size_that_initialize_placed(rig, entered, placed):
+    """Initialize fits the strip to the sensor and to spot detection."""
+    widget, controller = rig
+    controller.get_new_frame = lambda: roi_frame(controller.camera, SENSOR)
+    widget.spinboxes["width"].setValue(entered[0])
+    widget.spinboxes["height"].setValue(entered[1])
+
+    widget.initialize_button.click()
+
+    assert controller.camera.get_region_of_interest()[2:] == placed
+    assert (widget.spinboxes["width"].value(), widget.spinboxes["height"].value()) == placed
