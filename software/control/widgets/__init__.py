@@ -3900,14 +3900,53 @@ class LaserAutofocusSettingWidget(QWidget):
         spot_detection_group.setFrameStyle(QFrame.Panel | QFrame.Raised)
         spot_detection_layout = QVBoxLayout()
 
-        # Add spot detection related spinboxes
-        self._add_spinbox(spot_detection_layout, "Y Window (pixels):", "y_window", 1, 500, 0)
-        self._add_spinbox(spot_detection_layout, "X Window (pixels):", "x_window", 1, 500, 0)
-        self._add_spinbox(spot_detection_layout, "Min Peak Width:", "min_peak_width", 1, 100, 1)
-        self._add_spinbox(spot_detection_layout, "Min Peak Distance:", "min_peak_distance", 1, 100, 1)
-        self._add_spinbox(spot_detection_layout, "Min Peak Prominence:", "min_peak_prominence", 0.01, 1.0, 2, 0.1)
-        self._add_spinbox(spot_detection_layout, "Spot Spacing (pixels):", "spot_spacing", 1, 1000, 1)
-        self._add_spinbox(spot_detection_layout, "Filter Sigma:", "filter_sigma", 0, 100, 1, allow_none=True)
+        # The detector, and under it the settings of the one that is chosen. Each detector keeps its own.
+        spot_detector_layout = QHBoxLayout()
+        spot_detector_layout.addWidget(QLabel("Spot Detector:"))
+        self.spot_detector_combo = QComboBox()
+        self.spot_detector_combo.setToolTip(
+            "line_profile: the peaks of the frame summed along y.\n"
+            "connected_components: the regions of pixels brighter than a threshold.\n"
+            "Applied by Initialize."
+        )
+        spot_detector_layout.addWidget(self.spot_detector_combo)
+        spot_detection_layout.addLayout(spot_detector_layout)
+
+        line_profile_layout = QVBoxLayout()
+        self._add_spinbox(line_profile_layout, "Y Window (pixels):", "y_window", 1, 500, 0)
+        self._add_spinbox(line_profile_layout, "X Window (pixels):", "x_window", 1, 500, 0)
+        self._add_spinbox(line_profile_layout, "Min Peak Width:", "min_peak_width", 1, 100, 1)
+        self._add_spinbox(line_profile_layout, "Min Peak Distance:", "min_peak_distance", 1, 100, 1)
+        self._add_spinbox(line_profile_layout, "Min Peak Prominence:", "min_peak_prominence", 0.01, 1.0, 2, 0.1)
+        self._add_spinbox(line_profile_layout, "Spot Spacing (pixels):", "spot_spacing", 1, 1000, 1)
+        self._add_spinbox(line_profile_layout, "Filter Sigma:", "filter_sigma", 0, 100, 1, allow_none=True)
+
+        connected_components_layout = QVBoxLayout()
+        self._add_spinbox(connected_components_layout, "Threshold (0-255):", "cc_threshold", 0, 255, 1)
+        self._add_spinbox(connected_components_layout, "Min Area (pixels):", "cc_min_area", 1, 100000, 0)
+        self._add_spinbox(connected_components_layout, "Max Area (pixels):", "cc_max_area", 1, 10000000, 0, 1000)
+        self._add_spinbox(connected_components_layout, "Row Tolerance (pixels):", "cc_row_tolerance", 1, 2000, 1)
+        self._add_spinbox(connected_components_layout, "Max Aspect Ratio:", "cc_max_aspect_ratio", 1.0, 100.0, 1, 0.5)
+        self._add_spinbox(connected_components_layout, "Filter Sigma (0: none):", "cc_filter_sigma", 0, 100, 1)
+
+        # One page of settings for each detector, in the order of the box, which turns the pages
+        detector_settings = QStackedWidget()
+        detector_layouts = {
+            SpotDetector.LINE_PROFILE: line_profile_layout,
+            SpotDetector.CONNECTED_COMPONENTS: connected_components_layout,
+        }
+        for detector in SpotDetector:
+            self.spot_detector_combo.addItem(detector.value, detector)
+            detector_layouts[detector].setContentsMargins(0, 0, 0, 0)
+            detector_layouts[detector].addStretch()
+            page = QWidget()
+            page.setLayout(detector_layouts[detector])
+            detector_settings.addWidget(page)
+        spot_detection_layout.addWidget(detector_settings)
+        self.spot_detector_combo.currentIndexChanged.connect(detector_settings.setCurrentIndex)
+        self.spot_detector_combo.setCurrentIndex(
+            self.spot_detector_combo.findData(self.laserAutofocusController.laser_af_properties.spot_detector)
+        )
 
         # Spot detection mode combo box
         spot_mode_layout = QHBoxLayout()
@@ -4041,6 +4080,10 @@ class LaserAutofocusSettingWidget(QWidget):
         self.exposure_spinbox.setValue(self.laserAutofocusController.laser_af_properties.focus_camera_exposure_time_ms)
         self.analog_gain_spinbox.setValue(self.laserAutofocusController.laser_af_properties.focus_camera_analog_gain)
 
+        self.spot_detector_combo.setCurrentIndex(
+            self.spot_detector_combo.findData(self.laserAutofocusController.laser_af_properties.spot_detector)
+        )
+
         # Update spot detection mode
         current_mode = self.laserAutofocusController.laser_af_properties.spot_detection_mode
         index = self.spot_mode_combo.findData(current_mode)
@@ -4064,13 +4107,10 @@ class LaserAutofocusSettingWidget(QWidget):
             "search_range_up_um": self.spinboxes["search_range_up_um"].value(),
         }
 
-    def apply_and_initialize(self):
-        self.clear_labels()
-
-        updates = {
-            **self._threshold_settings(),
-            "spot_crop_size": int(self.spinboxes["spot_crop_size"].value()),
-            "pixel_to_um_calibration_distance": self.spinboxes["pixel_to_um_calibration_distance"].value(),
+    def _spot_detection_settings(self) -> dict:
+        """The detector that is chosen and the settings of both detectors, as entered."""
+        return {
+            "spot_detector": self.spot_detector_combo.currentData(),
             "spot_detection_mode": self.spot_mode_combo.currentData(),
             "y_window": int(self.spinboxes["y_window"].value()),
             "x_window": int(self.spinboxes["x_window"].value()),
@@ -4079,6 +4119,22 @@ class LaserAutofocusSettingWidget(QWidget):
             "min_peak_prominence": self.spinboxes["min_peak_prominence"].value(),
             "spot_spacing": self.spinboxes["spot_spacing"].value(),
             "filter_sigma": self.spinboxes["filter_sigma"].value(),
+            "cc_threshold": self.spinboxes["cc_threshold"].value(),
+            "cc_min_area": int(self.spinboxes["cc_min_area"].value()),
+            "cc_max_area": int(self.spinboxes["cc_max_area"].value()),
+            "cc_row_tolerance": self.spinboxes["cc_row_tolerance"].value(),
+            "cc_max_aspect_ratio": self.spinboxes["cc_max_aspect_ratio"].value(),
+            "cc_filter_sigma": self.spinboxes["cc_filter_sigma"].value(),
+        }
+
+    def apply_and_initialize(self):
+        self.clear_labels()
+
+        updates = {
+            **self._threshold_settings(),
+            **self._spot_detection_settings(),
+            "spot_crop_size": int(self.spinboxes["spot_crop_size"].value()),
+            "pixel_to_um_calibration_distance": self.spinboxes["pixel_to_um_calibration_distance"].value(),
             "focus_camera_exposure_time_ms": self.exposure_spinbox.value(),
             "focus_camera_analog_gain": self.analog_gain_spinbox.value(),
             "has_reference": False,
@@ -4132,21 +4188,17 @@ class LaserAutofocusSettingWidget(QWidget):
 
     def run_spot_detection(self):
         """Run spot detection with current settings and emit results"""
-        params = {
-            "y_window": int(self.spinboxes["y_window"].value()),
-            "x_window": int(self.spinboxes["x_window"].value()),
-            "min_peak_width": self.spinboxes["min_peak_width"].value(),
-            "min_peak_distance": self.spinboxes["min_peak_distance"].value(),
-            "min_peak_prominence": self.spinboxes["min_peak_prominence"].value(),
-            "spot_spacing": self.spinboxes["spot_spacing"].value(),
-        }
-        mode = self.spot_mode_combo.currentData()
-        sigma = self.spinboxes["filter_sigma"].value()
+        entered = self.laserAutofocusController.laser_af_properties.model_copy(update=self._spot_detection_settings())
 
         frame = self.illuminate_and_get_frame()
         if frame is not None:
             try:
-                result = utils.find_spot_location(frame, mode=mode, params=params, filter_sigma=sigma, debug_plot=True)
+                result = utils.find_spot_location(
+                    frame,
+                    mode=entered.spot_detection_mode,
+                    debug_plot=True,
+                    **entered.spot_detection_arguments(on_strip=self._is_the_detection_strip(frame)),
+                )
                 if result is not None:
                     x, y = result
                     self.signal_laser_spot_location.emit(frame, x, y)
@@ -4161,6 +4213,15 @@ class LaserAutofocusSettingWidget(QWidget):
                 # Create and add new error label
                 self.spot_detection_error_label = QLabel("Spot detection failed!")
                 self.layout().addWidget(self.spot_detection_error_label)
+
+    def _is_the_detection_strip(self, frame: np.ndarray) -> bool:
+        """Whether a frame of the focus camera is the strip that Initialize centred on the spot.
+
+        Not before laser AF is initialized: the camera then gives the whole sensor, or the strip of another
+        objective. And not in a view of the whole sensor, which is taller than the strip.
+        """
+        controller = self.laserAutofocusController
+        return bool(controller.is_initialized) and frame.shape[0] == controller.laser_af_properties.height
 
     def show_cross_correlation_result(self, value):
         """Show cross-correlation value from validating laser af images"""
