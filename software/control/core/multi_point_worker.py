@@ -269,7 +269,16 @@ class MultiPointWorker:
             "timeout_s": control._def.ACQUISITION_THROTTLE_TIMEOUT_S,
             "enabled": control._def.ACQUISITION_THROTTLING_ENABLED,
         }
-        if prewarmed_bp_values is not None:
+        # Whether this worker takes the pre-warmed job runner it is offered: only when it has a job for it. A run
+        # with Skip Saving has none; the runner then goes back to the controller, warm for the next run, and so
+        # do the backpressure values that belong to it. Once taken, the runner is this worker's to shut down.
+        self.took_prewarmed_job_runner = (
+            Acquisition.USE_MULTIPROCESSING
+            and bool(job_classes)
+            and prewarmed_job_runner is not None
+            and prewarmed_bp_values is not None
+        )
+        if self.took_prewarmed_job_runner:
             bp_kwargs["bp_values"] = prewarmed_bp_values
         self._backpressure = BackpressureController(**bp_kwargs)
 
@@ -337,7 +346,7 @@ class MultiPointWorker:
         # IMPORTANT: Only use pre-warmed runner if BOTH runner AND backpressure values
         # are available. Using a runner without matching backpressure values would cause
         # the BackpressureController to track different counters than the JobRunner.
-        can_use_prewarmed = prewarmed_job_runner is not None and prewarmed_bp_values is not None
+        can_use_prewarmed = self.took_prewarmed_job_runner
         used_prewarmed = False
         for job_class in job_classes:
             job_runner = None
