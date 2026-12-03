@@ -3847,8 +3847,16 @@ class LaserAutofocusSettingWidget(QWidget):
         self.analog_gain_spinbox.setValue(self.laserAutofocusController.laser_af_properties.focus_camera_analog_gain)
         analog_gain_layout.addWidget(self.analog_gain_spinbox)
 
+        # Full-sensor view: see where every reflection falls, with the detection strip outlined
+        self.full_sensor_checkbox = QCheckBox("Show full sensor")
+        self.full_sensor_checkbox.setToolTip(
+            "Stream the whole focus camera sensor with the detection strip outlined.\n"
+            "Measurements and Initialize switch back to the strip on their own."
+        )
+
         # Add to live group
         live_layout.addWidget(self.btn_live)
+        live_layout.addWidget(self.full_sensor_checkbox)
         live_layout.addLayout(exposure_layout)
         live_layout.addLayout(analog_gain_layout)
         live_group.setLayout(live_layout)
@@ -3859,6 +3867,18 @@ class LaserAutofocusSettingWidget(QWidget):
         non_threshold_layout = QVBoxLayout()
 
         # Add non-threshold property spinboxes
+        # The detection strip: the region of the focus camera that Initialize centres on the spot. The steps are the
+        # ones its region is rounded down to. Initialize limits it to the sensor, and shows the size it placed.
+        self._add_spinbox(non_threshold_layout, "Detection Strip Width (pixels):", "width", 64, 10000, 0, 8)
+        self.spinboxes["width"].setToolTip(
+            "Width of the region of the focus camera that laser autofocus reads, set by Initialize.\n"
+            "The spot moves along it with z, so a narrower strip follows the spot over a shorter range."
+        )
+        self._add_spinbox(non_threshold_layout, "Detection Strip Height (pixels):", "height", 16, 10000, 0, 2)
+        self.spinboxes["height"].setToolTip(
+            "Height of the region of the focus camera that laser autofocus reads, set by Initialize.\n"
+            "Initialize makes it tall enough for the Y Window, which spot detection needs above and below the spot."
+        )
         self._add_spinbox(non_threshold_layout, "Spot Crop Size (pixels):", "spot_crop_size", 1, 500, 0)
         self._add_spinbox(
             non_threshold_layout, "Calibration Distance (μm):", "pixel_to_um_calibration_distance", 0.1, 20.0, 2
@@ -3964,6 +3984,9 @@ class LaserAutofocusSettingWidget(QWidget):
         self.run_spot_detection_button.clicked.connect(self.run_spot_detection)
         self.initialize_button.clicked.connect(self.apply_and_initialize)
         self.characterization_checkbox.toggled.connect(self.toggle_characterization_mode)
+        self.full_sensor_checkbox.toggled.connect(self.laserAutofocusController.set_full_sensor_view)
+        # measurements and initialization put the strip back on their own; the box follows the controller
+        self.laserAutofocusController.signal_full_sensor_view_changed.connect(self.full_sensor_checkbox.setChecked)
 
     def _add_spinbox(
         self,
@@ -4010,6 +4033,9 @@ class LaserAutofocusSettingWidget(QWidget):
                 self.liveController.stop_live()
         finally:
             _sync_live_button(self, "Stop Live", "Start Live", self.run_spot_detection_button)
+            if not pressed:
+                # the full-sensor view is for looking at live frames; everything else runs on the strip
+                self.full_sensor_checkbox.setChecked(False)
 
     def stop_live(self):
         """Used for stopping live when switching to other tabs"""
@@ -4081,13 +4107,23 @@ class LaserAutofocusSettingWidget(QWidget):
             "filter_sigma": self.spinboxes["filter_sigma"].value(),
             "focus_camera_exposure_time_ms": self.exposure_spinbox.value(),
             "focus_camera_analog_gain": self.analog_gain_spinbox.value(),
+            "width": int(self.spinboxes["width"].value()),
+            "height": int(self.spinboxes["height"].value()),
             "has_reference": False,
         }
         self.laserAutofocusController.set_laser_af_properties(updates)
-        self.laserAutofocusController.initialize_auto()
-        self.signal_apply_settings.emit()
-        self.update_threshold_button.setEnabled(True)
-        self.update_calibration_label()
+        try:
+            self.laserAutofocusController.initialize_auto()
+        finally:
+            # Also when Initialize raises: the panel shows the state that the controller is left in.
+            # Initialize fits the strip to the sensor and to spot detection: show the size it placed
+            for dimension in ("width", "height"):
+                self.spinboxes[dimension].setValue(
+                    getattr(self.laserAutofocusController.laser_af_properties, dimension)
+                )
+            self.signal_apply_settings.emit()
+            self.update_threshold_button.setEnabled(self.laserAutofocusController.is_initialized)
+            self.update_calibration_label()
 
     def update_threshold_settings(self):
         self.laserAutofocusController.update_threshold_properties(self._threshold_settings())

@@ -1,0 +1,173 @@
+"""LaserAutofocusSettingWidget: the full-sensor live view, the size of the detection strip, and the Apply button after
+Initialize."""
+
+import pytest
+
+import control.microscope
+import tests.control.test_stubs as ts
+from control.core.core import QtStreamHandler
+from control.models import LaserAFConfig
+from control.widgets import LaserAutofocusSettingWidget
+from tests.control.test_laser_af_settings import STRIP as STRIP_REGION
+from tests.control.test_laser_af_settings import roi_frame, spots_image
+
+STRIP = LaserAFConfig(**STRIP_REGION)
+# one spot at the centre of the simulated focus camera's sensor
+SENSOR = spots_image([(960.0, 1.0, 5.0)], shape=(1080, 1920), y_px=540)
+
+
+@pytest.fixture(scope="module")
+def scope():
+    microscope = control.microscope.Microscope.build_from_global_config(True, skip_init=True)
+    yield microscope
+    microscope.close()
+
+
+@pytest.fixture
+def rig(scope, qtbot, monkeypatch):
+    """The settings widget on a controller that shares its live controller, as in the GUI."""
+    controller = ts.get_test_laser_autofocus_controller(scope)
+    # keep the test's settings out of the checkout's user profile
+    monkeypatch.setattr(controller._config_repo, "save_laser_af_config", lambda *args: None)
+    widget = LaserAutofocusSettingWidget(QtStreamHandler(), controller.liveController, controller)
+    qtbot.addWidget(widget)
+    return widget, controller
+
+
+def test_failed_initialize_leaves_the_apply_button_disabled(rig, monkeypatch):
+    """Apply-without-re-initialization only makes sense once Initialize has succeeded."""
+    widget, controller = rig
+    monkeypatch.setattr(controller, "initialize_auto", lambda: False)
+
+    widget.initialize_button.click()
+
+    assert not controller.is_initialized
+    assert not widget.update_threshold_button.isEnabled()
+
+
+def test_initialize_that_raises_leaves_the_apply_button_disabled(rig, monkeypatch):
+    """Its calibration can raise, as on a piezo move out of its travel. The controller is left uninitialized, and
+    the panel must not offer to save settings on top of the calibration of the Initialize before."""
+    widget, controller = rig
+    controller.initialize_manual(STRIP)
+    widget.update_values()
+    assert widget.update_threshold_button.isEnabled()
+    told = []
+    widget.signal_apply_settings.connect(lambda: told.append(controller.is_initialized))
+
+    def out_of_travel():
+        raise ValueError("the move is out of the travel")
+
+    monkeypatch.setattr(controller, "initialize_auto", out_of_travel)
+
+    with pytest.raises(ValueError, match="out of the travel"):
+        widget.apply_and_initialize()
+
+    assert not controller.is_initialized
+    assert not widget.update_threshold_button.isEnabled()
+    assert told == [False]
+
+
+def test_full_sensor_checkbox_drives_the_camera(rig):
+    widget, controller = rig
+    controller.initialize_manual(STRIP)
+
+    widget.full_sensor_checkbox.setChecked(True)
+    assert controller.camera.get_region_of_interest() == (0, 0, 1920, 1080)  # the simulated focus camera
+
+    widget.full_sensor_checkbox.setChecked(False)
+    assert controller.camera.get_region_of_interest() == (800, 900, 1536, 256)
+
+
+def test_stopping_live_leaves_the_full_sensor_view(rig):
+    widget, controller = rig
+    controller.initialize_manual(STRIP)
+    widget.full_sensor_checkbox.setChecked(True)
+
+    widget.stop_live()
+
+    assert not widget.full_sensor_checkbox.isChecked()
+    assert controller.camera.get_region_of_interest() == (800, 900, 1536, 256)
+
+
+def test_checkbox_follows_the_controller(rig):
+    """Measurements and initialization put the strip back on their own; the box must show that."""
+    widget, controller = rig
+    controller.initialize_manual(STRIP)
+    widget.full_sensor_checkbox.setChecked(True)
+
+    controller.initialize_manual(STRIP)
+
+    assert not widget.full_sensor_checkbox.isChecked()
+
+
+def test_box_stays_ticked_while_the_controller_has_no_strip_to_return_to(rig):
+    """After an Initialize that failed, the camera is on the whole sensor and stays there."""
+    widget, controller = rig
+    controller.is_initialized = False
+    widget.full_sensor_checkbox.setChecked(True)
+
+    widget.full_sensor_checkbox.setChecked(False)
+
+    assert widget.full_sensor_checkbox.isChecked()
+    assert controller.camera.get_region_of_interest() == (0, 0, 1920, 1080)
+
+
+def test_the_panel_shows_the_strip_size_of_the_settings(rig):
+    widget, controller = rig
+    controller.laser_af_properties = controller.laser_af_properties.model_copy(update={"width": 1024, "height": 224})
+
+    widget.update_values()
+
+    assert (widget.spinboxes["width"].value(), widget.spinboxes["height"].value()) == (1024, 224)
+
+
+def test_the_panel_shows_the_defaults_for_an_objective_without_saved_settings(rig, monkeypatch):
+    """As the GUI does on a change of objective: the controller takes the settings of the new one, then the panel."""
+    widget, controller = rig
+    controller.initialize_manual(STRIP.model_copy(update={"width": 800, "height": 400, "laser_af_range": 55.0}))
+    widget.update_values()
+    assert (widget.spinboxes["width"].value(), widget.spinboxes["laser_af_range"].value()) == (800, 55.0)
+    monkeypatch.setattr(controller._config_repo, "get_laser_af_config", lambda *args, **kwargs: None)
+
+    controller.on_settings_changed()
+    widget.update_values()
+
+    defaults = LaserAFConfig()
+    assert widget.spinboxes["width"].value() == defaults.width
+    assert widget.spinboxes["height"].value() == defaults.height
+    assert widget.spinboxes["laser_af_range"].value() == defaults.laser_af_range
+    assert not widget.update_threshold_button.isEnabled()
+    assert widget.full_sensor_checkbox.isChecked()  # the camera has no strip: it is on the whole sensor
+
+
+def test_initialize_places_a_strip_of_the_size_in_the_panel(rig):
+    widget, controller = rig
+    controller.get_new_frame = lambda: roi_frame(controller.camera, SENSOR)
+    widget.spinboxes["width"].setValue(1024)
+    widget.spinboxes["height"].setValue(224)
+
+    widget.initialize_button.click()
+
+    assert controller.is_initialized
+    assert controller.camera.get_region_of_interest() == (448, 428, 1024, 224)
+
+
+@pytest.mark.parametrize(
+    "entered, placed",
+    [
+        ((1001, 100), (1000, 224)),  # a width the camera takes, and a height with room for the y window (96)
+        ((4000, 3000), (1920, 1080)),  # the sensor of the simulated focus camera
+    ],
+)
+def test_the_panel_shows_the_strip_size_that_initialize_placed(rig, entered, placed):
+    """Initialize fits the strip to the sensor and to spot detection."""
+    widget, controller = rig
+    controller.get_new_frame = lambda: roi_frame(controller.camera, SENSOR)
+    widget.spinboxes["width"].setValue(entered[0])
+    widget.spinboxes["height"].setValue(entered[1])
+
+    widget.initialize_button.click()
+
+    assert controller.camera.get_region_of_interest()[2:] == placed
+    assert (widget.spinboxes["width"].value(), widget.spinboxes["height"].value()) == placed

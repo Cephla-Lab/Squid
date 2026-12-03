@@ -481,14 +481,25 @@ Note: Filter wheel selection is resolved via `hardware_bindings.yaml` based on c
 
 Laser autofocus configuration per objective. Contains calibration data and detection parameters.
 
+Where the settings come from:
+
+- The machine `.ini` gives only the defaults, for an objective that has no file here yet.
+- **Initialize** uses the values of the laser AF panel and, when it succeeds, saves them here.
+- A file that exists is loaded at start, and when the objective or the profile changes. Loading does not write it.
+- **Apply without Re-initialization** and **Set Reference** save here too.
+
 ```yaml
 version: 1.0
 
-# Crop region
+# Detection strip: the region of the focus camera that is read. Initialize centres it on the spot.
 x_offset: 0
 y_offset: 0
 width: 1536
 height: 256
+
+# Area around the centre of the sensor where Initialize looks for the spot. It has no box in the panel.
+initialize_crop_width: 1200
+initialize_crop_height: 800
 
 # Calibration
 pixel_to_um: 1.0
