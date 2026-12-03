@@ -5,6 +5,7 @@ These tests verify that shutdown() properly cleans up multiprocessing primitives
 """
 
 import multiprocessing
+import threading
 import time
 from dataclasses import dataclass
 
@@ -191,6 +192,32 @@ class TestJobRunnerShutdown:
         # References should be cleaned up
         assert runner._input_queue is None
         assert runner._output_queue is None
+
+
+class TestReleaseAfterKill:
+    """A killed runner is not shut down: its queues are released without anything the process may have held."""
+
+    def test_it_does_not_wait_on_the_shutdown_event_s_lock(self):
+        runner = JobRunner()
+        runner.start()
+        assert runner.wait_ready(timeout_s=30)
+        # The runner takes the lock of its shutdown event on every turn of its loop. A process killed at that
+        # moment leaves the lock held for ever; hold it here as that process would have.
+        held = runner._shutdown_event._cond
+        assert held.acquire(timeout=5)
+        try:
+            runner.kill()
+            runner.join(timeout=10)
+            releasing = threading.Thread(target=runner.release_after_kill, daemon=True)
+            releasing.start()
+            releasing.join(10)
+            assert not releasing.is_alive()
+        finally:
+            held.release()
+
+        assert not runner.is_alive()
+        assert runner._input_queue is None and runner._output_queue is None
+        runner.shutdown()  # nothing left to do, and it does not wait
 
 
 class TestSemaphoreCleanup:

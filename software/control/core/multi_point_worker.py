@@ -81,6 +81,26 @@ def _z_steps_below_center(nz: int) -> int:
     return round((nz - 1) / 2.0)
 
 
+def _kill_job_runner(job_runner, name: str, log, join_s: float) -> None:
+    """End a job runner process that has nothing to finish: at once, and without starting a thread.
+
+    Its queues are released with release_after_kill(), never with shutdown() (see there why). After a kill
+    there is nothing more that anyone could do to the process, so one that is still alive after the wait is
+    reported and not kept.
+    """
+    try:
+        job_runner.kill()
+        job_runner.join(timeout=join_s)
+        if job_runner.is_alive():
+            log.error(f"The {name} job runner (pid {job_runner.pid}) is still alive {join_s} s after it was killed")
+    except Exception:
+        log.exception(f"Error killing the {name} job runner")
+    try:
+        job_runner.release_after_kill()
+    except Exception:
+        log.exception(f"Error releasing the queues of the {name} job runner")
+
+
 class MultiPointWorker:
     def __init__(
         self,
@@ -269,7 +289,17 @@ class MultiPointWorker:
             "timeout_s": control._def.ACQUISITION_THROTTLE_TIMEOUT_S,
             "enabled": control._def.ACQUISITION_THROTTLING_ENABLED,
         }
-        if prewarmed_bp_values is not None:
+        # Whether this worker takes the pre-warmed job runner it is offered: only when it has a job for it. A run
+        # with Skip Saving has none; the runner then goes back to the controller, warm for the next run, and so
+        # do the backpressure values that belong to it. Once taken, the runner is this worker's to end (at the
+        # end of the run, below when it turns out to be hung, or in discard() when the run never starts).
+        self.took_prewarmed_job_runner = (
+            Acquisition.USE_MULTIPROCESSING
+            and bool(job_classes)
+            and prewarmed_job_runner is not None
+            and prewarmed_bp_values is not None
+        )
+        if self.took_prewarmed_job_runner:
             bp_kwargs["bp_values"] = prewarmed_bp_values
         self._backpressure = BackpressureController(**bp_kwargs)
 
@@ -337,7 +367,7 @@ class MultiPointWorker:
         # IMPORTANT: Only use pre-warmed runner if BOTH runner AND backpressure values
         # are available. Using a runner without matching backpressure values would cause
         # the BackpressureController to track different counters than the JobRunner.
-        can_use_prewarmed = prewarmed_job_runner is not None and prewarmed_bp_values is not None
+        can_use_prewarmed = self.took_prewarmed_job_runner
         used_prewarmed = False
         for job_class in job_classes:
             job_runner = None
@@ -362,6 +392,10 @@ class MultiPointWorker:
                             prewarmed_job_runner.shutdown(timeout_s=1.0)
                         except Exception as e:
                             self._log.error(f"Error shutting down hung pre-warmed runner: {e}")
+                            # This worker took it and it is in no list: it is not left alive.
+                            _kill_job_runner(
+                                prewarmed_job_runner, "pre-warmed", self._log, self._KILLED_JOB_RUNNER_JOIN_S
+                            )
                         # Don't try to use pre-warmed runner again for subsequent job classes
                         can_use_prewarmed = False
 
@@ -757,6 +791,23 @@ class MultiPointWorker:
         self._summarize_runner_outputs(drain_all=True)
 
         # Release backpressure resources now that all jobs are complete
+        try:
+            self._backpressure.close()
+        except Exception as e:
+            self._log.error(f"Error closing backpressure controller: {e}")
+
+    _KILLED_JOB_RUNNER_JOIN_S = 1.0
+
+    def discard(self) -> None:
+        """This worker will never run (the start failed after it was built): end the job runners it holds.
+
+        Nothing was dispatched to them, so there is nothing to finish and nothing to lose: each process is
+        killed. No thread is started for it (the start may have failed because none could be), and the only
+        wait is for a killed process to be gone.
+        """
+        for job_class, job_runner in self._job_runners:
+            if job_runner is not None:
+                _kill_job_runner(job_runner, job_class.__name__, self._log, self._KILLED_JOB_RUNNER_JOIN_S)
         try:
             self._backpressure.close()
         except Exception as e:

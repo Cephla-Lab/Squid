@@ -115,12 +115,6 @@
   "F401 `enum.Enum` imported but unused",
   "F401 `squid.abc.CameraFrame` imported but unused",
   "F401 `typing.Any` imported but unused",
-  "F821 Undefined name `BackpressureController`",
-  "F821 Undefined name `BackpressureValues`",
-  "F821 Undefined name `BackpressureValues`",
-  "F821 Undefined name `JobRunner`",
-  "F821 Undefined name `JobRunner`",
-  "F821 Undefined name `JobRunner`",
   "F841 Local variable `saved_image` is assigned to but never used"
  ],
  "control/core/multi_point_utils.py": [

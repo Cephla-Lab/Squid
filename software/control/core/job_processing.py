@@ -952,6 +952,23 @@ class JobRunner(multiprocessing.Process):
         self._shutdown_event = None
         self._pending_count = None
 
+    def release_after_kill(self) -> None:
+        """Drop this runner's queues after its process was killed. Use this, not shutdown(), for a killed runner.
+
+        A process can die holding a lock it shares with its parent, and the lock then stays held for ever. This
+        runner takes the lock of its shutdown event on every turn of its loop, so shutdown(), which sets that
+        event, could wait for ever. Nothing here takes a lock the process may have held, and no thread is
+        started (shutdown()'s sentinel starts the queue's feeder thread).
+        """
+        for mp_queue in (self._input_queue, self._output_queue):
+            if mp_queue is not None:
+                mp_queue.cancel_join_thread()
+                mp_queue.close()
+        self._input_queue = None
+        self._output_queue = None
+        self._shutdown_event = None  # shutdown() takes this as "already shut down"
+        self._pending_count = None
+
     def run(self):
         import logging
 
