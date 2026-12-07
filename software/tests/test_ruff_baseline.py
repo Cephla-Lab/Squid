@@ -320,16 +320,85 @@ def test_an_entry_beside_the_moved_ones_is_gained(tool):
     assert tool.gained(base, {"new.py": [OS_UNUSED, SYS_UNUSED]}) == {"new.py": [SYS_UNUSED]}
 
 
-def test_the_ruff_rules_of_a_pyproject_are_its_ruff_tables_without_comments(tool):
-    one = '[tool.black]\nline-length = 120\n\n[tool.ruff.lint]\n# pyflakes\nselect = ["F"]\n\n[tool.pytest.ini_options]\nx = 1\n'
-    reworded = one.replace("# pyflakes", "# Pyflakes: undefined names").replace(
-        "line-length = 120", "line-length = 100"
-    )
-    more_rules = one.replace('select = ["F"]', 'select = ["F", "E722"]')
+PYPROJECT = (
+    "[tool.black]\nline-length = 120\n\n"
+    '[tool.ruff]\nline-length = 120\nextend-exclude = ["vendor", "control/dcam.py"]\n\n'
+    '[tool.ruff.lint]\n# pyflakes\nselect = ["F", "E722"]\nignore = ["F405"]\n\n'
+    '[tool.ruff.lint.per-file-ignores]\n"tests/**" = ["F811"]\n\n'
+    "[tool.pytest.ini_options]\nx = 1\n"
+)
 
-    assert tool.ruff_tables(one) == ["[tool.ruff.lint]", 'select = ["F"]']
-    assert tool.ruff_tables(reworded) == tool.ruff_tables(one)
-    assert tool.ruff_tables(more_rules) != tool.ruff_tables(one)
+
+@pytest.mark.parametrize(
+    "old, new",
+    [
+        ("# pyflakes", "# Pyflakes: undefined names"),
+        ('select = ["F", "E722"]', 'select = ["F", "E722"]  # the same rules'),
+        ('select = ["F", "E722"]', 'select = ["E722", "F"]'),
+        ('select = ["F", "E722"]', 'select = [\n    "F",\n    "E722",\n]'),
+        ('extend-exclude = ["vendor", "control/dcam.py"]', 'extend-exclude = ["control/dcam.py", "vendor"]'),
+        ("[tool.black]\nline-length = 120", "[tool.black]\nline-length = 100"),
+        ("[tool.pytest.ini_options]", '[tool.ruff_unrelated]\nselect = ["E"]\n\n[tool.pytest.ini_options]'),
+        ("[tool.pytest.ini_options]", '[tool.ruffian]\nselect = ["E"]\n\n[tool.pytest.ini_options]'),
+    ],
+    ids=[
+        "comment",
+        "inline comment",
+        "rules reordered",
+        "rules on lines of their own",
+        "excludes reordered",
+        "black",
+        "table tool.ruff_unrelated",
+        "table tool.ruffian",
+    ],
+)
+def test_an_edit_that_leaves_the_ruff_settings_as_they_were_changes_no_rule(tool, old, new):
+    edited = PYPROJECT.replace(old, new)
+    assert edited != PYPROJECT
+
+    assert tool.ruff_settings(edited, "pyproject.toml") == tool.ruff_settings(PYPROJECT, "pyproject.toml")
+
+
+@pytest.mark.parametrize(
+    "old, new",
+    [
+        ('select = ["F", "E722"]', 'select = ["F", "E722", "B018"]'),
+        ('ignore = ["F405"]', "ignore = []"),
+        ('"tests/**" = ["F811"]', '"tests/**" = ["F811", "F401"]'),
+        ('"tests/**" = ["F811"]', '"tests/**" = ["F811"]\n"scripts/**" = ["F401"]'),
+        ("[tool.ruff]\nline-length = 120", "[tool.ruff]\nline-length = 100"),
+    ],
+    ids=["rule selected", "ignore emptied", "per-file rule ignored", "per-file pattern added", "ruff line length"],
+)
+def test_an_edit_of_the_ruff_settings_is_a_rule_change(tool, old, new):
+    edited = PYPROJECT.replace(old, new)
+    assert edited != PYPROJECT
+
+    assert tool.ruff_settings(edited, "pyproject.toml") != tool.ruff_settings(PYPROJECT, "pyproject.toml")
+
+
+def test_a_missing_pyproject_has_no_ruff_settings_and_a_ruff_table_is_one(tool):
+    without_ruff = "[tool.black]\nline-length = 120\n"
+
+    assert tool.ruff_settings(None, "pyproject.toml") == {}
+    assert tool.ruff_settings(without_ruff, "pyproject.toml") == tool.ruff_settings(None, "pyproject.toml")
+    assert tool.ruff_settings(PYPROJECT, "pyproject.toml") != tool.ruff_settings(None, "pyproject.toml")
+
+
+def test_a_pyproject_that_is_not_toml_stops_the_comparison_and_is_named(tool):
+    with pytest.raises(SystemExit, match="pyproject.toml at HEAD is not valid TOML"):
+        tool.ruff_settings("this is [not toml\n", "pyproject.toml at HEAD")
+
+
+def test_without_a_toml_parser_the_comparison_stops_and_names_both(tool, monkeypatch):
+    # Passing without reading the rules would let added entries through.
+    monkeypatch.setitem(sys.modules, "tomllib", None)
+    monkeypatch.setitem(sys.modules, "tomli", None)
+
+    with pytest.raises(SystemExit) as stopped:
+        tool.ruff_settings(PYPROJECT, "pyproject.toml")
+
+    assert "tomllib" in str(stopped.value) and "pip install tomli" in str(stopped.value)
 
 
 def test_ci_compares_the_baseline_of_a_pull_request_with_its_base():
@@ -361,7 +430,7 @@ def test_our_own_rule_reports_each_hasattr_call_and_nothing_else(tool):
         "ALSO = hasattr(sys, 'x')  # noqa: F401\n"  # 11: another rule's mark does not cover it
     )
 
-    found = tool.own_findings(source, "/repo/software/control/stage.py")
+    found = tool.own_findings(source.encode("utf-8"), "/repo/software/control/stage.py")
 
     line_5 = source.splitlines()[4]
     second = line_5.index("hasattr", line_5.index("hasattr") + 1) + 1  # columns count from 1, as ruff's do
@@ -374,8 +443,88 @@ def test_our_own_rule_reports_each_hasattr_call_and_nothing_else(tool):
     assert {item["filename"] for item in found} == {"/repo/software/control/stage.py"}
 
 
-def test_our_own_rules_leave_a_file_that_does_not_parse_to_ruff(tool):
-    assert tool.own_findings("def broken(:\n    hasattr(a, 'b')\n", "/repo/software/x.py") == []
+def _own(tool, source: str) -> list:
+    """(row, column, "<rule> <message>") of what our own rules find in a UTF-8 file."""
+    found = tool.own_findings(source.encode("utf-8"), "/repo/software/x.py")
+    return [
+        (item["location"]["row"], item["location"]["column"], f'{item["code"]} {item["message"]}') for item in found
+    ]
+
+
+HASATTR_WITHOUT_REASON = HASATTR + ". The `# noqa: SQ001` on this line needs a reason after the code"
+
+
+@pytest.mark.parametrize(
+    "comment",
+    [
+        "# noqa: SQ001 PyInstaller sets it",
+        "# noqa: F401, SQ001 PyInstaller sets it",
+        "# noqa: F401 SQ001 PyInstaller sets it",
+        "# NOQA:SQ001 PyInstaller sets it",
+        "# type: ignore  # noqa: SQ001 PyInstaller sets it",
+    ],
+)
+def test_a_noqa_comment_that_names_the_rule_and_gives_a_reason_marks_the_call(tool, comment):
+    assert _own(tool, f"import sys\nFROZEN = hasattr(sys, 'frozen')  {comment}\n") == []
+
+
+def test_a_noqa_mark_inside_a_string_is_not_a_comment(tool):
+    source = "import sys\nFROZEN = hasattr(sys, '# noqa: SQ001 PyInstaller sets it')\n"
+
+    assert _own(tool, source) == [(2, 10, HASATTR)]
+
+
+def test_a_rule_named_only_in_the_reason_of_another_rules_mark_is_not_marked(tool):
+    source = "import sys\nFROZEN = hasattr(sys, 'frozen')  # noqa: F401 not SQ001, because sys is re-exported\n"
+
+    assert _own(tool, source) == [(2, 10, HASATTR)]
+
+
+@pytest.mark.parametrize("comment", ["# noqa: SQ001", "# noqa: SQ001,", "# noqa: F401, SQ001 F811"])
+def test_a_mark_without_a_reason_keeps_the_finding_and_says_that_the_reason_is_missing(tool, comment):
+    assert _own(tool, f"import sys\nFROZEN = hasattr(sys, 'frozen')  {comment}\n") == [(2, 10, HASATTR_WITHOUT_REASON)]
+
+
+def test_a_call_over_several_lines_is_marked_only_on_the_line_where_it_starts(tool):
+    source = (
+        "import sys\n"
+        "A = hasattr(  # noqa: SQ001 PyInstaller sets it\n"  # 2: marked
+        "    sys, 'frozen'\n"
+        ")\n"
+        "B = hasattr(\n"  # 5
+        "    sys, 'frozen'  # noqa: SQ001 PyInstaller sets it\n"
+        ")  # noqa: SQ001 PyInstaller sets it\n"
+    )
+
+    assert _own(tool, source) == [(5, 5, HASATTR)]
+
+
+def test_our_own_rules_read_a_file_in_the_encoding_its_coding_line_names(tool):
+    source = "# coding: latin-1\ncaf\u00e9 = hasattr(object, 'x')\n".encode("latin-1")
+
+    found = tool.own_findings(source, "/repo/software/x.py")
+
+    assert [(item["location"]["row"], item["location"]["column"]) for item in found] == [(2, 8)]
+
+
+def test_a_column_counts_characters_as_ruff_does_after_text_outside_ascii(tool):
+    # ruff 0.15.20 reports F821 for `nope` in the same places: 1:10 and 2:11. ast counts UTF-8 bytes there.
+    source = "s = '\u00b5'; hasattr(object, 'x')\nt = '\U0001f600\u9855'; hasattr(object, 'x')\n"
+
+    assert [(row, column) for row, column, _ in _own(tool, source)] == [(1, 10), (2, 11)]
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        b"def broken(:\n    hasattr(a, 'b')\n",
+        b"x = '\xe9'\nhasattr(a, 'b')\n",  # not UTF-8, and no coding line names another encoding
+        b"x = 1\x00\nhasattr(a, 'b')\n",
+    ],
+    ids=["syntax error", "not utf-8", "null byte"],
+)
+def test_our_own_rules_leave_a_file_that_does_not_parse_to_ruff(tool, source):
+    assert tool.own_findings(source, "/repo/software/x.py") == []
 
 
 def test_every_rule_of_our_own_is_declared_in_pyproject(tool):
@@ -477,8 +626,11 @@ class Tree:
         return subprocess.run(command, cwd=cwd, env=env, capture_output=True, encoding="utf-8")
 
     def git(self, *args: str) -> None:
+        # Neither the hooks nor the commit signing of the machine's git configuration.
         identity = ["-c", "user.name=test", "-c", "user.email=test@example.invalid", "-c", "core.hooksPath=/dev/null"]
-        subprocess.run(["git", *identity, *args], cwd=self.root, check=True, capture_output=True)
+        subprocess.run(
+            ["git", *identity, "-c", "commit.gpgsign=false", *args], cwd=self.root, check=True, capture_output=True
+        )
 
 
 @pytest.fixture
@@ -533,6 +685,60 @@ def test_added_entries_pass_when_the_ruff_rules_changed_with_them(committed):
     assert "the ruff rules in pyproject.toml changed" in result.stdout
 
 
+def test_added_entries_fail_when_pyproject_only_gained_a_comment(committed):
+    committed.write_baseline({"mod.py": [OS_UNUSED, JSON_UNUSED]})
+    (committed.root / "pyproject.toml").write_text(
+        '[tool.ruff.lint]\nselect = ["F"]  # pyflakes, as before\n', encoding="utf-8"
+    )
+
+    result = committed.run("--added-since", "HEAD")
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert f"mod.py: {JSON_UNUSED}" in result.stdout
+
+
+def test_added_entries_pass_when_pyproject_arrives_with_ruff_rules(tree):
+    # The revision has no pyproject.toml, so no ruff rules: bringing them in is a change of the rules.
+    pyproject = (tree.root / "pyproject.toml").read_text(encoding="utf-8")
+    (tree.root / "pyproject.toml").unlink()
+    tree.git("init", "-q")
+    tree.git("add", ".")
+    tree.git("commit", "-q", "-m", "first")
+    (tree.root / "pyproject.toml").write_text(pyproject, encoding="utf-8")
+    tree.write_baseline({"mod.py": [OS_UNUSED]})
+
+    result = tree.run("--added-since", "HEAD")
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "the ruff rules in pyproject.toml changed" in result.stdout
+
+
+@pytest.mark.parametrize(
+    "lost, message",
+    [
+        ("HEAD:ruff_baseline.json", "git could not read ./ruff_baseline.json at HEAD"),
+        ("HEAD^{tree}", "git could not list ./ruff_baseline.json at HEAD"),
+    ],
+    ids=["the baseline's content", "the folder listing"],
+)
+def test_a_baseline_git_cannot_read_at_the_revision_fails(committed, lost, message):
+    # The revision is known, but an object of it is gone from git's object store. That is not "the baseline
+    # is not in the revision", which passes. A new repository keeps each object in a file of its own.
+    name = subprocess.run(
+        ["git", "rev-parse", lost], cwd=committed.root, capture_output=True, text=True, check=True
+    ).stdout.strip()
+    stored = committed.root / ".git" / "objects" / name[:2] / name[2:]
+    stored.chmod(0o644)
+    stored.unlink()
+    committed.write_baseline({"mod.py": [OS_UNUSED, JSON_UNUSED]})
+
+    result = committed.run("--added-since", "HEAD")
+
+    assert result.returncode != 0
+    assert "nothing to compare with" not in result.stdout
+    assert message in result.stderr
+
+
 def test_added_entries_pass_when_the_pinned_ruff_changed_with_them(tree):
     # The tool is in the repository it checks, as in Squid, and was pinned to another ruff at the first commit.
     copy = tree.root / "tools" / "ruff_baseline.py"
@@ -556,8 +762,8 @@ def test_a_revision_git_does_not_know_fails(committed):
     # In CI: a checkout that fetched one commit has no HEAD^1. That must not pass as "nothing added".
     result = committed.run("--added-since", "HEAD^1")
 
-    assert result.returncode != 0
-    assert "HEAD^1" in result.stdout + result.stderr
+    assert result.returncode == 1
+    assert "git does not know the revision HEAD^1" in result.stdout
 
 
 def test_a_revision_without_a_baseline_file_has_nothing_to_compare_with(tree):
@@ -612,6 +818,16 @@ def test_our_own_rules_skip_the_files_ruff_is_told_to_skip(tree):
     result = tree.run()
 
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+@needs_ruff
+def test_the_check_reads_a_file_in_the_encoding_its_coding_line_names(tree):
+    tree.write_baseline({"mod.py": [OS_UNUSED]})
+    (tree.root / "latin.py").write_bytes("# coding: latin-1\ncafé = hasattr(object, 'x')\n".encode("latin-1"))
+
+    result = tree.run()
+
+    assert f"latin.py:2:8: {HASATTR}" in result.stdout, result.stdout + result.stderr
 
 
 @needs_ruff
@@ -767,6 +983,25 @@ def test_a_finding_in_a_file_git_does_not_track_is_ignored(tree):
 
 
 @needs_ruff
+def test_an_untracked_file_nobody_can_read_does_not_stop_the_check(tree):
+    if os.geteuid() == 0:
+        pytest.skip("root reads a file whatever its permissions")
+    tree.write_module("import os\nready = hasattr(os, 'x')\n")
+    tree.write_baseline({"mod.py": [OS_UNUSED]})
+    tree.git("init", "-q")
+    tree.git("add", "mod.py", "pyproject.toml", "ruff_baseline.json")
+    scratch = tree.root / "scratch.py"
+    scratch.write_text("ready = hasattr(object, 'x')\n", encoding="utf-8")
+    scratch.chmod(0)
+
+    result = tree.run()
+
+    assert f"mod.py:2:9: {HASATTR}" in result.stdout, result.stderr
+    assert "scratch.py" not in result.stdout
+    assert result.returncode == 1
+
+
+@needs_ruff
 def test_a_finding_in_a_newly_staged_file_fails(tree):
     tree.write_module("x = 1\n")
     tree.git("init", "-q")
@@ -805,7 +1040,7 @@ class HookedCheckout:
         hook.chmod(0o755)
 
     def git(self, *args: str, hooks: bool = False, cwd: Path = None, env: dict = None) -> subprocess.CompletedProcess:
-        identity = ["-c", "user.name=test", "-c", "user.email=test@example.invalid"]
+        identity = ["-c", "user.name=test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false"]
         command = ["git", "-c", f"core.hooksPath={self.hooks if hooks else self.no_hooks}", *identity, *args]
         return subprocess.run(command, cwd=cwd or self.work, env=env, capture_output=True, text=True)
 

@@ -18,11 +18,12 @@ whatever ruff finds today; it is not the command for a rename.
 
 --rewrite and an edit by hand can add entries, and the check alone would then pass. So on a pull request CI
 also compares the baseline with the one on the base branch (--added-since): an added entry fails, unless the
-same pull request changes the ruff rules in pyproject.toml or the pinned ruff version.
+same pull request changes the ruff rules in pyproject.toml or the pinned ruff version. The rules are what the
+[tool.ruff] table and the tables under it say; a comment, the layout or the order of a list does not count.
 
 Besides ruff's rules there are rules of our own (OWN_RULES), for habits ruff has no rule for. Their findings
-go through the same baseline. They leave tests/ out, and a deliberate case takes `# noqa: <rule>` on its line,
-with the reason.
+go through the same baseline. They leave tests/ out, and a deliberate case takes a comment
+`# noqa: <rule> <reason>` on the line where it starts; without the reason the finding stays.
 
 Only files git tracks count (a staged new file is tracked), so a scratch file never fails a commit. A file
 that a sparse checkout leaves out cannot be checked, so its baseline findings stay as they are.
@@ -30,12 +31,15 @@ that a sparse checkout leaves out cannot be checked, so its baseline findings st
 
 import argparse
 import ast
+import io
+import itertools
 import json
 import os
 import re
 import shlex
 import subprocess
 import sys
+import tokenize
 from collections import Counter
 from pathlib import Path
 from typing import Dict, List, NamedTuple, Optional, Set, Tuple
@@ -220,16 +224,43 @@ def gained(base: Baseline, current: Baseline) -> Baseline:
     return result
 
 
-def ruff_tables(pyproject: str) -> List[str]:
-    """The lines of the [tool.ruff...] tables of a pyproject.toml, without comments and blank lines."""
-    lines, inside = [], False
-    for line in pyproject.splitlines():
-        line = line.strip()
-        if line.startswith("["):
-            inside = line.startswith("[tool.ruff")
-        if inside and line and not line.startswith("#"):
-            lines.append(line)
-    return lines
+def _by_meaning(value):
+    """A TOML value in a form that compares by what it means to ruff: a list of strings (rule codes, file
+    patterns) is a set of them, in any order."""
+    if isinstance(value, dict):
+        return {key: _by_meaning(item) for key, item in value.items()}
+    if isinstance(value, list) and all(isinstance(item, str) for item in value):
+        return sorted(set(value))
+    if isinstance(value, list):
+        return [_by_meaning(item) for item in value]
+    return value
+
+
+def ruff_settings(pyproject: Optional[str], where: str) -> dict:
+    """The [tool.ruff] table of a pyproject.toml, with every table under it, as _by_meaning gives it. Comments,
+    layout and other tables do not count. No file (None) and a file without that table have no settings: {}.
+
+    `where` names the file in the message when it is not TOML.
+    """
+    if pyproject is None:
+        return {}
+    # Only --added-since reads TOML, so the check that every commit runs needs neither parser.
+    try:
+        import tomllib
+    except ModuleNotFoundError:  # Python 3.10
+        try:
+            import tomli as tomllib
+        except ModuleNotFoundError:
+            # Going on without the rules would let added entries pass.
+            raise SystemExit(
+                "Comparing the ruff rules needs a TOML parser: tomllib (Python 3.11 or newer) or tomli\n"
+                "(pip install tomli)."
+            )
+    try:
+        parsed = tomllib.loads(pyproject)
+    except tomllib.TOMLDecodeError as error:
+        raise SystemExit(f"{where} is not valid TOML ({error}), so its ruff rules cannot be compared.")
+    return _by_meaning(parsed.get("tool", {}).get("ruff", {}))
 
 
 def format_baseline(baseline: Baseline) -> str:
@@ -312,58 +343,104 @@ def run_ruff(root: Path) -> List[dict]:
 # through the same baseline. Each code is also listed in pyproject.toml ([tool.ruff.lint] external).
 
 OWN_RULES = {
+    # A call written `hasattr(...)`; an alias of hasattr is not followed.
     "SQ001": (
         "`hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` "
         "and the reason"
     ),
 }
+# A mark without its reason does not hide a finding; the finding then says what is missing.
+WITHOUT_REASON = "{message}. The `# noqa: {code}` on this line needs a reason after the code"
 # A test may ask what an object has.
 OWN_RULES_LEAVE_OUT = ("tests/",)
 
-_NOQA = re.compile(r"#\s*noqa\s*:([^#]*)", re.IGNORECASE)
+# `noqa` in any case, the codes in upper case, as ruff reads them.
+_NOQA = re.compile(r"#\s*(?i:noqa)\s*:([^#]*)")
+_CODE = re.compile(r"[A-Z]+[0-9]+")
 
 
-def _marked(line: str, code: str) -> bool:
-    """Whether the line carries `# noqa: <code>` (other codes may be beside it)."""
-    mark = _NOQA.search(line)
-    return mark is not None and code in re.findall(r"[A-Z]+[0-9]+", mark.group(1))
+def _mark(comment: str) -> Tuple[Set[str], bool]:
+    """The codes of a `# noqa: <codes> <reason>` comment, and whether a reason follows them.
+
+    The codes are the words right after the colon that have the shape of a code; a code further on is part
+    of the reason.
+    """
+    mark = _NOQA.search(comment)
+    words = mark.group(1).replace(",", " ").split() if mark else []
+    codes = list(itertools.takewhile(_CODE.fullmatch, words))
+    return set(codes), len(words) > len(codes)
 
 
-def own_findings(source: str, filename: str) -> List[dict]:
-    """What our own rules find in one file."""
+def _lines(source: bytes) -> List[str]:
+    """The lines of a file as text, in the encoding its coding line or BOM gives (else UTF-8), split where
+    Python splits them (not at a form feed, as str.splitlines would)."""
+    encoding, _ = tokenize.detect_encoding(io.BytesIO(source).readline)
+    return io.StringIO(source.decode(encoding), newline="").readlines()
+
+
+def _comments(source: bytes) -> Dict[int, str]:
+    """The comment of each line, by row. Only a real comment is a mark, not the same text inside a string."""
+    tokens = tokenize.tokenize(io.BytesIO(source).readline)
+    return {token.start[0]: token.string for token in tokens if token.type == tokenize.COMMENT}
+
+
+def _column(line: str, offset: int) -> int:
+    """ruff's column of a place in a line: in characters, from 1. ast gives the offset in UTF-8 bytes."""
+    return len(line.encode("utf-8")[:offset].decode("utf-8")) + 1
+
+
+def own_findings(source: bytes, filename: str) -> List[dict]:
+    """What our own rules find in one file, given as its bytes: ast and tokenize honour its coding line."""
     try:
         tree = ast.parse(source)
     except (SyntaxError, ValueError):
-        return []  # ruff reports a file that does not parse
-    lines = source.splitlines()
+        # A syntax error, bytes that the file's encoding cannot decode (both SyntaxError) or a null byte
+        # (ValueError before Python 3.12). ruff reports the file as invalid-syntax, and that finding is compared
+        # with the baseline. Only a file that is not UTF-8 ruff skips, with a warning that this tool does not show.
+        return []
     places = sorted(
-        (node.lineno, node.col_offset + 1)
+        (node.lineno, node.col_offset)
         for node in ast.walk(tree)
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "hasattr"
     )
-    return [
-        {
-            "filename": filename,
-            "code": "SQ001",
-            "message": OWN_RULES["SQ001"],
-            "location": {"row": row, "column": column},
-        }
-        for row, column in places
-        if not _marked(lines[row - 1], "SQ001")
-    ]
+    if not places:
+        return []
+    lines = _lines(source)
+    # Tokenizing is slow (pure Python before 3.12), so only a file whose call shares its line with the text
+    # of a mark is tokenized. A line without that text has no mark in its comment.
+    comments = _comments(source) if any(_NOQA.search(lines[row - 1]) for row, _ in places) else {}
+    found = []
+    for row, offset in places:
+        codes, reason = _mark(comments.get(row, ""))
+        if "SQ001" not in codes:
+            message = OWN_RULES["SQ001"]
+        elif not reason:
+            message = WITHOUT_REASON.format(message=OWN_RULES["SQ001"], code="SQ001")
+        else:
+            continue
+        location = {"row": row, "column": _column(lines[row - 1], offset)}
+        found.append({"filename": filename, "code": "SQ001", "message": message, "location": location})
+    return found
 
 
-def run_own_rules(root: Path) -> List[dict]:
-    """Our own rules on the Python files ruff checks, so that both skip the same vendor code."""
+def run_own_rules(root: Path, counted: Optional[Set[str]]) -> List[dict]:
+    """Our own rules on the Python files ruff checks, so that both skip the same vendor code.
+
+    `counted` holds the files that count, named as git_files() names them; None when every file counts. A
+    file that does not count is not even opened: it may be a scratch file nobody can read.
+    """
     found: List[dict] = []
     for name in _ruff_check(root, "--show-files").splitlines():
         path = Path(name)
-        if path.suffix != ".py" or path.relative_to(root).as_posix().startswith(OWN_RULES_LEAVE_OUT):
+        relative = path.relative_to(root).as_posix()
+        if path.suffix != ".py" or relative.startswith(OWN_RULES_LEAVE_OUT):
+            continue
+        if counted is not None and relative not in counted:
             continue
         # Opened by the bytes of its name: ruff printed the name in UTF-8, and with an ASCII locale Python
         # on Linux cannot encode a name outside ASCII to open it.
         with open(name.encode("utf-8"), "rb") as file:
-            found.extend(own_findings(file.read().decode("utf-8", errors="replace"), name))
+            found.extend(own_findings(file.read(), name))
     return found
 
 
@@ -420,20 +497,31 @@ def _git(root: Path, *args: str) -> subprocess.CompletedProcess:
 
 
 def at_revision(root: Path, revision: str, path: str) -> Optional[str]:
-    """A file as it is at a git revision; None when that revision does not have it.
+    """A file as it is at a git revision; None when that revision does not have it. Any other failure of
+    git stops the tool: taken for "not there", it would pass a baseline that was never compared.
 
     `path` starts with "./" when it is counted from `root`; otherwise from the top of the repository.
     """
+    # ls-tree counts a path from the current folder (root); --full-tree makes it count from the top, as
+    # `git show REV:path` does for a path without "./".
+    from_top = [] if path.startswith("./") else ["--full-tree"]
+    listed = _git(root, "ls-tree", "--name-only", *from_top, revision, "--", path)
+    if listed.returncode != 0:
+        raise SystemExit(f"git could not list {path} at {revision}:\n{listed.stderr.strip()}")
+    if not listed.stdout.strip():
+        return None
     shown = _git(root, "show", f"{revision}:{path}")
-    return shown.stdout if shown.returncode == 0 else None
+    if shown.returncode != 0:
+        raise SystemExit(f"git could not read {path} at {revision}:\n{shown.stderr.strip()}")
+    return shown.stdout
 
 
 def rules_changed_since(root: Path, revision: str) -> Optional[str]:
     """How the rules differ from those at a git revision, which is when a baseline may hold more entries;
     None when they are the same."""
-    before = at_revision(root, revision, "./pyproject.toml")
-    now = (root / "pyproject.toml").read_text(encoding="utf-8")
-    if before is not None and ruff_tables(before) != ruff_tables(now):
+    pyproject = root / "pyproject.toml"
+    before = ruff_settings(at_revision(root, revision, "./pyproject.toml"), f"pyproject.toml at {revision}")
+    if before != ruff_settings(pyproject.read_text(encoding="utf-8"), str(pyproject)):
         return "the ruff rules in pyproject.toml changed"
     top = _git(root, "rev-parse", "--show-toplevel").stdout.strip()
     try:
@@ -513,8 +601,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.added_since:
         return added_since(root, args.added_since)
     baseline_file = root / BASELINE_NAME
-    now = findings(run_ruff(root) + run_own_rules(root), root)
     tracked = git_files(root)
+    now = findings(run_ruff(root) + run_own_rules(root, tracked.present if tracked is not None else None), root)
     if tracked is not None:
         now = [finding for finding in now if finding.file in tracked.present]
     hidden = tracked.hidden if tracked is not None else set()
