@@ -158,6 +158,16 @@ class TestRunAcquisitionFromYAML:
         with pytest.raises(RuntimeError, match="Hardware configuration mismatch"):
             mock_server._cmd_run_acquisition_from_yaml(yaml_path=yaml_file)
 
+    def test_a_camera_without_get_binning_does_not_stop_the_start(self, mock_server, yaml_file):
+        # The legacy IDS and TIS camera classes have no get_binning: the check then runs against (1, 1).
+        del mock_server.microscope.camera.get_binning
+
+        result = mock_server._cmd_run_acquisition_from_yaml(yaml_path=yaml_file)
+
+        assert result["started"] is True
+        warnings = [call.args[0] for call in mock_server._log.warning.call_args_list]
+        assert any("Could not get camera binning" in text for text in warnings)
+
     def test_invalid_channel_error(self, mock_server, yaml_file):
         """Test error when YAML specifies channels that don't exist."""
         # Only return one channel, so the second one will be invalid
@@ -630,3 +640,105 @@ def test_acquisition_status_is_never_idle_together_with_progress():
 
     assert (result["in_progress"], result["status"]) == (True, "running")
     assert {key: result[key] for key in progress} == progress
+
+
+def test_the_schema_types_follow_the_type_hints():
+    from typing import Any, Dict, List, Optional
+
+    from pydantic import Field
+
+    from control.microscope_control_server import schema_method
+
+    @schema_method
+    def _cmd_toy(
+        self,
+        a: float = Field(..., description="a", ge=0, le=10),
+        b: int = Field(1, description="b", ge=-5),
+        c: bool = Field(False, description="c"),
+        d: str = Field("x", description="d"),
+        e: List[str] = Field(None, description="e"),
+        f: List[int] = Field(None, description="f"),
+        g: Dict[str, Any] = Field(None, description="g"),
+        h: Optional[float] = Field(None, description="h", le=3),
+        i: List = Field(None, description="i"),
+        k: list = Field(None, description="k"),
+        m=Field(None, description="no hint"),
+    ) -> Dict[str, Any]:
+        """Toy."""
+
+    parameters = _cmd_toy._schema["parameters"]
+
+    assert {name: info["type"] for name, info in parameters.items()} == {
+        "a": "number",
+        "b": "integer",
+        "c": "boolean",
+        "d": "string",
+        "e": "array",
+        "f": "array",
+        "g": "object",
+        # Optional[X] is X for the schema.
+        "h": "number",
+        "i": "array",
+        "k": "string",
+        "m": "string",
+    }
+    assert {name: info["items"] for name, info in parameters.items() if "items" in info} == {
+        "e": {"type": "string"},
+        "f": {"type": "integer"},
+    }
+    limits = {name: (info.get("minimum"), info.get("maximum")) for name, info in parameters.items()}
+    assert {name: pair for name, pair in limits.items() if pair != (None, None)} == {
+        "a": (0, 10),
+        "b": (-5, None),
+        "h": (None, 3),
+    }
+
+
+def test_get_schemas_gives_the_schema_of_every_command():
+    from control.microscope_control_server import MicroscopeControlServer
+
+    server = MicroscopeControlServer(MagicMock())
+
+    schemas = server._cmd_get_schemas()["schemas"]
+
+    assert set(schemas) == set(server._commands)
+    assert schemas["move_to"] is server._cmd_move_to._schema
+
+
+def test_a_command_without_schema_method_stops_the_server_from_being_built():
+    # Without the decorator a command gets no schema, and a parameter the caller leaves out arrives as the
+    # Field object instead of its default.
+    from control.microscope_control_server import MicroscopeControlServer
+
+    class WithAnUndecoratedCommand(MicroscopeControlServer):
+        def _cmd_forgotten(self):
+            return {}
+
+    with pytest.raises(TypeError, match="_cmd_forgotten.*@schema_method"):
+        WithAnUndecoratedCommand(MagicMock())
+
+
+def test_the_widget_for_a_type_is_the_gui_attribute_also_before_the_gui_has_built_it():
+    from types import SimpleNamespace
+
+    server = create_mock_server()
+    wellplate = object()
+    # HighContentScreeningGui declares both attributes as None, then builds both widgets (load_widgets),
+    # whether or not their tab is shown.
+    server.gui = SimpleNamespace(wellplateMultiPointWidget=wellplate, flexibleMultiPointWidget=None)
+
+    assert server._get_widget_for_type("wellplate") is wellplate
+    assert server._get_widget_for_type("flexible") is None
+    assert server._get_widget_for_type("something else") is None
+
+
+@pytest.mark.parametrize("tab", ["WellplateMultiPointWidget", "FlexibleMultiPointWidget"])
+@pytest.mark.parametrize(
+    "slot", ["load_acquisition_yaml_slot(QString)", "set_acquisition_running_state(bool,int,double)"]
+)
+def test_each_acquisition_tab_has_the_slots_the_server_invokes_by_name(tab, slot):
+    # The server calls these through QMetaObject.invokeMethod with the name as text and these argument
+    # types; without the slot the call only returns False and the tab is not updated.
+    import control.widgets
+
+    assert getattr(control.widgets, tab).staticMetaObject.indexOfSlot(slot) >= 0

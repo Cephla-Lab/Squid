@@ -254,19 +254,6 @@
  ],
  "control/microscope_control_server.py": [
   "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
-  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
-  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
-  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
-  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
-  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
-  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
-  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
-  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
-  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
-  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
-  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
-  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
-  "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason",
   "SQ001 `hasattr` guard: make the attribute always exist, or mark a real boundary with `# noqa: SQ001` and the reason"
  ],
  "control/models/filter_wheel_config.py": [

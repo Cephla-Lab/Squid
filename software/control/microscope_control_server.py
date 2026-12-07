@@ -120,7 +120,7 @@ def schema_method(func: Callable) -> Callable:
         return func(*bound.args, **bound.kwargs)
 
     # Extract schema information from function signature
-    hints = get_type_hints(func) if hasattr(func, "__annotations__") else {}
+    hints = get_type_hints(func)
 
     schema = {
         "name": func.__name__.replace("_cmd_", ""),
@@ -155,12 +155,12 @@ def schema_method(func: Callable) -> Callable:
                 param_info["type"] = "boolean"
             elif actual_type == str:
                 param_info["type"] = "string"
-            elif hasattr(actual_type, "__origin__"):  # List, Dict, etc.
-                if actual_type.__origin__ == list:
+            elif get_origin(actual_type) is not None:  # List, Dict, etc.
+                if get_origin(actual_type) == list:
                     param_info["type"] = "array"
                     # Extract item type if available (e.g., List[str] -> items: {type: string})
-                    if hasattr(actual_type, "__args__") and actual_type.__args__:
-                        item_type = actual_type.__args__[0]
+                    if get_args(actual_type):
+                        item_type = get_args(actual_type)[0]
                         if item_type == str:
                             param_info["items"] = {"type": "string"}
                         elif item_type == int:
@@ -169,7 +169,7 @@ def schema_method(func: Callable) -> Callable:
                             param_info["items"] = {"type": "number"}
                         elif item_type == bool:
                             param_info["items"] = {"type": "boolean"}
-                elif actual_type.__origin__ == dict:
+                elif get_origin(actual_type) == dict:
                     param_info["type"] = "object"
 
         # Get Field information
@@ -179,9 +179,9 @@ def schema_method(func: Callable) -> Callable:
                 param_info["description"] = default.description
             # Pydantic v2 stores constraints in metadata
             for meta in default.metadata:
-                if hasattr(meta, "ge") and meta.ge is not None:
+                if hasattr(meta, "ge") and meta.ge is not None:  # noqa: SQ001 pydantic's objects differ by kind
                     param_info["minimum"] = meta.ge
-                if hasattr(meta, "le") and meta.le is not None:
+                if hasattr(meta, "le") and meta.le is not None:  # noqa: SQ001 pydantic's objects differ by kind
                     param_info["maximum"] = meta.le
         elif isinstance(default, dict) and "description" in default:
             # Fallback Field dict
@@ -268,6 +268,10 @@ class MicroscopeControlServer:
         self._commands: Dict[str, Callable] = {}
         for name, method in inspect.getmembers(self, predicate=callable):
             if name.startswith("_cmd_"):
+                # The one place that asks whether a command is decorated. Without the decorator it has no
+                # schema, and a parameter the caller leaves out arrives as the Field object, not its default.
+                if not hasattr(method, "_schema"):  # noqa: SQ001 asked once here, so no other code has to
+                    raise TypeError(f"{type(self).__name__}.{name} is a command without @schema_method")
                 command_name = name[len("_cmd_") :]
                 self._commands[command_name] = method
 
@@ -652,11 +656,7 @@ class MicroscopeControlServer:
                 "exposure_ms": self.microscope.camera.get_exposure_time(),
             },
             "live_controller": {
-                "is_live": (
-                    self.microscope.live_controller.is_live
-                    if hasattr(self.microscope.live_controller, "is_live")
-                    else None
-                ),
+                "is_live": self.microscope.live_controller.is_live,
             },
         }
 
@@ -777,11 +777,7 @@ class MicroscopeControlServer:
 
         # Set up paths
         if not base_path:
-            base_path = (
-                control._def.DEFAULT_SAVING_PATH
-                if hasattr(control._def, "DEFAULT_SAVING_PATH")
-                else "/tmp/squid_acquisitions"
-            )
+            base_path = control._def.DEFAULT_SAVING_PATH
         if not experiment_id:
             experiment_id = "MCP_acquisition"
 
@@ -905,14 +901,15 @@ class MicroscopeControlServer:
     def _get_widget_for_type(self, widget_type: str):
         """Get the acquisition widget for a given widget type.
 
-        Returns None if GUI is not available or widget type is not found.
+        Returns None if GUI is not available, the widget type is not known, or the GUI has not built its
+        widgets yet. The GUI builds both, whether or not their tab is shown.
         """
         if not self.gui:
             return None
 
-        if widget_type == "wellplate" and hasattr(self.gui, "wellplateMultiPointWidget"):
+        if widget_type == "wellplate":
             return self.gui.wellplateMultiPointWidget
-        if widget_type == "flexible" and hasattr(self.gui, "flexibleMultiPointWidget"):
+        if widget_type == "flexible":
             return self.gui.flexibleMultiPointWidget
         return None
 
@@ -931,10 +928,6 @@ class MicroscopeControlServer:
         if not widget:
             self._log.warning(f"Cannot update GUI: No widget found for type '{yaml_data.widget_type}'")
             return
-        if not hasattr(widget, "load_acquisition_yaml_slot"):
-            self._log.warning(f"Widget {type(widget).__name__} lacks load_acquisition_yaml_slot")
-            return
-
         try:
             if not QMetaObject.invokeMethod(
                 widget, "load_acquisition_yaml_slot", Qt.BlockingQueuedConnection, Q_ARG(str, yaml_path)
@@ -961,10 +954,6 @@ class MicroscopeControlServer:
         widget = self._get_widget_for_type(yaml_data.widget_type)
         if widget is None:
             self._log.warning(f"Cannot update GUI state: No widget found for type '{yaml_data.widget_type}'")
-            return
-
-        if not hasattr(widget, "set_acquisition_running_state"):
-            self._log.warning(f"Widget {type(widget).__name__} lacks set_acquisition_running_state method")
             return
 
         # Use BlockingQueuedConnection to call method on main thread and wait for completion
@@ -1055,9 +1044,7 @@ class MicroscopeControlServer:
         # Validate hardware configuration (objective, binning, piezo)
         current_binning = None
         try:
-            camera = getattr(self.microscope, "camera", None)
-            if camera and hasattr(camera, "get_binning"):
-                current_binning = tuple(camera.get_binning())
+            current_binning = tuple(self.microscope.camera.get_binning())
         except Exception as e:
             self._log.warning(f"Could not get camera binning for validation: {e}")
 
@@ -1274,19 +1261,7 @@ class MicroscopeControlServer:
     @schema_method
     def _cmd_get_schemas(self) -> Dict[str, Any]:
         """Get JSON schemas for all available commands (useful for AI agents)."""
-        schemas = {}
-        for cmd_name, cmd_func in self._commands.items():
-            if hasattr(cmd_func, "_schema"):
-                schemas[cmd_name] = cmd_func._schema
-            else:
-                # Basic schema for non-decorated methods
-                schemas[cmd_name] = {
-                    "name": cmd_name,
-                    "description": cmd_func.__doc__.strip().split("\n")[0] if cmd_func.__doc__ else "",
-                    "parameters": {},
-                    "required": [],
-                }
-        return {"schemas": schemas}
+        return {"schemas": {cmd_name: cmd_func._schema for cmd_name, cmd_func in self._commands.items()}}
 
     @schema_method
     def _cmd_python_exec(
