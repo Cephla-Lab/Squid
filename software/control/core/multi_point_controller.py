@@ -368,6 +368,10 @@ class MultiPointController:
         Also creates backpressure values that will be used by both the
         pre-warmed runner and the BackpressureController in the worker.
 
+        The runner and its values are stored only once its process has started. A start that raises leaves the
+        controller as it was, with no runner, so the next acquisition start tries again; a runner kept unstarted
+        would be offered to every later run and block every later warm-up.
+
         Known limitation: Pre-warming for the NEXT acquisition starts once the worker of the CURRENT one is
         built (only then is it known whether the worker took this one). An acquisition that starts before the
         next runner is ready (~1.2 s) finds it not ready: its worker shuts that runner down and starts its own,
@@ -380,14 +384,15 @@ class MultiPointController:
 
         self._log.info("Pre-warming job runner subprocess...")
         # Create shared backpressure values for cross-process tracking
-        self._prewarmed_bp_values = create_backpressure_values()
-
-        self._prewarmed_job_runner = JobRunner(
-            bp_pending_jobs=self._prewarmed_bp_values[0],
-            bp_pending_bytes=self._prewarmed_bp_values[1],
-            bp_capacity_event=self._prewarmed_bp_values[2],
+        bp_values = create_backpressure_values()
+        runner = JobRunner(
+            bp_pending_jobs=bp_values[0],
+            bp_pending_bytes=bp_values[1],
+            bp_capacity_event=bp_values[2],
         )
-        self._prewarmed_job_runner.start()
+        runner.start()
+        self._prewarmed_bp_values = bp_values
+        self._prewarmed_job_runner = runner
 
     def _cleanup_prewarmed_runner(
         self,

@@ -7,6 +7,7 @@ import time
 import pytest
 
 import control._def
+from control.core.job_processing import JobRunner
 from control.core.multi_point_controller import MultiPointController
 from control.core.multi_point_worker import MultiPointWorker
 from tests.control.test_MultiPointController import _controller_with_tracker
@@ -145,18 +146,67 @@ def test_a_controller_without_a_warm_job_runner_warms_one_at_the_next_start(warm
     assert _wait_until(lambda: not prewarmed.is_alive() and _job_runner_pids() - before == {warm.pid})
 
 
-def test_a_run_goes_on_when_the_next_job_runner_cannot_be_warmed(warm_controller, monkeypatch):
+def test_a_job_runner_whose_process_cannot_be_started_is_not_kept_and_the_next_run_warms_one(
+    warm_controller, monkeypatch
+):
+    # A runner kept although its process never started would fill the controller's place for one: every later
+    # run with Skip Saving would be offered it, give it back, and no working runner would be started again.
     tt, mpc, prewarmed, before = warm_controller
+    start_attempts = []
 
-    def cannot_be_started(controller):
+    def cannot_be_started(runner):
+        start_attempts.append(runner)
         raise OSError("no process can be started now")
 
-    monkeypatch.setattr(MultiPointController, "_start_prewarmed_job_runner", cannot_be_started)
+    with monkeypatch.context() as broken:
+        broken.setattr(JobRunner, "start", cannot_be_started)
+        # The worker takes the warm runner, which is ready, so the only start is the one of the next runner.
+        _run_to_the_end(mpc, tt)  # a warm runner for the next run only saves time: this run goes on
 
-    _run_to_the_end(mpc, tt)  # the worker took the warm runner; a warm one for the next run only saves time
+    assert len(start_attempts) == 1
+    assert mpc._prewarmed_job_runner is None and mpc._prewarmed_bp_values is None
 
-    assert mpc._prewarmed_job_runner is None
-    assert _wait_until(lambda: not prewarmed.is_alive() and _job_runner_pids() - before == set())
+    mpc.set_skip_saving(True)  # starts work again: the context above has ended
+    _run_to_the_end(mpc, tt)
+
+    warm = mpc._prewarmed_job_runner
+    assert warm is not None and warm.is_alive() and _wait_until(warm.is_ready, 30)
+    assert _wait_until(lambda: not prewarmed.is_alive() and _job_runner_pids() - before == {warm.pid})
+
+
+def test_closing_while_the_next_job_runner_is_started_leaves_no_job_runner(warm_controller, monkeypatch):
+    # The next runner is started on the thread of a run (the control server's, for one) while close() can come
+    # on the GUI thread. close() has to wait for that start and then shut the new runner down: a runner stored
+    # after close() had looked would be kept by a closed controller, and nothing would ever end it.
+    tt, mpc, prewarmed, before = warm_controller
+    taken, _ = mpc._take_prewarmed_job_runner()  # as a worker that took it would: the controller has none
+    taken.shutdown()
+    real_start = JobRunner.start
+    start_entered = threading.Event()
+    start_may_go_on = threading.Event()
+
+    def held_start(runner):
+        start_entered.set()
+        start_may_go_on.wait(30)
+        real_start(runner)
+
+    monkeypatch.setattr(JobRunner, "start", held_start)
+
+    warming = threading.Thread(target=mpc._warm_next_job_runner, name="warms the next job runner")
+    warming.start()
+    assert start_entered.wait(30)
+    closing = threading.Thread(target=mpc.close, name="closes the controller")
+    closing.start()
+    # close() is given the time to end before the start goes on, so that a close() that does not wait for the
+    # start has looked for a runner before the new one is stored.
+    closing.join(1)
+    start_may_go_on.set()
+    warming.join(30)
+    closing.join(30)
+    assert not warming.is_alive() and not closing.is_alive()
+
+    assert mpc._prewarmed_job_runner is None and mpc._prewarmed_bp_values is None
+    assert _wait_until(lambda: _job_runner_pids() - before == set())
 
 
 def test_a_closed_controller_warms_no_job_runner(warm_controller):
