@@ -67,6 +67,23 @@ def pytest_collection_modifyitems(config, items):
         items[:] = [item for item in items if item.nodeid.split("::")[0] in keep]
 
 
+class _WidgetQtbotHas:
+    """Stands in for pytest-qt's weak reference to a widget: called, it gives the widget, or None.
+
+    It holds the widget, so the widget is not freed while pytest-qt has it. It answers None once Qt has
+    deleted the widget (its parent went), as the weak reference of a freed widget does: pytest-qt then leaves
+    it alone. Held without that, the Python object would still be there for pytest-qt to close, which raises.
+    """
+
+    def __init__(self, widget):
+        self._widget = widget
+
+    def __call__(self):
+        from qtpy.compat import isalive
+
+        return self._widget if isalive(self._widget) else None
+
+
 def _hold_the_widgets_qtbot_has(item):
     """Keep the widgets a test gave to qtbot alive until pytest-qt has closed them.
 
@@ -76,13 +93,16 @@ def _hold_the_widgets_qtbot_has(item):
     objects: a scene's item index asks pyqtgraph items for boundingRect() from its timer handler. A collection
     that runs there deletes the widget under the handler that is running, and the handler returns into freed
     memory (a segmentation fault in pytest-qt's _process_events, seen in CI).
-    """
-    from qtpy.compat import isalive
 
-    widgets = [widget() for widget, _ in getattr(item, "qt_widgets", ())]
-    # Not one that Qt has deleted already (its parent went with the test function): only the Python object is
-    # left, and held here it would still be there for pytest-qt to close, which raises.
-    item._squid_widgets_qtbot_has = [widget for widget in widgets if widget is not None and isalive(widget)]
+    Each weak reference in pytest-qt's list is replaced by a _WidgetQtbotHas. pytest-qt deletes its list when
+    it has closed the widgets and processes events twice more, so the item keeps them as well.
+    """
+    registered = getattr(item, "qt_widgets", [])
+    for index, (reference, before_close_func) in enumerate(registered):
+        widget = reference()
+        if widget is not None and not isinstance(reference, _WidgetQtbotHas):
+            registered[index] = (_WidgetQtbotHas(widget), before_close_func)
+    item._squid_widgets_qtbot_has = [reference for reference, _ in registered]
 
 
 # pytest-qt processes events in its own wrappers of these three hooks. trylast puts a wrapper inside pytest-qt's
