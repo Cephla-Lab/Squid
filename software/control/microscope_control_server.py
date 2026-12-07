@@ -901,7 +901,8 @@ class MicroscopeControlServer:
     def _get_widget_for_type(self, widget_type: str):
         """Get the acquisition widget for a given widget type.
 
-        Returns None if GUI is not available, the widget type is not known, or that tab is switched off.
+        Returns None if GUI is not available, the widget type is not known, or the GUI has not built its
+        widgets yet. The GUI builds both, whether or not their tab is shown.
         """
         if not self.gui:
             return None

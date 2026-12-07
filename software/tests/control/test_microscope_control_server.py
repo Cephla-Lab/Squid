@@ -158,6 +158,16 @@ class TestRunAcquisitionFromYAML:
         with pytest.raises(RuntimeError, match="Hardware configuration mismatch"):
             mock_server._cmd_run_acquisition_from_yaml(yaml_path=yaml_file)
 
+    def test_a_camera_without_get_binning_does_not_stop_the_start(self, mock_server, yaml_file):
+        # The legacy IDS and TIS camera classes have no get_binning: the check then runs against (1, 1).
+        del mock_server.microscope.camera.get_binning
+
+        result = mock_server._cmd_run_acquisition_from_yaml(yaml_path=yaml_file)
+
+        assert result["started"] is True
+        warnings = [call.args[0] for call in mock_server._log.warning.call_args_list]
+        assert any("Could not get camera binning" in text for text in warnings)
+
     def test_invalid_channel_error(self, mock_server, yaml_file):
         """Test error when YAML specifies channels that don't exist."""
         # Only return one channel, so the second one will be invalid
@@ -708,14 +718,27 @@ def test_a_command_without_schema_method_stops_the_server_from_being_built():
         WithAnUndecoratedCommand(MagicMock())
 
 
-def test_the_widget_for_a_type_is_the_gui_attribute_also_when_that_tab_is_off():
+def test_the_widget_for_a_type_is_the_gui_attribute_also_before_the_gui_has_built_it():
     from types import SimpleNamespace
 
     server = create_mock_server()
     wellplate = object()
-    # HighContentScreeningGui always has both attributes; a tab that is switched off is None.
+    # HighContentScreeningGui declares both attributes as None, then builds both widgets (load_widgets),
+    # whether or not their tab is shown.
     server.gui = SimpleNamespace(wellplateMultiPointWidget=wellplate, flexibleMultiPointWidget=None)
 
     assert server._get_widget_for_type("wellplate") is wellplate
     assert server._get_widget_for_type("flexible") is None
     assert server._get_widget_for_type("something else") is None
+
+
+@pytest.mark.parametrize("tab", ["WellplateMultiPointWidget", "FlexibleMultiPointWidget"])
+@pytest.mark.parametrize(
+    "slot", ["load_acquisition_yaml_slot(QString)", "set_acquisition_running_state(bool,int,double)"]
+)
+def test_each_acquisition_tab_has_the_slots_the_server_invokes_by_name(tab, slot):
+    # The server calls these through QMetaObject.invokeMethod with the name as text and these argument
+    # types; without the slot the call only returns False and the tab is not updated.
+    import control.widgets
+
+    assert getattr(control.widgets, tab).staticMetaObject.indexOfSlot(slot) >= 0
