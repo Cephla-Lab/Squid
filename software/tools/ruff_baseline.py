@@ -18,7 +18,8 @@ whatever ruff finds today; it is not the command for a rename.
 
 --rewrite and an edit by hand can add entries, and the check alone would then pass. So on a pull request CI
 also compares the baseline with the one on the base branch (--added-since): an added entry fails, unless the
-same pull request changes the ruff rules in pyproject.toml or the pinned ruff version.
+same pull request changes the ruff rules in pyproject.toml or the pinned ruff version. The rules are what the
+[tool.ruff] table and the tables under it say; a comment, the layout or the order of a list does not count.
 
 Only files git tracks count (a staged new file is tracked), so a scratch file never fails a commit. A file
 that a sparse checkout leaves out cannot be checked, so its baseline findings stay as they are.
@@ -215,16 +216,43 @@ def gained(base: Baseline, current: Baseline) -> Baseline:
     return result
 
 
-def ruff_tables(pyproject: str) -> List[str]:
-    """The lines of the [tool.ruff...] tables of a pyproject.toml, without comments and blank lines."""
-    lines, inside = [], False
-    for line in pyproject.splitlines():
-        line = line.strip()
-        if line.startswith("["):
-            inside = line.startswith("[tool.ruff")
-        if inside and line and not line.startswith("#"):
-            lines.append(line)
-    return lines
+def _by_meaning(value):
+    """A TOML value in a form that compares by what it means to ruff: a list of strings (rule codes, file
+    patterns) is a set of them, in any order."""
+    if isinstance(value, dict):
+        return {key: _by_meaning(item) for key, item in value.items()}
+    if isinstance(value, list) and all(isinstance(item, str) for item in value):
+        return sorted(set(value))
+    if isinstance(value, list):
+        return [_by_meaning(item) for item in value]
+    return value
+
+
+def ruff_settings(pyproject: Optional[str], where: str) -> dict:
+    """The [tool.ruff] table of a pyproject.toml, with every table under it, as _by_meaning gives it. Comments,
+    layout and other tables do not count. No file (None) and a file without that table have no settings: {}.
+
+    `where` names the file in the message when it is not TOML.
+    """
+    if pyproject is None:
+        return {}
+    # Only --added-since reads TOML, so the check that every commit runs needs neither parser.
+    try:
+        import tomllib
+    except ModuleNotFoundError:  # Python 3.10
+        try:
+            import tomli as tomllib
+        except ModuleNotFoundError:
+            # Going on without the rules would let added entries pass.
+            raise SystemExit(
+                "Comparing the ruff rules needs a TOML parser: tomllib (Python 3.11 or newer) or tomli\n"
+                "(pip install tomli)."
+            )
+    try:
+        parsed = tomllib.loads(pyproject)
+    except tomllib.TOMLDecodeError as error:
+        raise SystemExit(f"{where} is not valid TOML ({error}), so its ruff rules cannot be compared.")
+    return _by_meaning(parsed.get("tool", {}).get("ruff", {}))
 
 
 def format_baseline(baseline: Baseline) -> str:
@@ -364,20 +392,31 @@ def _git(root: Path, *args: str) -> subprocess.CompletedProcess:
 
 
 def at_revision(root: Path, revision: str, path: str) -> Optional[str]:
-    """A file as it is at a git revision; None when that revision does not have it.
+    """A file as it is at a git revision; None when that revision does not have it. Any other failure of
+    git stops the tool: taken for "not there", it would pass a baseline that was never compared.
 
     `path` starts with "./" when it is counted from `root`; otherwise from the top of the repository.
     """
+    # ls-tree counts a path from the current folder (root); --full-tree makes it count from the top, as
+    # `git show REV:path` does for a path without "./".
+    from_top = [] if path.startswith("./") else ["--full-tree"]
+    listed = _git(root, "ls-tree", "--name-only", *from_top, revision, "--", path)
+    if listed.returncode != 0:
+        raise SystemExit(f"git could not list {path} at {revision}:\n{listed.stderr.strip()}")
+    if not listed.stdout.strip():
+        return None
     shown = _git(root, "show", f"{revision}:{path}")
-    return shown.stdout if shown.returncode == 0 else None
+    if shown.returncode != 0:
+        raise SystemExit(f"git could not read {path} at {revision}:\n{shown.stderr.strip()}")
+    return shown.stdout
 
 
 def rules_changed_since(root: Path, revision: str) -> Optional[str]:
     """How the rules differ from those at a git revision, which is when a baseline may hold more entries;
     None when they are the same."""
-    before = at_revision(root, revision, "./pyproject.toml")
-    now = (root / "pyproject.toml").read_text(encoding="utf-8")
-    if before is not None and ruff_tables(before) != ruff_tables(now):
+    pyproject = root / "pyproject.toml"
+    before = ruff_settings(at_revision(root, revision, "./pyproject.toml"), f"pyproject.toml at {revision}")
+    if before != ruff_settings(pyproject.read_text(encoding="utf-8"), str(pyproject)):
         return "the ruff rules in pyproject.toml changed"
     top = _git(root, "rev-parse", "--show-toplevel").stdout.strip()
     try:
