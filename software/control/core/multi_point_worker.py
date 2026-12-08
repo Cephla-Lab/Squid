@@ -110,6 +110,7 @@ class MultiPointWorker:
         # Slack notification tracking counters
         self._timepoint_image_count = 0
         self._timepoint_fov_count = 0
+        self._timepoint_number = 0  # no time point started yet
         self._timepoint_start_time = 0.0
         self._acquisition_error_count = 0
         self._laser_af_successes = 0
@@ -141,6 +142,9 @@ class MultiPointWorker:
         self.dt = acquisition_parameters.deltat
 
         self.do_autofocus = acquisition_parameters.do_autofocus
+        # The contrast autofocus channel, taken when the run starts. Preferences can change the setting while
+        # a run is in progress; that change is for the next run, not for this one.
+        self._autofocus_channel_name = control._def.MULTIPOINT_AUTOFOCUS_CHANNEL
         self.do_reflection_af = acquisition_parameters.do_reflection_autofocus
         self.use_piezo = acquisition_parameters.use_piezo
         self.apply_channel_offset = acquisition_parameters.apply_channel_offset
@@ -463,6 +467,19 @@ class MultiPointWorker:
         self._abort_cause = "error"
         self.request_abort_fn()
 
+    def progress(self) -> Dict[str, int]:
+        """Where the run is, for a caller on another thread (the control server). Plain counts, read without
+        a lock; each is written by this worker's thread only."""
+        return {
+            # The time point last started, counted from 1; 0 before the first one starts. Between two time
+            # points this is the one just finished, with all its FOVs done.
+            "current_timepoint": self._timepoint_number,
+            "total_timepoints": self.Nt,
+            "fovs_done": self._timepoint_fov_count,  # finished in that time point
+            "total_fovs": sum(len(fovs) for fovs in self.scan_region_fov_coords_mm.values()),  # per time point
+            "images_acquired": self.image_count,  # in the whole run
+        }
+
     def _run_state_beat(self) -> None:
         self._run_state.beat(
             {
@@ -615,7 +632,7 @@ class MultiPointWorker:
         configs = list(self.selected_configurations)
         if self.do_autofocus and not self.do_reflection_af:
             config_af = self.liveController.get_channel_by_name(
-                self.objectiveStore.current_objective, MULTIPOINT_AUTOFOCUS_CHANNEL
+                self.objectiveStore.current_objective, self._autofocus_channel_name
             )
             if config_af is not None:
                 configs.append(config_af)
@@ -755,6 +772,9 @@ class MultiPointWorker:
             self._timepoint_start_time = start
             self._timepoint_image_count = 0
             self._timepoint_fov_count = 0
+            # Counted from 1. Set together with the counts above: self.time_point moves on to the next time
+            # point while the worker still waits for it, and the counts are then still those of this one.
+            self._timepoint_number = self.time_point + 1
             self._laser_af_successes = 0
             self._laser_af_failures = 0
             self._laser_af_per_stack_successes = 0
@@ -1201,8 +1221,16 @@ class MultiPointWorker:
         self._applied_config = None
         af_succeeded = self.perform_autofocus(region_id, fov)
         if not af_succeeded:
+            stage_z_mm = self.stage.get_pos().z_mm
+            if self.piezo is None:
+                current_z = f"z={stage_z_mm} [mm]"
+            else:
+                # The laser AF focuses with the piezo whenever the scope has one, so the stage z alone (0 on a
+                # stage with no z) does not say where this FOV is imaged. piezo.position is the tracked value,
+                # not a hardware read; the worker's z_piezo_um is stale here (re-read below) or not yet set.
+                current_z = f"piezo z={self.piezo.position:.2f} [um], stage z={stage_z_mm} [mm]"
             self._log.error(
-                f"Autofocus failed in acquire_at_position.  Continuing to acquire anyway using the current z position (z={self.stage.get_pos().z_mm} [mm])"
+                f"Autofocus failed in acquire_at_position.  Continuing to acquire anyway using the current z position ({current_z})"
             )
 
         if self.use_piezo:
@@ -1222,8 +1250,10 @@ class MultiPointWorker:
             # Undo only the steps actually taken: an abort leaves the loop before the last plane.
             self.move_z_back_after_stack(z_steps_taken)
 
-        # Increment FOV counter for Slack notification stats
-        self._timepoint_fov_count += 1
+        # A finished FOV, for progress and the Slack notification stats. A FOV during which the run was
+        # aborted is not finished: the stack loops leave before its last plane.
+        if not self.abort_requested_fn():
+            self._timepoint_fov_count += 1
 
     def _acquire_channel_first(self, region_id, current_path, fov, af_succeeded) -> int:
         """At each z level, acquire every selected channel before stepping to the next z level.
@@ -1391,7 +1421,7 @@ class MultiPointWorker:
                 and (self.do_autofocus)
                 and (self.af_fov_count % Acquisition.NUMBER_OF_FOVS_PER_AF == 0)
             ):
-                configuration_name_AF = MULTIPOINT_AUTOFOCUS_CHANNEL
+                configuration_name_AF = self._autofocus_channel_name
                 config_AF = self.liveController.get_channel_by_name(
                     self.objectiveStore.current_objective, configuration_name_AF
                 )
@@ -1465,13 +1495,20 @@ class MultiPointWorker:
 
         Named per region and FOV, plus the channel for a per-stack re-AF, so one failure never overwrites another.
         """
+        image = self.laser_auto_focus_controller.image
+        if image is None:
+            self._log.warning(
+                f"Laser AF for region '{region_id}' FOV {fov} captured no focus-camera frame before it failed: "
+                "no focus-camera frame to save."
+            )
+            return
         try:
             file_ID = f"{region_id}_{fov:0{FILE_ID_PADDING}}"
             if channel_name:
                 file_ID += "_" + channel_name.replace(" ", "_")
             file_ID += "_focus_camera.bmp"
             saving_path = os.path.join(self.base_path, self.experiment_ID, str(self.time_point), file_ID)
-            iio.imwrite(saving_path, self.laser_auto_focus_controller.image)
+            iio.imwrite(saving_path, image)
         except Exception as e:
             self._log.warning(f"Could not save the laser AF focus-camera image for region '{region_id}': {e}")
 
@@ -1893,6 +1930,9 @@ class MultiPointWorker:
             # If monochrome, reconstruct RGB image
             self._log.debug("constructing RGB image")
             self.construct_rgb_image(images, current_capture_info)
+        # One image of the run. This path reads its frames itself, so _image_callback never counts them.
+        self._timepoint_image_count += 1
+        self.image_count += 1
 
     @staticmethod
     def handle_rgb_generation(current_round_images, capture_info: CaptureInfo):

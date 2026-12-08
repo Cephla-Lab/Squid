@@ -15,5 +15,24 @@ jobs:
       # Pin to specific SHA to avoid breaking changes from @stable updates
       - uses: psf/black@782e5605c86aab56be6f905da10dcd3e463fd9c2
         with:
+          # The release that SHA is. .pre-commit-config.yaml formats with the same one
+          # (software/tests/test_ruff_baseline.py checks that they agree).
+          version: "25.12.0"
           options: "--config software/pyproject.toml --check --verbose"
           src: "./software/"
+
+  ruff:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install ruff and pytest
+        run: python -m pip install ruff==0.15.20 pytest
+      - name: Test the baseline tool
+        working-directory: software
+        # --noconftest: tests/conftest.py imports the whole application, which this job does not install.
+        run: python -m pytest tests/test_ruff_baseline.py --noconftest
+      - name: No new ruff findings (software/ruff_baseline.json)
+        run: python software/tools/ruff_baseline.py
