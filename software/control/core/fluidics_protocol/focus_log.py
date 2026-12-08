@@ -13,7 +13,7 @@ WAIT_S) while the runner thread takes the reading, so every laser AF call stays 
 at most WAIT_S plus the one laser AF reading in flight: no reading starts after that time or after an abort. When
 the boundary has stopped waiting before the readings were finished, the next sequence was already running while
 they were taken, so the row is written as late (ok = false, no displacement) instead of under the sequence's name.
-Qt-free."""
+With `imaging.focus_log_flow` the `after` rows also carry the sequence's flow (flow_log.py). Qt-free."""
 
 import csv
 import math
@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Callable, List, Optional
 
 import squid.logging
+from control.core.fluidics_protocol import flow_log
 
 READINGS = 3  # displacement readings averaged per row (each one averages the laser AF's own frames)
 WAIT_S = 30.0  # the longest a sequence boundary waits for its reading
@@ -53,6 +54,7 @@ COLUMNS = (
     "readings_ok",
     "ok",
     "message",
+    *flow_log.COLUMNS,  # imaging.focus_log_flow: the sequence's flow, on its `after` row (flow_log.py)
 )
 
 

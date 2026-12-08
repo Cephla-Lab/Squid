@@ -70,12 +70,14 @@ def _protocol(rounds=1):
     return p
 
 
-def _runner(tmp_path, fluidics=None, imaging=None, rounds=1, events=None, focus_log=False):
+def _runner(tmp_path, fluidics=None, imaging=None, rounds=1, events=None, focus_log=False, focus_log_flow=False):
     fluidics = fluidics or FakeFluidicsPort()
     imaging = imaging or FakeImagingPort()
     protocol = _protocol(rounds)
     if focus_log:
         protocol.imaging.focus_log = True
+    if focus_log_flow:
+        protocol.imaging.focus_log_flow = True
     resolved = resolve_protocol(protocol, tmp_path, fluidics=fluidics)
     run_dir = manifest_io.create_run_dir(tmp_path, "liver")
     listener = events.append if events is not None else None
@@ -597,3 +599,92 @@ def test_a_step_abort_during_the_before_step_reading_holds_without_launching_the
     runner.hold_action(HoldAction.RESUME)
     assert runner.wait(10) and runner.outcome == "finished"
     assert len(fluidics.starts[0]["plan"]) == len(fluidics.plan(fluidics.starts[0]["rows"]))  # the whole step
+
+
+# ---- imaging.focus_log_flow: the flow sensor's view of each sequence, on its focus-log row ----
+
+
+def _draws(fluidics, position):
+    fluidics.draw_through_sensor(500.0, 2000.0, reads=0.58, held_ul=4.0)
+
+
+def test_focus_log_flow_is_off_by_default_and_nothing_listens(tmp_path):
+    fluidics = FakeFluidicsPort()
+    fluidics.has_flow_sensor = True
+    fluidics.flow_script = _draws
+    imaging = FakeImagingPort(focus=lambda: 1.0)
+    runner, fluidics, imaging, run_dir = _runner(tmp_path, fluidics=fluidics, imaging=imaging, focus_log=True)
+    seen = []
+    subscribe = fluidics.subscribe_flow
+    fluidics.subscribe_flow = lambda callback: seen.append(callback) or subscribe(callback)
+    runner.start()
+    assert runner.wait(10) and runner.outcome == "finished"
+    assert seen == [] and fluidics.draw_callbacks == []
+    rows = _focus_rows(run_dir)
+    assert len(rows) == 7 and all(r["flow_draws"] == "" and r["flow_ratio"] == "" for r in rows)
+
+
+def test_focus_log_flow_puts_each_sequences_flow_on_its_row(tmp_path):
+    fluidics = FakeFluidicsPort()
+    fluidics.has_flow_sensor = True
+    fluidics.flow_script = _draws
+    imaging = FakeImagingPort(focus=lambda: 1.0)
+    runner, fluidics, imaging, run_dir = _runner(
+        tmp_path, fluidics=fluidics, imaging=imaging, focus_log=True, focus_log_flow=True
+    )
+    runner.start()
+    assert runner.wait(10) and runner.outcome == "finished"
+
+    rows = _focus_rows(run_dir)
+    before = [r for r in rows if r["point"] == "before"]
+    after = [r for r in rows if r["point"] == "after"]
+    assert len(before) == 3 and all(r["flow_draws"] == "" and r["flow_measured_ul"] == "" for r in before)
+    assert [r["name"] for r in after] == ["prime", "probe", "wash", "cleave"]
+    for r in after:  # each sequence's own draw, not the run's total
+        assert r["flow_draws"] == "1" and r["flow_commanded_ul"] == "500.0"
+        assert float(r["flow_measured_ul"]) == pytest.approx(290.0, abs=3.0)
+        assert float(r["flow_mean_ul_min"]) == pytest.approx(1160.0, rel=0.02)
+        assert float(r["flow_ratio"]) == pytest.approx(0.58, abs=0.01)  # logged, never judged
+        assert r["flow_post_window_s"] == "30.0" and float(r["flow_post_inflow_ul"]) == pytest.approx(4.0, abs=0.3)
+        assert r["ok"] == "true" and r["displacement_um"] == "1.000"  # the focus reading is as without the flow
+    man = manifest_io.read_manifest(run_dir)
+    assert [s.attempts[0].outcome for s in man.steps] == ["finished", "finished", "completed", "finished"]
+    assert fluidics.flow_callbacks == [] and fluidics.draw_callbacks == []  # let go when the run ended
+    assert "per-sequence flow columns on" in (run_dir / "run.log").read_text()
+
+
+def test_focus_log_flow_with_a_low_ratio_or_no_flow_never_changes_the_run(tmp_path):
+    fluidics = FakeFluidicsPort()
+    fluidics.has_flow_sensor = True
+    fluidics.flow_script = lambda f, position: f.draw_through_sensor(500.0, 2000.0, reads=0.05 if position else 0.0)
+    imaging = FakeImagingPort(focus=lambda: 1.0)
+    runner, fluidics, imaging, run_dir = _runner(
+        tmp_path, fluidics=fluidics, imaging=imaging, focus_log=True, focus_log_flow=True
+    )
+    runner.start()
+    assert runner.wait(10) and runner.outcome == "finished" and runner.hold is None
+    after = [r for r in _focus_rows(run_dir) if r["point"] == "after"]
+    assert (after[1]["flow_draws"], after[1]["flow_ratio"]) == ("0", "")  # probe: nothing passed the sensor
+    assert float(after[2]["flow_ratio"]) == pytest.approx(0.05, abs=0.005)  # wash: a trickle
+
+
+def test_focus_log_flow_without_a_flow_sensor_leaves_the_columns_empty(tmp_path):
+    imaging = FakeImagingPort(focus=lambda: 1.0)
+    runner, fluidics, imaging, run_dir = _runner(tmp_path, imaging=imaging, focus_log=True, focus_log_flow=True)
+    runner.start()
+    assert runner.wait(10) and runner.outcome == "finished"
+    rows = _focus_rows(run_dir)
+    assert len(rows) == 7 and all(r["flow_draws"] == "" and r["ok"] == "true" for r in rows)
+    assert "no flow sensor on this rig" in (run_dir / "run.log").read_text()
+
+
+def test_focus_log_flow_that_cannot_listen_does_not_stop_the_run(tmp_path):
+    fluidics = FakeFluidicsPort()
+    fluidics.subscribe_flow = lambda callback: (_ for _ in ()).throw(RuntimeError("sensor gone"))
+    imaging = FakeImagingPort(focus=lambda: 1.0)
+    runner, fluidics, imaging, run_dir = _runner(
+        tmp_path, fluidics=fluidics, imaging=imaging, focus_log=True, focus_log_flow=True
+    )
+    runner.start()
+    assert runner.wait(10) and runner.outcome == "finished"
+    assert len(_focus_rows(run_dir)) == 7 and "could not listen to the flow sensor" in (run_dir / "run.log").read_text()

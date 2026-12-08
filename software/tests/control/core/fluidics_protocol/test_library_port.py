@@ -166,3 +166,21 @@ def test_library_run_log_lines_reach_squid_handlers(service):
     finally:
         squid.logging.get_logger().removeHandler(capture)
     assert any(name.startswith("fluidics") for name in capture.names)
+
+
+def test_the_flow_sensor_and_the_pump_can_be_listened_to_without_commanding_anything(service):
+    port = LibraryFluidicsPort(service.system)
+    readings, draws, moving = [], [], []
+    stop_flow = port.subscribe_flow(lambda flow, ts: (readings.append((flow, ts)), moving.append(port.pump_moving())))
+    stop_draws = port.subscribe_draws(draws.append)
+    assert stop_flow is not None and stop_draws is not None and port.pump_moving() is False
+    ticket = port.start(ROWS)
+    assert _wait_outcome(ticket).outcome == "finished"
+    assert wait_until(lambda: len(readings) >= 2, timeout=2)  # the simulated sensor publishes every 60 ms
+    assert all(isinstance(ts, float) for _flow, ts in readings)
+    assert draws and all(isinstance(volume, float) and volume > 0 for volume in draws)  # every dispatched extract
+    assert port.pump_moving() is False and set(moving) <= {True, False}
+    stop_flow()
+    stop_draws()
+    count = len(readings)
+    assert wait_until(lambda: False, timeout=0.2) is False and len(readings) <= count + 1

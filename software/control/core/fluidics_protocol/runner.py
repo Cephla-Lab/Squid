@@ -26,6 +26,7 @@ from control.core.fluidics_protocol.events import (
     StepEnded,
     StepStarted,
 )
+from control.core.fluidics_protocol.flow_log import FlowWatch
 from control.core.fluidics_protocol.focus_log import FocusLog, sequence_context
 from control.core.fluidics_protocol.ports import (
     FluidicsOutcome,
@@ -130,6 +131,7 @@ class ProtocolRunner:
         self._active = None  # the ticket/handle being driven, aborted if the runner itself crashes
         self._tec_before: Optional[TecState] = None
         self._focus_log: Optional[FocusLog] = None  # imaging.focus_log: readings around each fluidics sequence
+        self._flow_watch: Optional[FlowWatch] = None  # imaging.focus_log_flow: listens to the flow sensor
 
     # ---- public API (any thread) ----
 
@@ -256,8 +258,20 @@ class ProtocolRunner:
                 should_stop=lambda: self._abort_step_requested.is_set() or self._abort_run_requested.is_set(),
             )
             self._log.info("Focus log on: a laser AF reading before each fluidics step and after each sequence")
+            if self._resolved.protocol.imaging.focus_log_flow:
+                try:  # listening only: without it the focus log and the run go on
+                    self._flow_watch = FlowWatch(self._fluidics)
+                    if self._flow_watch.available:
+                        self._log.info("Focus log: per-sequence flow columns on (first flow sensor, listening only)")
+                    else:
+                        self._log.warning("Focus log: no flow sensor on this rig, the flow columns stay empty")
+                except Exception as e:
+                    self._log.warning(f"Focus log: could not listen to the flow sensor, flow columns empty: {e}")
 
     def _close_run(self, outcome: str) -> None:
+        watch, self._flow_watch = self._flow_watch, None
+        if watch is not None:
+            watch.close()
         with self._lock:
             self._outcome = outcome
             self._manifest.status = outcome
@@ -349,6 +363,8 @@ class ProtocolRunner:
             aborted_while_reading = False
             if self._focus_log is not None:
                 self._focus_log.record({**self._focus_step(step, attempt), "point": "before"})
+                if self._flow_watch is not None:
+                    self._flow_watch.take()  # the first sequence's flow starts here
                 hooks["after_sequence"] = self._focus_after_sequence(step, attempt, rows, plan, offset)
                 aborted_while_reading = self._abort_step_requested.is_set() or self._abort_run_requested.is_set()
             ticket = None if aborted_while_reading else self._fluidics.start(rows, plan=tail, **hooks)
@@ -392,12 +408,15 @@ class ProtocolRunner:
     def _focus_after_sequence(self, step: FluidicsStep, attempt: int, rows, plan, offset: int):
         """The library's after_sequence hook: position is relative to the tail it was handed."""
         focus = self._focus_log
+        flow = self._flow_watch
 
         def after_sequence(position: int) -> None:
             index = offset + int(position)
             context = {**self._focus_step(step, attempt), "point": "after"}
             if 0 <= index < len(plan):
                 context.update(sequence_context(rows, plan[index], index, len(plan)))
+            if flow is not None:
+                context.update(flow.take())  # this sequence's draws; the next sequence's flow starts here
             focus.request(context)
 
         return after_sequence

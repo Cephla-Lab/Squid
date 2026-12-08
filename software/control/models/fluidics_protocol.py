@@ -112,6 +112,15 @@ class ImagingHeader(BaseModel):
     # its sequences, into focus_log.csv in the run folder (measure only: nothing moves, a failed reading is
     # logged and the run goes on).
     focus_log: bool = False
+    # `imaging.focus_log_flow: true` (with focus_log) - the flow sensor's volume, mean rate, measured/commanded
+    # ratio and inflow after the draw for each sequence, on its row of focus_log.csv (listening only).
+    focus_log_flow: bool = False
+
+    @model_validator(mode="after")
+    def _flow_needs_the_focus_log(self):
+        if self.focus_log_flow and not self.focus_log:
+            raise ValueError("imaging.focus_log_flow needs imaging.focus_log: true (its columns are in focus_log.csv)")
+        return self
 
 
 class ImagingRow(BaseModel):
@@ -189,7 +198,7 @@ def _type_first(row: dict) -> dict:
 
 def protocol_to_dict(protocol: ProtocolFile) -> dict:
     header = protocol.imaging.model_dump(exclude_none=True)
-    for key in ("settings", "coordinates", "focus_log"):
+    for key in ("settings", "coordinates", "focus_log", "focus_log_flow"):
         if not header.get(key):
             header.pop(key, None)
     out = {"version": protocol.version}

@@ -50,6 +50,17 @@ class FluidicsPort(Protocol):
 
     def restore_tec(self, state: TecState) -> None: ...
 
+    def subscribe_flow(self, callback: Callable[[Optional[float], float], None]) -> Optional[Callable[[], None]]:
+        """callback(flow_ul_min, timestamp) from the first flow sensor; returns the unsubscribe, None: no sensor.
+        Listening only: nothing is commanded."""
+
+    def subscribe_draws(self, callback: Callable[[float], None]) -> Optional[Callable[[], None]]:
+        """callback(volume_ul) for every draw the syringe pump dispatches; returns the unsubscribe, None: the
+        pump does not say. Listening only."""
+
+    def pump_moving(self) -> Optional[bool]:
+        """The syringe pump's own word on whether a move is in flight (an attribute read); None: unknown."""
+
 
 @dataclass
 class ImagingRequest:

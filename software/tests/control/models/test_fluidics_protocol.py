@@ -167,6 +167,19 @@ def test_focus_log_is_off_by_default_and_written_only_when_on(tmp_path):
         ProtocolFile(imaging={"focus_log": "sometimes"})
 
 
+def test_focus_log_flow_is_off_by_default_and_needs_the_focus_log(tmp_path):
+    p = _protocol()
+    path = tmp_path / "p.yaml"
+    save_protocol(p, str(path))
+    assert p.imaging.focus_log_flow is False and "focus_log_flow" not in yaml.safe_load(path.read_text())["imaging"]
+    p = ProtocolFile(imaging={"focus_log": True, "focus_log_flow": True}, sequences=p.sequences)
+    save_protocol(p, str(path))
+    assert yaml.safe_load(path.read_text())["imaging"]["focus_log_flow"] is True
+    assert load_protocol(str(path)).imaging.focus_log_flow is True
+    with pytest.raises(ValueError, match="focus_log_flow needs imaging.focus_log"):
+        ProtocolFile(imaging={"focus_log_flow": True})
+
+
 def test_folder_problems():
     p = _protocol()
     assert folder_problems(p) == []
