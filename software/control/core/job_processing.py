@@ -1,7 +1,9 @@
 import abc
+import logging
 import multiprocessing
 import queue
 import os
+import threading
 import time
 import json
 from datetime import datetime
@@ -775,6 +777,8 @@ class ThrowImmediatelyJob(Job):
 
 
 class JobRunner(multiprocessing.Process):
+    MAIN_PROCESS_GONE_GRACE_S = 5.0  # well above _input_timeout, after which an idle run() notices by itself
+
     def __init__(
         self,
         acquisition_info: Optional[AcquisitionInfo] = None,
@@ -788,8 +792,8 @@ class JobRunner(multiprocessing.Process):
         zarr_writer_info: Optional[ZarrWriterInfo] = None,
     ):
         super().__init__()
-        # Daemon processes are terminated when the main process exits, ensuring
-        # cleanup even if the main process crashes. Note: forceful termination
+        # Daemon processes are terminated when the main process exits normally. After a crash, or os._exit() as in
+        # main_hcs.py, nothing terminates them: _end_with_main_process does. Note: forceful termination
         # means the shutdown cleanup code (releasing incomplete well bytes) may
         # be skipped - see the cleanup block after the main while loop in run().
         self.daemon = True
@@ -952,9 +956,30 @@ class JobRunner(multiprocessing.Process):
         self._shutdown_event = None
         self._pending_count = None
 
-    def run(self):
-        import logging
+    def _end_with_main_process(self, main_process):
+        """Thread of the subprocess: once the main process is gone, however it ended, end this one after the job it is
+        running. On Linux it is forked, so it would otherwise keep the main process's files and sockets open: the
+        single-instance lock (the next Squid refuses to start) and the control server's port."""
+        main_process.join()
+        self._main_process_gone = True  # run() stops after its current job
+        while not self._loop_ended.wait(self.MAIN_PROCESS_GONE_GRACE_S):
+            if self._running_job:
+                continue
+            # run() waits for the rest of a job that the main process was still sending
+            self._log.error("The main process ended while sending a job: exiting")
+            self._finalize_zarr_writers()
+            logging.shutdown()
+            os._exit(1)
 
+    def _finalize_zarr_writers(self):
+        try:
+            success = SaveZarrJob.finalize_all_writers()
+            if not success:
+                self._log.error("ZARR FINALIZATION INCOMPLETE - Some data may not be saved correctly")
+        except Exception as e:
+            self._log.error(f"Error finalizing zarr writers during shutdown: {e}")
+
+    def run(self):
         # Configure logging in subprocess - the squid.logging module sets up console logging
         # on import, but we need to ensure it's properly initialized in this process.
         # Default to INFO for stdout in the worker, and allow overriding via
@@ -983,14 +1008,24 @@ class JobRunner(multiprocessing.Process):
         start_worker_monitoring(sample_interval_ms=200)
         log_memory("WORKER_START", include_children=False)
 
+        self._main_process_gone = False
+        self._running_job = False
+        self._loop_ended = threading.Event()
+        main_process = multiprocessing.parent_process()
+        if main_process is not None:  # None when run() is called in the main process
+            threading.Thread(
+                target=self._end_with_main_process, args=(main_process,), daemon=True, name="EndWithMainProcess"
+            ).start()
+
         # Signal to main process that we're ready to receive jobs
         self._ready_event.set()
 
-        while not self._shutdown_event.is_set():
+        while not self._shutdown_event.is_set() and not self._main_process_gone:
             job = None
             try:
                 t_wait_start = time.perf_counter()
                 job = self._input_queue.get(timeout=self._input_timeout)
+                self._running_job = True
                 t_got_job = time.perf_counter()
 
                 # None is a shutdown sentinel - skip processing and check shutdown flag
@@ -1026,6 +1061,7 @@ class JobRunner(multiprocessing.Process):
                     self._output_queue.put_nowait(JobResult(job_id=job.job_id, result=None, exception=e))
             finally:
                 # Clear operation context after job completes
+                self._running_job = False
                 set_worker_operation("")
                 # Decrement pending count when job completes (success, None result, or exception)
                 if job is not None:
@@ -1048,15 +1084,16 @@ class JobRunner(multiprocessing.Process):
                         if self._bp_capacity_event is not None:
                             self._bp_capacity_event.set()
 
+        self._loop_ended.set()
+
         # Finalize any zarr writers that are still open
-        try:
-            success = SaveZarrJob.finalize_all_writers()
-            if not success:
-                self._log.error("ZARR FINALIZATION INCOMPLETE - Some data may not be saved correctly")
-        except Exception as e:
-            self._log.error(f"Error finalizing zarr writers during shutdown: {e}")
+        self._finalize_zarr_writers()
 
         # Stop memory monitoring and log final report
         log_memory("WORKER_SHUTDOWN", include_children=False)
         stop_worker_monitoring()
+        if self._main_process_gone:
+            self._log.warning("The main process is gone, exiting.")
+            logging.shutdown()
+            os._exit(0)  # a normal exit would wait for the main process to read the results
         self._log.info("Shutdown request received, exiting run.")
