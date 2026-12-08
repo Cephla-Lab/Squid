@@ -251,3 +251,24 @@ def test_switched_on_by_hand_with_one_refused_the_other_runs_and_counts_as_on(op
     with pytest.raises(LaserEngineV2Error, match="only one despeckler switched on"):
         engine.set_despecklers(True)
     assert fake.despecklers == [False, True] and engine.despeckler_control().on  # so the idle-off still applies
+
+
+def test_refused_at_the_start_of_a_use_they_do_not_count_as_on(opened):
+    engine, fake = opened
+    fake.despeckler_refusal = "I2C write failed"
+    engine.use("live", [EngineLine(1, 405)]).release()
+    assert not engine.despeckler_control().on and engine.despeckler_control().failed
+    fake.despeckler_refusal = ""
+    engine.use("live", [EngineLine(1, 405)])
+    assert engine.despeckler_control().on and not engine.despeckler_control().failed
+
+
+def test_a_use_that_starts_while_the_board_has_no_power_gets_them_once_it_is_back(opened):
+    engine, fake = opened
+    fake.straps_delay_replies, fake.despeckler_refusal = 100, "I2C write failed"
+    engine.use("live", [EngineLine(1, 405)])
+    engine.poll_once()
+    assert engine.despeckler_control().failed
+    fake.straps_delay_replies, fake.despeckler_refusal = 0, ""
+    engine.poll_once()
+    assert fake.despecklers == [True, True] and engine.despeckler_control().on

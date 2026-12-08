@@ -431,3 +431,14 @@ def test_widget_despeckler_switch_is_disabled_without_the_engine(qtbot):
     engine.sim_engine.unplug()
     engine.poll_once()
     assert not widget.despeckler_checkbox.isEnabled()
+
+
+def test_widget_despeckler_checkbox_stays_off_when_live_view_could_not_switch_them_on(qtbot):
+    engine, widget = _widget(qtbot)
+    engine.sim_engine.despeckler_refusal = "I2C write failed"
+    for name in ("live", "acquisition"):
+        with engine.use(name, [engine.light_source.channel_mappings[405]]):
+            engine.poll_once()
+            assert not widget.despeckler_checkbox.isChecked()
+            assert "did not switch them on" in widget.despeckler_note.text()
+    engine.close()

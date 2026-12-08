@@ -372,7 +372,9 @@ class LaserEngineV2Widget(QWidget):
     def _update_despeckler_switch(self) -> None:
         """Locked while an acquisition, tracking or a calibration images: those always run the despecklers."""
         control = self._engine.despeckler_control()
-        if control.locked_by:
+        if control.failed:
+            note = "Off: the engine did not switch them on"
+        elif control.locked_by:
             note = f"On: in use ({', '.join(control.locked_by)})"
         elif control.on:
             note = f"On: goes off {self._engine.DESPECKLER_IDLE_OFF_S / 60:.0f} min after the last use"
