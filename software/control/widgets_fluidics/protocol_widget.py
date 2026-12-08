@@ -38,7 +38,7 @@ from control.core.fluidics_protocol.events import (
     StepStarted,
 )
 from control.core.fluidics_protocol.resolve import ProtocolProblems, resolve_protocol
-from control.core.fluidics_protocol.runner import ProtocolRunner
+from control.core.fluidics_protocol.runner import ProtocolRunner, RunControlRefused
 from control.models.fluidics_protocol import load_protocol
 from control.widgets_fluidics import state
 from control.widgets_fluidics.dialogs import PreflightDialog, RecoveryDialog
@@ -70,14 +70,18 @@ class FluidicsProtocolWidget(QFrame):
         protocol_tab,
         imaging_port: object,
         busy_check: Callable[[], Optional[str]] = lambda: None,
+        run_control_blocker: Callable[[], Optional[str]] = lambda: None,
         parent=None,
     ):
+        """run_control_blocker() says why the controls of a run must be refused now (or None): each runner gets it
+        (ProtocolRunner.set_control_blocker). The GUI refuses them while an agent session holds the microscope."""
         super().__init__(parent)
         self._log = squid.logging.get_logger(__name__)
         self.service = service
         self.protocol_tab = protocol_tab
         self.imaging_port = imaging_port
         self.busy_check = busy_check
+        self.run_control_blocker = run_control_blocker
         self._recovery_checked_dir: Optional[str] = None
         self.fluidics_port = None
         self.runner: Optional[ProtocolRunner] = None
@@ -209,6 +213,23 @@ class FluidicsProtocolWidget(QFrame):
 
     def is_run_active(self) -> bool:
         return self.runner is not None and self.runner.state in _ACTIVE_STATES
+
+    def agent_session_refusal(self) -> Optional[str]:
+        """Why the run keeps an agent session from getting the control (begin, hand back), or None. A run paused at a
+        step boundary starts nothing by itself, and its controls are refused while the agent drives: no reason. A
+        run that is running, or paused part way through a fluidics step, can move or start something by itself; a
+        held run waits for a decision of the human. A run counts from its launch (still IDLE while its thread opens
+        the run folder) until it ends. Plain reads: any thread."""
+        runner = self.runner
+        if runner is None or runner.outcome is not None:
+            return None
+        if runner.paused_between_steps:
+            return None
+        if runner.state is RunnerState.HELD:
+            return "a fluidics protocol run is held"
+        if runner.state is RunnerState.PAUSED:
+            return "a fluidics protocol run is paused part way through a fluidics step"
+        return "a fluidics protocol is running"
 
     def _refresh_idle(self) -> None:
         protocol = self.protocol_tab.protocol
@@ -344,6 +365,7 @@ class FluidicsProtocolWidget(QFrame):
         self._launch(runner, resolved)
 
     def _launch(self, runner: ProtocolRunner, resolved) -> None:
+        runner.set_control_blocker(self.run_control_blocker)
         self.runner = runner
         self._resolved = resolved
         self._current_step_kind = None
@@ -385,7 +407,8 @@ class FluidicsProtocolWidget(QFrame):
     def end_run_for_exit(self, timeout: float = 15.0) -> bool:
         """closeEvent path: end an active run and wait for it to unwind, pumping the event
         loop while waiting - an in-flight imaging step can only finish through queued
-        signals delivered on this (GUI) thread, so a plain blocking wait would deadlock."""
+        signals delivered on this (GUI) thread, so a plain blocking wait would deadlock.
+        Raises RunControlRefused when the run's controls are refused (an agent session)."""
         if not self.is_run_active():
             return True
         self.runner.abort_run()
@@ -455,7 +478,7 @@ class FluidicsProtocolWidget(QFrame):
             restore = tec_checkbox.isChecked() if tec_checkbox is not None else False
             try:
                 self.runner.hold_action(action, restore_tec=restore)
-            except RuntimeError as e:
+            except RuntimeError as e:  # also RunControlRefused
                 self._log.warning(f"Hold action refused: {e}")
 
         buttons = QHBoxLayout()
@@ -538,23 +561,38 @@ class FluidicsProtocolWidget(QFrame):
     def _pause_clicked(self) -> None:
         if self.runner is None:
             return
-        if self.runner.state in (RunnerState.PAUSE_REQUESTED, RunnerState.PAUSED):
-            self.runner.resume()
-        else:
-            self.runner.pause()
+        try:
+            if self.runner.state in (RunnerState.PAUSE_REQUESTED, RunnerState.PAUSED):
+                self.runner.resume()
+            else:
+                self.runner.pause()
+        except RunControlRefused as refusal:
+            self._log.warning(str(refusal))
 
     def _abort_step_clicked(self) -> None:
         if self.runner is not None:
-            self.runner.abort_step()
+            try:
+                self.runner.abort_step()
+            except RunControlRefused as refusal:
+                self._log.warning(str(refusal))
 
     def _abort_run_clicked(self) -> None:
         if self.runner is None:
+            return
+        # Asked before the question: the question is a dialog, and a dialog that opens while the agent drives is a
+        # take over.
+        refusal = self.run_control_blocker()
+        if refusal:
+            self._log.warning(f"cannot abort the protocol run: {refusal}")
             return
         reply = QMessageBox.question(
             self, "Abort run", "Abort the whole protocol run?", QMessageBox.Yes | QMessageBox.No, QMessageBox.No
         )
         if reply == QMessageBox.Yes:
-            self.runner.abort_run()
+            try:
+                self.runner.abort_run()
+            except RunControlRefused as refusal:
+                self._log.warning(str(refusal))
 
     def _open_run_folder(self) -> None:
         if self.runner is not None:
