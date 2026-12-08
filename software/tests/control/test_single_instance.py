@@ -137,6 +137,8 @@ def test_restart_leaves_the_event_loop_without_closing_the_window(tmp_path):
                 _refuse_to_close_while_homing = lambda self, action: False
                 _confirm_end_fluidics_run = lambda self, action: True
                 _cleanup_for_restart = lambda self: events.append("cleanup")
+                control_server = None
+                _restart_args = gui_hcs.HighContentScreeningGui._restart_args
                 restart_application = gui_hcs.HighContentScreeningGui.restart_application
 
                 def closeEvent(self, event):

@@ -239,12 +239,9 @@ def test_python_exec_off_with_an_unsaveable_keep_warns_it_comes_back(menu, monke
     build, server, ini, asked, _ = menu
     exec_action, keep_action = build()
     keep_action.setChecked(True)
-    ini.chmod(0o444)  # read-only: write_ini_atomically refuses it
-    try:
-        asked.clear()
-        exec_action.setChecked(False)
-    finally:
-        ini.chmod(0o644)
+    monkeypatch.setattr(control.utils, "write_ini_atomically", MagicMock(side_effect=PermissionError("read-only")))
+    asked.clear()
+    exec_action.setChecked(False)
     assert not server.is_python_exec_enabled()
     assert asked == ["MCP Python Exec"]
     assert keep_action.isChecked() and _saved_keep(ini) is True  # still saved on, and the checkbox says so
