@@ -26,6 +26,7 @@ REFUSE_STATES = ERROR_STATES | {LineState.NEEDS_KEY, LineState.NOT_CONFIGURED}
 SOURCE_560_LINE = 3
 TEC_READY_TOL_C = 3.0  # a line is READY only with its TEC on and within this of its set-point
 HEATER_READY_TOL_C = 0.5  # 400R / 400HP: the line-3 heater, held tighter than the TECs
+M207_VARIANTS = ("400R", "400HP")
 M207_LINE, M207_CH2_INDEX = 3, 5  # 400R / 400HP: line 3 has a second channel (the heater), the sixth STAT? tec entry
 
 
@@ -109,10 +110,11 @@ def _source_state(source: Optional[SourceStatus]) -> Tuple[LineState, str]:
 
 
 def line_tecs(stat: dict, line: int) -> list:
-    """The STAT? tec entries a line depends on: its own, and on 400R / 400HP the heater for line 3. [] = none reported."""
+    """The STAT? tec entries a line depends on: its own, and on 400R / 400HP the heater for line 3. {} for one the engine
+    does not report (the heater: firmware before 2026-11-08): nothing is known about it, so it is not ready."""
     tecs = stat.get("tec") or []
-    indices = [line - 1] + ([M207_CH2_INDEX] if line == M207_LINE else [])
-    return [tecs[i] for i in indices if i < len(tecs)]
+    heater = line == M207_LINE and stat.get("var") in M207_VARIANTS
+    return [tecs[i] if i < len(tecs) else {} for i in [line - 1] + ([M207_CH2_INDEX] if heater else [])]
 
 
 def _tec_drifted(stat: dict, n: int) -> bool:
@@ -133,6 +135,8 @@ def _tec_wait_reason(stat: dict, n: int) -> str:
         if tec.get("out") == 0:
             return f"{name} is off"
         t, target = tec.get("t"), tec.get("set")
+        if not tec:
+            return f"{name} not reported: update the engine firmware"
         if not tec.get("present") or t is None or target is None:
             return f"{name} not answering"
         if abs(t - target) > (HEATER_READY_TOL_C if i else TEC_READY_TOL_C):

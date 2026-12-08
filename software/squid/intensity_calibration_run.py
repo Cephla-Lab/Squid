@@ -348,9 +348,17 @@ class _Measurer:
         self.sleep(self.settle_s)
         return np.array([self._fed_read() for _ in range(N_DARK)])
 
-    def _wait_settled(self) -> None:
-        """Light off until the source is fit for the next pulse, feeding the watchdog and reading the dark meanwhile."""
+    def _set_level_settled(self, set_level: Callable[[], None]) -> None:
+        """Light off: wait until the source is fit for the next pulse and set its level; again if it has drifted since."""
         begin = self.clock()
+        while True:
+            self._wait_settled(begin)
+            set_level()
+            if not self.output.settling():
+                return
+
+    def _wait_settled(self, begin: float) -> None:
+        """Light off until the source is fit for the next pulse, feeding the watchdog and reading the dark meanwhile."""
         while reason := self.output.settling():
             if self.cancelled():
                 raise CalibrationCancelled("cancelled while the light source settled")
@@ -358,10 +366,11 @@ class _Measurer:
                 raise LightSourceStopped(f"not settled within {SETTLING_TIMEOUT_S:g} s: {reason}")
             self._fed_read()
             self.sleep(0.5)
+        if self.cancelled():
+            raise CalibrationCancelled("cancelled while the light source settled")
 
     def _pulse(self, set_level: Callable[[], None], where: str) -> Tuple[float, bool]:
-        self._wait_settled()
-        set_level()
+        self._set_level_settled(set_level)
         self.output.on()
         self.level = self.output.drive_percent
         start = self.clock()
@@ -399,8 +408,7 @@ class _Measurer:
         """Light on continuously at `requested` % of power for duration_s: (reading at the start, at the end). Read
         throughout as well, against the sensor limit too, so what the meter reads stays on show."""
         where = f"{requested:g} % power"
-        self._wait_settled()
-        self.output.set_power_percent(requested)
+        self._set_level_settled(lambda: self.output.set_power_percent(requested))
         self.output.on()
         self.level = self.output.drive_percent
         try:

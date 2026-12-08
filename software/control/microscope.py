@@ -345,14 +345,11 @@ class MicroscopeAddons:
             )
         if control._def.LASER_ENGINE == "v2":
             options = laser_engine_v2.options_from_cache()  # the 560 settings last set in the Laser Engine tab
+            line_max = laser_engine_v2.parse_line_max(control._def.LASER_ENGINE_LINE_MAX)
             laser_engine = (
-                laser_engine_v2.build_from_config(
-                    sn=control._def.LASER_ENGINE_SN,
-                    options=options,
-                    line_max=control._def.LASER_ENGINE_LINE_MAX,
-                )
+                laser_engine_v2.build_from_config(sn=control._def.LASER_ENGINE_SN, options=options, line_max=line_max)
                 if not simulated
-                else laser_engine_v2_sim.build_simulated_engine(options=options)
+                else laser_engine_v2_sim.build_simulated_engine(options=options, line_max=line_max)
             )
 
         return MicroscopeAddons(
@@ -964,13 +961,14 @@ class Microscope:
             confocal: True for confocal mode, False for widefield mode.
 
         Raises:
-            RuntimeError: If spinning disk confocal is not enabled or hardware unavailable.
+            RuntimeError: If spinning disk confocal is not enabled or hardware unavailable, or the laser could not be
+                lowered to the widefield limit.
         """
         if not control._def.ENABLE_SPINNING_DISK_CONFOCAL:
             raise RuntimeError("Spinning disk confocal is not enabled in configuration")
 
-        if not confocal:
-            self.live_controller.prepare_for_widefield()
+        if not confocal and not self.live_controller.prepare_for_widefield():
+            raise RuntimeError("Could not lower the laser to the widefield limit: the disk was not moved")
 
         if self.addons.dragonfly is not None:
             modality = "CONFOCAL" if confocal else "BF"
@@ -982,6 +980,8 @@ class Microscope:
             raise RuntimeError("No spinning disk hardware available")
 
         self.live_controller.toggle_confocal_widefield(confocal)
+        if confocal:
+            self.live_controller.reapply_laser_intensity()
 
     def is_confocal_mode(self) -> bool:
         """Check if currently in confocal mode.

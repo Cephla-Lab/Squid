@@ -1902,7 +1902,13 @@ class HighContentScreeningGui(QMainWindow):
                 )
 
         if ENABLE_SPINNING_DISK_CONFOCAL:
-            self.spinningDiskConfocalWidget.signal_entering_widefield.connect(self.liveController.prepare_for_widefield)
+            self.spinningDiskConfocalWidget.prepare_for_widefield = self.liveController.prepare_for_widefield
+            for signal, running in (
+                (self.multipointController.acquisition_preparing, True),
+                (self.multipointController.signal_acquisition_start, True),
+                (self.multipointController.acquisition_finished, False),
+            ):
+                signal.connect(lambda running=running: self.spinningDiskConfocalWidget.set_acquisition_running(running))
             self.spinningDiskConfocalWidget.signal_toggle_confocal_widefield.connect(
                 self.liveController.toggle_confocal_widefield
             )

@@ -294,14 +294,14 @@ class EngineCalibration:
         # Held only once READY, so a shutter that does not open fails within its own timeout, not the READY one. The
         # hold opens the 560 shutter (On use) and keeps the source from idling off; waking it counted as use until now.
         hold = self.illumination.use("calibration", [target.wavelength_nm])
-        keepalive()
-        self.engine.wait_despecklers()  # the hold has just switched them on
-        if _is_aom(self.engine, target.engine_line):
-            try:
+        try:
+            keepalive()
+            self.engine.wait_despecklers()  # the hold has just switched them on
+            if _is_aom(self.engine, target.engine_line):
                 self._wait_for_shutter(target, keepalive, cancelled)
-            except Exception:
-                hold.release()
-                raise
+        except BaseException:
+            hold.release()
+            raise
         return hold
 
     def _wait_for_shutter(self, target: ChannelTarget, keepalive: Callable[[], None], cancelled) -> None:

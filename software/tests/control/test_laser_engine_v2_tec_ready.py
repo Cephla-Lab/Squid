@@ -16,6 +16,7 @@ from control.laser_engine_v2_status import LineState, parse_status
 def _fast(monkeypatch):
     monkeypatch.setattr(EngineLink, "RESYNC_WAIT_S", 0.0)
     monkeypatch.setattr(LaserEngineV2, "DESPECKLER_SPINUP_S", 0.0)
+    monkeypatch.setattr(LaserEngineV2, "TEC_RETRY_S", 0.0)
 
 
 def _tec(t=25.0, target=25.0, out=1, present=1):
@@ -219,5 +220,62 @@ def test_a_tec_that_does_not_stay_on_is_left_off_until_the_operator_wakes_the_li
     assert not hold.wait_until_ready(timeout_s=0.1)
     assert fake.sent.count("TEC1:OUT 1") == engine.TEC_ON_TRIES
     assert sum("does not stay on" in n for n in engine.notices) == 1
+    monkeypatch.setattr(LaserEngineV2, "TEC_RETRY_S", 60.0)
     engine.wake_up("L1", by_operator=True)
     assert fake.sent.count("TEC1:OUT 1") == engine.TEC_ON_TRIES + 1
+
+
+@pytest.mark.parametrize("tecs", [None, [_tec()] * 5])
+def test_line_3_is_not_ready_without_heater_data(tecs):
+    stat = dict(_hp_stat(), tec=tecs)
+    assert _state(stat, "L3")[0] == LineState.WARMING_UP
+    assert _state(stat, "L1")[0] == (LineState.WARMING_UP if tecs is None else LineState.READY)
+    assert _state(dict(stat, var="400R"), "L3")[0] == LineState.WARMING_UP
+
+
+@pytest.mark.parametrize("cancel", [lambda e: e.put_to_sleep("L1"), lambda e: e.disarm()])
+def test_sleep_or_disarm_during_a_wake_in_flight_is_respected(cold, monkeypatch, cancel):
+    """The wake has read WARMING_UP and not yet queued itself."""
+    engine, fake = cold
+    engine._try_arm()
+    real_poll, cancelled = engine.poll_once, []
+
+    def poll():
+        status = real_poll()
+        if not cancelled and status.channels["L1"].state == LineState.WARMING_UP:
+            cancelled.append(True)
+            cancel(engine)
+        return status
+
+    monkeypatch.setattr(engine, "poll_once", poll)
+    engine.use("live", [EngineLine(1, 405)])
+    assert cancelled
+    fake.tec[0].update(t=25.0, out=1)
+    engine._try_arm()
+    for _ in range(3):
+        engine.poll_once()
+    assert "LINE1:EN 1" not in fake.sent
+
+
+def test_a_tec_that_goes_off_again_while_live_view_waits_is_retried(cold):
+    engine, fake = cold
+    engine.use("live", [EngineLine(1, 405)])
+    before = fake.sent.count("TEC1:OUT 1")
+    fake.tec[0]["out"] = 0
+    engine.poll_once()
+    assert fake.sent.count("TEC1:OUT 1") == before + 1
+    for _ in range(10):
+        fake.tec[0]["out"] = 0
+        engine.poll_once()
+    assert fake.sent.count("TEC1:OUT 1") == LaserEngineV2.TEC_ON_TRIES
+
+
+def test_a_tec_that_is_slow_to_report_on_does_not_use_up_its_tries(cold, monkeypatch):
+    monkeypatch.setattr(LaserEngineV2, "TEC_RETRY_S", 60.0)
+    engine, fake = cold
+    engine.use("live", [EngineLine(1, 405)])
+    for _ in range(10):
+        fake.tec[0]["out"] = 0
+        engine.poll_once()
+    assert fake.sent.count("TEC1:OUT 1") == 1
+    assert not any("does not stay on" in n for n in engine.notices)

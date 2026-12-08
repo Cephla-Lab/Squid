@@ -60,7 +60,8 @@ class FakeEngine:
             for lb, k, mx, tr in _DF_LINES
         ]
         self.tok = [False] * 5
-        self.tec: Optional[List[dict]] = None  # STAT? tec entries (present, t, set, out); None = not reported
+        # STAT? tec entries: every TEC on and at temperature; None = not reported (no firmware does that)
+        self.tec: Optional[List[dict]] = [dict(present=1, t=25.0, set=25.0, out=1) for _ in range(5)]
         self.despecklers = [False, False]
         self.despeckler_refusal = ""  # set: DSPK<n> answers ERR with it
         self._tok_countdown: List[Optional[int]] = [None] * 5
@@ -360,13 +361,17 @@ class FakeSource:
         self.calls.append("close")
 
 
-def build_simulated_engine(options=None):
+def build_simulated_engine(options=None, line_max=None):
     from control.laser_engine_v2 import LaserEngineV2
     from control.laser_engine_v2_link import EngineLink
 
     fake, source = FakeEngine(tok_delay_polls=3), FakeSource()
     engine = LaserEngineV2(
-        link_factory=lambda: EngineLink(fake), source_factory=lambda: source, options=options, serial_number="SIMULATED"
+        link_factory=lambda: EngineLink(fake),
+        source_factory=lambda: source,
+        options=options,
+        serial_number="SIMULATED",
+        line_max=line_max,
     )
     engine.sim_engine, engine.sim_source = fake, source  # test / demo access
     engine.simulated = True  # the fake source's limits must not overwrite the machine's saved 560 settings

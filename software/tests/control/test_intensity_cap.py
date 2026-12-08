@@ -5,6 +5,8 @@ scale) and limits intensity to max_output*100 percent: in the GUI controls
 and when illumination is actually applied.
 """
 
+import threading
+import time
 from unittest.mock import MagicMock
 
 import pytest
@@ -343,7 +345,7 @@ def test_a_laser_that_cannot_be_lowered_is_turned_off(disk_live, monkeypatch):
 def test_the_x_light_button_announces_widefield_before_it_moves_the_disk(qtbot, monkeypatch):
     order = []
     stub = MagicMock(disk_position_state=1)
-    stub.signal_entering_widefield.emit.side_effect = lambda: order.append("limit")
+    stub.prepare_for_widefield.side_effect = lambda: order.append("limit") or True
     monkeypatch.setattr(
         control.widgets.utils, "threaded_operation_helper", lambda *a, **kw: order.append(kw["position"])
     )
@@ -351,6 +353,82 @@ def test_the_x_light_button_announces_widefield_before_it_moves_the_disk(qtbot, 
     stub.disk_position_state = 0
     control.widgets.SpinningDiskConfocalWidget.toggle_disk_position(stub)
     assert order == ["limit", 0, 1]
+
+
+def test_the_x_light_disk_stays_in_when_the_laser_cannot_be_lowered(monkeypatch):
+    stub = MagicMock(disk_position_state=1)
+    stub.prepare_for_widefield.return_value = False
+    move = MagicMock()
+    monkeypatch.setattr(control.widgets.utils, "threaded_operation_helper", move)
+    control.widgets.SpinningDiskConfocalWidget.toggle_disk_position(stub)
+    move.assert_not_called()
+    stub.enable_all_buttons.assert_called_with(True)
+
+
+def test_the_dragonfly_disk_stays_in_when_the_laser_cannot_be_lowered():
+    stub = MagicMock(confocal_mode=True)
+    stub.prepare_for_widefield.return_value = False
+    control.widgets.DragonflyConfocalWidget.toggle_confocal_mode(stub)
+    stub.dragonfly.set_modality.assert_not_called()
+    stub.signal_toggle_confocal_widefield.emit.assert_not_called()
+    assert stub.confocal_mode is True
+
+
+def test_the_disk_cannot_be_switched_during_an_acquisition(qtbot):
+    from control.serial_peripherals import XLight_Simulation
+
+    widget = control.widgets.SpinningDiskConfocalWidget(XLight_Simulation())
+    qtbot.addWidget(widget)
+    widget.set_acquisition_running(True)
+    widget.enable_all_buttons(True)  # another control's move ended during the run
+    assert not widget.btn_toggle_widefield.isEnabled() and widget.btn_toggle_motor.isEnabled()
+    widget.set_acquisition_running(False)
+    assert widget.btn_toggle_widefield.isEnabled()
+
+
+def test_an_intensity_chosen_in_confocal_mode_is_not_sent_after_the_laser_was_lowered(disk_live, monkeypatch):
+    """The acquisition worker is between choosing 60 % and sending it when the disk is switched."""
+    disk_live.toggle_confocal_widefield(True)
+    disk_live.currentConfiguration = _acquisition_channel("Fluorescence 405 nm Ex", intensity=60.0)
+    chosen, real_cap = threading.Event(), disk_live.get_intensity_cap_percent
+
+    def cap(config):
+        value = real_cap(config)
+        if threading.current_thread() is worker:
+            chosen.set()
+            time.sleep(0.3)
+        return value
+
+    monkeypatch.setattr(disk_live, "get_intensity_cap_percent", cap)
+    worker = threading.Thread(target=disk_live.update_illumination)
+    worker.start()
+    assert chosen.wait(5)
+    assert disk_live.prepare_for_widefield()
+    worker.join(5)
+    assert disk_live.sent == [(405, 60.0), (405, 10.0)]
+
+
+def test_a_limit_below_the_lowest_power_keeps_the_laser_off_in_widefield(disk_live, monkeypatch):
+    # a calibrated source that jumps on at 12 %: asked for 10 % it would give 12 %
+    monkeypatch.setattr(
+        disk_live.microscope.illumination_controller, "describe_intensity", lambda w: {"lowest_percent": 12.0}
+    )
+    disk_live.currentConfiguration = _acquisition_channel("Fluorescence 405 nm Ex", intensity=60.0)
+    disk_live.update_illumination()
+    disk_live.toggle_confocal_widefield(True)
+    disk_live.update_illumination()
+    assert disk_live.sent == [(405, 0.0), (405, 60.0)]
+
+
+def test_a_script_going_back_to_confocal_gets_the_channels_own_intensity(disk_live, monkeypatch):
+    microscope = disk_live.microscope
+    monkeypatch.setattr(microscope, "live_controller", disk_live)
+    monkeypatch.setattr(microscope.addons, "dragonfly", None)
+    monkeypatch.setattr(microscope.addons, "xlight", MagicMock())
+    disk_live.currentConfiguration = _acquisition_channel("Fluorescence 405 nm Ex", intensity=60.0)
+    microscope.set_confocal_mode(False)
+    microscope.set_confocal_mode(True)
+    assert disk_live.sent[-1] == (405, 60.0) and disk_live.sent[0] == (405, 10.0)
 
 
 @pytest.mark.parametrize("value", [0, -1, 101, "10 %", None, True])

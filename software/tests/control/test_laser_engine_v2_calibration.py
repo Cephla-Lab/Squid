@@ -620,3 +620,33 @@ def test_the_test_beam_holds_the_560_in_use_until_it_is_turned_off(instrument):
     session.test_beam_off(target)
     instrument.engine.poll_once()
     assert not instrument.engine._line3_held() and not instrument.fake.shut_open
+
+
+def test_a_meter_failure_while_preparing_lets_the_line_go(instrument):
+    side = EngineCalibration(instrument.illumination)
+    target = next(
+        t for t in side.targets(instrument.illumination.config_repo.get_illumination_config()) if t.engine_line == 3
+    )
+    instrument.engine.set_source_power_mw(300.0)
+
+    def keepalive():
+        if instrument.engine._line3_held():
+            raise PowerMeterError("unplugged")
+
+    with pytest.raises(PowerMeterError):
+        side.prepare(target, lambda *a: None, keepalive, lambda: False)
+    assert not instrument.engine._line3_held()
+
+
+def test_no_light_when_the_tec_drifts_while_the_level_is_set():
+    from types import SimpleNamespace
+    from squid.intensity_calibration_run import _Measurer
+
+    events, temperatures = [], iter(["", "L1 TEC at 20.0 C", "L1 TEC at 21.0 C", "", ""])
+    output = SimpleNamespace(settling=lambda: next(temperatures))
+    sweep = SimpleNamespace(
+        output=output, clock=lambda: 0.0, cancelled=lambda: False, _fed_read=lambda: 0.0, sleep=lambda s: None
+    )
+    sweep._wait_settled = lambda begin: _Measurer._wait_settled(sweep, begin)
+    _Measurer._set_level_settled(sweep, lambda: events.append("set"))
+    assert events == ["set", "set"] and next(temperatures, "used up") == "used up"

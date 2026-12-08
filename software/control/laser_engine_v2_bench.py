@@ -503,7 +503,7 @@ class BenchWindow(QMainWindow):
 
     def _build_engine(self, options: EngineOptions) -> LaserEngineV2:
         if self.simulate_cb.isChecked():
-            return build_simulated_engine(options)
+            return build_simulated_engine(options, line_max=parse_line_max(control._def.LASER_ENGINE_LINE_MAX))
         device = self.port_combo.currentData()
         if not device:
             raise RuntimeError("no Teensy port selected (Refresh, or tick Simulate)")

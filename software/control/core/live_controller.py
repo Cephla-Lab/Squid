@@ -71,6 +71,9 @@ class LiveController(QObject):
         # Confocal mode state - when True, use confocal_override from acquisition configs
         self._confocal_mode: bool = False
         self._entering_widefield: bool = False  # the disk is on its way out: the widefield limit already applies
+        # Choosing a laser intensity and sending it are one step, so that one chosen in confocal mode is never sent after
+        # prepare_for_widefield() has lowered the laser (the acquisition worker, the control server and the GUI)
+        self._laser_level_lock = threading.RLock()
 
     # ─────────────────────────────────────────────────────────────────────────────
     # Illumination config helpers
@@ -127,23 +130,61 @@ class LiveController(QObject):
             return 100.0
         return float(control._def.WIDEFIELD_MAX_INTENSITY_PERCENT)
 
-    def prepare_for_widefield(self) -> None:
-        """Call before the disk moves out: lowers the current laser channel to the widefield limit first, so the sample
-        never gets the confocal power without the disk. The limit then stays until toggle_confocal_widefield() reports
-        the new mode (a disk move that failed leaves the disk's position unknown). Never raises."""
-        self._entering_widefield = True
-        config = self.currentConfiguration
-        if config is None or self._is_led_matrix():
+    def _send_laser_intensity(self, wavelength: int) -> float:
+        """Send the current laser channel's intensity, held to its cap; returns what was sent. A calibrated source that
+        jumps on at a power above the widefield limit cannot go that low: it stays at 0 in widefield."""
+        with self._laser_level_lock:
+            config = self.currentConfiguration
+            intensity = config.illumination_intensity
+            cap = self.get_intensity_cap_percent(config)
+            if intensity > cap:
+                self._log.warning(
+                    f"Clamping illumination intensity for '{config.name}' from {intensity}% to {cap}% "
+                    "(channel max output, or the widefield limit)"
+                )
+                intensity = cap
+            limit = self._widefield_limit_percent()
+            if intensity > 0 and limit < 100.0:
+                lowest = float(self.get_intensity_description(config).get("lowest_percent", 0.0))
+                if lowest > limit:
+                    self._log.warning(
+                        f"'{config.name}' stays off in widefield: its lowest power ({lowest:g}%) is above the widefield "
+                        f"limit ({limit:g}%)"
+                    )
+                    intensity = 0.0
+            self.microscope.illumination_controller.set_intensity(wavelength, intensity)
+            return intensity
+
+    def _apply_widefield_limit(self) -> None:
+        """Send the current laser channel's intensity for the current mode. Nothing to do without a widefield limit."""
+        if control._def.WIDEFIELD_MAX_INTENSITY_PERCENT >= 100.0 or self.currentConfiguration is None:
             return
-        wavelength = self._get_illumination_wavelength()
-        cap = self.get_intensity_cap_percent(config)
-        if not wavelength or config.illumination_intensity <= cap:
-            return
+        wavelength = None if self._is_led_matrix() else self._get_illumination_wavelength()
+        if wavelength:
+            self._send_laser_intensity(wavelength)
+
+    def prepare_for_widefield(self) -> bool:
+        """Call before the disk moves out, and move it only on True: lowers the current laser channel to the widefield
+        limit first, so the sample never gets the confocal power without the disk. The limit then stays until
+        toggle_confocal_widefield() reports the new mode (a disk move that failed leaves the disk's position unknown).
+        False, with the light off and still in confocal mode, when the laser could not be lowered. Never raises."""
+        with self._laser_level_lock:
+            self._entering_widefield = True
+            try:
+                self._apply_widefield_limit()
+                return True
+            except Exception:
+                self._log.exception("Could not lower the laser to the widefield limit: staying in confocal mode")
+                self._entering_widefield = False
         try:
-            self.microscope.illumination_controller.set_intensity(wavelength, cap)
-        except Exception:
-            self._log.exception("Could not lower the laser to the widefield limit: turning it off")
             self.turn_off_illumination()
+        except Exception:
+            self._log.exception("Could not turn the laser off either")
+        return False
+
+    def reapply_laser_intensity(self) -> None:
+        """After a mode change without the GUI (which selects the channel again): the limit may have gone."""
+        self._apply_widefield_limit()
 
     def get_intensity_description(self, channel_config: Optional["AcquisitionChannel"]) -> Dict[str, object]:
         """What a channel's intensity % means - power %, DAC % or the light source's own % - for the live controls
@@ -234,8 +275,9 @@ class LiveController(QObject):
         Args:
             confocal: Whether to enable confocal mode
         """
-        self._confocal_mode = bool(confocal)
-        self._entering_widefield = False
+        with self._laser_level_lock:
+            self._confocal_mode = bool(confocal)
+            self._entering_widefield = False
         self._log.info(f"Imaging mode set to: {'confocal' if self._confocal_mode else 'widefield'}")
 
     def is_confocal_mode(self) -> bool:
@@ -349,15 +391,15 @@ class LiveController(QObject):
             self._log.warning("update_illumination() called with no currentConfiguration")
             return
         illumination_source = self._get_illumination_source()
-        intensity = self.currentConfiguration.illumination_intensity
-        intensity_cap = self.get_intensity_cap_percent(self.currentConfiguration)
-        if intensity > intensity_cap:
-            self._log.warning(
-                f"Clamping illumination intensity for '{self.currentConfiguration.name}' from "
-                f"{intensity}% to {intensity_cap}% (channel max output, or the widefield limit)"
-            )
-            intensity = intensity_cap
         if self._is_led_matrix():
+            intensity = self.currentConfiguration.illumination_intensity
+            intensity_cap = self.get_intensity_cap_percent(self.currentConfiguration)
+            if intensity > intensity_cap:
+                self._log.warning(
+                    f"Clamping illumination intensity for '{self.currentConfiguration.name}' from "
+                    f"{intensity}% to {intensity_cap}% (channel max output)"
+                )
+                intensity = intensity_cap
             if self.microscope.addons.sci_microscopy_led_array:
                 # set color based on channel name
                 led_array = self.microscope.addons.sci_microscopy_led_array
@@ -411,7 +453,7 @@ class LiveController(QObject):
             # Laser/fluorescence illumination
             wavelength = self._get_illumination_wavelength()
             if wavelength:
-                self.microscope.illumination_controller.set_intensity(wavelength, intensity)
+                intensity = self._send_laser_intensity(wavelength)
                 if self.microscope.addons.nl5 and NL5_USE_DOUT:
                     self.microscope.addons.nl5.set_active_channel(NL5_WAVENLENGTH_MAP[wavelength])
                     if NL5_USE_AOUT:

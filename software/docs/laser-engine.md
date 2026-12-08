@@ -215,7 +215,7 @@ Squid's.
 | Start fails with `use_squid_laser_engine = True ... contradicts laser_engine = v2` | Remove `use_squid_laser_engine` (and `squid_laser_engine_sn`). |
 | Log: `use laser_engine = v1 (and laser_engine_sn) instead of use_squid_laser_engine ...` | A v1 machine on the legacy keys. It works; replace the keys when convenient. |
 | `laser engine: no USB device with serial number ...` | Wrong `laser_engine_sn`, or the engine is not powered or not connected. |
-| A line stays WARMING UP | Its TEC is not within 3 °C of its set-point yet (the line-3 heater: 0.5 °C), or is off or not answering (the tab gives the reason). It becomes READY by itself once the TEC is there. |
+| A line stays WARMING UP | Its TEC is not within 3 °C of its set-point yet (the line-3 heater: 0.5 °C), or is off or not answering (the tab gives the reason). On 400R / 400HP, engine firmware from before 2026-11-08 does not report the heater: line 3 stays WARMING UP until it is updated. It becomes READY by itself once the TEC is there. |
 | A line reads BLOCKED | Its TEC left its window while the line was on. Fix the cause, then **Reset faults**. |
 | Every line reads PAUSED | The cover interlock is open. The engine resumes the lines when it closes. |
 | Line 3 (DF) reads NEEDS KEY | Turn the 560 key off, then on. |

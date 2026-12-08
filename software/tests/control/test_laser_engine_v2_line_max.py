@@ -77,3 +77,14 @@ def test_df_line_3_is_limited_in_volts():
     engine.set_line_intensity(3, 100.0)
     assert _last_set(fake, 3) == 2.5
     assert engine.aom_percent_for_volts(2.5) == 100.0
+
+
+def test_the_simulated_engine_takes_the_limit_too():
+    from control.laser_engine_v2_sim import build_simulated_engine
+
+    engine = build_simulated_engine(line_max={2: 1.5})
+    engine.open()
+    try:
+        assert engine.poll_once().channels["L2"].max == 1.5
+    finally:
+        engine.close()
