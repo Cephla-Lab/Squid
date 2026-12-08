@@ -496,8 +496,18 @@ def test_after_a_gui_restart_the_held_panel_counts_from_when_the_run_went_held(q
     crashed.pid = 2**22 - 7
     manifest_io.write_manifest(run_dir, crashed)
 
+    # The first run's RunFinished is still queued here (nothing has run the event loop since the run ended): the
+    # reopened run takes the card before that event is handled, and the event must not hide the card again.
+    first_run = w.runner
+    ended = []
+    w.signal_run_finished.connect(lambda run_dir, outcome: ended.append((run_dir, outcome)))
     w.offer_recovery()
+    assert w.runner is not first_run
     qtbot.waitUntil(lambda: w.runner.state == RunnerState.HELD and not w.held_box.isHidden(), timeout=15000)
+    qtbot.waitUntil(lambda: ended == [(str(run_dir), "stopped")], timeout=5000)
+    # held_box is inside running_box: it is on screen only while the run card is.
+    assert not w.running_box.isHidden() and not w.held_box.isHidden()
+    assert w.state_label.text() != "Run stopped"
     assert w.runner.hold.reason == "recovered"
     assert w.runner.snapshot().held_at == crashed.held_at == manifest_io.read_manifest(run_dir).held_at
     since = time.strftime("%H:%M", time.localtime(crashed.held_at))

@@ -95,7 +95,7 @@ class FluidicsProtocolWidget(QFrame):
         self.runner: Optional[ProtocolRunner] = None
         self._resolved = None
         self._bridge = RunnerEventBridge(self)
-        self._bridge.event_received.connect(self._on_runner_event)
+        self._bridge.event_received.connect(self._on_bridge_event)
         self._current_step_kind: Optional[str] = None
         self._current_round = "—"
         self._current_sequence = "—"
@@ -293,13 +293,12 @@ class FluidicsProtocolWidget(QFrame):
             return
         state.save_ui_state(save_to=save_to, run_name=run_name)
         self._launch(
-            ProtocolRunner(
+            self._new_runner(
                 resolved,
                 run_dir,
                 imaging=self.imaging_port,
                 fluidics=self.fluidics_port,
                 run_name=run_name,
-                listener=self._bridge.listener,
             ),
             resolved,
         )
@@ -339,13 +338,12 @@ class FluidicsProtocolWidget(QFrame):
             protocol = load_protocol(os.path.join(run_dir, manifest_io.PROTOCOL_COPY_NAME))
             resolved = resolve_protocol(protocol, run_dir, fluidics=self.fluidics_port)
             fresh = manifest_io.read_manifest(run_dir)
-            runner = ProtocolRunner(
+            runner = self._new_runner(
                 resolved,
                 run_dir,
                 imaging=self.imaging_port,
                 fluidics=self.fluidics_port,
                 run_name=fresh.run_name,
-                listener=self._bridge.listener,
                 manifest=fresh,
             )
         except Exception as e:
@@ -355,6 +353,17 @@ class FluidicsProtocolWidget(QFrame):
         # run-lock apply to it, not to whatever protocol happened to be open.
         self.protocol_tab.set_protocol(protocol, os.path.join(run_dir, manifest_io.PROTOCOL_COPY_NAME))
         self._launch(runner, resolved)
+
+    def _new_runner(self, *args, **kwargs) -> ProtocolRunner:
+        """A runner whose events arrive together with the runner that sent them.
+
+        The events of every run come through one bridge, and an event can still be queued when its run is no
+        longer the one on the card: a recovered run can be launched before the RunFinished of the run before it
+        is handled. Without the sender, that event would hide the card of the new run."""
+        sender = []
+        runner = ProtocolRunner(*args, listener=lambda event: self._bridge.listener((sender, event)), **kwargs)
+        sender.append(runner)
+        return runner
 
     def _launch(self, runner: ProtocolRunner, resolved) -> None:
         self.runner = runner
@@ -411,6 +420,15 @@ class FluidicsProtocolWidget(QFrame):
         return self.runner.wait(0)
 
     # ---------- runner events (GUI thread via the bridge) ----------
+
+    def _on_bridge_event(self, sent) -> None:
+        sender, event = sent
+        runner = sender[0] if sender else None
+        if runner is self.runner:
+            self._on_runner_event(event)
+        elif runner is not None and isinstance(event, RunFinished):
+            # The run ended after another run took its place: record its end, and leave the card to the new run.
+            self._record_run_end(runner, event.outcome)
 
     def _on_runner_event(self, event) -> None:
         try:
@@ -568,17 +586,21 @@ class FluidicsProtocolWidget(QFrame):
         except Exception:
             return None
 
+    def _record_run_end(self, runner: ProtocolRunner, outcome: str) -> None:
+        """What the end of a run leaves behind whether or not the card still shows it: its reagent use and the
+        end of its entry in the acquisition history."""
+        totals, _last = reagent_totals(runner.manifest)
+        for port, ul in totals.items():
+            self._since_init_ul[port] = self._since_init_ul.get(port, 0.0) + ul
+        self.signal_run_finished.emit(str(runner.run_dir), outcome)
+
     def _finish(self, outcome: str) -> None:
-        if self.runner is not None:
-            totals, _last = reagent_totals(self.runner.manifest)
-            for port, ul in totals.items():
-                self._since_init_ul[port] = self._since_init_ul.get(port, 0.0) + ul
         self.protocol_tab.set_run_locked(False)
         self.protocol_tab.highlight_row(None)
         self.state_label.setText(f"Run {outcome}")
         self.signal_acquisition_started.emit(False)
         if self.runner is not None:
-            self.signal_run_finished.emit(str(self.runner.run_dir), outcome)
+            self._record_run_end(self.runner, outcome)
         self.signal_run_notification.emit(f"Fluidics protocol run {outcome} ({self.folder_label.text()})")
         self._set_run_visible(False)
         self._refresh_idle()
