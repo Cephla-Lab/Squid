@@ -3894,12 +3894,13 @@ class HighContentScreeningGui(QMainWindow):
                 f"Failed to restart the application.\n\nError: {e}\n\n"
                 "The application will now close. Please restart manually.",
             )
-            # Still quit since hardware is already cleaned up
-            QApplication.instance().quit()
+            # Still exit since hardware is already cleaned up
+            QApplication.exit(0)
             return
 
-        # Quit the application
-        QApplication.instance().quit()
+        # exit(), not quit(): on Qt 6 quit() first closes every window, so closeEvent would ask "Are you sure you want to
+        # exit?" (and clean up a second time) while the new process finds the single-instance lock still held.
+        QApplication.exit(0)
 
     def _cleanup_common(self, for_restart: bool = False):
         """Common cleanup logic shared between closeEvent and restart.
