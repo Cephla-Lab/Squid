@@ -806,3 +806,114 @@ def test_same_size_frames_keep_the_zoom(zoomed_on_a_crop_region):
 
     (x0, x1), _ = win._active_view().viewRange()
     assert (x0, x1) == pytest.approx((100, 200), abs=1)
+
+
+@pytest.fixture
+def clickable_sensor(qtbot):
+    """A shown window with a 1920 x 1080 frame. Returns the window and a function that clicks on a point of the
+    image, with the mouse, and gives the size of a screen pixel on the image."""
+
+    def make(show_lut):
+        win = ImageDisplayWindow(show_LUT=show_lut)
+        qtbot.addWidget(win)
+        win.show()
+        qtbot.waitExposed(win)
+        win.display_image(np.zeros((1080, 1920), dtype=np.uint8))
+        QApplication.processEvents()
+        view = win._active_view()
+        graphics_view = win.graphics_widget.view.ui.graphicsView if show_lut else win.graphics_widget
+
+        def click(x, y):
+            target = graphics_view.mapFromScene(view.mapViewToScene(pg.Point(x, y)))
+            qtbot.mouseMove(graphics_view.viewport(), target)
+            qtbot.mouseClick(graphics_view.viewport(), Qt.LeftButton, pos=target)
+            return max(view.viewPixelSize())
+
+        return win, click
+
+    return make
+
+
+@pytest.mark.parametrize("show_lut", [False, True])
+def test_a_click_gives_its_point_of_the_image_while_points_are_selected(clickable_sensor, show_lut):
+    win, click = clickable_sensor(show_lut)
+    points = []
+    win.signal_point_selected.connect(lambda x, y: points.append((x, y)))
+    win.set_point_selection(True)
+
+    screen_pixel = click(700, 300)
+
+    assert len(points) == 1
+    assert points[0] == (pytest.approx(700, abs=screen_pixel), pytest.approx(300, abs=screen_pixel))
+
+
+def test_a_click_gives_no_point_unless_points_are_selected(clickable_sensor):
+    win, click = clickable_sensor(False)
+    points = []
+    win.signal_point_selected.connect(lambda x, y: points.append((x, y)))
+
+    click(700, 300)
+    win.set_point_selection(True)
+    win.set_point_selection(False)
+    click(700, 300)
+
+    assert points == []
+
+
+def test_a_click_beside_the_image_gives_no_point(clickable_sensor):
+    """The frame is wider than the square window: there is view above and below it."""
+    win, click = clickable_sensor(False)
+    points = []
+    win.signal_point_selected.connect(lambda x, y: points.append((x, y)))
+    win.set_point_selection(True)
+
+    click(700, -100)
+
+    assert points == []
+
+
+def test_the_cursor_is_a_cross_while_points_are_selected(image_display_window):
+    win = image_display_window
+
+    win.set_point_selection(True)
+    assert win._active_view().cursor().shape() == Qt.CrossCursor
+
+    win.set_point_selection(False)
+    assert win._active_view().cursor().shape() == Qt.ArrowCursor
+
+
+def test_a_selected_region_is_drawn_apart_from_the_region_outline(image_display_window):
+    """The focus display shows where the crop region is, and where Initialize will look for the spot."""
+    win = image_display_window
+    win.display_image(np.zeros((1080, 1920), dtype=np.uint8))
+    win.show_region_outline(192, 412, 1536, 256)
+
+    win.show_selected_region(100, 200, 1024, 224)
+
+    assert win.selected_region_item in win._active_view().addedItems
+    assert win.selected_region_item.isVisible()
+    assert win.selected_region_item.rect() == QRectF(100, 200, 1024, 224)
+    assert win.region_outline_item.rect() == QRectF(192, 412, 1536, 256)
+    assert win.selected_region_item.pen() != win.region_outline_item.pen()
+
+    win.hide_selected_region()
+
+    assert not win.selected_region_item.isVisible()
+    assert win.region_outline_item.isVisible()
+
+
+def test_a_selected_region_comes_with_the_first_frame_that_it_lies_on(image_display_window):
+    """Selecting starts with the frame of the crop region on screen: the area to search is drawn on the first frame
+    of the whole sensor, like the outline of the crop region, and stays hidden once it is no longer selected."""
+    win = image_display_window
+    win.display_image(np.zeros((256, 1536), dtype=np.uint8))
+
+    win.show_selected_region(360, 140, 1200, 800)
+    assert not win.selected_region_item.isVisible()
+
+    win.display_image(np.zeros((1080, 1920), dtype=np.uint8))
+    assert win.selected_region_item.isVisible()
+
+    win.hide_selected_region()
+    win.display_image(np.zeros((1080, 1920), dtype=np.uint8))
+    assert not win.selected_region_item.isVisible()

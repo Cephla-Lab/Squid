@@ -3817,6 +3817,8 @@ class LaserAutofocusSettingWidget(QWidget):
     signal_newAnalogGain = Signal(float)
     signal_apply_settings = Signal()
     signal_laser_spot_location = Signal(np.ndarray, float, float)
+    # (x, y, width, height) of the area that Initialize will search, while it is being selected; None when it is not
+    signal_initialize_region = Signal(object)
 
     def _recolour_background(self):
         palette = self.palette()
@@ -3840,6 +3842,8 @@ class LaserAutofocusSettingWidget(QWidget):
         self._recolour_background()
 
         self.spinboxes = {}
+        # The point of the sensor that was clicked while the initialize region is selected; None: none yet
+        self._initialize_centre = None
         self.init_ui()
         self.update_calibration_label()
 
@@ -3985,6 +3989,12 @@ class LaserAutofocusSettingWidget(QWidget):
         # Initialize button
         initialize_group = QFrame()
         initialize_layout = QVBoxLayout()
+        self.select_region_checkbox = QCheckBox("Select initialize region")
+        self.select_region_checkbox.setToolTip(
+            "Show the whole focus camera sensor, with the area that Initialize will look for the spot in.\n"
+            "Click on a spot on the frame to look only around it, in an area of the size of the laser AF crop."
+        )
+        initialize_layout.addWidget(self.select_region_checkbox)
         self.initialize_button = QPushButton("Initialize")
         theme.set_role(self.initialize_button, "action")
         initialize_layout.addWidget(self.initialize_button)
@@ -4030,6 +4040,10 @@ class LaserAutofocusSettingWidget(QWidget):
         self.full_sensor_checkbox.clicked.connect(self._show_the_full_sensor_live)
         # measurements and initialization put the crop region back on their own; the box follows the controller
         self.laserAutofocusController.signal_full_sensor_view_changed.connect(self.full_sensor_checkbox.setChecked)
+        self.select_region_checkbox.toggled.connect(self.select_initialize_region)
+        self.laserAutofocusController.signal_full_sensor_view_changed.connect(self._selection_needs_the_full_sensor)
+        for dimension in ("width", "height"):
+            self.spinboxes[dimension].valueChanged.connect(self._show_initialize_region)
 
     def _add_spinbox(
         self,
@@ -4091,6 +4105,35 @@ class LaserAutofocusSettingWidget(QWidget):
         if ticked and not self.liveController.is_live:
             self.toggle_live(True)
 
+    def select_initialize_region(self, selecting: bool) -> None:
+        """While selecting, the focus camera streams its whole sensor, live, with the area that Initialize will search
+        drawn on it: the one it searches by itself, until a click on the frame gives it a point to look around
+        (set_initialize_region_centre)."""
+        self._initialize_centre = None
+        if selecting:
+            self.laserAutofocusController.set_full_sensor_view(True)
+            self._show_the_full_sensor_live(True)
+        self._show_initialize_region()
+
+    def set_initialize_region_centre(self, x: float, y: float) -> None:
+        """A click on the frame of the whole sensor, at (x, y)."""
+        if self.select_region_checkbox.isChecked():
+            self._initialize_centre = (x, y)
+            self._show_initialize_region()
+
+    def _show_initialize_region(self) -> None:
+        region = None
+        if self.select_region_checkbox.isChecked():
+            # around a point, it has the size in the boxes, which Initialize applies
+            size = (int(self.spinboxes["width"].value()), int(self.spinboxes["height"].value()))
+            region = self.laserAutofocusController.initialize_region(self._initialize_centre, size)
+        self.signal_initialize_region.emit(region)
+
+    def _selection_needs_the_full_sensor(self, full_sensor: bool) -> None:
+        # on a frame of the crop region, a click is not a point of the sensor
+        if not full_sensor:
+            self.select_region_checkbox.setChecked(False)
+
     def set_acquisition_running(self, running: bool) -> None:
         """An acquisition reads these settings and owns the focus camera while it runs: nothing here can be changed
         until it finishes. When it starts, the live view stops and the camera goes back to the crop region.
@@ -4100,6 +4143,7 @@ class LaserAutofocusSettingWidget(QWidget):
         """
         self._controls.setEnabled(not running)
         if running:
+            self.select_region_checkbox.setChecked(False)
             self.stop_live()
 
     def toggle_characterization_mode(self, state):
@@ -4112,6 +4156,12 @@ class LaserAutofocusSettingWidget(QWidget):
         self.signal_newAnalogGain.emit(value)
 
     def update_values(self):
+        """The controller has other settings, as after a change of objective: show them. A selection of the initialize
+        region was made on the ones before, and ends."""
+        self.select_region_checkbox.setChecked(False)
+        self._show_values()
+
+    def _show_values(self):
         """Update all widget values from the controller properties"""
         self.clear_labels()
 
@@ -4174,11 +4224,11 @@ class LaserAutofocusSettingWidget(QWidget):
         }
         self.laserAutofocusController.set_laser_af_properties(updates)
         try:
-            self.laserAutofocusController.initialize_auto()
+            self.laserAutofocusController.initialize_auto(self._initialize_centre)
         finally:
             # Also when Initialize raises: the panel shows the state that the controller is left in, with the size of
             # the crop region that Initialize placed, which it fits to the sensor and to spot detection.
-            self.update_values()
+            self._show_values()
             self.signal_apply_settings.emit()
 
     def update_threshold_settings(self):

@@ -498,6 +498,8 @@ width: 1536
 height: 256
 
 # Area around the centre of the sensor where Initialize looks for the spot. It has no box in the panel.
+# With "Select initialize region" and a click on the frame, Initialize looks around the point clicked instead, in an
+# area of the size of the crop region.
 initialize_crop_width: 1200
 initialize_crop_height: 800
 

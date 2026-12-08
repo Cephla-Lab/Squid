@@ -1,11 +1,12 @@
-"""LaserAutofocusSettingWidget: the full-sensor live view, the size of the crop region, and the Apply button after
-Initialize."""
+"""LaserAutofocusSettingWidget: the full-sensor live view, the size of the crop region, the area that Initialize
+searches, and the Apply button after Initialize."""
 
 import pytest
 
 from control.models import LaserAFConfig
 from tests.control.laser_af_fixtures import (  # noqa: F401  (scope, controller and settings_panel are fixtures)
     CROP_REGION,
+    NO_SPOT,
     SETTINGS,
     SPOT_AT_THE_CENTRE,
     WHOLE_SENSOR,
@@ -14,6 +15,7 @@ from tests.control.laser_af_fixtures import (  # noqa: F401  (scope, controller 
     roi_frame,
     scope,
     settings_panel,
+    spots_image,
 )
 
 
@@ -26,7 +28,7 @@ def rig(settings_panel, controller):
 def test_failed_initialize_leaves_the_apply_button_disabled(rig, monkeypatch):
     """Apply-without-re-initialization only makes sense once Initialize has succeeded."""
     widget, controller = rig
-    monkeypatch.setattr(controller, "initialize_auto", lambda: False)
+    monkeypatch.setattr(controller, "initialize_auto", lambda centre=None: False)
 
     widget.initialize_button.click()
 
@@ -196,3 +198,149 @@ def test_the_panel_shows_the_crop_size_that_initialize_placed(rig, entered, plac
 
     assert controller.camera.get_region_of_interest()[2:] == placed
     assert (widget.spinboxes["width"].value(), widget.spinboxes["height"].value()) == placed
+
+
+# Settings with a crop region that lies on the 1920 x 1080 sensor of the simulated focus camera. Its centre is
+# (712, 812).
+SETTINGS_ON_THE_SENSOR = LaserAFConfig(x_offset=200, y_offset=700, width=1024, height=224)
+# one spot far from the centre of the sensor, where Initialize looks by itself
+SPOT_IN_A_CORNER = spots_image([(300.0, 1.0, 5.0)], shape=(1080, 1920), y_px=900)
+
+
+@pytest.fixture
+def selecting(rig):
+    """The panel with the initialize region being selected, as the main window uses it: the areas it is told to
+    draw (None: none)."""
+    widget, controller = rig
+    areas = []
+    widget.signal_initialize_region.connect(areas.append)
+
+    def select(crop_region_before=None, size=(1024, 224)):
+        if crop_region_before is not None:
+            controller.initialize_manual(crop_region_before)
+            widget.update_values()
+        widget.spinboxes["width"].setValue(size[0])
+        widget.spinboxes["height"].setValue(size[1])
+        widget.select_region_checkbox.setChecked(True)
+        return widget, controller, areas
+
+    return select
+
+
+def test_selecting_the_initialize_region_shows_the_whole_sensor_live(selecting):
+    widget, controller, _ = selecting(crop_region_before=SETTINGS_ON_THE_SENSOR)
+
+    assert controller.camera.get_region_of_interest() == WHOLE_SENSOR
+    assert widget.full_sensor_checkbox.isChecked()
+    assert controller.liveController.is_live
+    assert widget.btn_live.isChecked() and widget.btn_live.text() == "Stop Live"
+
+
+@pytest.mark.parametrize("crop_region_before", [None, SETTINGS_ON_THE_SENSOR])
+def test_before_a_click_the_area_shown_is_the_one_that_initialize_searches_by_itself(selecting, crop_region_before):
+    """The initialize crop of the settings, the stock 1200 x 800 here, around the centre of the sensor: wherever a
+    crop region is, and whatever the size in the boxes."""
+    _, _, areas = selecting(crop_region_before=crop_region_before)
+
+    assert areas[-1] == (360, 140, 1200, 800)
+
+
+def test_a_click_on_the_frame_moves_the_area_there(selecting):
+    widget, _, areas = selecting()
+
+    widget.set_initialize_region_centre(700.0, 300.0)
+
+    assert areas[-1] == (188, 188, 1024, 224)
+
+
+def test_the_area_follows_the_crop_size_in_the_boxes(selecting):
+    widget, _, areas = selecting()
+    widget.set_initialize_region_centre(700.0, 300.0)
+
+    widget.spinboxes["width"].setValue(800)
+    assert areas[-1] == (300, 188, 800, 224)
+
+    widget.spinboxes["height"].setValue(400)
+    assert areas[-1] == (300, 100, 800, 400)
+
+
+def test_a_click_does_nothing_unless_the_region_is_being_selected(rig):
+    widget, controller = rig
+    areas = []
+    widget.signal_initialize_region.connect(areas.append)
+    controller.get_new_frame = lambda: roi_frame(controller.camera, SPOT_IN_A_CORNER)
+
+    widget.set_initialize_region_centre(350.0, 880.0)
+    widget.initialize_button.click()
+
+    assert areas == []
+    assert not controller.is_initialized  # it looked around the centre of the sensor
+
+
+def test_initialize_searches_the_area_that_was_selected(selecting):
+    widget, controller, _ = selecting()
+    controller.get_new_frame = lambda: roi_frame(controller.camera, SPOT_IN_A_CORNER)
+    widget.set_initialize_region_centre(350.0, 880.0)
+
+    widget.initialize_button.click()
+
+    assert controller.is_initialized
+    assert controller.camera.get_region_of_interest() == (0, 788, 1024, 224)  # around the spot, at (300, 900)
+
+
+def test_the_selection_ends_when_initialize_has_placed_the_crop_region(selecting):
+    widget, controller, areas = selecting()
+    controller.get_new_frame = lambda: roi_frame(controller.camera, SPOT_IN_A_CORNER)
+    widget.set_initialize_region_centre(350.0, 880.0)
+
+    widget.initialize_button.click()
+
+    assert not widget.select_region_checkbox.isChecked()
+    assert areas[-1] is None
+
+
+def test_the_selection_stays_after_an_initialize_that_finds_no_spot(selecting):
+    """The camera is left on the whole sensor, with the area where it was: it can be moved and tried again."""
+    widget, controller, areas = selecting()
+    controller.get_new_frame = lambda: NO_SPOT
+    widget.set_initialize_region_centre(350.0, 880.0)
+
+    widget.initialize_button.click()
+
+    assert not controller.is_initialized
+    assert widget.select_region_checkbox.isChecked()
+    assert areas[-1] == (0, 768, 1024, 224)
+
+
+def test_unticking_the_option_forgets_the_point(selecting):
+    widget, _, areas = selecting()
+    widget.set_initialize_region_centre(700.0, 300.0)
+
+    widget.select_region_checkbox.setChecked(False)
+    assert areas[-1] is None
+
+    widget.select_region_checkbox.setChecked(True)
+    assert areas[-1] == (360, 140, 1200, 800)
+
+
+def test_leaving_the_full_sensor_view_ends_the_selection(selecting):
+    """A click on a frame of the crop region would not be a point of the sensor."""
+    widget, controller, areas = selecting(crop_region_before=SETTINGS_ON_THE_SENSOR)
+
+    widget.full_sensor_checkbox.setChecked(False)
+
+    assert controller.camera.get_region_of_interest() == (200, 700, 1024, 224)
+    assert not widget.select_region_checkbox.isChecked()
+    assert areas[-1] is None
+
+
+def test_a_change_of_objective_ends_the_selection(selecting, monkeypatch):
+    widget, controller, areas = selecting()
+    widget.set_initialize_region_centre(700.0, 300.0)
+    monkeypatch.setattr(controller._config_repo, "get_laser_af_config", lambda *args, **kwargs: None)
+
+    controller.on_settings_changed()
+    widget.update_values()
+
+    assert not widget.select_region_checkbox.isChecked()
+    assert areas[-1] is None

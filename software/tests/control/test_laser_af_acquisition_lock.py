@@ -74,6 +74,19 @@ def test_an_acquisition_takes_the_camera_back_to_the_crop_region(settings_panel,
     assert not settings_panel.full_sensor_checkbox.isChecked()
 
 
+def test_an_acquisition_ends_the_selection_of_the_initialize_region(settings_panel, controller):
+    """Without a crop region the camera stays on the whole sensor, where a click would go on moving the area."""
+    areas = []
+    settings_panel.signal_initialize_region.connect(areas.append)
+    settings_panel.select_region_checkbox.setChecked(True)
+    settings_panel.set_initialize_region_centre(700.0, 300.0)
+
+    settings_panel.set_acquisition_running(True)
+
+    assert not settings_panel.select_region_checkbox.isChecked()
+    assert areas[-1] is None
+
+
 def test_an_acquisition_stops_the_live_view_of_the_focus_camera(settings_panel, controller):
     settings_panel.btn_live.click()
     assert controller.liveController.is_live

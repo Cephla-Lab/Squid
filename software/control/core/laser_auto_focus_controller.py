@@ -199,13 +199,16 @@ class LaserAutofocusController(QObject):
         # Initialize with loaded config
         self.initialize_manual(config)
 
-    def initialize_auto(self) -> bool:
+    def initialize_auto(self, centre: Optional[Tuple[float, float]] = None) -> bool:
         """Automatically initialize laser autofocus by finding the spot and calibrating.
 
         This method:
-        1. Finds the laser spot on full sensor
+        1. Finds the laser spot on the sensor, in the area of initialize_region
         2. Sets up ROI around the spot
         3. Calibrates pixel-to-um conversion using two z positions
+
+        Args:
+            centre: The point of the sensor, (x, y), to look for the spot around. Without one, see initialize_region.
 
         Returns:
             bool: True if initialization successful, False if any step fails
@@ -232,13 +235,7 @@ class LaserAutofocusController(QObject):
 
         # Find initial spot position
         with self._af_laser_on():
-            result = self._get_laser_spot_centroid(
-                remove_background=True,
-                use_center_crop=(
-                    self.laser_af_properties.initialize_crop_width,
-                    self.laser_af_properties.initialize_crop_height,
-                ),
-            )
+            result = self._get_laser_spot_centroid(remove_background=True, search_region=self.initialize_region(centre))
         if result is None:
             self._log.error("Failed to find laser spot during initialization")
             return False
@@ -263,6 +260,34 @@ class LaserAutofocusController(QObject):
 
         self.is_initialized = True
         return True
+
+    def initialize_region(
+        self, centre: Optional[Tuple[float, float]] = None, size: Optional[Tuple[int, int]] = None
+    ) -> Tuple[int, int, int, int]:
+        """The area of the sensor that Initialize looks for the spot in, as (x, y, width, height).
+
+        - Without a centre: the initialize crop of the settings (initialize_crop_width x initialize_crop_height),
+          around the centre of the sensor.
+        - Around `centre`, a point selected on the frame: an area of the size of the crop region, so the point
+          chooses one reflection among those on the sensor.
+
+        It lies on the sensor.
+
+        Args:
+            centre: The point of the sensor, (x, y), to look around.
+            size: (width, height) of a crop region that is not in the settings yet, as in the boxes of the panel.
+        """
+        sensor_width, sensor_height = self.camera.get_resolution()
+        settings = self.laser_af_properties
+        if centre is None:
+            centre = (sensor_width / 2, sensor_height / 2)
+            width, height = settings.initialize_crop_width, settings.initialize_crop_height
+        else:
+            width, height = size if size is not None else (settings.width, settings.height)
+        width, height = min(int(width), sensor_width), min(int(height), sensor_height)
+        x = int(min(max(centre[0] - width / 2, 0), sensor_width - width))
+        y = int(min(max(centre[1] - height / 2, 0), sensor_height - height))
+        return x, y, width, height
 
     def _crop_region_around(self, x: float, y: float) -> dict:
         """The crop region for a spot at (x, y) of the sensor: of the size in the settings and centred on the spot,
@@ -796,12 +821,17 @@ class LaserAutofocusController(QObject):
         return self.camera.read_frame()
 
     def _get_laser_spot_centroid(
-        self, remove_background: bool = False, use_center_crop: Optional[Tuple[int, int]] = None
+        self, remove_background: bool = False, search_region: Optional[Tuple[int, int, int, int]] = None
     ) -> Optional[Tuple[float, float]]:
         """Get the centroid location of the laser spot.
 
         Averages multiple measurements to improve accuracy. The number of measurements
         is controlled by LASER_AF_AVERAGING_N.
+
+        Args:
+            remove_background: Remove the background with a top-hat filter before detection
+            search_region: (x, y, width, height) of the part of the frame to look for the spot in. The spot is
+                returned where it is on the whole frame.
 
         Returns:
             Optional[Tuple[float, float]]: (x,y) coordinates of spot centroid, or None if detection fails
@@ -822,10 +852,15 @@ class LaserAutofocusController(QObject):
                     continue
 
                 self.image = self.last_frame = image  # store for debugging # TODO: add to return instead of storing
-                full_height, full_width = image.shape[:2]
 
-                if use_center_crop is not None:
-                    image = utils.crop_image(image, use_center_crop[0], use_center_crop[1])
+                left, top = 0, 0
+                if search_region is not None:
+                    # Spot detection refuses a spot that is closer than its y window to the top or the bottom of its
+                    # frame. It is given that many rows more than the region, so a spot anywhere in it is found.
+                    region_x, region_y, region_width, region_height = search_region
+                    left, top = region_x, max(region_y - self.laser_af_properties.y_window, 0)
+                    bottom = region_y + region_height + self.laser_af_properties.y_window
+                    image = image[top:bottom, left : left + region_width]
 
                 if remove_background:
                     # remove background using top hat filter
@@ -853,12 +888,7 @@ class LaserAutofocusController(QObject):
                     )
                     continue
 
-                if use_center_crop is not None:
-                    # back to full-frame coordinates; the crop is clamped to the frame when it is larger
-                    crop_left, crop_top = utils.center_crop_origin(full_width, full_height, *use_center_crop)
-                    x, y = result[0] + crop_left, result[1] + crop_top
-                else:
-                    x, y = result
+                x, y = result[0] + left, result[1] + top  # on the frame as it was read
 
                 if (
                     self.laser_af_properties.has_reference
@@ -883,9 +913,11 @@ class LaserAutofocusController(QObject):
                 )
                 continue
 
-        # optionally display the image; there is none when the last frame could not be read
+        # optionally display the image; there is none when the last frame could not be read. The frame as it was
+        # read, not the part of it that was searched: the display of the whole sensor takes the clicks for the place
+        # to search.
         if control._def.LASER_AF_DISPLAY_SPOT_IMAGE and image is not None:
-            self.image_to_display.emit(image)
+            self.image_to_display.emit(self.image)
 
         # Check if we got enough successful detections
         if successful_detections <= 0:

@@ -75,7 +75,8 @@ def initialize_on(laser_af, monkeypatch):
     """Run Initialize on an image of the whole sensor, for an objective that has no settings yet: the .ini gives the
     defaults. Returns whether it succeeded and what it saved to the profile."""
 
-    def initialize(sensor, initialize_crop=None, resolution=None, **settings):
+    def initialize(sensor, initialize_crop=None, resolution=None, centre=None, **settings):
+        """centre: the point of the sensor that Initialize is told to look around, as selected on the frame."""
         monkeypatch.setattr(control._def, "LASER_AF_CROP_WIDTH", 1024)
         # tall enough for spot detection's y window (96 rows either side of the spot), and not the stock 256
         monkeypatch.setattr(control._def, "LASER_AF_CROP_HEIGHT", 224)
@@ -90,7 +91,7 @@ def initialize_on(laser_af, monkeypatch):
             spot_detection_mode=SpotDetectionMode.SINGLE, laser_af_averaging_n=1, **settings
         )
         laser_af.get_new_frame = lambda: roi_frame(laser_af.camera, sensor)
-        return laser_af.initialize_auto(), saved
+        return laser_af.initialize_auto(centre), saved
 
     return initialize
 
@@ -143,6 +144,119 @@ def test_initialize_takes_the_crop_region_and_the_search_area_from_the_settings(
     assert laser_af.camera.get_region_of_interest() == (0, 340, 800, 400)
     assert (saved[-1].width, saved[-1].height) == (800, 400)
     assert (saved[-1].initialize_crop_width, saved[-1].initialize_crop_height) == (1800, 1000)
+
+
+# ─── The area that Initialize searches: the initialize crop, or around a point selected on the frame ───
+
+
+def test_without_a_point_initialize_searches_the_initialize_crop_around_the_centre_of_the_sensor(laser_af):
+    """Whatever the size of the crop region is, in the settings or in the boxes of the panel."""
+    laser_af.laser_af_properties = LaserAFConfig(initialize_crop_width=1200, initialize_crop_height=800)
+
+    assert laser_af.initialize_region() == (360, 140, 1200, 800)
+    assert laser_af.initialize_region(size=(1024, 224)) == (360, 140, 1200, 800)
+
+
+def test_the_initialize_crop_that_is_searched_is_no_larger_than_the_sensor(laser_af):
+    laser_af.laser_af_properties = LaserAFConfig(initialize_crop_width=2800, initialize_crop_height=1800)
+
+    assert laser_af.initialize_region() == WHOLE_SENSOR
+
+
+@pytest.mark.parametrize(
+    "centre, size, region",
+    [
+        ((700, 300), (1024, 224), (188, 188, 1024, 224)),  # around the point
+        ((100, 50), (1024, 224), (0, 0, 1024, 224)),  # moved onto the sensor
+        ((1900, 1070), (1024, 224), (896, 856, 1024, 224)),
+        ((700, 300), (4000, 3000), WHOLE_SENSOR),  # no larger than the sensor
+    ],
+)
+def test_around_a_point_initialize_searches_an_area_of_the_size_of_the_crop_region(laser_af, centre, size, region):
+    assert laser_af.initialize_region(centre, size) == region
+
+
+def test_around_a_point_the_area_has_the_size_of_the_crop_region_of_the_settings(laser_af):
+    """Without a size that is not in the settings yet, as the boxes of the panel have."""
+    laser_af.laser_af_properties = LaserAFConfig(width=800, height=400)
+
+    assert laser_af.initialize_region((700, 300)) == (300, 100, 800, 400)
+
+
+@pytest.mark.parametrize(
+    "spot_x, spot_y, found",
+    [
+        # the area is 1024 x 224 around (960, 540): columns 448 to 1471, rows 428 to 651
+        (480.0, 540, True),  # spot detection needs its x window, 20 px, left of the spot
+        (430.0, 540, False),
+        (1460.0, 540, True),
+        (1490.0, 540, False),
+        # spot detection refuses a spot less than its y window from the edge of its frame: the frame it is given
+        # has those rows more than the area, so a spot near the top or the bottom of the area is found
+        (960.0, 432, True),
+        (960.0, 420, False),
+        (960.0, 648, True),
+        (960.0, 660, False),
+    ],
+)
+def test_initialize_finds_a_spot_anywhere_in_the_area_around_the_point_and_none_outside(
+    laser_af, initialize_on, spot_x, spot_y, found
+):
+    sensor = spots_image([(spot_x, 1.0, 5.0)], shape=(1080, 1920), y_px=spot_y)
+
+    succeeded, _ = initialize_on(sensor, centre=(960, 540))
+
+    assert succeeded is found
+
+
+@pytest.mark.parametrize("spot_y, found", [(150, True), (130, False), (930, True), (950, False)])
+def test_initialize_finds_a_spot_near_the_top_and_the_bottom_of_the_initialize_crop(initialize_on, spot_y, found):
+    """Rows 140 to 939 of the 1920 x 1080 sensor, for the stock 1200 x 800."""
+    sensor = spots_image([(960.0, 1.0, 5.0)], shape=(1080, 1920), y_px=spot_y)
+
+    succeeded, _ = initialize_on(sensor, initialize_crop=(1200, 800))
+
+    assert succeeded is found
+
+
+def test_the_frame_shown_after_a_search_is_the_whole_sensor(laser_af, initialize_on, recorded):
+    """Not the part of it that was searched: the display of the whole sensor takes the clicks for the place to
+    search, and Initialize leaves the camera on the whole sensor when it finds no spot."""
+    shown = recorded(laser_af.image_to_display)
+
+    succeeded, _ = initialize_on(NO_SPOT)
+
+    assert not succeeded
+    assert shown[-1].shape == (1080, 1920)
+
+
+def test_initialize_looks_around_the_point_it_is_given(laser_af, initialize_on):
+    """Far from the centre of the sensor, where it looks by itself."""
+    sensor = spots_image([(300.0, 1.0, 5.0)], shape=(1080, 1920), y_px=900)
+
+    succeeded, _ = initialize_on(sensor, centre=(350, 880))
+
+    assert succeeded
+    # centred on the spot, not on the point
+    assert laser_af.camera.get_region_of_interest() == (0, 788, 1024, 224)
+
+
+def test_initialize_looks_only_around_the_point_it_is_given(initialize_on):
+    """Not also where it looks by itself: the point chooses one reflection among those on the sensor."""
+    succeeded, _ = initialize_on(SPOT_AT_THE_CENTRE, centre=(350, 880))
+
+    assert not succeeded
+
+
+def test_initialize_finds_the_spot_in_an_area_that_was_moved_onto_the_sensor(laser_af, initialize_on):
+    """A point near the edge of the sensor: the spot is found where it is, not shifted by the part of the area that
+    did not fit."""
+    sensor = spots_image([(604.0, 1.0, 5.0)], shape=(1080, 1920), y_px=401)
+
+    succeeded, _ = initialize_on(sensor, centre=(100, 380))
+
+    assert succeeded
+    assert laser_af.camera.get_region_of_interest() == (88, 288, 1024, 224)
 
 
 @pytest.mark.parametrize(

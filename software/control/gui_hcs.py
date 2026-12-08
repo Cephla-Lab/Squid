@@ -1905,6 +1905,20 @@ class HighContentScreeningGui(QMainWindow):
 
             self.laserAutofocusController.signal_full_sensor_view_changed.connect(slot_full_sensor_view)
 
+            def slot_initialize_region(region):
+                # While the area that Initialize will search is being selected, it is drawn on the frame of the whole
+                # sensor, and a click on the frame moves it. None: it is not being selected.
+                self.imageDisplayWindow_focus.set_point_selection(region is not None)
+                if region is None:
+                    self.imageDisplayWindow_focus.hide_selected_region()
+                else:
+                    self.imageDisplayWindow_focus.show_selected_region(*region)
+
+            self.laserAutofocusSettingWidget.signal_initialize_region.connect(slot_initialize_region)
+            self.imageDisplayWindow_focus.signal_point_selected.connect(
+                self.laserAutofocusSettingWidget.set_initialize_region_centre
+            )
+
             self.streamHandler_focus_camera.signal_new_frame_received.connect(
                 self.liveController_focus_camera.on_new_frame
             )

@@ -592,7 +592,7 @@ def test_search_settings_and_success_window_are_applied_without_reinitialization
 
 def test_search_settings_and_success_window_are_applied_on_initialize(settings_widget, monkeypatch):
     widget, controller = settings_widget
-    monkeypatch.setattr(controller, "initialize_auto", lambda: True)
+    monkeypatch.setattr(controller, "initialize_auto", lambda centre=None: True)
 
     _change_the_search_settings_and_the_success_window(widget)
     widget.apply_and_initialize()
