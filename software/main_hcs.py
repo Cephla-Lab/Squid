@@ -60,7 +60,8 @@ if __name__ == "__main__":
     parser.add_argument(
         "--enable-python-exec",
         help="With --start-server: start with the MCP python_exec command enabled, without the confirmation dialog "
-        "(e.g. for an unattended relaunch). The control server still listens on localhost only.",
+        "(e.g. for an unattended relaunch). The control server listens on 127.0.0.1 by default; [GENERAL] "
+        "control_server_host in the machine ini can change that.",
         action="store_true",
     )
     parser.add_argument(

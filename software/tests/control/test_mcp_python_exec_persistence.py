@@ -74,6 +74,60 @@ def test_save_keep_refuses_an_unreadable_ini(tmp_path):
     assert ini.read_text() == "no section header\n"
 
 
+def test_save_keep_does_not_take_a_continuation_line_for_a_section(tmp_path):
+    # "    [not_a_section]" continues the value of notes; it is not a section boundary, so the key after it is found
+    # and replaced rather than a second one added (which would stop Squid starting with DuplicateOptionError)
+    ini = tmp_path / "configuration_test.ini"
+    ini.write_text("[GENERAL]\nnotes = example\n    [not_a_section]\nkeep_mcp_python_exec_enabled = True\n")
+    assert save_keep_python_exec_enabled(str(ini), False) is True
+    assert _saved_keep(ini) is False
+    assert ini.read_text().count("keep_mcp_python_exec_enabled") == 1
+    parser = ConfigParser()
+    parser.read(ini)
+    assert parser.get("GENERAL", "notes") == "example\n[not_a_section]"  # left as it was
+
+
+@pytest.mark.parametrize(
+    "old",
+    [
+        "keep_mcp_python_exec_enabled =\n    False\n",
+        "keep_mcp_python_exec_enabled = False\n    and more\n",
+        "keep_mcp_python_exec_enabled = False\n    [looks_like_a_section]\n",
+        "keep_mcp_python_exec_enabled = False\n\n# a comment\n    still the value\n",
+    ],
+)
+def test_save_keep_replaces_a_value_with_continuation_lines(tmp_path, old):
+    ini = tmp_path / "configuration_test.ini"
+    ini.write_text(f"[GENERAL]\ncamera_type = Default\n{old}other_key = 1\n\n[OTHER]\nx = 2\n")
+    assert save_keep_python_exec_enabled(str(ini), True) is True
+    assert _saved_keep(ini) is True  # not "True\nFalse", which start-up would not take as True
+    parser = ConfigParser()
+    parser.read(ini)
+    assert parser.get("GENERAL", "camera_type") == "Default" and parser.get("GENERAL", "other_key") == "1"
+    assert parser.get("OTHER", "x") == "2"
+
+
+def test_save_keep_writes_nothing_that_would_not_read_back(tmp_path, monkeypatch):
+    # Whatever the edit gets wrong, the ini is parsed before it is written and left as it was
+    import control.utils
+
+    ini = tmp_path / "configuration_test.ini"
+    original = "[GENERAL]\ncamera_type = Default\nkeep_mcp_python_exec_enabled = False\n"
+    ini.write_text(original)
+    edits = {
+        "duplicate key": lambda text, updates, comment: (text + "keep_mcp_python_exec_enabled = True\n", {}),
+        "wrong value": lambda text, updates, comment: (
+            text.replace("= False", "= True\n    False"),
+            {},
+        ),
+        "key missing": lambda text, updates, comment: ("[GENERAL]\ncamera_type = Default\n", {}),
+    }
+    for name, edit in edits.items():
+        monkeypatch.setattr(control.utils, "update_ini_text", edit)
+        assert save_keep_python_exec_enabled(str(ini), True) is False, name
+        assert ini.read_text() == original, name
+
+
 # --- the server ----------------------------------------------------------------------------------------------------
 
 

@@ -100,7 +100,7 @@ For unattended runs, where a script relaunches Squid after a crash and must not 
 - **Settings → Keep MCP Python Exec Enabled Across Restarts** (off by default). Saved as `keep_mcp_python_exec_enabled = True` in `[GENERAL]` of the machine `.ini`; every start then has python_exec on, with no dialog. Checking it also enables python_exec now (asking first if it is off). Unchecking **Enable MCP Python Exec** turns it off too; unchecking only **Keep...** leaves this session as it is.
 - `python3 main_hcs.py --start-server --enable-python-exec` for that one start (nothing is saved). `--enable-python-exec` needs `--start-server`.
 
-Either way Squid logs a warning at startup, the **Enable MCP Python Exec** checkbox shows it as on, and the server still listens on `127.0.0.1` only.
+Either way Squid logs a warning at startup and the **Enable MCP Python Exec** checkbox shows it as on. The server listens on `127.0.0.1` by default, but nothing enforces that: `control_server_host` in `[GENERAL]` of the machine `.ini` overrides it (e.g. `0.0.0.0` listens on every network interface, so anyone who can reach the port can run Python in Squid).
 
 ## Available Commands
 
