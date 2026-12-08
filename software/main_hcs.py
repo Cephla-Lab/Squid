@@ -100,7 +100,8 @@ if __name__ == "__main__":
 
     # Single-instance check before file logging or migration so a losing
     # second instance does not interleave log output or race the migration.
-    lock_result = acquire_single_instance_lock()
+    # --skip-init: restarted from inside Squid, and the old process may still be on its way out.
+    lock_result = acquire_single_instance_lock(wait_s=10.0 if args.skip_init else 0.0)
     if lock_result.lock is None:
         if lock_result.busy:
             QMessageBox.critical(
