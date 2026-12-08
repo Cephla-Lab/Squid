@@ -1109,7 +1109,7 @@ LASER_AF_INITIALIZE_CROP_HEIGHT = 800
 # laser_af_summary.json and the log.
 LASER_AF_SAVE_RECORD = False
 # With the record: also save the focus-camera frame of each laser AF call (laser_af_frames/<time point>/ in the
-# experiment folder): one 8-bit BMP per call, about 0.4 MB for a 1536 x 256 crop.
+# experiment folder): one BMP per call (a TIFF when the focus camera is not 8-bit), about 0.4 MB for a 1536 x 256 crop.
 LASER_AF_SAVE_FRAMES = False
 
 # An autofocus move that finds no spot can look for it in z, in 10 um steps: the lower limit first, then the upper.
@@ -1204,6 +1204,12 @@ SQUID_LASER_ENGINE_SN = None  # USB serial number; required when USE_SQUID_LASER
 # Resolved at startup together with the legacy keys above (_resolve_laser_engine); the code reads only these two.
 LASER_ENGINE = None
 LASER_ENGINE_SN = None  # the engine's USB serial number, every version (all digits is fine: matched as text)
+# v2: lower a line's maximum below the engine firmware's, in amps (DF line 3: volts), e.g. {"4": 1.5}; None = no change
+LASER_ENGINE_LINE_MAX = None
+
+# Spinning disk microscopes: the highest laser intensity (%) in widefield mode, where the disk no longer blocks most of the
+# light; 100 = no limit. Confocal mode and LED matrix channels are not limited.
+WIDEFIELD_MAX_INTENSITY_PERCENT = 100.0
 
 XLIGHT_SERIAL_NUMBER = "B00031BE"
 XLIGHT_SLEEP_TIME_FOR_WHEEL = 0.25
@@ -1859,6 +1865,15 @@ def _validate_objective_changer_flags(use_xeryon: bool, use_turret: bool) -> Non
         )
 
 
+def _validate_widefield_limit(value) -> float:
+    """widefield_max_intensity_percent from the machine .ini; raises ValueError for anything but a number in (0, 100]."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 < value <= 100:
+        raise ValueError(
+            f"widefield_max_intensity_percent = {value!r} in the machine .ini: a number above 0, up to 100"
+        )
+    return float(value)
+
+
 def _resolve_laser_engine(laser_engine, laser_engine_sn, use_squid_laser_engine, squid_laser_engine_sn) -> tuple:
     """(LASER_ENGINE, LASER_ENGINE_SN) from the machine .ini: laser_engine = v1 | v2 (blank / none = no engine) and
     laser_engine_sn, plus the legacy v1 keys use_squid_laser_engine / squid_laser_engine_sn. Raises ValueError for an
@@ -1947,14 +1962,15 @@ USE_JUPYTER_CONSOLE = False
 # MCP Control Server - allows external tools (like Claude Code) to control the microscope
 # When enabled, MCP-related menu items appear in Settings (Launch Claude Code, etc.)
 # The server itself starts on-demand when user clicks "Launch Claude Code" or enables it manually.
-# Security note: Server listens only on localhost (127.0.0.1).
-# The python_exec command is disabled by default and must be explicitly enabled in the GUI.
+# Security note: the server listens on localhost (127.0.0.1) unless control_server_host says otherwise.
+# The python_exec command is off by default: it is enabled in the GUI, with --enable-python-exec, or by
+# keep_mcp_python_exec_enabled (below).
 ENABLE_MCP_SERVER_SUPPORT = True  # Set to False to hide all MCP-related menu items
 CONTROL_SERVER_HOST = "127.0.0.1"
 CONTROL_SERVER_PORT = 5050
 # [GENERAL] keep_mcp_python_exec_enabled: when True, Squid starts with python_exec enabled, without the confirmation
 # dialog, so an unattended relaunch can carry on (Settings > Keep MCP Python Exec Enabled Across Restarts). Off by
-# default; only the value True turns it on. The server still listens on localhost only.
+# default; only the value True turns it on. Whoever can reach CONTROL_SERVER_HOST can then run Python in Squid.
 KEEP_MCP_PYTHON_EXEC_ENABLED = False
 ANTHROPIC_API_KEY = None  # Set via GUI (Settings > Set Anthropic API Key...)
 # An agent session locks the control panel (joystick, focus wheel), which needs controller firmware 1.8 or
@@ -2027,6 +2043,7 @@ if config_files:
         populate_class_from_dict(myclass, pop_items)
 
     _validate_objective_changer_flags(USE_XERYON, USE_OBJECTIVE_TURRET)
+    WIDEFIELD_MAX_INTENSITY_PERCENT = _validate_widefield_limit(WIDEFIELD_MAX_INTENSITY_PERCENT)
     LASER_ENGINE, LASER_ENGINE_SN = _resolve_laser_engine(
         LASER_ENGINE, LASER_ENGINE_SN, USE_SQUID_LASER_ENGINE, SQUID_LASER_ENGINE_SN
     )
@@ -2044,6 +2061,7 @@ else:
         log.info("load machine-specific configuration")
         exec(open(config_files[0]).read())
         _validate_objective_changer_flags(USE_XERYON, USE_OBJECTIVE_TURRET)
+        WIDEFIELD_MAX_INTENSITY_PERCENT = _validate_widefield_limit(WIDEFIELD_MAX_INTENSITY_PERCENT)
         LASER_ENGINE, LASER_ENGINE_SN = _resolve_laser_engine(
             LASER_ENGINE, LASER_ENGINE_SN, USE_SQUID_LASER_ENGINE, SQUID_LASER_ENGINE_SN
         )

@@ -60,8 +60,8 @@ if __name__ == "__main__":
     parser.add_argument(
         "--enable-python-exec",
         help="With --start-server: start with the MCP python_exec command enabled, without the confirmation dialog "
-        "(e.g. for an unattended relaunch). The control server listens on 127.0.0.1 by default; [GENERAL] "
-        "control_server_host in the machine ini can change that.",
+        "(e.g. for an unattended relaunch). Whoever can reach the control server (by default only this computer) can "
+        "then run Python in Squid.",
         action="store_true",
     )
     parser.add_argument(
@@ -72,6 +72,8 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.enable_python_exec and not args.start_server:
         parser.error("--enable-python-exec needs --start-server")
+    if args.enable_python_exec and not ENABLE_MCP_SERVER_SUPPORT:
+        parser.error("--enable-python-exec: MCP support is off (enable_mcp_server_support in the machine .ini)")
 
     # This GUI embeds several napari viewers (Live, Multichannel, Mosaic), each
     # backed by its own vispy/OpenGL canvas, in a single process. Multiple vispy
@@ -98,7 +100,8 @@ if __name__ == "__main__":
 
     # Single-instance check before file logging or migration so a losing
     # second instance does not interleave log output or race the migration.
-    lock_result = acquire_single_instance_lock()
+    # --skip-init: restarted from inside Squid, and the old process may still be on its way out.
+    lock_result = acquire_single_instance_lock(wait_s=10.0 if args.skip_init else 0.0)
     if lock_result.lock is None:
         if lock_result.busy:
             QMessageBox.critical(
@@ -205,6 +208,7 @@ if __name__ == "__main__":
             scan_coordinates=win.scanCoordinates,
             gui=win,
         )
+        win.control_server = control_server
         # Ensure clean shutdown of control server socket on app exit
         app.aboutToQuit.connect(control_server.stop)
 

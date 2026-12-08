@@ -245,9 +245,7 @@ def update_ini_text(text: str, updates: dict, comment: str):
 
     Sections and keys are found the way ConfigParser finds them (which is how Squid reads the file back): the
     section name is case-sensitive and may be followed by text (``[GENERAL] # note``), and a key may use ``=`` or
-    ``:``. Matching more loosely would edit a line Squid then ignores, or add a duplicate key it refuses to load.
-    Continuation lines (indented deeper than the key above them) belong to that key's value: one that looks like a
-    ``[section]`` is not a section, and replacing a value drops the old value's continuation lines."""
+    ``:``. Matching more loosely would edit a line Squid then ignores, or add a duplicate key it refuses to load."""
     from configparser import ConfigParser
 
     nl = "\r\n" if "\r\n" in text else "\n"
@@ -257,44 +255,18 @@ def update_ini_text(text: str, updates: dict, comment: str):
         mo = ConfigParser.SECTCRE.match(line.strip())
         return mo.group("header") if mo else None
 
-    # Walk the lines the way ConfigParser reads them: a non-blank line indented deeper than the option line above it
-    # continues that option's value (comments and blank lines in between don't end it), even when it looks like a
-    # [section] header or a key = value line.
-    headers = {}  # line index -> section name
-    continuation = {}  # option line index -> indices of its value's continuation lines
-    option_at = None  # line index of the option whose value the next deeper-indented line continues
-    indent_level = 0
-    for i, line in enumerate(lines):
-        stripped = line.strip()
-        if not stripped or stripped.startswith(("#", ";")):
-            continue
-        indent = len(line) - len(line.lstrip())
-        if option_at is not None and indent > indent_level:
-            continuation[option_at].append(i)
-            continue
-        indent_level = indent
-        name = section_of(line)
-        if name is not None:
-            headers[i] = name
-            option_at = None
-        elif re.match(r".*?[=:]", stripped):
-            option_at = i
-            continuation[i] = []
-        else:
-            option_at = None
-
-    start = next((i for i, name in headers.items() if name == "GENERAL"), None)
+    start = next((i for i, l in enumerate(lines) if section_of(l) == "GENERAL"), None)
     if start is None:
         raise ValueError("no [GENERAL] section in the ini")
-    end = next((i for i in headers if i > start), len(lines))
+    end = next((i for i in range(start + 1, len(lines)) if section_of(lines[i]) is not None), len(lines))
     options = {}  # lower-cased key -> (line index, old value), first occurrence wins
     for i in range(start + 1, end):
-        if i not in continuation:
+        if lines[i].lstrip().startswith(("#", ";")):
             continue
         mo = re.match(r"\s*(?P<key>.*?)\s*[=:]\s*(?P<value>.*)$", lines[i])
-        old = "\n".join([mo.group("value").strip()] + [lines[j].strip() for j in continuation[i]]).strip()
-        options.setdefault(mo.group("key").lower(), (i, old))
-    changes, missing, dropped = {}, [], []
+        if mo:
+            options.setdefault(mo.group("key").lower(), (i, mo.group("value").strip()))
+    changes, missing = {}, []
     for key, value in updates.items():
         if key.lower() in options:
             hit, old = options[key.lower()]
@@ -302,7 +274,6 @@ def update_ini_text(text: str, updates: dict, comment: str):
                 : len(lines[hit]) - len(lines[hit].lstrip())
             ]  # an indent change can make it a continuation
             lines[hit] = f"{indent}{key} = {value}"
-            dropped += continuation[hit]  # the old value's other lines would otherwise stay part of the new value
             changes[key] = (old, str(value))
         else:
             missing.append(key)
@@ -312,9 +283,7 @@ def update_ini_text(text: str, updates: dict, comment: str):
         while insert_at > start + 1 and lines[insert_at - 1].strip() == "":
             insert_at -= 1
         block = [f"# {comment}"] + [f"{k} = {updates[k]}" for k in missing]
-        lines[insert_at:insert_at] = block  # after every dropped line (those are non-blank and before end)
-    for i in sorted(dropped, reverse=True):
-        del lines[i]
+        lines[insert_at:insert_at] = block
     return nl.join(lines), changes
 
 
@@ -364,8 +333,8 @@ def write_ini_atomically(config, path: str):
 def save_general_ini_values(ini_path: Optional[str], updates: dict, comment: str) -> bool:
     """Set `updates` (key -> value) in [GENERAL] of the ini at ini_path, keeping every other line and comment, and
     write it with write_ini_atomically (the ini is either untouched or fully replaced; a read-only ini is refused).
-    A missing [GENERAL] is added. False, with the ini untouched, if there is no ini, it cannot be read or written, or
-    the edited text would not read back with these values (it is parsed before it is written).
+    A missing [GENERAL] is added. False, with the ini untouched, if there is no ini, it cannot be read or written, or the
+    edited text would not read back as the old settings plus `updates` (values continued on indented lines can do that).
     """
     if not ini_path:
         return False
@@ -380,12 +349,12 @@ def save_general_ini_values(ini_path: Optional[str], updates: dict, comment: str
         if not parser.has_section("GENERAL"):
             text = text + ("" if text.endswith("\n") or not text else "\n") + "\n[GENERAL]\n"
         new_text, _ = update_ini_text(text, updates, comment)
-        # Write only an ini that Squid reads back with exactly these values (no duplicate key, nothing left over)
-        check = ConfigParser()
-        check.read_string(new_text)
-        for key, value in updates.items():
-            if not check.has_option("GENERAL", key) or check.get("GENERAL", key) != str(value):
-                return False
+        new_parser = ConfigParser()
+        new_parser.read_string(new_text)
+        expected = {section: dict(parser.items(section, raw=True)) for section in parser.sections()}
+        expected.setdefault("GENERAL", dict(parser.defaults())).update({k.lower(): str(v) for k, v in updates.items()})
+        if {section: dict(new_parser.items(section, raw=True)) for section in new_parser.sections()} != expected:
+            return False
         write_ini_atomically(new_text, ini_path)
         return True
     except (OSError, UnicodeDecodeError, ConfigParserError, ValueError):

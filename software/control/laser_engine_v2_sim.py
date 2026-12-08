@@ -60,6 +60,10 @@ class FakeEngine:
             for lb, k, mx, tr in _DF_LINES
         ]
         self.tok = [False] * 5
+        # STAT? tec entries: every TEC on and at temperature; None = not reported (no firmware does that)
+        self.tec: Optional[List[dict]] = [dict(present=1, t=25.0, set=25.0, out=1) for _ in range(5)]
+        self.despecklers = [False, False]
+        self.despeckler_refusal = ""  # set: DSPK<n> answers ERR with it
         self._tok_countdown: List[Optional[int]] = [None] * 5
 
     # ---- serial-port surface -----------------------------------------------------------------------------------------
@@ -183,6 +187,7 @@ class FakeEngine:
                 "in": inputs,
                 "lines": lines,
                 "shutter": dict(present=1, src=self.shut_src, open=int(self.shut_open), fb_v=0.0),
+                **({} if self.tec is None else {"tec": self.tec}),
             }
         )
 
@@ -285,11 +290,18 @@ class FakeEngine:
                 self._shut_resume = False
             self.shut_open = want
             return "OK"
+        if key == "DSPK":
+            if self.despeckler_refusal:
+                return "ERR " + self.despeckler_refusal
+            self.despecklers[n - 1] = arg in ("1", "ON")
+            return "OK"
         if key == "TEC:OUT":
             if not self.lines[n - 1]["tok_req"]:
                 return "ERR timeout "
             if arg == "1" and not self.tok[n - 1]:
                 self._tok_countdown[n - 1] = self.tok_delay_polls
+            if self.tec is not None:
+                self.tec[n - 1]["out"] = int(arg == "1")
             return "OK CMD:REPLY=1@%d" % n
         return "ERR unknown command"
 
@@ -349,13 +361,17 @@ class FakeSource:
         self.calls.append("close")
 
 
-def build_simulated_engine(options=None):
+def build_simulated_engine(options=None, line_max=None):
     from control.laser_engine_v2 import LaserEngineV2
     from control.laser_engine_v2_link import EngineLink
 
     fake, source = FakeEngine(tok_delay_polls=3), FakeSource()
     engine = LaserEngineV2(
-        link_factory=lambda: EngineLink(fake), source_factory=lambda: source, options=options, serial_number="SIMULATED"
+        link_factory=lambda: EngineLink(fake),
+        source_factory=lambda: source,
+        options=options,
+        serial_number="SIMULATED",
+        line_max=line_max,
     )
     engine.sim_engine, engine.sim_source = fake, source  # test / demo access
     engine.simulated = True  # the fake source's limits must not overwrite the machine's saved 560 settings

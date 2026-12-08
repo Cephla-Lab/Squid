@@ -147,7 +147,9 @@ class LaserAFRecord:
                 folder = os.path.join(self._experiment_path, FRAMES_DIR, str(row["time_point"]))
                 os.makedirs(folder, exist_ok=True)
                 name = f"{row['region']}_{row['fov']}" + (f"_{row['channel']}" if row["channel"] else "")
-                iio.imwrite(os.path.join(folder, name.replace(" ", "_") + ".bmp"), frame)
+                # BMP holds 8-bit frames only; a 12- or 16-bit focus camera's frame goes to a TIFF.
+                ext = ".bmp" if getattr(frame, "dtype", None) == np.uint8 else ".tiff"
+                iio.imwrite(os.path.join(folder, name.replace(" ", "_") + ext), frame)
             except Exception as e:
                 self._frames_failed = True
                 _log.warning(f"Could not save a laser AF frame, no more are saved: {e}")

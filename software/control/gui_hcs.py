@@ -769,6 +769,7 @@ class HighContentScreeningGui(QMainWindow):
         self.slackSettingsDialog: Optional[SlackSettingsDialog] = None
         self.workflowRunnerDialog = None
         self.workflowRunner = None
+        self.control_server = None  # the MCP control server, set by main_hcs.py
 
         # Load Slack settings from cache
         load_slack_settings_from_cache()
@@ -1914,6 +1915,13 @@ class HighContentScreeningGui(QMainWindow):
                 )
 
         if ENABLE_SPINNING_DISK_CONFOCAL:
+            self.spinningDiskConfocalWidget.prepare_for_widefield = self.liveController.prepare_for_widefield
+            for signal, running in (
+                (self.multipointController.acquisition_preparing, True),
+                (self.multipointController.signal_acquisition_start, True),
+                (self.multipointController.acquisition_finished, False),
+            ):
+                signal.connect(lambda running=running: self.spinningDiskConfocalWidget.set_acquisition_running(running))
             self.spinningDiskConfocalWidget.signal_toggle_confocal_widefield.connect(
                 self.liveController.toggle_confocal_widefield
             )
@@ -2236,6 +2244,8 @@ class HighContentScreeningGui(QMainWindow):
                 on_restart=self.restart_application,
                 stage=self.stage,
             )
+            self._widefield_limit_applied = control._def.WIDEFIELD_MAX_INTENSITY_PERCENT
+            dialog.signal_config_changed.connect(self._reapply_widefield_limit)
             dialog.signal_config_changed.connect(self._update_ram_monitor_visibility)
             dialog.signal_config_changed.connect(
                 lambda: self.navigationWidget.set_click_to_move(control._def.ENABLE_CLICK_TO_MOVE)
@@ -2250,6 +2260,17 @@ class HighContentScreeningGui(QMainWindow):
             dialog.exec_()
         else:
             self.log.warning("No configuration file found")
+
+    def _reapply_widefield_limit(self) -> None:
+        """A changed widefield laser limit applies to the live channel at once; an acquisition takes it at its next channel
+        switch."""
+        limit = control._def.WIDEFIELD_MAX_INTENSITY_PERCENT
+        if not ENABLE_SPINNING_DISK_CONFOCAL or limit == self._widefield_limit_applied:
+            return
+        self._widefield_limit_applied = limit
+        config = self.liveControlWidget.currentConfiguration
+        if config is not None and not self.multipointController.acquisition_in_progress():
+            self.liveControlWidget.select_new_microscope_mode_by_name(config.name)
 
     def _setup_slack_notifier(self):
         """Initialize the Slack notifier and wire up connections."""
@@ -3964,6 +3985,17 @@ class HighContentScreeningGui(QMainWindow):
         protocol_name = getattr(getattr(resolved, "protocol", None), "name", None) or run_name
         self.historyRecorder.protocol_started(run_dir, run_name, protocol_name)
 
+    def _restart_args(self) -> list:
+        """The command of the new process: the original arguments and --skip-init. Without --enable-python-exec when
+        python_exec is off now: the operator has switched it off since."""
+        argv = list(sys.argv)
+        if self.control_server is not None and not self.control_server.is_python_exec_enabled():
+            # argparse also takes a shortened option (--enable)
+            argv = argv[:1] + [a for a in argv[1:] if len(a) <= 2 or not "--enable-python-exec".startswith(a)]
+        if "--skip-init" not in argv:
+            argv.append("--skip-init")
+        return [sys.executable] + argv
+
     def restart_application(self):
         """Restart the application with --skip-init flag.
 
@@ -3978,10 +4010,7 @@ class HighContentScreeningGui(QMainWindow):
 
         self.log.info("Restarting application with --skip-init...")
 
-        # Build new args list, preserving original arguments but adding --skip-init
-        args = [sys.executable] + sys.argv
-        if "--skip-init" not in args:
-            args.append("--skip-init")
+        args = self._restart_args()
 
         # Clean up hardware BEFORE spawning new process to release resources
         self._cleanup_for_restart()
@@ -3997,12 +4026,13 @@ class HighContentScreeningGui(QMainWindow):
                 f"Failed to restart the application.\n\nError: {e}\n\n"
                 "The application will now close. Please restart manually.",
             )
-            # Still quit since hardware is already cleaned up
-            QApplication.instance().quit()
+            # Still exit since hardware is already cleaned up
+            QApplication.exit(0)
             return
 
-        # Quit the application
-        QApplication.instance().quit()
+        # exit(), not quit(): on Qt 6 quit() first closes every window, so closeEvent would ask "Are you sure you want to
+        # exit?" (and clean up a second time) while the new process finds the single-instance lock still held.
+        QApplication.exit(0)
 
     def _cleanup_common(self, for_restart: bool = False):
         """Common cleanup logic shared between closeEvent and restart.

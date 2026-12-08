@@ -98,9 +98,11 @@ The `python_exec` command is disabled by default for security. To enable it:
 For unattended runs, where a script relaunches Squid after a crash and must not wait on the warning dialog, python_exec can be on from the start in two ways:
 
 - **Settings → Keep MCP Python Exec Enabled Across Restarts** (off by default). Saved as `keep_mcp_python_exec_enabled = True` in `[GENERAL]` of the machine `.ini`; every start then has python_exec on, with no dialog. Checking it also enables python_exec now (asking first if it is off). Unchecking **Enable MCP Python Exec** turns it off too; unchecking only **Keep...** leaves this session as it is.
-- `python3 main_hcs.py --start-server --enable-python-exec` for that one start (nothing is saved). `--enable-python-exec` needs `--start-server`.
+- `python3 main_hcs.py --start-server --enable-python-exec` for that one start (nothing is saved). `--enable-python-exec` needs `--start-server`. A restart from inside Squid keeps it, unless python_exec has been switched off since.
 
-Either way Squid logs a warning at startup and the **Enable MCP Python Exec** checkbox shows it as on. The server listens on `127.0.0.1` by default, but nothing enforces that: `control_server_host` in `[GENERAL]` of the machine `.ini` overrides it (e.g. `0.0.0.0` listens on every network interface, so anyone who can reach the port can run Python in Squid).
+Either way Squid logs a warning at startup and the **Enable MCP Python Exec** checkbox shows it as on. The server listens on `127.0.0.1` (this computer only) unless `control_server_host` in the machine `.ini` says otherwise: with another address, anyone who can reach it can run Python in Squid.
+
+Two other start-up dialogs still wait for an operator, before the server starts: the "lower the nosepiece" stop sign on piezo-only systems (when startup homes X and Y or moves an objective changer), and the simulated disk I/O warning.
 
 ## Available Commands
 

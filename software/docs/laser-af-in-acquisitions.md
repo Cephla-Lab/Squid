@@ -44,5 +44,5 @@ laser_af_save_frames = true    # also every call's focus-camera frame (default o
 
 With `laser_af_save_frames` each call also saves the focus-camera frame it ended on (the alignment check's frame
 after a successful move, the frame where the spot was lost otherwise: after a search that found nothing, the frame of
-the last position searched) to `laser_af_frames/<time point>/`, as an 8-bit BMP: 0.4 MB for a 1536 × 256 crop, about 350 MB for 900 FOVs. Saving one takes about a millisecond, on the acquisition
+the last position searched) to `laser_af_frames/<time point>/`, as a BMP (a TIFF when the focus camera is not 8-bit): 0.4 MB for a 1536 × 256 crop, about 350 MB for 900 FOVs. Saving one takes about a millisecond, on the acquisition
 thread, as the focus-camera image of a failed laser AF already is.
