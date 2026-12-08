@@ -1,6 +1,8 @@
 """Laser engine v2: a line is READY only with its TEC on and within 3 C of its set-point (TOK is not enough)."""
 
 import json
+import threading
+import time
 
 import pytest
 
@@ -148,3 +150,74 @@ def test_the_startup_bring_up_waits_for_the_temperature(cold):
     for _ in range(3):
         engine.poll_once()
     assert engine.get_latest_status().channels["L1"].is_ready
+
+
+def test_live_view_comes_on_after_the_cover_was_open_while_warming_up(cold):
+    engine, fake = cold
+    engine.use("live", [EngineLine(1, 405)])
+    fake.open_cover()
+    engine.poll_once()
+    assert engine.get_latest_status().channels["L1"].state == LineState.PAUSED
+    fake.close_cover()
+    fake.tec[0]["t"] = 25.0
+    for _ in range(3):
+        engine.poll_once()
+    assert engine.get_latest_status().channels["L1"].is_ready
+
+
+def test_wake_all_brings_a_cold_line_up_without_a_use(cold):
+    engine, fake = cold
+    engine.wake_up_all()
+    assert "LINE2:EN 1" in fake.sent and "LINE1:EN 1" not in fake.sent
+    fake.tec[0]["t"] = 25.0
+    for _ in range(3):
+        engine.poll_once()
+    assert engine.get_latest_status().channels["L1"].is_ready
+
+
+def test_disarm_while_warming_up_is_respected(cold):
+    engine, fake = cold
+    engine.wake_up_all()
+    engine.disarm()
+    fake.tec[0]["t"] = 25.0
+    armed = fake.sent.count("ARM")
+    for _ in range(3):
+        engine.poll_once()
+    assert fake.sent.count("ARM") == armed and "LINE1:EN 1" not in fake.sent
+
+
+def test_sleep_waits_for_a_poll_step_that_is_enabling_the_line(cold, monkeypatch):
+    """Sleep during the step: its LINE1:EN 0 goes out after the step's LINE1:EN 1, so the line ends up off."""
+    engine, fake = cold
+    engine.use("live", [EngineLine(1, 405)])
+    fake.tec[0]["t"] = 25.0
+    sleeper = threading.Thread(target=engine.put_to_sleep, args=("L1",))
+    step = engine._ensure_ready_step
+
+    def slow_step(*args, **kwargs):
+        sleeper.start()
+        time.sleep(0.1)
+        step(*args, **kwargs)
+
+    monkeypatch.setattr(engine, "_ensure_ready_step", slow_step)
+    engine.poll_once()
+    sleeper.join(timeout=5)
+    assert [c for c in fake.sent if c.startswith("LINE1:EN")] == ["LINE1:EN 1", "LINE1:EN 0"]
+
+
+def test_a_tec_that_does_not_stay_on_is_left_off_until_the_operator_wakes_the_line(cold, monkeypatch):
+    engine, fake = cold
+    stat = fake._stat
+
+    def tripped():
+        fake.tec[0]["out"] = 0
+        return stat()
+
+    monkeypatch.setattr(fake, "_stat", tripped)
+    hold = engine.use("acquisition", [EngineLine(1, 405)])
+    assert not hold.wait_until_ready(timeout_s=0.3)
+    assert not hold.wait_until_ready(timeout_s=0.1)
+    assert fake.sent.count("TEC1:OUT 1") == engine.TEC_ON_TRIES
+    assert sum("does not stay on" in n for n in engine.notices) == 1
+    engine.wake_up("L1", by_operator=True)
+    assert fake.sent.count("TEC1:OUT 1") == engine.TEC_ON_TRIES + 1

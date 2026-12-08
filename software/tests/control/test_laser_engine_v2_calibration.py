@@ -9,6 +9,7 @@ import json
 import pytest
 
 from control._def import ILLUMINATION_CODE
+from control.laser_engine_v2 import LaserEngineV2
 from control.laser_engine_v2_calibration import EngineCalibration
 from control.laser_engine_v2_link import EngineLink
 from control.laser_engine_v2_settings import SHUTTER_ON_USE
@@ -24,6 +25,7 @@ from tests.squid.calibration_fixtures import FakeTime, make_engine_calibration
 @pytest.fixture(autouse=True)
 def _fast_resync(monkeypatch):
     monkeypatch.setattr(EngineLink, "RESYNC_WAIT_S", 0.0)
+    monkeypatch.setattr(LaserEngineV2, "DESPECKLER_SPINUP_S", 0.0)
 
 
 @pytest.fixture

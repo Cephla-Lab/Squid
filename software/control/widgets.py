@@ -1823,6 +1823,22 @@ class PreferencesDialog(QDialog):
         )
         hw_layout.addRow("Illumination Intensity Factor:", self.illumination_factor_label)
 
+        self.widefield_limit_spinbox = QDoubleSpinBox()
+        self.widefield_limit_spinbox.setRange(0.1, 100.0)
+        self.widefield_limit_spinbox.setDecimals(1)
+        self.widefield_limit_spinbox.setSuffix(" %")
+        self.widefield_limit_spinbox.setValue(
+            self._get_config_float(
+                "GENERAL", "widefield_max_intensity_percent", control._def.WIDEFIELD_MAX_INTENSITY_PERCENT
+            )
+        )
+        self.widefield_limit_spinbox.setToolTip(
+            "Spinning disk microscopes: the highest laser intensity in widefield mode, where the disk no longer\n"
+            "blocks most of the light. Channels set higher run at this limit. 100 % = no limit.\n"
+            "Confocal mode and LED matrix channels are not limited."
+        )
+        hw_layout.addRow("Widefield Laser Limit:", self.widefield_limit_spinbox)
+
         hw_group.content.addLayout(hw_layout)
         layout.addWidget(hw_group)
 
@@ -2500,6 +2516,7 @@ class PreferencesDialog(QDialog):
         self.config.set("GENERAL", "led_matrix_r_factor", str(self.led_r_factor.value()))
         self.config.set("GENERAL", "led_matrix_g_factor", str(self.led_g_factor.value()))
         self.config.set("GENERAL", "led_matrix_b_factor", str(self.led_b_factor.value()))
+        self.config.set("GENERAL", "widefield_max_intensity_percent", f"{self.widefield_limit_spinbox.value():g}")
 
         # Advanced - Development Settings
         self.config.set(
@@ -2674,6 +2691,7 @@ class PreferencesDialog(QDialog):
         control._def.LED_MATRIX_R_FACTOR = self.led_r_factor.value()
         control._def.LED_MATRIX_G_FACTOR = self.led_g_factor.value()
         control._def.LED_MATRIX_B_FACTOR = self.led_b_factor.value()
+        control._def.WIDEFIELD_MAX_INTENSITY_PERCENT = self.widefield_limit_spinbox.value()
 
         # Development settings - simulated disk I/O
         control._def.SIMULATED_DISK_IO_ENABLED = self.simulated_io_checkbox.isChecked()
@@ -2981,6 +2999,13 @@ class PreferencesDialog(QDialog):
         new_val = self.led_b_factor.value()
         if not self._floats_equal(old_val, new_val):
             changes.append(("LED Matrix B Factor", str(old_val), str(new_val), False))
+
+        old_val = self._get_config_float(
+            "GENERAL", "widefield_max_intensity_percent", control._def.WIDEFIELD_MAX_INTENSITY_PERCENT
+        )
+        new_val = self.widefield_limit_spinbox.value()
+        if not self._floats_equal(old_val, new_val):
+            changes.append(("Widefield Laser Limit", f"{old_val:g} %", f"{new_val:g} %", False))
 
         # Advanced - Development Settings
         # Enable/disable requires restart (for warning banner/dialog), but speed/compression
@@ -4060,6 +4085,7 @@ class LaserAutofocusSettingWidget(QWidget):
 class SpinningDiskConfocalWidget(QWidget):
 
     signal_toggle_confocal_widefield = Signal(bool)
+    signal_entering_widefield = Signal()  # before the disk moves out: LiveController.prepare_for_widefield
     signal_illumination_iris_changed = Signal(float)
     signal_emission_iris_changed = Signal(float)
 
@@ -4219,6 +4245,8 @@ class SpinningDiskConfocalWidget(QWidget):
                 # The disk did not move, so stay in the current mode
                 QMetaObject.invokeMethod(self, "enable_all_buttons", Qt.QueuedConnection, Q_ARG(bool, True))
 
+        if target_position == 0:
+            self.signal_entering_widefield.emit()
         utils.threaded_operation_helper(self.xlight.set_disk_position, on_finished, position=target_position)
 
     @Slot(int)
@@ -4362,6 +4390,7 @@ class SpinningDiskConfocalWidget(QWidget):
 class DragonflyConfocalWidget(QWidget):
 
     signal_toggle_confocal_widefield = Signal(bool)
+    signal_entering_widefield = Signal()  # before the disk moves out: LiveController.prepare_for_widefield
 
     def __init__(self, dragonfly):
         super(DragonflyConfocalWidget, self).__init__()
@@ -4496,6 +4525,7 @@ class DragonflyConfocalWidget(QWidget):
         try:
             if self.confocal_mode:
                 # Switch to widefield
+                self.signal_entering_widefield.emit()
                 self.dragonfly.set_modality("BF")  # or whatever widefield mode string is
                 self.confocal_mode = False
                 self.btn_toggle_confocal.setText("Switch to Confocal")

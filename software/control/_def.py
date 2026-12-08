@@ -1163,6 +1163,10 @@ LASER_ENGINE_SN = None  # the engine's USB serial number, every version (all dig
 # v2: lower a line's maximum below the engine firmware's, in amps (DF line 3: volts), e.g. {"4": 1.5}; None = no change
 LASER_ENGINE_LINE_MAX = None
 
+# Spinning disk microscopes: the highest laser intensity (%) in widefield mode, where the disk no longer blocks most of the
+# light; 100 = no limit. Confocal mode and LED matrix channels are not limited.
+WIDEFIELD_MAX_INTENSITY_PERCENT = 100.0
+
 XLIGHT_SERIAL_NUMBER = "B00031BE"
 XLIGHT_SLEEP_TIME_FOR_WHEEL = 0.25
 XLIGHT_VALIDATE_WHEEL_POS = False
@@ -1817,6 +1821,15 @@ def _validate_objective_changer_flags(use_xeryon: bool, use_turret: bool) -> Non
         )
 
 
+def _validate_widefield_limit(value) -> float:
+    """widefield_max_intensity_percent from the machine .ini; raises ValueError for anything but a number in (0, 100]."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 < value <= 100:
+        raise ValueError(
+            f"widefield_max_intensity_percent = {value!r} in the machine .ini: a number above 0, up to 100"
+        )
+    return float(value)
+
+
 def _resolve_laser_engine(laser_engine, laser_engine_sn, use_squid_laser_engine, squid_laser_engine_sn) -> tuple:
     """(LASER_ENGINE, LASER_ENGINE_SN) from the machine .ini: laser_engine = v1 | v2 (blank / none = no engine) and
     laser_engine_sn, plus the legacy v1 keys use_squid_laser_engine / squid_laser_engine_sn. Raises ValueError for an
@@ -1976,6 +1989,7 @@ if config_files:
         populate_class_from_dict(myclass, pop_items)
 
     _validate_objective_changer_flags(USE_XERYON, USE_OBJECTIVE_TURRET)
+    WIDEFIELD_MAX_INTENSITY_PERCENT = _validate_widefield_limit(WIDEFIELD_MAX_INTENSITY_PERCENT)
     LASER_ENGINE, LASER_ENGINE_SN = _resolve_laser_engine(
         LASER_ENGINE, LASER_ENGINE_SN, USE_SQUID_LASER_ENGINE, SQUID_LASER_ENGINE_SN
     )
@@ -1993,6 +2007,7 @@ else:
         log.info("load machine-specific configuration")
         exec(open(config_files[0]).read())
         _validate_objective_changer_flags(USE_XERYON, USE_OBJECTIVE_TURRET)
+        WIDEFIELD_MAX_INTENSITY_PERCENT = _validate_widefield_limit(WIDEFIELD_MAX_INTENSITY_PERCENT)
         LASER_ENGINE, LASER_ENGINE_SN = _resolve_laser_engine(
             LASER_ENGINE, LASER_ENGINE_SN, USE_SQUID_LASER_ENGINE, SQUID_LASER_ENGINE_SN
         )

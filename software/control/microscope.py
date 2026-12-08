@@ -958,6 +958,9 @@ class Microscope:
         if not control._def.ENABLE_SPINNING_DISK_CONFOCAL:
             raise RuntimeError("Spinning disk confocal is not enabled in configuration")
 
+        if not confocal:
+            self.live_controller.prepare_for_widefield()
+
         if self.addons.dragonfly is not None:
             modality = "CONFOCAL" if confocal else "BF"
             self.addons.dragonfly.set_modality(modality)

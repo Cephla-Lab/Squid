@@ -75,6 +75,15 @@ resource with Thorlabs' vendor ID; `--resource` picks another in the headless to
 
 Live view, laser-AF live view and acquisitions must be stopped first.
 
+## Widefield laser limit (spinning disk microscopes)
+
+`widefield_max_intensity_percent` in the machine ini (`[GENERAL]`), or Settings > Advanced > Widefield Laser Limit, is the
+highest laser intensity in widefield mode, where the disk no longer blocks most of the light. Default 100 (no limit). A channel
+set higher runs at the limit and keeps its own setting for confocal mode; acquisition metadata records the channel's setting,
+and the log says when it was limited. Switching to widefield lowers the laser before the disk moves out; if the disk move fails
+the limit stays on. It covers live view, acquisitions and scripts, but **not this calibration or its test beam**, which need the
+full range.
+
 ## Laser engine v2
 
 On an instrument whose light source is a Cephla laser engine v2 (`laser_engine = v2`), the dialog lists the

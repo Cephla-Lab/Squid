@@ -70,7 +70,7 @@ idle-off and shutter mode are operator settings kept in the cache (section 4).
   its current ceiling; on DF line 3, of the AOM's 0-5 V input). Old `<wavelength>.csv` and `560_aom.csv` files are
   not used. Recalibrate after replacing or realigning a diode: the engine cannot tell.
 
-At start, Squid connects (one fault reset when anything is latched, since the engine latches at every power-up;
+At start, Squid connects (and sets every line's set-point to 0: the engine remembers the last one; one fault reset when anything is latched, since the engine latches at every power-up;
 the tab says what it cleared), switches the TECs on, arms and brings every fitted line up, one step per status poll, so the GUI never
 waits for the TECs. **Sleep all** or **Disarm** while it runs stops it, and a line put to sleep is not switched on
 again by it. A line that was switched off, or an engine that disarmed (key cycle, host timeout), comes back
@@ -95,7 +95,8 @@ despeckler the engine refuses to switch is logged and does not stop imaging.
 
 A line is READY only with its TEC on and within **3 °C** of its set-point, and is not enabled before that. Line 3 on 400R /
 400HP also needs its heater within **0.5 °C**. The engine's own TOK signal is not enough: it only checks the TEC module's absolute
-limits, so it reads OK with the TEC off or the heater cold. A use switches on a TEC that is off, and a line that was still
+limits, so it reads OK with the TEC off or the heater cold. A use switches on a TEC that is off (a TEC that does not stay on is left off after three tries, until the operator wakes the
+line), and a line that was still
 warming up when live view started comes on once it is at temperature. A line already on that drifts out of its window stays
 on, but reads WARMING UP, and the next time point waits for it.
 

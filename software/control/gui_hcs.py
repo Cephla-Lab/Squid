@@ -1870,6 +1870,7 @@ class HighContentScreeningGui(QMainWindow):
                 )
 
         if ENABLE_SPINNING_DISK_CONFOCAL:
+            self.spinningDiskConfocalWidget.signal_entering_widefield.connect(self.liveController.prepare_for_widefield)
             self.spinningDiskConfocalWidget.signal_toggle_confocal_widefield.connect(
                 self.liveController.toggle_confocal_widefield
             )
@@ -2213,6 +2214,8 @@ class HighContentScreeningGui(QMainWindow):
                 on_restart=self.restart_application,
                 stage=self.stage,
             )
+            self._widefield_limit_applied = control._def.WIDEFIELD_MAX_INTENSITY_PERCENT
+            dialog.signal_config_changed.connect(self._reapply_widefield_limit)
             dialog.signal_config_changed.connect(self._update_ram_monitor_visibility)
             dialog.signal_config_changed.connect(
                 lambda: self.navigationWidget.set_click_to_move(control._def.ENABLE_CLICK_TO_MOVE)
@@ -2226,6 +2229,17 @@ class HighContentScreeningGui(QMainWindow):
             dialog.exec_()
         else:
             self.log.warning("No configuration file found")
+
+    def _reapply_widefield_limit(self) -> None:
+        """A changed widefield laser limit applies to the live channel at once; an acquisition takes it at its next channel
+        switch."""
+        limit = control._def.WIDEFIELD_MAX_INTENSITY_PERCENT
+        if not ENABLE_SPINNING_DISK_CONFOCAL or limit == self._widefield_limit_applied:
+            return
+        self._widefield_limit_applied = limit
+        config = self.liveControlWidget.currentConfiguration
+        if config is not None and not self.multipointController.acquisition_in_progress():
+            self.liveControlWidget.select_new_microscope_mode_by_name(config.name)
 
     def _setup_slack_notifier(self):
         """Initialize the Slack notifier and wire up connections."""

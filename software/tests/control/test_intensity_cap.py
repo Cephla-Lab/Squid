@@ -10,6 +10,7 @@ from unittest.mock import MagicMock
 import pytest
 
 import tests.control.gui_test_stubs  # noqa: F401 - ensures GUI modules import cleanly
+import control._def
 import control.microscope
 import control.widgets
 from control._def import LED_MATRIX_R_FACTOR
@@ -264,3 +265,95 @@ def test_live_control_widget_takes_the_lowest_power_from_the_calibration(qtbot):
     stub.liveController.get_intensity_description.return_value = {"intensity_unit": "dac_percent"}
     control.widgets.LiveControlWidget.update_ui_for_mode(stub, config)
     assert stub.entry_illuminationIntensity.value() == pytest.approx(3.0)  # another channel: no gap
+
+
+# ---- the widefield limit (spinning disk microscopes) ---------------------------------------------------------------
+
+
+@pytest.fixture
+def disk_live(live, monkeypatch):
+    """A live controller on a spinning disk microscope with a 10 % widefield limit; sent = the laser intensities set."""
+    monkeypatch.setattr(control._def, "ENABLE_SPINNING_DISK_CONFOCAL", True)
+    monkeypatch.setattr(control._def, "WIDEFIELD_MAX_INTENSITY_PERCENT", 10.0)
+    live.sent = []
+    monkeypatch.setattr(
+        live.microscope.illumination_controller, "set_intensity", lambda w, percent: live.sent.append((w, percent))
+    )
+    return live
+
+
+def test_lasers_are_limited_in_widefield_only(disk_live):
+    laser = _acquisition_channel("Fluorescence 405 nm Ex")
+    assert disk_live.get_intensity_cap_percent(laser) == 10.0
+    disk_live.toggle_confocal_widefield(True)
+    assert disk_live.get_intensity_cap_percent(laser) == 100.0
+
+
+def test_the_led_matrix_is_not_limited_in_widefield(disk_live):
+    assert disk_live.get_intensity_cap_percent(_acquisition_channel("BF LED matrix full")) == pytest.approx(20.0)
+
+
+def test_no_limit_without_a_spinning_disk(disk_live, monkeypatch):
+    monkeypatch.setattr(control._def, "ENABLE_SPINNING_DISK_CONFOCAL", False)
+    assert disk_live.get_intensity_cap_percent(_acquisition_channel("Fluorescence 405 nm Ex")) == 100.0
+
+
+def test_widefield_sends_the_limit_and_keeps_the_channels_own_setting(disk_live):
+    channel = _acquisition_channel("Fluorescence 405 nm Ex", intensity=60.0)
+    disk_live.currentConfiguration = channel
+    disk_live.update_illumination()
+    assert disk_live.sent[-1] == (405, 10.0) and channel.illumination_intensity == 60.0
+    channel.illumination_intensity = 4.0
+    disk_live.update_illumination()
+    assert disk_live.sent[-1] == (405, 4.0)  # a limit, not a scale
+
+
+def test_leaving_confocal_lowers_the_laser_before_the_disk_moves(disk_live, monkeypatch):
+    microscope = disk_live.microscope
+    monkeypatch.setattr(microscope, "live_controller", disk_live)
+    disk = MagicMock()
+    disk.set_disk_position.side_effect = lambda position: disk_live.sent.append(("disk", position))
+    monkeypatch.setattr(microscope.addons, "dragonfly", None)
+    monkeypatch.setattr(microscope.addons, "xlight", disk)
+    disk_live.toggle_confocal_widefield(True)
+    disk_live.currentConfiguration = _acquisition_channel("Fluorescence 405 nm Ex", intensity=60.0)
+    microscope.set_confocal_mode(False)
+    assert disk_live.sent == [(405, 10.0), ("disk", 0)]
+
+
+def test_a_failed_disk_move_keeps_the_limit(disk_live):
+    laser = _acquisition_channel("Fluorescence 405 nm Ex")
+    disk_live.toggle_confocal_widefield(True)
+    disk_live.prepare_for_widefield()
+    assert disk_live.get_intensity_cap_percent(laser) == 10.0
+    disk_live.toggle_confocal_widefield(True)  # the disk is known to be in again
+    assert disk_live.get_intensity_cap_percent(laser) == 100.0
+
+
+def test_a_laser_that_cannot_be_lowered_is_turned_off(disk_live, monkeypatch):
+    disk_live.toggle_confocal_widefield(True)
+    disk_live.currentConfiguration = _acquisition_channel("Fluorescence 405 nm Ex", intensity=60.0)
+    monkeypatch.setattr(disk_live.microscope.illumination_controller, "set_intensity", MagicMock(side_effect=OSError))
+    off = MagicMock()
+    monkeypatch.setattr(disk_live, "turn_off_illumination", off)
+    disk_live.prepare_for_widefield()
+    off.assert_called_once_with()
+
+
+def test_the_x_light_button_announces_widefield_before_it_moves_the_disk(qtbot, monkeypatch):
+    order = []
+    stub = MagicMock(disk_position_state=1)
+    stub.signal_entering_widefield.emit.side_effect = lambda: order.append("limit")
+    monkeypatch.setattr(
+        control.widgets.utils, "threaded_operation_helper", lambda *a, **kw: order.append(kw["position"])
+    )
+    control.widgets.SpinningDiskConfocalWidget.toggle_disk_position(stub)
+    stub.disk_position_state = 0
+    control.widgets.SpinningDiskConfocalWidget.toggle_disk_position(stub)
+    assert order == ["limit", 0, 1]
+
+
+@pytest.mark.parametrize("value", [0, -1, 101, "10 %", None, True])
+def test_a_widefield_limit_that_cannot_be_read_is_an_error(value):
+    with pytest.raises(ValueError, match="widefield_max_intensity_percent"):
+        control._def._validate_widefield_limit(value)

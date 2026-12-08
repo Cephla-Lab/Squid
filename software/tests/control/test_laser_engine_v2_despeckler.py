@@ -149,3 +149,28 @@ def test_a_use_after_the_link_is_lost_never_raises(opened):
     engine.poll_once()
     engine.use("live", [EngineLine(1, WAVELENGTH[1])]).release()
     engine.close()
+
+
+def test_one_refused_despeckler_does_not_stop_the_other(opened, monkeypatch):
+    engine, fake = opened
+    reply = fake._reply
+    monkeypatch.setattr(fake, "_reply", lambda cmd: "ERR I2C write failed" if cmd.startswith("DSPK1") else reply(cmd))
+    hold = engine.use("live", [EngineLine(1, 405)])
+    assert fake.despecklers == [False, True]
+    hold.release()
+    _idle(engine, 3600)
+    engine.poll_once()
+    assert fake.despecklers == [False, False]
+
+
+def test_a_board_power_cut_during_a_use_switches_them_on_again_with_a_new_spin_up(opened, monkeypatch):
+    engine, fake = opened
+    engine.use("live", [EngineLine(1, 405)])
+    monkeypatch.setattr(LaserEngineV2, "DESPECKLER_SPINUP_S", 60.0)
+    engine._despecklers_on_at -= 3600  # long up to speed
+    fake.straps_delay_replies, fake.despecklers = 2, [False, False]  # the board comes back: expanders not up yet
+    engine.poll_once()
+    for _ in range(3):
+        engine.poll_once()
+    assert fake.despecklers == [True, True]
+    assert not engine.is_ready_to_image(["L1"])

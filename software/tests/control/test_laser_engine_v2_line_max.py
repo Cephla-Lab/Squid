@@ -5,7 +5,7 @@ import pytest
 from control._def import conf_attribute_reader
 from control.laser_engine_v2 import LaserEngineV2, parse_line_max
 from control.laser_engine_v2_link import EngineLink
-from control.laser_engine_v2_sim import FakeEngine
+from control.laser_engine_v2_sim import FakeEngine, FakeSource
 
 
 @pytest.fixture(autouse=True)
@@ -55,3 +55,25 @@ def test_the_ini_value():
 def test_a_limit_that_cannot_be_read_is_an_error(value):
     with pytest.raises(ValueError, match="laser_engine_line_max"):
         parse_line_max(value)
+
+
+def test_a_set_point_left_in_the_engine_is_zeroed_before_any_line_is_enabled():
+    fake = FakeEngine(tok_delay_polls=0)
+    fake.tok = [True] * 5
+    fake.lines[1]["target"] = 2.045  # an earlier session, or another program
+    engine = LaserEngineV2(link_factory=lambda: EngineLink(fake), line_max={2: 1.5})
+    engine.open()
+    assert fake.lines[1]["target"] == 0.0
+    engine.on_startup()
+    for _ in range(3):
+        engine.poll_once()
+    assert fake.lines[1]["st"] == "ON" and fake.lines[1]["now"] == 0.0
+
+
+def test_df_line_3_is_limited_in_volts():
+    fake = FakeEngine(tok_delay_polls=0)
+    engine = LaserEngineV2(link_factory=lambda: EngineLink(fake), source_factory=FakeSource, line_max={3: 2.5})
+    engine.open()
+    engine.set_line_intensity(3, 100.0)
+    assert _last_set(fake, 3) == 2.5
+    assert engine.aom_percent_for_volts(2.5) == 100.0

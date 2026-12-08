@@ -216,7 +216,9 @@ class LaserEngineV2ServicePanel(QWidget):
         self._accepted[key] = 0.0
         spin.valueChanged.connect(lambda pct, n=n, wl=wavelength: self._set_intensity(n, wl, pct))
         wake = QPushButton("Wake")
-        wake.clicked.connect(lambda _=False, k=key: self._run(f"{k} wake", lambda: self._engine.wake_up(k)))
+        wake.clicked.connect(
+            lambda _=False, k=key: self._run(f"{k} wake", lambda: self._engine.wake_up(k, by_operator=True))
+        )
         sleep = QPushButton("Sleep")
         sleep.clicked.connect(lambda _=False, k=key: self._run(f"{k} sleep", lambda: self._engine.put_to_sleep(k)))
         gate = QCheckBox("Gate (bench, no TTL)")

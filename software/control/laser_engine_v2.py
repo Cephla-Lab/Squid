@@ -141,6 +141,7 @@ class LaserEngineV2(QObject):
     notice_added = Signal(str)  # an operator-facing message for the Laser Engine tab (also logged)
 
     READY_TIMEOUT_S = 300.0
+    TEC_ON_TRIES = 3  # a TEC that switches itself off again (its protection) is left off after this many
     DEFAULT_QUERY_INTERVAL_S = 1.0  # every STAT? is the heartbeat: must stay well under HOST_TIMEOUT_S
     HOST_TIMEOUT_S = 5
     CONFIG_RETRY_S = 3.0  # expanders come up within ~1 s of a cold power-up (firmware retries them once a second)
@@ -198,8 +199,12 @@ class LaserEngineV2(QObject):
         self._bringup_waiting: set = set()  # lines waiting for the operator (notice given once)
         self._bringup_dropped: List[str] = []
         self._bringup_lock = threading.Lock()
-        # lines a use found WARMING_UP: the poll enables them once at temperature, while they are still held
-        self._wake_when_warm: set = set()
+        # Lines a wake found WARMING_UP -> whether the operator asked (else a use, which must still hold the line): the
+        # poll enables them once at temperature. _wake_lock covers a whole step, so a Sleep cannot fall between a step's
+        # decision and its enable; _shutter_lock may be taken inside it, never the reverse.
+        self._wake_when_warm: Dict[str, bool] = {}
+        self._wake_lock = threading.RLock()
+        self._tec_on_tries: Dict[int, int] = {}  # TEC<n>:OUT 1 sent since line n was last READY (TEC_ON_TRIES)
         self._arm_wait_reason: Optional[str] = None  # last transient ARM refusal, until an ARM is accepted
         self._requested: Dict[int, float] = {}  # last requested intensity per wavelength, % of optical power
         self.source_idle_off_s = idle_off_seconds(self.options.source_idle_off_min)  # the tab changes it
@@ -248,6 +253,9 @@ class LaserEngineV2(QObject):
         self._despecklers_on = False
         self._despecklers_on_at: Optional[float] = None  # time.monotonic() of the switch-on; None = off or refused
         self._despeckler_last_use = time.monotonic()
+        self._despecklers_lost = (
+            False  # the engine board lost power (and with it the switches) since they were last sent
+        )
 
     # ---- lifecycle -------------------------------------------------------------------------------------------------
     @property
@@ -271,6 +279,7 @@ class LaserEngineV2(QObject):
             self.variant = link.query("VAR?")
             link.command(f"HOST:TIMEOUT {self.HOST_TIMEOUT_S}")
             self._configure_lines()
+            self._zero_set_points()
             self._despecklers_off_at_connect()
             raw = self._read_status(link)
             self._shutter_present = bool((raw.get("shutter") or {}).get("present"))
@@ -437,7 +446,7 @@ class LaserEngineV2(QObject):
             )  # open since a moment not known here: count its open time from now
         status = parse_status(raw, source=self._source_status, has_source=self._source is not None, timestamp_s=t)
         self._after_poll(status, gen, opens)  # the 560 source decisions (and the held-open shutter)
-        self._despeckler_idle_off()
+        self._despeckler_step(raw)
         self._bringup_step(status)  # the startup bring-up, one non-blocking step per poll
         self._wake_warmed_lines(status)
         self.status_updated.emit(status)
@@ -538,24 +547,36 @@ class LaserEngineV2(QObject):
         if SOURCE_560_LINE in lines - old:
             self._wait_shutter_settled()
 
+    def _zero_set_points(self) -> None:
+        """At connect, before anything is enabled: the engine keeps each line's set-point across a disarm or a lost host and
+        ramps back to it when the line is enabled, also one above laser_engine_line_max. Every use sends its own."""
+        for n, line in enumerate(self._link.status()["lines"], start=1):
+            if line["target"]:
+                self._link.command(f"LINE{n}:SET 0")
+
     # ---- despecklers: on while anything images with the engine, off after DESPECKLER_IDLE_OFF_S without use ---------
     def _despecklers_off_at_connect(self) -> None:
         """A session that ended without close() leaves them running: start from off. A refusal does not stop the connect."""
-        try:
-            for n in (1, 2):
+        for n in (1, 2):
+            try:
                 self._link.command(f"DSPK{n} 0")
-        except EngineCommandError as e:
-            self._log.warning(f"laser engine despecklers not switched off at connect: {e.reason}")
+            except EngineCommandError as e:
+                self._log.warning(f"laser engine despeckler {n} not switched off at connect: {e.reason}")
 
     def _switch_despecklers(self, on: bool) -> bool:
-        """Under _despeckler_lock. Never raises: imaging goes on without them."""
-        try:
-            for n in (1, 2):
+        """Under _despeckler_lock: both, each on its own; True when both took it. Never raises: imaging goes on without
+        them."""
+        ok = True
+        for n in (1, 2):
+            try:
                 self._cmd(f"DSPK{n} {int(on)}")
-            return True
-        except (LaserEngineV2Error, EngineLinkError) as e:
-            self._log.warning(f"laser engine despecklers not switched {'on' if on else 'off'}: {e}")
-            return False
+            except EngineCommandError as e:
+                self._log.warning(f"laser engine despeckler {n} not switched {'on' if on else 'off'}: {e.reason}")
+                ok = False
+            except LaserEngineV2Error as e:  # the link is gone: no point in trying the other one
+                self._log.warning(f"laser engine despecklers not switched {'on' if on else 'off'}: {e}")
+                return False
+        return ok
 
     def _start_despecklers(self) -> None:
         """A use starts. Sent even when they should be on already: the engine forgets them when its board loses power."""
@@ -563,6 +584,7 @@ class LaserEngineV2(QObject):
             self._despeckler_last_use = time.monotonic()
             if self._lost:
                 return
+            self._despecklers_lost = False
             ok = self._switch_despecklers(True)
             self._despecklers_on = True  # also after a refusal: one of the two may be on, so the idle-off still runs
             if not ok:
@@ -570,13 +592,20 @@ class LaserEngineV2(QObject):
             elif self._despecklers_on_at is None:
                 self._despecklers_on_at = time.monotonic()
 
-    def _despeckler_idle_off(self) -> None:
-        """Every poll: off once nothing has used the engine for DESPECKLER_IDLE_OFF_S."""
+    def _despeckler_step(self, raw: dict) -> None:
+        """Every poll: off once nothing has used the engine for DESPECKLER_IDLE_OFF_S; on again (with a new spin-up) when
+        the engine board lost power during a use."""
         with self._despeckler_lock:
             if not self._despecklers_on or self._lost:
                 return
+            if not (raw.get("chips") or {}).get("mcp", 1):
+                self._despecklers_lost, self._despecklers_on_at = True, None
+                return
             with self._shutter_lock:
                 held = bool(self._holds)
+            if self._despecklers_lost and held:
+                self._start_despecklers()
+                return
             if held or time.monotonic() - self._despeckler_last_use < self.DESPECKLER_IDLE_OFF_S:
                 return
             self._despecklers_on_at = None
@@ -589,6 +618,10 @@ class LaserEngineV2(QObject):
     def _despeckler_spinup_left_s(self) -> float:
         on_at = self._despecklers_on_at
         return 0.0 if on_at is None else max(0.0, on_at + self.DESPECKLER_SPINUP_S - time.monotonic())
+
+    def wait_despecklers(self) -> None:
+        """Returns once despecklers just switched on are up to speed (at most DESPECKLER_SPINUP_S)."""
+        time.sleep(self._despeckler_spinup_left_s())
 
     def _line3_held(self) -> bool:
         with self._shutter_lock:
@@ -794,6 +827,8 @@ class LaserEngineV2(QObject):
     def disarm(self) -> None:
         if self._bringup_state == "running":
             self._end_bringup("cancelled: disarmed by the operator")
+        with self._wake_lock:
+            self._wake_when_warm.clear()
         self._disable_source()
         self._cmd("DISARM")
 
@@ -824,10 +859,7 @@ class LaserEngineV2(QObject):
             if retry or any(tec.get("out") == 0 for tec in line_tecs(self._latest_raw or {}, n)):
                 if tec_retried is not None:
                     tec_retried.add(channel_key)
-                try:
-                    self._cmd(f"TEC{n}:OUT 1")  # idempotent; line 3 on 400R / 400HP: the TEC and the heater
-                except EngineCommandError as e:
-                    self._log.warning(f"TEC{n} did not switch on: {e.reason}")
+                self._switch_tec_on(n)
         elif info.state == LineState.OFF:
             if is560:
                 self._check_source_usable(channel_key)  # fail before touching line 3 or the source
@@ -844,8 +876,29 @@ class LaserEngineV2(QObject):
             self._wake_source()
         # STARTING / PAUSED / READY: nothing to do; the firmware or the source moves on by itself
 
-    def wake_up(self, channel_key: str) -> None:
-        """Non-blocking (live view, set_intensity): up to three steps towards READY. Never raises."""
+    def _switch_tec_on(self, n: int) -> None:
+        """At most TEC_ON_TRIES times until line n is READY again or the operator wakes it: a TEC that keeps switching off
+        is protecting itself."""
+        tries = self._tec_on_tries.get(n, 0)
+        if tries > self.TEC_ON_TRIES:
+            return
+        self._tec_on_tries[n] = tries + 1
+        if tries == self.TEC_ON_TRIES:
+            self._notice(
+                f"L{n} TEC does not stay on: left off. Check the TEC, then wake the line in the Laser Engine tab"
+            )
+            return
+        try:
+            self._cmd(f"TEC{n}:OUT 1")  # idempotent; line 3 on 400R / 400HP: the TEC and the heater
+        except EngineCommandError as e:
+            self._log.warning(f"TEC{n} did not switch on: {e.reason}")
+
+    def wake_up(self, channel_key: str, by_operator: bool = False) -> None:
+        """Non-blocking (live view, set_intensity, the Wake buttons): up to three steps towards READY; a line still warming
+        up is enabled by the poll once it is at temperature, while a use holds it or when the operator asked. Never
+        raises."""
+        if by_operator:
+            self._tec_on_tries.pop(self._line_of(channel_key), None)
         for _ in range(3):
             status = self.poll_once()
             if status is None or channel_key not in status.channels:
@@ -859,33 +912,45 @@ class LaserEngineV2(QObject):
                 self._log.warning(f"laser engine wake_up({channel_key}): {e}")
                 return
             if state == LineState.WARMING_UP:
-                self._wake_when_warm.add(channel_key)  # takes a while: the poll goes on from here
+                with self._wake_lock:  # takes a while: the poll goes on from here
+                    self._wake_when_warm[channel_key] = by_operator or self._wake_when_warm.get(channel_key, False)
                 return
 
     def _wake_warmed_lines(self, status: EngineV2Status) -> None:
-        """Every poll: enable a line that was warming up when its use started (live view does not wait for READY)."""
-        for key in list(self._wake_when_warm):
-            state = status.channels[key].state
-            if state == LineState.WARMING_UP:
-                continue
-            self._wake_when_warm.discard(key)
-            with self._shutter_lock:
-                held = any(self._line_of(key) in h.lines for h in self._holds)
-            if state == LineState.OFF and held:
-                try:
-                    self._ensure_ready_step(key, status)
-                except (LaserEngineV2Error, EngineCommandError) as e:
-                    self._log.warning(f"laser engine {key} not enabled after warming up: {e}")
+        """Every poll: enable the lines that were warming up when they were woken. A line stays queued through passing
+        states (the cover open, readbacks not up yet) until it is READY, refused, disarmed, or no longer wanted."""
+        for key, info in status.channels.items():
+            if info.is_ready:
+                self._tec_on_tries.pop(info.line, None)
+        with self._wake_lock:
+            for key, by_operator in list(self._wake_when_warm.items()):
+                state = status.channels[key].state
+                with self._shutter_lock:
+                    wanted = by_operator or any(self._line_of(key) in h.lines for h in self._holds)
+                if not wanted or state not in (
+                    LineState.WARMING_UP,
+                    LineState.PAUSED,
+                    LineState.STARTING,
+                    LineState.OFF,
+                ):
+                    del self._wake_when_warm[key]
+                elif state == LineState.OFF:
+                    try:
+                        self._ensure_ready_step(key, status)
+                    except (LaserEngineV2Error, EngineCommandError) as e:
+                        self._log.warning(f"laser engine {key} not enabled after warming up: {e}")
+                        self._wake_when_warm.pop(key, None)
 
     def wake_up_all(self) -> None:
         status = self.poll_once()
         for key, info in status.channels.items() if status else []:
             if info.state not in (LineState.UNUSED, LineState.NOT_CONFIGURED):
-                self.wake_up(key)
+                self.wake_up(key, by_operator=True)
 
     def put_to_sleep(self, channel_key: str) -> None:
         self._leave_bringup([channel_key])
-        self._wake_when_warm.discard(channel_key)
+        with self._wake_lock:  # waits out a poll step that is enabling it
+            self._wake_when_warm.pop(channel_key, None)
         n = self._line_of(channel_key)
         if is_560_line(self._latest_raw or {}, n):
             self._disable_source()
@@ -1446,11 +1511,14 @@ class LaserEngineV2(QObject):
     def _aom_volts_for(self, percent: float) -> float:
         """Line 3 drive (% of the AOM's 0-5 V input) -> volts, as LINE3:SET sends them (to the millivolt), so what is
         cached and compared is what the engine holds."""
-        return round(AOM_FULL_SCALE_V * min(1.0, max(0.0, percent / 100.0)), 3)
+        return round(self._aom_max_v() * min(1.0, max(0.0, percent / 100.0)), 3)
 
     def aom_percent_for_volts(self, volts: float) -> float:
         """The line 3 drive (%) a set-point is: the inverse of _aom_volts_for (for display; no I/O)."""
-        return 100.0 * min(1.0, max(0.0, volts / AOM_FULL_SCALE_V))
+        return 100.0 * min(1.0, max(0.0, volts / self._aom_max_v()))
+
+    def _aom_max_v(self) -> float:
+        return min(AOM_FULL_SCALE_V, self.line_max.get(SOURCE_560_LINE, AOM_FULL_SCALE_V))
 
     def _set_aom_volts(self, volts: float) -> None:
         """Line 3 set-point = the AOM analog input. _aom_lock covers compare + send + cache, not the ramp wait (poll_once

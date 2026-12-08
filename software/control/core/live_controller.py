@@ -13,6 +13,7 @@ from squid.abc import CameraAcquisitionMode, AbstractCamera, LightSourceHold
 from control.rcm_scan_trigger import ConfocalScanFailedError
 
 from control._def import *
+import control._def  # for settings that change while the program runs: read them as control._def.NAME
 from control.core.config.utils import apply_confocal_override
 from control.models import merge_channel_configs
 
@@ -69,6 +70,7 @@ class LiveController(QObject):
 
         # Confocal mode state - when True, use confocal_override from acquisition configs
         self._confocal_mode: bool = False
+        self._entering_widefield: bool = False  # the disk is on its way out: the widefield limit already applies
 
     # ─────────────────────────────────────────────────────────────────────────────
     # Illumination config helpers
@@ -105,7 +107,7 @@ class LiveController(QObject):
 
         From the illumination channel's max_output (fraction of full scale), except that a channel with a new-format
         calibration offers the full range: its ceiling is inside the lookup (design §6.2). Unknown channels or missing
-        config fall back to 100%.
+        config fall back to 100%. In widefield mode a laser channel is also held to WIDEFIELD_MAX_INTENSITY_PERCENT.
         """
         if not channel_config:
             return 100.0
@@ -116,7 +118,32 @@ class LiveController(QObject):
         wavelength = channel_config.get_illumination_wavelength(ill_config)
         if wavelength is None:
             return max_output_percent
-        return self.microscope.illumination_controller.get_intensity_cap_percent(wavelength, max_output_percent / 100.0)
+        cap = self.microscope.illumination_controller.get_intensity_cap_percent(wavelength, max_output_percent / 100.0)
+        return min(cap, self._widefield_limit_percent())
+
+    def _widefield_limit_percent(self) -> float:
+        """The laser limit in the current imaging mode; 100 in confocal mode and without a spinning disk."""
+        if not control._def.ENABLE_SPINNING_DISK_CONFOCAL or (self._confocal_mode and not self._entering_widefield):
+            return 100.0
+        return float(control._def.WIDEFIELD_MAX_INTENSITY_PERCENT)
+
+    def prepare_for_widefield(self) -> None:
+        """Call before the disk moves out: lowers the current laser channel to the widefield limit first, so the sample
+        never gets the confocal power without the disk. The limit then stays until toggle_confocal_widefield() reports
+        the new mode (a disk move that failed leaves the disk's position unknown). Never raises."""
+        self._entering_widefield = True
+        config = self.currentConfiguration
+        if config is None or self._is_led_matrix():
+            return
+        wavelength = self._get_illumination_wavelength()
+        cap = self.get_intensity_cap_percent(config)
+        if not wavelength or config.illumination_intensity <= cap:
+            return
+        try:
+            self.microscope.illumination_controller.set_intensity(wavelength, cap)
+        except Exception:
+            self._log.exception("Could not lower the laser to the widefield limit: turning it off")
+            self.turn_off_illumination()
 
     def get_intensity_description(self, channel_config: Optional["AcquisitionChannel"]) -> Dict[str, object]:
         """What a channel's intensity % means - power %, DAC % or the light source's own % - for the live controls
@@ -208,6 +235,7 @@ class LiveController(QObject):
             confocal: Whether to enable confocal mode
         """
         self._confocal_mode = bool(confocal)
+        self._entering_widefield = False
         self._log.info(f"Imaging mode set to: {'confocal' if self._confocal_mode else 'widefield'}")
 
     def is_confocal_mode(self) -> bool:
@@ -326,7 +354,7 @@ class LiveController(QObject):
         if intensity > intensity_cap:
             self._log.warning(
                 f"Clamping illumination intensity for '{self.currentConfiguration.name}' from "
-                f"{intensity}% to {intensity_cap}% (channel max output)"
+                f"{intensity}% to {intensity_cap}% (channel max output, or the widefield limit)"
             )
             intensity = intensity_cap
         if self._is_led_matrix():
