@@ -1683,10 +1683,12 @@ def test_agent_session_begin_is_refused_when_the_microscope_is_not_free(qtbot, c
     gui.workflowRunner = SimpleNamespace(is_running=lambda: True)
     assert gui.run_agent_session_transition("begin") == "a workflow is running"
     gui.workflowRunner = None
-    # A fluidics protocol between two imaging rounds, and tracking between two frames: each one goes on by itself.
-    gui.fluidicsProtocolWidget = SimpleNamespace(is_run_active=lambda: True)
+    # A fluidics protocol run that is not paused between two steps, and tracking between two frames: each one goes
+    # on by itself. The protocol widget says why (FluidicsProtocolWidget.agent_session_refusal).
+    real_widget = gui.fluidicsProtocolWidget
+    gui.fluidicsProtocolWidget = SimpleNamespace(agent_session_refusal=lambda: "a fluidics protocol is running")
     assert gui.run_agent_session_transition("begin") == "a fluidics protocol is running"
-    gui.fluidicsProtocolWidget = None
+    gui.fluidicsProtocolWidget = real_widget
     gui.trackingController = SimpleNamespace(is_active=lambda: True)
     assert gui.run_agent_session_transition("begin") == "tracking is running"
     gui.trackingController = None

@@ -88,9 +88,12 @@ The two states are in memory only.
 
 The agent gets the control only when the microscope is free. The error text says what is in the way:
 
-- `an acquisition is running`, `a workflow is running`, `a fluidics protocol is running`, `tracking is running`,
-  `the stage is homing`, `an objective change is in progress`, `autofocus is running`, the stage is at the loading
-  position, or the Z lift is moving
+- `an acquisition is running`, `a workflow is running`, `tracking is running`, `the stage is homing`,
+  `an objective change is in progress`, `autofocus is running`, the stage is at the loading position, or the Z lift
+  is moving
+- a fluidics protocol run that is not paused between two steps (see "A fluidics protocol run that is paused"):
+  `a fluidics protocol is running`, `a fluidics protocol run is paused part way through a fluidics step`, or
+  `a fluidics protocol run is held` (it waits for a decision of the human)
 - `the stage is still moving`: a move that a human started (a Z scroll, for example) did not end in half a second.
   Ask again.
 - `a command is in progress` or `the console is running a line`
@@ -101,6 +104,35 @@ The agent gets the control only when the microscope is free. The error text says
 - `an agent session needs the Squid window` (the server runs with no window)
 - `Squid is closing`, `Squid did not answer`, or `the change failed in Squid (...)` with the error, if something
   went wrong inside Squid during the change
+
+### A fluidics protocol run that is paused
+
+A session can begin, and the human can hand back, while a fluidics protocol run is paused between two steps: the
+operator clicked **Pause** (**Pause after imaging** during an imaging step) and the run has parked at the next step
+boundary. There no fluidics sequence and no imaging step of the run is in progress, and the run starts nothing until
+it is resumed. In Python, `runner.paused_between_steps` is `True` then (`gui.fluidicsProtocolWidget.runner`).
+
+It is refused while the run runs, while it is paused part way through a fluidics step (the pause of a fluidics
+sequence parks at a gate of that sequence, with the sequence still in progress), and while the run is held: a held
+run waits for a decision of the human, which the session must not shield.
+
+While the agent drives, and while a stop is in progress, the run cannot be resumed, paused, aborted, or acted on
+from a hold, from any path: the buttons of the protocol (the window ignores input anyway), and a program that
+calls `runner.resume()`, `pause()`, `abort_step()`, `abort_run()` or `hold_action()` through `python_exec`. Each
+raises `RunControlRefused`, for example `cannot resume the protocol run: the agent is driving`. A resume or an
+abort that reaches the run another way is dropped at the step boundary: the run stays paused. So the agent ends the
+session before it resumes the run, and the end of the session leaves the run paused exactly as it was.
+
+When the human has taken over, the protocol controls work as usual. A hand back is then refused unless the run is
+again paused between two steps (or has ended); if the human resumed the run and it paused again at a later step,
+the agent gets it back at that step, so the agent reads the run state again after a hand back.
+
+A take over during an acquisition of the agent asks that acquisition to abort, as always; the paused run is not
+touched and stays paused.
+
+Closing Squid with a paused run asks to end the run. While the agent drives that question is a dialog, so a take
+over first; if the stop is still in progress when the human answers, the run is not ended and Squid stays open:
+try again once the human drives.
 
 ## What the human sees
 
@@ -154,7 +186,8 @@ Closing Squid asks for a confirmation, which is such a dialog: closing while the
 ## Operating rules
 
 - The agent is the only client of the control server during a session.
-- Do not start a fluidics protocol, tracking or a procedure from the menus inside a session.
+- Do not start a fluidics protocol, tracking or a procedure from the menus inside a session. A session can begin
+  while a protocol run is paused between two steps (see above): end the session before the run is resumed.
 - An operator is present while the agent drives.
 
 ## Known limits
