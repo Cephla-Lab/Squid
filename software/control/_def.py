@@ -1109,7 +1109,7 @@ LASER_AF_INITIALIZE_CROP_HEIGHT = 800
 # laser_af_summary.json and the log.
 LASER_AF_SAVE_RECORD = False
 # With the record: also save the focus-camera frame of each laser AF call (laser_af_frames/<time point>/ in the
-# experiment folder): one 8-bit BMP per call, about 0.4 MB for a 1536 x 256 crop.
+# experiment folder): one BMP per call (a TIFF when the focus camera is not 8-bit), about 0.4 MB for a 1536 x 256 crop.
 LASER_AF_SAVE_FRAMES = False
 
 # An autofocus move that finds no spot can look for it in z, in 10 um steps: the lower limit first, then the upper.

@@ -5,6 +5,7 @@ import json
 import math
 import os
 
+import imageio.v3 as iio
 import numpy as np
 import pytest
 
@@ -124,6 +125,17 @@ def test_the_record_saves_the_frames_when_asked(tmp_path):
     assert names == ["B_2_3.bmp", "B_2_3_Fluorescence_561_nm_Ex.bmp"]
     size = os.path.getsize(tmp_path / "laser_af_frames" / "0" / names[0])
     assert 256 * 1536 <= size < 256 * 1536 + 2048  # an 8-bit BMP: the pixels plus a header and palette
+
+
+def test_a_16_bit_frame_is_saved_as_a_tiff(tmp_path):
+    frame = np.random.default_rng(0).integers(0, 4095, (256, 1536), dtype=np.uint16)
+    record = LaserAFRecord(str(tmp_path), save_frames=True)
+    record.add(_row(fov=0), frame)
+    record.add(_row(fov=1), frame)
+    record.close()
+    folder = tmp_path / "laser_af_frames" / "0"
+    assert sorted(os.listdir(folder)) == ["A1_0.tiff", "A1_1.tiff"]
+    assert np.array_equal(iio.imread(folder / "A1_0.tiff"), frame)
 
 
 def test_a_record_that_cannot_write_does_not_raise(tmp_path):
