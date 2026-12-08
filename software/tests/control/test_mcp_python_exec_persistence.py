@@ -1,7 +1,11 @@
 """python_exec kept on across restarts: [GENERAL] keep_mcp_python_exec_enabled, --enable-python-exec, and the
 Settings menu items that set them. No server is started here (nothing binds a port)."""
 
+import os
 import re
+import subprocess
+import sys
+import textwrap
 from configparser import ConfigParser
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -72,6 +76,29 @@ def test_save_keep_refuses_an_unreadable_ini(tmp_path):
     ini.write_text("no section header\n")
     assert save_keep_python_exec_enabled(str(ini), True) is False
     assert ini.read_text() == "no section header\n"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '[GENERAL]\nsome_list =\n    ["4x", "10x"]\nkeep_mcp_python_exec_enabled = False\n',  # would add a second key
+        "[GENERAL]\nkeep_mcp_python_exec_enabled =\n    False\n",  # would read back as "True\\nFalse"
+        "[GENERAL]\nnotes = see\n    keep_mcp_python_exec_enabled = x\nkeep_mcp_python_exec_enabled = False\n",
+    ],
+)
+def test_save_keep_refuses_a_layout_it_would_break(tmp_path, text):
+    ini = tmp_path / "configuration_test.ini"
+    ini.write_text(text)
+    assert save_keep_python_exec_enabled(str(ini), True) is False
+    assert ini.read_text() == text
+
+
+def test_save_keep_leaves_other_continued_values_and_defaults_alone(tmp_path):
+    ini = tmp_path / "configuration_test.ini"
+    ini.write_text("[DEFAULT]\nd = 50%\n[GENERAL]\nnotes = a\n    b\n[OTHER]\nX = 1\n")
+    assert save_keep_python_exec_enabled(str(ini), True) is True
+    assert _saved_keep(ini) is True
+    assert "notes = a\n    b\n" in ini.read_text()
 
 
 # --- the server ----------------------------------------------------------------------------------------------------
@@ -221,3 +248,81 @@ def test_python_exec_off_with_an_unsaveable_keep_warns_it_comes_back(menu, monke
     assert not server.is_python_exec_enabled()
     assert asked == ["MCP Python Exec"]
     assert keep_action.isChecked() and _saved_keep(ini) is True  # still saved on, and the checkbox says so
+
+
+# --- the in-app restart ----------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("option", ["--enable-python-exec", "--enable"])
+@pytest.mark.parametrize("enabled", [True, False])
+def test_an_in_app_restart_keeps_the_flag_only_while_python_exec_is_on(monkeypatch, enabled, option):
+    import control.gui_hcs
+
+    monkeypatch.setattr(sys, "argv", ["main_hcs.py", "--start-server", option])
+    window = MagicMock()
+    window.control_server = _server()
+    window.control_server.set_python_exec_enabled(enabled, source="test")
+    args = control.gui_hcs.HighContentScreeningGui._restart_args(window)
+    kept = [option] if enabled else []
+    assert args == [sys.executable, "main_hcs.py", "--start-server", *kept, "--skip-init"]
+
+
+# --- main_hcs.py -----------------------------------------------------------------------------------------------------
+
+# main_hcs.py with a bare window and a server that records instead of listening
+RUN_MAIN = textwrap.dedent(
+    """
+    import runpy, sys
+    from unittest.mock import MagicMock
+    from qtpy.QtWidgets import QApplication, QMainWindow
+    import control._def, control.gui_hcs, control.microscope, control.microscope_control_server as mcs
+    import control.single_instance, squid.logging, tools.migrate_acquisition_configs
+
+    class Window(QMainWindow):
+        multipointController = scanCoordinates = microscope = None
+        def __init__(self, **kwargs):
+            super().__init__()
+            self.menuBar().addMenu("Settings")
+
+    class Server(mcs.MicroscopeControlServer):
+        def start(self):
+            print("server started, python_exec", self.is_python_exec_enabled(), flush=True)
+            self._running = True
+
+    control._def.KEEP_MCP_PYTHON_EXEC_ENABLED = sys.argv[1] == "keep"
+    control._def.ENABLE_MCP_SERVER_SUPPORT = sys.argv[1] != "no mcp"
+    control._def.SIMULATED_DISK_IO_ENABLED = False
+    control.gui_hcs.HighContentScreeningGui = Window
+    control.microscope.Microscope.build_from_global_config = MagicMock()
+    control.single_instance.acquire_single_instance_lock = lambda *a, **k: MagicMock()
+    mcs.MicroscopeControlServer = Server
+    squid.logging.add_file_logging = lambda *a, **k: True
+    tools.migrate_acquisition_configs.run_auto_migration = lambda: None
+    QApplication.exec_ = lambda *a: 0
+    sys.argv = ["main_hcs.py", *sys.argv[2:]]
+    runpy.run_path("main_hcs.py", run_name="__main__")
+    """
+)
+
+
+@pytest.mark.parametrize(
+    "setting, flags, expected",
+    [
+        ("off", ["--start-server"], "server started, python_exec False"),
+        ("off", ["--start-server", "--enable-python-exec"], "server started, python_exec True"),
+        ("keep", ["--start-server"], "server started, python_exec True"),
+        ("off", ["--enable-python-exec"], "needs --start-server"),
+        ("no mcp", ["--start-server", "--enable-python-exec"], "MCP support is off"),
+    ],
+)
+def test_main_enables_python_exec_before_the_server_starts(setting, flags, expected):
+    software_dir = Path(__file__).resolve().parents[2]
+    result = subprocess.run(
+        [sys.executable, "-c", RUN_MAIN, setting, *flags],
+        cwd=software_dir,
+        env={**os.environ, "QT_API": "pyqt6", "QT_QPA_PLATFORM": "offscreen", "PYTHONPATH": str(software_dir)},
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    assert expected in result.stdout + result.stderr, result.stdout + result.stderr

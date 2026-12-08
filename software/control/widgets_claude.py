@@ -247,12 +247,12 @@ def add_python_exec_menu_actions(menu, parent, control_server):
             return
         set_checked_quietly(keep_action, not checked)
         log.error("Could not save keep_mcp_python_exec_enabled to the machine configuration file")
-        next_start = "will still start" if not checked else "will not start"
+        stays = "off" if checked else "on: Squid will still start with MCP Python Exec enabled"
         QMessageBox.warning(
             parent,
             "MCP Python Exec",
-            f"The setting could not be saved to the machine configuration file, so Squid {next_start} "
-            "with MCP Python Exec enabled.",
+            "Keep MCP Python Exec Enabled Across Restarts could not be saved to the machine configuration file, so it "
+            f"stays {stays}.",
         )
 
     exec_action.toggled.connect(on_exec_toggled)

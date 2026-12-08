@@ -333,7 +333,8 @@ def write_ini_atomically(config, path: str):
 def save_general_ini_values(ini_path: Optional[str], updates: dict, comment: str) -> bool:
     """Set `updates` (key -> value) in [GENERAL] of the ini at ini_path, keeping every other line and comment, and
     write it with write_ini_atomically (the ini is either untouched or fully replaced; a read-only ini is refused).
-    A missing [GENERAL] is added. False, with the ini untouched, if there is no ini or it cannot be read or written.
+    A missing [GENERAL] is added. False, with the ini untouched, if there is no ini, it cannot be read or written, or the
+    edited text would not read back as the old settings plus `updates` (values continued on indented lines can do that).
     """
     if not ini_path:
         return False
@@ -348,6 +349,12 @@ def save_general_ini_values(ini_path: Optional[str], updates: dict, comment: str
         if not parser.has_section("GENERAL"):
             text = text + ("" if text.endswith("\n") or not text else "\n") + "\n[GENERAL]\n"
         new_text, _ = update_ini_text(text, updates, comment)
+        new_parser = ConfigParser()
+        new_parser.read_string(new_text)
+        expected = {section: dict(parser.items(section, raw=True)) for section in parser.sections()}
+        expected.setdefault("GENERAL", dict(parser.defaults())).update({k.lower(): str(v) for k, v in updates.items()})
+        if {section: dict(new_parser.items(section, raw=True)) for section in new_parser.sections()} != expected:
+            return False
         write_ini_atomically(new_text, ini_path)
         return True
     except (OSError, UnicodeDecodeError, ConfigParserError, ValueError):

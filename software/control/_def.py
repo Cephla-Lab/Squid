@@ -1938,7 +1938,7 @@ CONTROL_SERVER_HOST = "127.0.0.1"
 CONTROL_SERVER_PORT = 5050
 # [GENERAL] keep_mcp_python_exec_enabled: when True, Squid starts with python_exec enabled, without the confirmation
 # dialog, so an unattended relaunch can carry on (Settings > Keep MCP Python Exec Enabled Across Restarts). Off by
-# default; only the value True turns it on. The server still listens on localhost only.
+# default; only the value True turns it on. Whoever can reach CONTROL_SERVER_HOST can then run Python in Squid.
 KEEP_MCP_PYTHON_EXEC_ENABLED = False
 ANTHROPIC_API_KEY = None  # Set via GUI (Settings > Set Anthropic API Key...)
 
