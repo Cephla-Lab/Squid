@@ -4,7 +4,7 @@ import time
 
 import pytest
 
-from control.laser_engine_v2 import EngineLine, LaserEngineV2
+from control.laser_engine_v2 import EngineLine, LaserEngineV2, LaserEngineV2Error
 from control.laser_engine_v2_link import EngineLink
 from control.laser_engine_v2_sim import FakeEngine
 
@@ -174,3 +174,59 @@ def test_a_board_power_cut_during_a_use_switches_them_on_again_with_a_new_spin_u
         engine.poll_once()
     assert fake.despecklers == [True, True]
     assert not engine.is_ready_to_image(["L1"])
+
+
+@pytest.mark.parametrize("name", ["live", "snap", "autofocus", "acquire_image"])
+def test_switched_off_by_hand_they_stay_off_for_everything_but_an_acquisition(opened, monkeypatch, name):
+    engine, fake = opened
+    with engine.use("live", [EngineLine(1, 405)]):
+        engine.set_despecklers(False)
+        engine.poll_once()
+        assert fake.despecklers == [False, False]
+    monkeypatch.setattr(LaserEngineV2, "DESPECKLER_SPINUP_S", 60.0)  # nothing to wait for
+    hold = engine.use(name, [EngineLine(1, 405)])
+    assert hold.wait_until_ready(timeout_s=5) and fake.despecklers == [False, False]
+    assert engine.despeckler_control().off_by_operator
+
+
+@pytest.mark.parametrize("name", ["acquisition", "tracking", "calibration"])
+def test_an_acquisition_switches_them_on_again_and_locks_the_switch(opened, monkeypatch, name):
+    engine, fake = opened
+    engine.set_despecklers(False)
+    monkeypatch.setattr(LaserEngineV2, "DESPECKLER_SPINUP_S", 60.0)
+    hold = engine.use(name, [EngineLine(1, 405)])
+    assert fake.despecklers == [True, True] and not engine.is_ready_to_image(["L1"])  # with the spin-up wait
+    with pytest.raises(LaserEngineV2Error, match=name):
+        engine.set_despecklers(False)
+    assert fake.despecklers == [True, True]
+    hold.release()
+    engine.use("live", [EngineLine(1, 405)]).release()  # and they stay on afterwards
+    assert fake.despecklers == [True, True] and not engine.despeckler_control().off_by_operator
+
+
+def test_switched_on_by_hand_they_still_go_off_when_idle(opened):
+    engine, fake = opened
+    engine.set_despecklers(False)
+    engine.set_despecklers(True)
+    engine.poll_once()
+    assert fake.despecklers == [True, True]
+    _idle(engine, 15 * 60)
+    engine.poll_once()
+    assert fake.despecklers == [False, False]
+    engine.use("live", [EngineLine(1, 405)])  # off by itself, not by hand
+    assert fake.despecklers == [True, True]
+
+
+def test_a_refused_switch_raises_and_is_not_taken_for_off(opened):
+    engine, fake = opened
+    engine.set_despecklers(True)
+    fake.despeckler_refusal = "I2C write failed"
+    with pytest.raises(LaserEngineV2Error, match="not switched off"):
+        engine.set_despecklers(False)
+    assert engine.despeckler_control().on and not engine.despeckler_control().off_by_operator
+    with pytest.raises(LaserEngineV2Error, match="not switched on"):
+        engine.set_despecklers(True)
+    fake.unplug()
+    engine.poll_once()
+    with pytest.raises(LaserEngineV2Error, match="connection lost"):
+        engine.set_despecklers(True)

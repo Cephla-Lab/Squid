@@ -85,6 +85,19 @@ class ShutterControl:
     reason: str  # why it cannot be opened by hand now; "" when it can
 
 
+# These uses always run the despecklers, also after the operator switched them off (live view, snap, ... leave them off)
+DESPECKLED_USES = ("acquisition", "calibration", "tracking")
+
+
+@dataclass(frozen=True)
+class DespecklerControl:
+    """The Laser Engine tab's despeckler switch (LaserEngineV2.despeckler_control)."""
+
+    on: bool  # as last switched: the engine has no readback
+    off_by_operator: bool  # off until switched on, or the next DESPECKLED_USES
+    locked_by: Tuple[str, ...]  # the DESPECKLED_USES imaging now: cannot be switched off
+
+
 def _uptime_text(ms: float) -> str:
     s = ms / 1000.0
     if s < 120:
@@ -250,11 +263,13 @@ class LaserEngineV2(QObject):
         # change or line 3 not READY; it never reopens by itself. Not a use: the idle-off still applies.
         self._manual_open = False
         self._source_disable_pending = False  # a disable is queued and not yet executed (no duplicates)
-        # The despecklers: on from the first use of any line until DESPECKLER_IDLE_OFF_S after the last. _despeckler_lock
+        # The despecklers: on from the first use of any line until DESPECKLER_IDLE_OFF_S after the last, unless the operator
+        # switched them off (then only DESPECKLED_USES switch them on again). _despeckler_lock
         # orders the use's "on" and the poll's idle "off"; _shutter_lock (the holds) may be taken inside it, never the
         # reverse. Reentrant: a link lost inside a despeckler command runs the connection_lost handlers on this thread.
         self._despeckler_lock = threading.RLock()
         self._despecklers_on = False
+        self._despecklers_off_by_operator = False
         self._despecklers_on_at: Optional[float] = None  # time.monotonic() of the switch-on; None = off
         self._despeckler_last_use = time.monotonic()
         self._despecklers_lost = (
@@ -542,7 +557,7 @@ class LaserEngineV2(QObject):
             if SOURCE_560_LINE in lines - old:
                 self._manual_open = False  # a use of the 560 takes the shutter over from the operator
         if not old:
-            self._start_despecklers()  # before the lines are woken
+            self._start_despecklers(always=hold.name in DESPECKLED_USES)  # before the lines are woken
         if SOURCE_560_LINE in old ^ lines:
             self._touch_source()  # the idle-off counts from the last use: taking or letting go of line 3
         for n in sorted(lines - old):
@@ -583,18 +598,48 @@ class LaserEngineV2(QObject):
                 return False
         return ok
 
-    def _start_despecklers(self) -> None:
-        """A use starts. Sent even when they should be on already: the engine forgets them when its board loses power."""
+    def _start_despecklers(self, always: bool) -> bool:
+        """A use starts; always=False leaves them off when the operator switched them off. Sent even when they should be on
+        already: the engine forgets them when its board loses power. False when one did not take it."""
         with self._despeckler_lock:
             self._despeckler_last_use = time.monotonic()
+            if self._despecklers_off_by_operator and not always:
+                return True
+            self._despecklers_off_by_operator = False
             if self._lost:
-                return
+                return False
             self._despecklers_lost = False
-            self._switch_despecklers(True)
+            ok = self._switch_despecklers(True)
             # also after a refusal: one of the two may be on, so the spin-up wait and the idle-off still apply
             self._despecklers_on = True
             if self._despecklers_on_at is None:
                 self._despecklers_on_at = time.monotonic()
+            return ok
+
+    def despeckler_control(self) -> DespecklerControl:
+        with self._shutter_lock:
+            locked_by = tuple(sorted({h.name for h in self._holds if h.name in DESPECKLED_USES}))
+        return DespecklerControl(self._despecklers_on, self._despecklers_off_by_operator, locked_by)
+
+    def set_despecklers(self, on: bool) -> None:
+        """The tab's despeckler switch. On: the idle-off still applies. Off: until switched on, or the next acquisition,
+        tracking or calibration; refused while one is imaging. Raises when the engine does not take it."""
+        with self._despeckler_lock:  # a use that starts meanwhile is either seen here or switches them on after this
+            if self._lost:
+                raise LaserEngineV2Error("engine", "connection lost")
+            if on:
+                ok = self._start_despecklers(always=True)
+            else:
+                locked_by = self.despeckler_control().locked_by
+                if locked_by:
+                    raise LaserEngineV2Error("engine", f"despecklers stay on: in use ({', '.join(locked_by)})")
+                ok = self._switch_despecklers(False)
+                if ok:
+                    self._despecklers_on, self._despecklers_on_at = False, None
+                    self._despecklers_off_by_operator = True
+        if not ok:
+            raise LaserEngineV2Error("engine", f"despecklers not switched {'on' if on else 'off'} (see the log)")
+        self._log.info(f"laser engine despecklers switched {'on' if on else 'off'} by the operator")
 
     def _despeckler_step(self, raw: dict) -> None:
         """Every poll: off once nothing has used the engine for DESPECKLER_IDLE_OFF_S; on again (with a new spin-up) when
@@ -608,7 +653,7 @@ class LaserEngineV2(QObject):
             with self._shutter_lock:
                 held = bool(self._holds)
             if self._despecklers_lost and held:
-                self._start_despecklers()
+                self._start_despecklers(always=False)
                 return
             if held or time.monotonic() - self._despeckler_last_use < self.DESPECKLER_IDLE_OFF_S:
                 return
