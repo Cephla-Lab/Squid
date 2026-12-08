@@ -67,6 +67,8 @@ HOLD_S = 10.0
 # source with a thermal memory reads low then (the bench 561 nm LED: about 2 % low just after full power, time
 # constant 5-10 s, settled within 30-60 s; it failed both checks twice without the rest)
 REST_BEFORE_CHECKS_S = 30.0
+# The longest wait, light off, for a light source that is settling before a pulse (a laser engine TEC recovering)
+SETTLING_TIMEOUT_S = 120.0
 # Tries at arming the watchdog when giving it back to the heartbeat, each confirmed within the watchdog period
 WATCHDOG_ARM_ATTEMPTS = 3
 DROOP_WARN_FRACTION = 0.03
@@ -204,8 +206,9 @@ class MicrocontrollerDacOutput:
 
     The output protocol calibrate_channel drives (control/laser_engine_v2_calibration.EngineLineOutput is the other
     implementation): raw levels (set_percent), a requested % of power set the way the runtime sets it
-    (set_power_percent, through the candidate installed for the checks), light on/off, a check after every reading,
-    and the identity fields the calibration records."""
+    (set_power_percent, through the candidate installed for the checks), light on/off, why the source has to settle
+    before the light goes on (settling, "" when it does not), a check after every reading, and the identity fields the calibration records.
+    """
 
     is_aom = False
     overrange_advice = "lower Max Output or use a higher-power sensor"
@@ -252,6 +255,9 @@ class MicrocontrollerDacOutput:
     def clear_candidate(self) -> None:
         self._candidate = None
 
+    def settling(self) -> str:
+        return ""
+
     def check(self) -> None:
         """After every reading: nothing beyond the watchdog deadline, which the measurer checks itself."""
 
@@ -283,7 +289,9 @@ class _Measurer:
     every reading. Every reading goes to on_reading(mW, level) as it is taken, with the level the light is on at (the
     output's drive_percent, in its set_percent units), None while it is off."""
 
-    def __init__(self, output, meter, sensor_limit_mw, settle_s, sleep, clock, keepalive, deadline, on_reading):
+    def __init__(
+        self, output, meter, sensor_limit_mw, settle_s, sleep, clock, keepalive, deadline, on_reading, cancelled
+    ):
         self.output = output
         self.meter = meter
         self.sensor_limit_mw = sensor_limit_mw
@@ -293,6 +301,7 @@ class _Measurer:
         self.keepalive = keepalive
         self.deadline = deadline
         self.on_reading = on_reading
+        self.cancelled = cancelled
         self.level: Optional[float] = None  # the level the light is on at, None while it is off
         self.sigma_dark = 0.0
         self.on_times: List[float] = []
@@ -339,8 +348,32 @@ class _Measurer:
         self.sleep(self.settle_s)
         return np.array([self._fed_read() for _ in range(N_DARK)])
 
+    def _set_level_settled(self, set_level: Callable[[], None]) -> None:
+        """Light off: wait until the source is fit for the next pulse and set its level; again if it has drifted since."""
+        begin = self.clock()
+        while True:
+            self._wait_settled(begin)
+            set_level()
+            reason = self.output.settling()
+            if not reason:
+                return
+            if self.clock() - begin > SETTLING_TIMEOUT_S:  # in and out of its window: _wait_settled() may see only "in"
+                raise LightSourceStopped(f"not settled within {SETTLING_TIMEOUT_S:g} s: {reason}")
+
+    def _wait_settled(self, begin: float) -> None:
+        """Light off until the source is fit for the next pulse, feeding the watchdog and reading the dark meanwhile."""
+        while reason := self.output.settling():
+            if self.cancelled():
+                raise CalibrationCancelled("cancelled while the light source settled")
+            if self.clock() - begin >= SETTLING_TIMEOUT_S:
+                raise LightSourceStopped(f"not settled within {SETTLING_TIMEOUT_S:g} s: {reason}")
+            self._fed_read()
+            self.sleep(0.5)
+        if self.cancelled():
+            raise CalibrationCancelled("cancelled while the light source settled")
+
     def _pulse(self, set_level: Callable[[], None], where: str) -> Tuple[float, bool]:
-        set_level()
+        self._set_level_settled(set_level)
         self.output.on()
         self.level = self.output.drive_percent
         start = self.clock()
@@ -378,7 +411,7 @@ class _Measurer:
         """Light on continuously at `requested` % of power for duration_s: (reading at the start, at the end). Read
         throughout as well, against the sensor limit too, so what the meter reads stays on show."""
         where = f"{requested:g} % power"
-        self.output.set_power_percent(requested)
+        self._set_level_settled(lambda: self.output.set_power_percent(requested))
         self.output.on()
         self.level = self.output.drive_percent
         try:
@@ -468,6 +501,7 @@ def calibrate_channel(
         keepalive,
         WatchdogDeadline(clock=clock) if deadline is None else deadline,
         lambda mw, level: on_reading(target.name, mw, level),
+        cancelled,
     )
     dac = np.linspace(0.0, target.ceiling_percent, int(round(1.0 / SWEEP_STEP_FRACTION)) + 1)
     x = dac / 100.0 * factor

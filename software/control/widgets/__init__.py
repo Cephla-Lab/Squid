@@ -1855,6 +1855,22 @@ class PreferencesDialog(QDialog):
         )
         hw_layout.addRow("Illumination Intensity Factor:", self.illumination_factor_label)
 
+        self.widefield_limit_spinbox = QDoubleSpinBox()
+        self.widefield_limit_spinbox.setRange(0.01, 100.0)
+        self.widefield_limit_spinbox.setDecimals(2)
+        self.widefield_limit_spinbox.setSuffix(" %")
+        saved_limit = self._get_config_float(
+            "GENERAL", "widefield_max_intensity_percent", control._def.WIDEFIELD_MAX_INTENSITY_PERCENT
+        )
+        self.widefield_limit_spinbox.setValue(saved_limit)
+        self._widefield_limit_at_open = (saved_limit, self.widefield_limit_spinbox.value())
+        self.widefield_limit_spinbox.setToolTip(
+            "Spinning disk microscopes: the highest laser intensity in widefield mode, where the disk no longer\n"
+            "blocks most of the light. Channels set higher run at this limit. 100 % = no limit.\n"
+            "Confocal mode and LED matrix channels are not limited."
+        )
+        hw_layout.addRow("Widefield Laser Limit:", self.widefield_limit_spinbox)
+
         hw_group.content.addLayout(hw_layout)
         layout.addWidget(hw_group)
 
@@ -2395,6 +2411,12 @@ class PreferencesDialog(QDialog):
         row_layout.addStretch()
         return spinbox, physical_label, row
 
+    def _widefield_limit(self) -> float:
+        """The widefield laser limit: the ini's own number, which the box may show rounded, until the box is changed."""
+        saved, shown = self._widefield_limit_at_open
+        value = self.widefield_limit_spinbox.value()
+        return saved if value == shown else value
+
     def _floats_equal(self, a, b, epsilon=1e-4):
         """Compare two floats with epsilon tolerance to avoid precision issues."""
         return abs(a - b) < epsilon
@@ -2534,6 +2556,9 @@ class PreferencesDialog(QDialog):
         self.config.set("GENERAL", "led_matrix_r_factor", str(self.led_r_factor.value()))
         self.config.set("GENERAL", "led_matrix_g_factor", str(self.led_g_factor.value()))
         self.config.set("GENERAL", "led_matrix_b_factor", str(self.led_b_factor.value()))
+        limit = self._widefield_limit()
+        if limit != 100.0 or self.config.has_option("GENERAL", "widefield_max_intensity_percent"):
+            self.config.set("GENERAL", "widefield_max_intensity_percent", f"{limit:.12g}")
 
         # Advanced - Development Settings
         self.config.set(
@@ -2708,6 +2733,7 @@ class PreferencesDialog(QDialog):
         control._def.LED_MATRIX_R_FACTOR = self.led_r_factor.value()
         control._def.LED_MATRIX_G_FACTOR = self.led_g_factor.value()
         control._def.LED_MATRIX_B_FACTOR = self.led_b_factor.value()
+        control._def.WIDEFIELD_MAX_INTENSITY_PERCENT = self._widefield_limit()
 
         # Development settings - simulated disk I/O
         control._def.SIMULATED_DISK_IO_ENABLED = self.simulated_io_checkbox.isChecked()
@@ -3016,6 +3042,13 @@ class PreferencesDialog(QDialog):
         new_val = self.led_b_factor.value()
         if not self._floats_equal(old_val, new_val):
             changes.append(("LED Matrix B Factor", str(old_val), str(new_val), False))
+
+        old_val = self._get_config_float(
+            "GENERAL", "widefield_max_intensity_percent", control._def.WIDEFIELD_MAX_INTENSITY_PERCENT
+        )
+        new_val = self._widefield_limit()
+        if not self._floats_equal(old_val, new_val):
+            changes.append(("Widefield Laser Limit", f"{old_val:g} %", f"{new_val:g} %", False))
 
         # Advanced - Development Settings
         # Enable/disable requires restart (for warning banner/dialog), but speed/compression
@@ -4244,6 +4277,9 @@ class SpinningDiskConfocalWidget(QWidget):
 
         self._log = squid.logging.get_logger(self.__class__.__name__)
         self.xlight = xlight
+        # Asked before the disk moves out, which it does only on True: LiveController.prepare_for_widefield
+        self.prepare_for_widefield: Callable[[], bool] = lambda: True
+        self._acquisition_running = False
 
         self.init_ui()
 
@@ -4367,7 +4403,7 @@ class SpinningDiskConfocalWidget(QWidget):
             self.dropdown_emission_filter.setEnabled(enable)
         if self.dropdown_dichroic:
             self.dropdown_dichroic.setEnabled(enable)
-        self.btn_toggle_widefield.setEnabled(enable)
+        self.btn_toggle_widefield.setEnabled(enable and not self._acquisition_running)
         self.btn_toggle_motor.setEnabled(enable)
         self.slider_illumination_iris.setEnabled(enable)
         self.spinbox_illumination_iris.setEnabled(enable)
@@ -4382,6 +4418,11 @@ class SpinningDiskConfocalWidget(QWidget):
         self.slider_emission_iris.blockSignals(block)
         self.spinbox_emission_iris.blockSignals(block)
 
+    def set_acquisition_running(self, running: bool):
+        """The disk does not move in or out during an acquisition: its laser intensities belong to the mode."""
+        self._acquisition_running = running
+        self.btn_toggle_widefield.setEnabled(not running)
+
     def toggle_disk_position(self):
         self.enable_all_buttons(False)
         target_position = 0 if self.disk_position_state == 1 else 1
@@ -4395,6 +4436,9 @@ class SpinningDiskConfocalWidget(QWidget):
                 # The disk did not move, so stay in the current mode
                 QMetaObject.invokeMethod(self, "enable_all_buttons", Qt.QueuedConnection, Q_ARG(bool, True))
 
+        if target_position == 0 and not self.prepare_for_widefield():
+            self.enable_all_buttons(True)
+            return
         utils.threaded_operation_helper(self.xlight.set_disk_position, on_finished, position=target_position)
 
     @Slot(int)
@@ -4544,6 +4588,9 @@ class DragonflyConfocalWidget(QWidget):
         self._log = squid.logging.get_logger(self.__class__.__name__)
 
         self.dragonfly = dragonfly
+        # Asked before the disk moves out, which it does only on True: LiveController.prepare_for_widefield
+        self.prepare_for_widefield: Callable[[], bool] = lambda: True
+        self._acquisition_running = False
         self.confocal_mode = False  # what we assume until the unit answers the modality query
 
         self.init_ui()
@@ -4658,7 +4705,7 @@ class DragonflyConfocalWidget(QWidget):
 
     def enable_all_buttons(self, enable: bool):
         """Enable or disable all controls"""
-        self.btn_toggle_confocal.setEnabled(enable)
+        self.btn_toggle_confocal.setEnabled(enable and not self._acquisition_running)
         self.btn_disk_motor.setEnabled(enable)
         self.btn_refresh.setEnabled(enable)
         self.dropdown_dichroic.setEnabled(enable)
@@ -4666,12 +4713,19 @@ class DragonflyConfocalWidget(QWidget):
         self.dropdown_port2_emission_filter.setEnabled(enable)
         self.dropdown_field_aperture.setEnabled(enable)
 
+    def set_acquisition_running(self, running: bool):
+        """The disk does not move in or out during an acquisition: its laser intensities belong to the mode."""
+        self._acquisition_running = running
+        self.btn_toggle_confocal.setEnabled(not running)
+
     def toggle_confocal_mode(self):
         """Toggle between confocal and widefield modes"""
         self.enable_all_buttons(False)
         try:
             if self.confocal_mode:
                 # Switch to widefield
+                if not self.prepare_for_widefield():
+                    return
                 self.dragonfly.set_modality("BF")  # or whatever widefield mode string is
                 self.confocal_mode = False
                 self.btn_toggle_confocal.setText("Switch to Confocal")

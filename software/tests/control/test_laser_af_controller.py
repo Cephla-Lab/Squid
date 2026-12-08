@@ -288,6 +288,32 @@ def test_the_search_passes_over_a_spot_that_is_not_near_the_reference(make_contr
     assert hardware.position == pytest.approx(START_Z_UM)
 
 
+def test_the_controller_keeps_what_the_search_did_for_the_record(make_controller):
+    found_2_um_from_the_reference = spot_frame(REFERENCE_X_PX + 2 / PIXEL_TO_UM)
+    frames = [AT_REFERENCE, BLANK, BLANK, found_2_um_from_the_reference, AT_REFERENCE]
+    controller, hardware = make_controller(frames, search_for_spot=True)
+    assert controller.set_reference()
+
+    assert controller.move_to_target(0.0)
+    assert (controller.last_search, controller.last_search_found_z_um) == ("found", 130.0)
+    assert math.isnan(controller.last_displacement_um)  # the first measurement, where the move started: no spot
+    assert controller.last_correlation > 0.9
+
+    # the next call: in view, no search; its results replace the last call's
+    assert controller.move_to_target(0.0)
+    assert (controller.last_search, controller.last_displacement_um) == ("", 0.0)
+    assert math.isnan(controller.last_search_found_z_um)
+
+
+def test_the_controller_keeps_a_search_that_found_nothing_for_the_record(make_controller):
+    controller, hardware = make_controller([BLANK], search_for_spot=True)
+
+    assert not controller.move_to_target(0.0)
+    assert controller.last_search == "not found"
+    assert math.isnan(controller.last_search_found_z_um) and math.isnan(controller.last_displacement_um)
+    assert controller.last_frame is not None  # the frame of the last position searched
+
+
 def test_z_returns_to_where_the_move_started_when_the_alignment_check_fails_after_a_search(make_controller):
     found_2_um_from_the_reference = spot_frame(REFERENCE_X_PX + 2 / PIXEL_TO_UM)
     # a spot 15 px from the reference correlates with the reference crop, but poorly

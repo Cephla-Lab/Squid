@@ -302,9 +302,9 @@ def _install_private_instance_lock():
     private_path = os.path.join(SOFTWARE_DIR, MACHINE_INI_DIR, "squid-ui-screenshot.lock")
     real_acquire = single_instance.acquire_single_instance_lock
 
-    def acquire(lock_path=None):
+    def acquire(lock_path=None, **kwargs):
         os.makedirs(os.path.dirname(private_path), exist_ok=True)
-        return real_acquire(private_path if lock_path is None else lock_path)
+        return real_acquire(private_path if lock_path is None else lock_path, **kwargs)
 
     single_instance.acquire_single_instance_lock = acquire
 

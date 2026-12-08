@@ -73,6 +73,18 @@ class LaserAutofocusController(QObject):
         # The last focus-camera frame read, kept for the failed-AF diagnostic image. move_to_target clears it first,
         # so after a call it is a frame of that call or None.
         self.image = None
+        # For records. The first measurement of the last measure_displacement() / move_to_target(), where z was
+        # when it began (nan: no spot there, even when a z search then found one), and the last alignment check
+        # (nan: none).
+        self.last_displacement_um = float("nan")
+        self.last_correlation = float("nan")
+        # The z search of the last move_to_target(): "" (none ran), "found" or "not found", and the z (um, as
+        # _z_um) where it found the spot (nan: not found, or none ran).
+        self.last_search = ""
+        self.last_search_found_z_um = float("nan")
+        # The last focus-camera frame read since the last move_to_target() began (None: that call read none), for
+        # records. Only move_to_target clears it; self.image is also cleared there.
+        self.last_frame = None
 
         # Load configurations if available
         self.load_cached_configuration()
@@ -418,11 +430,12 @@ class LaserAutofocusController(QObject):
         """Measure the displacement, and with search_for_spot look in z for a spot that is not in view.
 
         A search moves z and leaves it where it ends (see _search_for_spot_in_z): only move_to_target searches,
-        and it returns z when the move fails.
+        and it returns z when the move fails. last_displacement_um keeps the measurement where z was before any
+        search (nan: no spot there).
         """
         self.set_full_sensor_view(False)
 
-        displacement_um = float("nan")
+        displacement_um = self.last_displacement_um = float("nan")
         if self._full_sensor_view:
             # There is no crop region to go back to, and the reference x is on a crop region: a spot on the whole
             # sensor is not to be compared with it.
@@ -434,7 +447,7 @@ class LaserAutofocusController(QObject):
                 # get laser spot location
                 result = self._get_laser_spot_centroid()
                 if result is not None:
-                    displacement_um = self._displacement_um(result)
+                    displacement_um = self.last_displacement_um = self._displacement_um(result)
                 else:
                     self._log.error("Failed to detect laser spot during displacement measurement")
                     if search_for_spot:
@@ -484,6 +497,7 @@ class LaserAutofocusController(QObject):
         """
         below_um, above_um = self._search_positions_um()
         self._log.info(f"Starting the z search for the laser spot, at {below_um + above_um} um")
+        self.last_search = "not found"  # also when a move of the search raises
 
         for positions_um in (below_um, above_um):
             for position_um in positions_um:
@@ -505,6 +519,8 @@ class LaserAutofocusController(QObject):
                     self._log.info(
                         f"Z search: spot found at {position_um:.1f} um, displacement {displacement_um:.1f} um"
                     )
+                    self.last_search = "found"
+                    self.last_search_found_z_um = self._z_um()
                     return displacement_um
                 self._log.info(
                     f"Z search: the spot at {position_um:.1f} um is {displacement_um:.1f} um from the reference, "
@@ -527,8 +543,11 @@ class LaserAutofocusController(QObject):
         Returns:
             bool: True if move was successful, False if measurement failed or displacement was out of range
         """
-        # A call that fails before it reads a frame must not leave an earlier call's frame as its diagnostic image.
-        self.image = None
+        # A call that fails before it reads a frame must not leave an earlier call's frame as its diagnostic image,
+        # nor an earlier call's results in its record.
+        self.image = self.last_frame = None
+        self.last_displacement_um = self.last_correlation = self.last_search_found_z_um = float("nan")
+        self.last_search = ""
         if not self.laser_af_properties.has_reference:
             self._log.warning("Cannot move to target - reference not set")
             return False
@@ -562,6 +581,7 @@ class LaserAutofocusController(QObject):
 
         # Verify using cross-correlation that spot is in same location as reference
         cc_result, correlation = self._verify_spot_alignment()
+        self.last_correlation = correlation
         self.signal_cross_correlation.emit(correlation)
         if not cc_result:
             self._log.warning("Cross correlation check failed - spots not well aligned")
@@ -801,7 +821,7 @@ class LaserAutofocusController(QObject):
                     self._log.warning(f"Failed to read frame {i + 1}/{self.laser_af_properties.laser_af_averaging_n}")
                     continue
 
-                self.image = image  # store for debugging # TODO: add to return instead of storing
+                self.image = self.last_frame = image  # store for debugging # TODO: add to return instead of storing
                 full_height, full_width = image.shape[:2]
 
                 if use_center_crop is not None:

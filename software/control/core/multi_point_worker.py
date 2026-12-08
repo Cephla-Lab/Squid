@@ -32,6 +32,7 @@ from control.models import AcquisitionChannel
 from squid.abc import AbstractCamera, CameraFrame, CameraFrameFormat
 import squid.acquisition_state
 import squid.stage.utils
+from squid.exceptions import SquidReplyTimeout
 from control.rcm_scan_trigger import ConfocalScanFailedError
 import squid.logging
 import control.core.job_processing
@@ -54,6 +55,7 @@ from control.core.mosaic_utils import (
     parse_well_id,
 )
 from control.core.backpressure import BackpressureController, BackpressureValues
+from control.core.laser_af_record import LaserAFRecord
 from squid.config import CameraPixelFormat
 
 # Module-level logger for static methods
@@ -82,6 +84,8 @@ def _z_steps_below_center(nz: int) -> int:
 
 
 class MultiPointWorker:
+    _laser_af_record: Optional[LaserAFRecord] = None  # laser_af.csv; None: not recorded
+
     def __init__(
         self,
         scope: Microscope,
@@ -153,6 +157,10 @@ class MultiPointWorker:
         self.experiment_ID = acquisition_parameters.experiment_ID
         self.base_path = acquisition_parameters.base_path
         self.experiment_path = os.path.join(self.base_path or "", self.experiment_ID or "")
+        if self.do_reflection_af and control._def.LASER_AF_SAVE_RECORD and self.experiment_ID:
+            self._laser_af_record = LaserAFRecord(
+                self.experiment_path, save_frames=bool(control._def.LASER_AF_SAVE_FRAMES)
+            )
         self.selected_configurations = acquisition_parameters.selected_configurations
 
         # Pre-compute acquisition metadata that remains constant throughout the run.
@@ -584,14 +592,18 @@ class MultiPointWorker:
             self._run_state_fatal = True
             raise
         finally:
-            # We do this above, but there are some paths that skip the proper end of the acquisition so make
-            # sure to always wait for final images here before removing our callback.
-            self._wait_for_outstanding_callback_images()
-            self._log.debug(self._timing.get_report())
-            if this_image_callback_id:
-                self.camera.remove_frame_callback(this_image_callback_id)
+            try:
+                # We do this above, but there are some paths that skip the proper end of the acquisition so make
+                # sure to always wait for final images here before removing our callback.
+                self._wait_for_outstanding_callback_images()
+                self._log.debug(self._timing.get_report())
+                if this_image_callback_id:
+                    self.camera.remove_frame_callback(this_image_callback_id)
 
-            self._finish_jobs()
+                self._finish_jobs()
+            finally:
+                # Even when the teardown above raises: the record's rows are on disk, its summary should be too.
+                self._close_laser_af_record()
 
             # Determine why the acquisition ended (drives the watchdog + the in-process finish msg).
             reason = self.end_reason = self._compute_end_reason()
@@ -872,7 +884,73 @@ class MultiPointWorker:
 
         self.coordinates_pd = pd.concat([self.coordinates_pd, new_row], ignore_index=True)
 
-    def move_to_coordinate(self, coordinate_mm, region_id, fov):
+    # The stage's reply was lost or unreadable (in the Prior driver: the '$,S' status polled during a move, or the
+    # position 'P' read once it stopped): SquidReplyTimeout when no readable reply came within the driver's timeout,
+    # ValueError from a reply that could not be parsed. The moves are to absolute targets, so making them again goes
+    # to the same place. Not retried: a plain SquidTimeout (wait_for_idle: the stage is still busy, stuck or moving),
+    # a plain TimeoutError (the microcontroller's move may still be running), CommandAborted, StageMotionRefused, an
+    # error the controller reported (a limit), and anything else.
+    _RETRIABLE_FOV_MOVE_ERRORS = (SquidReplyTimeout, ValueError)
+    # How often a retry asks the stage whether it stopped (MULTIPOINT_FOV_MOVE_RETRY_STOP_WAIT_S)
+    _FOV_MOVE_RETRY_STOP_POLL_S = 0.05
+
+    def move_to_coordinate(self, coordinate_mm, region_id, fov) -> bool:
+        """Move to a FOV, making the move again after a lost stage reply (MULTIPOINT_FOV_MOVE_RETRIES times).
+
+        A lost reply can come while the move is still running, so a retry first needs the stage to report afresh
+        that it stopped; a stage still moving, or one whose state cannot be read, is not commanded again.
+
+        Returns True once at the FOV, False if an abort came while a failed move waited to be made again: the move
+        error is then not raised, so the run ends as the abort it is. With retries off, a failed move always raises."""
+        retries = max(0, int(control._def.MULTIPOINT_FOV_MOVE_RETRIES))
+        attempt = 0
+        while True:
+            try:
+                self._move_to_coordinate_once(coordinate_mm, region_id, fov)
+                return True
+            except self._RETRIABLE_FOV_MOVE_ERRORS as e:
+                if retries and self.abort_requested_fn():
+                    return self._fov_move_given_up_on_abort(region_id, fov, e)
+                if attempt >= retries:
+                    raise
+                attempt += 1
+                self._sleep(control._def.MULTIPOINT_FOV_MOVE_RETRY_DELAY_S)
+                if self.abort_requested_fn():
+                    return self._fov_move_given_up_on_abort(region_id, fov, e)
+                stop_wait_s = control._def.MULTIPOINT_FOV_MOVE_RETRY_STOP_WAIT_S
+                stopped = self._stage_reports_stopped_within(stop_wait_s)
+                # An abort that came during the wait ends the run, also when the stage reports it stopped.
+                if self.abort_requested_fn():
+                    return self._fov_move_given_up_on_abort(region_id, fov, e)
+                if not stopped:
+                    self._log.error(
+                        f"Move to region {region_id} fov {fov} failed ({type(e).__name__}: {e}) and the stage did "
+                        f"not report it stopped within {stop_wait_s} s: not moving it again"
+                    )
+                    raise
+                self._log.warning(
+                    f"Move to region {region_id} fov {fov} failed ({type(e).__name__}: {e}); the stage reports "
+                    f"stopped, moving again (retry {attempt} of {retries})"
+                )
+
+    def _fov_move_given_up_on_abort(self, region_id, fov, error: Exception) -> bool:
+        self._log.warning(
+            f"Move to region {region_id} fov {fov} failed ({type(error).__name__}: {error}); not moving again: the "
+            "acquisition was aborted"
+        )
+        return False
+
+    def _stage_reports_stopped_within(self, timeout_s: float) -> bool:
+        """True once the stage reports afresh that it stopped (AbstractStage.reports_stopped); False if it has not
+        within timeout_s. An abort ends the wait early (False); the caller decides what the abort means."""
+        deadline = time.monotonic() + timeout_s
+        while not self.stage.reports_stopped():
+            if time.monotonic() >= deadline or self.abort_requested_fn():
+                return False
+            self._sleep(self._FOV_MOVE_RETRY_STOP_POLL_S)
+        return True
+
+    def _move_to_coordinate_once(self, coordinate_mm, region_id, fov):
         x_mm = coordinate_mm[0]
         y_mm = coordinate_mm[1]
 
@@ -1139,7 +1217,10 @@ class MultiPointWorker:
                         return
 
                 with self._timing.get_timer("move_to_coordinate"):
-                    self.move_to_coordinate(coordinate_mm, region_id, fov)
+                    at_fov = self.move_to_coordinate(coordinate_mm, region_id, fov)
+                if not at_fov:  # aborted while a failed move waited to be made again
+                    self.handle_acquisition_abort(current_path)
+                    return
                 with self._timing.get_timer("acquire_at_position"):
                     self.acquire_at_position(region_id, current_path, fov)
 
@@ -1363,11 +1444,68 @@ class MultiPointWorker:
                     self.autofocusController.wait_till_autofocus_has_completed()
         else:
             self._log.info("laser reflection af")
-            if not self._laser_af_anchor(region_id, fov, restore_on_failure=False):
+            record = self._laser_af_record_start()
+            af_succeeded = self._laser_af_anchor(region_id, fov, restore_on_failure=False)
+            self._laser_af_record_add(record, region_id, fov, af_succeeded)
+            if not af_succeeded:
                 self._laser_af_failures += 1
                 return False
             self._laser_af_successes += 1
         return True
+
+    def _close_laser_af_record(self) -> None:
+        """Close laser_af.csv and write laser_af_summary.json (and its lines in the log). Never raises."""
+        if self._laser_af_record is None:
+            return
+        try:
+            self._laser_af_record.close()
+        except Exception:
+            self._log.exception("Could not summarize the laser AF record")
+
+    def _laser_af_z_um(self) -> float:
+        """The focus height for the laser AF record: stage z, plus the piezo when laser AF moves the piezo (um)."""
+        piezo = getattr(self.laser_auto_focus_controller, "piezo", None)
+        return self.stage.get_pos().z_mm * 1000 + (piezo.position if piezo is not None else 0.0)
+
+    def _laser_af_record_start(self) -> Optional[Tuple[float, float]]:
+        """(start time, z before) of a laser AF call to record, or None when there is no record."""
+        if self._laser_af_record is None:
+            return None
+        try:
+            return time.time(), self._laser_af_z_um()
+        except Exception:
+            self._log.exception("laser AF record: could not read z before the AF")
+            return time.time(), math.nan
+
+    def _laser_af_record_add(self, record, region_id, fov, ok, channel_name=None) -> None:
+        """One row of laser_af.csv for the laser AF call that _laser_af_record_start() began. Never raises."""
+        if record is None:
+            return
+        start_time, z_before_um = record
+        try:
+            laser_af = self.laser_auto_focus_controller
+            pos = self.stage.get_pos()
+            row = {
+                "time": round(start_time, 3),
+                "time_point": self.time_point,
+                "region": region_id,
+                "fov": fov,
+                "channel": channel_name or "",
+                "x_mm": round(pos.x_mm, 4),
+                "y_mm": round(pos.y_mm, 4),
+                "z_before_um": round(z_before_um, 3),
+                "z_after_um": round(self._laser_af_z_um(), 3),
+                "displacement_um": round(float(laser_af.last_displacement_um), 3),
+                "z_search": getattr(laser_af, "last_search", ""),
+                "z_search_found_um": round(float(getattr(laser_af, "last_search_found_z_um", math.nan)), 3),
+                "correlation": round(float(laser_af.last_correlation), 4),
+                "ok": bool(ok),
+                "target_um": self.region_laser_af_offsets.get(region_id, 0.0),
+                "af_time_s": round(time.time() - start_time, 3),
+            }
+            self._laser_af_record.add(row, laser_af.last_frame)  # None when this call read no frame
+        except Exception:
+            self._log.exception(f"laser AF record: could not record region '{region_id}' FOV {fov}")
 
     def _laser_af_anchor(self, region_id, fov, *, restore_on_failure: bool, channel_name=None) -> bool:
         """Closed-loop laser AF to the reference plane, then the region's open-loop offset. True on success.
@@ -1450,7 +1588,10 @@ class MultiPointWorker:
         even if the FOV's per-FOV AF had failed), else the FOV's current value (the previous anchor stands and
         the channel offset is still applied from it).
         """
-        if self._laser_af_anchor(region_id, fov, restore_on_failure=True, channel_name=config.name):
+        record = self._laser_af_record_start()
+        anchored = self._laser_af_anchor(region_id, fov, restore_on_failure=True, channel_name=config.name)
+        self._laser_af_record_add(record, region_id, fov, anchored, config.name)
+        if anchored:
             # The AF consumed the previous channel's offset: Z is at the anchored plane again.
             self._current_z_offset_um = 0.0
             self._laser_af_per_stack_successes += 1
