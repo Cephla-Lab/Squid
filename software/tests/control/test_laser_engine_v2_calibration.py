@@ -331,6 +331,68 @@ def test_a_line_that_leaves_ready_mid_sweep_stops_the_channel_with_the_light_off
     assert not output.is_on and instrument.mcu.calls[-1] == ("set", 12, 0.0)
 
 
+class UndershootingEngine(FakeEngine):
+    """L2's TEC falls to `low` C when undershoot() is called and recovers `rate` C per STAT?."""
+
+    def __init__(self, low=21.8, rate=0.2):
+        super().__init__()
+        self.tec = [dict(present=1, t=25.0, set=25.0, out=1) for _ in range(5)]
+        self.low, self.rate = low, rate
+
+    def undershoot(self):
+        self.tec[1]["t"] = self.low
+
+    def _stat(self):
+        self.tec[1]["t"] = min(25.0, self.tec[1]["t"] + self.rate)
+        return super()._stat()
+
+
+def test_a_tec_undershoot_waits_with_the_light_off_and_the_channel_still_passes(tmp_path):
+    """The undershoot when the light goes off after the full-power sweep used to fail the channel."""
+    fake = UndershootingEngine(low=15.0, rate=0.05)
+    instrument = _with(tmp_path, fake)
+    try:
+        output, run = _calibrate(instrument, "Fluorescence 488 nm Ex", after=(150, fake.undershoot))
+        pulses_while_cold = []
+        switch_on = output.on
+
+        def on():
+            if fake.tec[1]["t"] < 22.0:
+                pulses_while_cold.append(fake.tec[1]["t"])
+            switch_on()
+
+        output.on = on
+        assert run().calibration.verification == "pass"
+        assert fake.tec[1]["t"] >= 22.0 and not pulses_while_cold
+    finally:
+        instrument.engine.close()
+
+
+def test_a_tec_that_does_not_recover_stops_the_channel_with_the_light_off(tmp_path):
+    fake = UndershootingEngine(low=15.0, rate=0.0)
+    instrument = _with(tmp_path, fake)
+    try:
+        output, run = _calibrate(instrument, "Fluorescence 488 nm Ex", after=(50, fake.undershoot))
+        with pytest.raises(LightSourceStopped, match="not settled within 120 s: L2 TEC at 15.0 C"):
+            run()
+        assert not output.is_on
+    finally:
+        instrument.engine.close()
+
+
+def test_a_tec_switched_off_mid_run_stops_the_channel(tmp_path):
+    fake = UndershootingEngine()
+    instrument = _with(tmp_path, fake)
+    try:
+        output, run = _calibrate(
+            instrument, "Fluorescence 488 nm Ex", after=(50, lambda: fake.tec[1].update(out=0, t=20.0))
+        )
+        with pytest.raises(LightSourceStopped, match="L2 left READY .*TEC is off"):
+            run()
+    finally:
+        instrument.engine.close()
+
+
 def test_a_set_point_the_engine_acknowledges_but_does_not_take_stops_the_channel(tmp_path):
     inst = _with(tmp_path, IgnoringSetEngine(tok_delay_polls=0))
     try:

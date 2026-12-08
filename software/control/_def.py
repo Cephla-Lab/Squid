@@ -1160,6 +1160,8 @@ SQUID_LASER_ENGINE_SN = None  # USB serial number; required when USE_SQUID_LASER
 # Resolved at startup together with the legacy keys above (_resolve_laser_engine); the code reads only these two.
 LASER_ENGINE = None
 LASER_ENGINE_SN = None  # the engine's USB serial number, every version (all digits is fine: matched as text)
+# v2: lower a line's maximum below the engine firmware's, in amps (DF line 3: volts), e.g. {"4": 1.5}; None = no change
+LASER_ENGINE_LINE_MAX = None
 
 XLIGHT_SERIAL_NUMBER = "B00031BE"
 XLIGHT_SLEEP_TIME_FOR_WHEEL = 0.25

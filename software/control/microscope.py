@@ -341,6 +341,7 @@ class MicroscopeAddons:
                 laser_engine_v2.build_from_config(
                     sn=control._def.LASER_ENGINE_SN,
                     options=options,
+                    line_max=control._def.LASER_ENGINE_LINE_MAX,
                 )
                 if not simulated
                 else laser_engine_v2_sim.build_simulated_engine(options=options)

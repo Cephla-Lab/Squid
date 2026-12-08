@@ -8,6 +8,8 @@ IlluminationController, so what is verified is what live view and acquisitions s
 set-point asked for: the line READY (on DF line 3 with the shutter open), holding the target Squid sent and at it.
 The line is held in use (IlluminationController.use) while it is driven, as live view and acquisitions hold theirs:
 that keeps the 560 nm source from idling off and, in the shutter's On use mode, opens the 560 shutter.
+A line whose TEC leaves its window while it is on (the undershoot when the light goes off after full power) does not stop
+the run: the light is not pulsed again until the TEC is back (settling).
 Light on/off is the Squid controller's TTL for the line's port, through the run's watchdog deadline; the engine also
 disarms by itself a few seconds after Squid stops polling it.
 """
@@ -91,7 +93,7 @@ class EngineLineOutput:
         if status is None:
             raise LightSourceStopped(f"{self._key}: laser engine connection lost")
         info = status.channels[self._key]
-        if info.state != LineState.READY:
+        if info.state != LineState.READY and not info.tec_drifted:
             raise LightSourceStopped(f"{self._key} left READY ({info.state.name}): {info.reason}")
         if self.is_aom and status.shutter_open is not True:
             raise LightSourceStopped(f"{self._key}: the shutter is not open")
@@ -139,8 +141,13 @@ class EngineLineOutput:
         self._line_moved()
         self._check_level()
 
+    def settling(self) -> str:
+        """Before every light pulse: the TEC off its set-point (the line's reason), "" when it is there."""
+        info = self._ready_line()
+        return info.reason if info.tec_drifted else ""
+
     def check(self) -> None:
-        """After every reading: the line must still be READY (a fault, the cover, the 560 key or a closed shutter would
+        """After every reading: the line must still be READY, or only its TEC off its set-point (a fault, the cover, the 560 key or a closed shutter would
         make the reading dark or wrong) and still hold the set-point asked for (another client, a firmware change)."""
         self._check_level()
 

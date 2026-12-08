@@ -60,6 +60,9 @@ class FakeEngine:
             for lb, k, mx, tr in _DF_LINES
         ]
         self.tok = [False] * 5
+        self.tec: Optional[List[dict]] = None  # STAT? tec entries (present, t, set, out); None = not reported
+        self.despecklers = [False, False]
+        self.despeckler_refusal = ""  # set: DSPK<n> answers ERR with it
         self._tok_countdown: List[Optional[int]] = [None] * 5
 
     # ---- serial-port surface -----------------------------------------------------------------------------------------
@@ -183,6 +186,7 @@ class FakeEngine:
                 "in": inputs,
                 "lines": lines,
                 "shutter": dict(present=1, src=self.shut_src, open=int(self.shut_open), fb_v=0.0),
+                **({} if self.tec is None else {"tec": self.tec}),
             }
         )
 
@@ -285,11 +289,18 @@ class FakeEngine:
                 self._shut_resume = False
             self.shut_open = want
             return "OK"
+        if key == "DSPK":
+            if self.despeckler_refusal:
+                return "ERR " + self.despeckler_refusal
+            self.despecklers[n - 1] = arg in ("1", "ON")
+            return "OK"
         if key == "TEC:OUT":
             if not self.lines[n - 1]["tok_req"]:
                 return "ERR timeout "
             if arg == "1" and not self.tok[n - 1]:
                 self._tok_countdown[n - 1] = self.tok_delay_polls
+            if self.tec is not None:
+                self.tec[n - 1]["out"] = int(arg == "1")
             return "OK CMD:REPLY=1@%d" % n
         return "ERR unknown command"
 

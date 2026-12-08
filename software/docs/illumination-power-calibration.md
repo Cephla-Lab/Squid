@@ -84,7 +84,9 @@ firmware ceiling (amps, or volts for the DF 560 nm AOM): the sweep goes up to it
 - Each line is woken and must be ready (TEC at temperature; on DF line 3, the 560 nm source at its power and the
   shutter open) before it runs. The dialog says what it is waiting for. Exposure is the controller's TTL, as in
   imaging.
-- A reading counts only while the line is ready and holds the set-point Squid sent; otherwise the channel stops with
+- A TEC that leaves its window (3 °C; the line-3 heater 0.5 °C) while the line runs (it undershoots when the light goes off after full power) does not
+  stop the channel: the light stays off until the TEC is back, for up to 2 minutes.
+- Otherwise a reading counts only while the line is ready and holds the set-point Squid sent; otherwise the channel stops with
   the engine's reason and the light off.
 - The verification sets each requested % through the engine's own intensity call, the one live view and
   acquisitions use.

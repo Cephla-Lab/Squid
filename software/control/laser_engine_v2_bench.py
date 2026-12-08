@@ -41,7 +41,14 @@ from serial.tools import list_ports
 import control.theme as theme
 import squid.logging
 from control._def import port_index_to_source_code
-from control.laser_engine_v2 import EngineOptions, LaserEngineV2, _production_source_factory, options_from_cache
+import control._def
+from control.laser_engine_v2 import (
+    EngineOptions,
+    LaserEngineV2,
+    _production_source_factory,
+    options_from_cache,
+    parse_line_max,
+)
 from control.laser_engine_v2_link import EngineCommandError, EngineLink
 from control.laser_engine_v2_sim import build_simulated_engine
 from control.laser_engine_v2_status import (
@@ -502,7 +509,10 @@ class BenchWindow(QMainWindow):
         if source_factory is None:
             self._log.warning("no 560 nm source driver in this build (supplied separately): L3 reads NOT_CONFIGURED")
         return LaserEngineV2(
-            link_factory=lambda: EngineLink.open(device=device), source_factory=source_factory, options=options
+            link_factory=lambda: EngineLink.open(device=device),
+            source_factory=source_factory,
+            options=options,
+            line_max=parse_line_max(control._def.LASER_ENGINE_LINE_MAX),
         )
 
     def _connect_failed(self, text: str) -> None:

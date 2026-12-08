@@ -12,6 +12,7 @@ from control.laser_engine_v2_status import LineState
 @pytest.fixture(autouse=True)
 def _fast_resync(monkeypatch):
     monkeypatch.setattr(EngineLink, "RESYNC_WAIT_S", 0.0)
+    monkeypatch.setattr(LaserEngineV2, "DESPECKLER_SPINUP_S", 0.0)  # test_laser_engine_v2_despeckler.py
 
 
 def _with_source(source=None, options=None):

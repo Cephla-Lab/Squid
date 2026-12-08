@@ -9,7 +9,7 @@ from typing import Dict, Iterable, Optional, Tuple
 class LineState(IntEnum):
     READY = 0
     STARTING = 1  # enabled and ramping / source starting / engine readbacks not up yet
-    WARMING_UP = 2  # TEC not in window yet (TOK low)
+    WARMING_UP = 2  # TEC off, not answering, or not at its set-point yet (or TOK low)
     OFF = 3  # armed, line not enabled
     NOT_ARMED = 4
     PAUSED = 5  # cover open (the firmware resumes paused lines itself)
@@ -24,6 +24,9 @@ class LineState(IntEnum):
 ERROR_STATES = frozenset({LineState.BLOCKED, LineState.FAULT})
 REFUSE_STATES = ERROR_STATES | {LineState.NEEDS_KEY, LineState.NOT_CONFIGURED}
 SOURCE_560_LINE = 3
+TEC_READY_TOL_C = 3.0  # a line is READY only with its TEC on and within this of its set-point
+HEATER_READY_TOL_C = 0.5  # 400R / 400HP: the line-3 heater, held tighter than the TECs
+M207_LINE, M207_CH2_INDEX = 3, 5  # 400R / 400HP: line 3 has a second channel (the heater), the sixth STAT? tec entry
 
 
 @dataclass(frozen=True)
@@ -51,6 +54,7 @@ class LineInfo:
     now: float
     max: float
     gate: bool = False  # firmware gate held on without a TTL (LINE<n>:GATE 1)
+    tec_drifted: bool = False  # WARMING_UP only because the TEC of a line that is on is off its set-point: it recovers
 
     @property
     def is_ready(self) -> bool:
@@ -104,6 +108,38 @@ def _source_state(source: Optional[SourceStatus]) -> Tuple[LineState, str]:
     return LineState.STARTING, f"560 nm source starting {source.detail}".strip()
 
 
+def line_tecs(stat: dict, line: int) -> list:
+    """The STAT? tec entries a line depends on: its own, and on 400R / 400HP the heater for line 3. [] = none reported."""
+    tecs = stat.get("tec") or []
+    indices = [line - 1] + ([M207_CH2_INDEX] if line == M207_LINE else [])
+    return [tecs[i] for i in indices if i < len(tecs)]
+
+
+def _tec_drifted(stat: dict, n: int) -> bool:
+    """Every TEC of line n is on and answering: what _tec_wait_reason waits for is only a temperature."""
+    return all(
+        tec.get("out") != 0 and tec.get("present") and tec.get("t") is not None and tec.get("set") is not None
+        for tec in line_tecs(stat, n)
+    )
+
+
+def _tec_wait_reason(stat: dict, n: int) -> str:
+    """Why line n is not at temperature; "" when it is. TOK cannot tell: it is the module's absolute limits,
+    so it reads OK with the TEC off and with the heater still cold."""
+    if not stat["lines"][n - 1]["tok_req"]:
+        return ""
+    for i, tec in enumerate(line_tecs(stat, n)):
+        name = f"L{n} heater" if i else f"L{n} TEC"
+        if tec.get("out") == 0:
+            return f"{name} is off"
+        t, target = tec.get("t"), tec.get("set")
+        if not tec.get("present") or t is None or target is None:
+            return f"{name} not answering"
+        if abs(t - target) > (HEATER_READY_TOL_C if i else TEC_READY_TOL_C):
+            return f"{name} at {t:.1f} C, set-point {target:.1f} C"
+    return ""
+
+
 def _line_state(stat: dict, i: int, ln: dict, system_faults, source, has_source) -> Tuple[LineState, str]:
     inputs = stat["in"]
     n = i + 1
@@ -128,9 +164,15 @@ def _line_state(stat: dict, i: int, ln: dict, system_faults, source, has_source)
                 return src_state, src_reason
         if ln["tok_req"] and not inputs["tok"][i]:
             return LineState.WARMING_UP, f"L{n} TEC not in window yet"
+        waiting = _tec_wait_reason(stat, n)
+        if waiting:
+            return LineState.WARMING_UP, waiting
         return LineState.OFF, "line not enabled"
     if ln["st"] == "RAMP":
         return LineState.STARTING, "ramping to set-point"
+    waiting = _tec_wait_reason(stat, n)
+    if waiting:
+        return LineState.WARMING_UP, waiting  # the line stays on; it is not READY until its TEC is back
     if is_560_line(stat, n):
         return _source_state(source)
     return LineState.READY, ""
@@ -157,6 +199,7 @@ def parse_status(
             now=float(ln["now"] or 0.0),
             max=float(ln["max"] or 0.0),
             gate=bool(ln.get("gate", 0)),
+            tec_drifted=state == LineState.WARMING_UP and ln["st"] == "ON" and _tec_drifted(stat, i + 1),
         )
     shutter = stat.get("shutter") or {}
     return EngineV2Status(
