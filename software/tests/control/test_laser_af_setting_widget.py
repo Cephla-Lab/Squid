@@ -3,35 +3,24 @@ Initialize."""
 
 import pytest
 
-import control.microscope
-import tests.control.test_stubs as ts
-from control.core.core import QtStreamHandler
 from control.models import LaserAFConfig
-from control.widgets import LaserAutofocusSettingWidget
-from tests.control.test_laser_af_settings import CROP_REGION
-from tests.control.test_laser_af_settings import roi_frame, spots_image
-
-SETTINGS = LaserAFConfig(**CROP_REGION)
-# one spot at the centre of the simulated focus camera's sensor
-SENSOR = spots_image([(960.0, 1.0, 5.0)], shape=(1080, 1920), y_px=540)
-
-
-@pytest.fixture(scope="module")
-def scope():
-    microscope = control.microscope.Microscope.build_from_global_config(True, skip_init=True)
-    yield microscope
-    microscope.close()
+from tests.control.laser_af_fixtures import (  # noqa: F401  (scope, controller and settings_panel are fixtures)
+    CROP_REGION,
+    SETTINGS,
+    SPOT_AT_THE_CENTRE,
+    WHOLE_SENSOR,
+    controller,
+    out_of_travel,
+    roi_frame,
+    scope,
+    settings_panel,
+)
 
 
 @pytest.fixture
-def rig(scope, qtbot, monkeypatch):
-    """The settings widget on a controller that shares its live controller, as in the GUI."""
-    controller = ts.get_test_laser_autofocus_controller(scope)
-    # keep the test's settings out of the checkout's user profile
-    monkeypatch.setattr(controller._config_repo, "save_laser_af_config", lambda *args: None)
-    widget = LaserAutofocusSettingWidget(QtStreamHandler(), controller.liveController, controller)
-    qtbot.addWidget(widget)
-    return widget, controller
+def rig(settings_panel, controller):
+    """The settings panel and its controller."""
+    return settings_panel, controller
 
 
 def test_failed_initialize_leaves_the_apply_button_disabled(rig, monkeypatch):
@@ -55,9 +44,6 @@ def test_initialize_that_raises_leaves_the_apply_button_disabled(rig, monkeypatc
     told = []
     widget.signal_apply_settings.connect(lambda: told.append(controller.is_initialized))
 
-    def out_of_travel():
-        raise ValueError("the move is out of the travel")
-
     monkeypatch.setattr(controller, "initialize_auto", out_of_travel)
 
     with pytest.raises(ValueError, match="out of the travel"):
@@ -73,10 +59,10 @@ def test_full_sensor_checkbox_drives_the_camera(rig):
     controller.initialize_manual(SETTINGS)
 
     widget.full_sensor_checkbox.setChecked(True)
-    assert controller.camera.get_region_of_interest() == (0, 0, 1920, 1080)  # the simulated focus camera
+    assert controller.camera.get_region_of_interest() == WHOLE_SENSOR
 
     widget.full_sensor_checkbox.setChecked(False)
-    assert controller.camera.get_region_of_interest() == (800, 900, 1536, 256)
+    assert controller.camera.get_region_of_interest() == CROP_REGION
 
 
 def test_ticking_show_full_sensor_shows_the_whole_sensor_live(rig):
@@ -87,27 +73,23 @@ def test_ticking_show_full_sensor_shows_the_whole_sensor_live(rig):
     assert not controller.liveController.is_live
 
     widget.full_sensor_checkbox.click()
-    try:
-        assert controller.camera.get_region_of_interest() == (0, 0, 1920, 1080)
-        assert controller.liveController.is_live
-        assert widget.btn_live.isChecked()
-        assert widget.btn_live.text() == "Stop Live"
-    finally:
-        controller.liveController.stop_live()
+
+    assert controller.camera.get_region_of_interest() == WHOLE_SENSOR
+    assert controller.liveController.is_live
+    assert widget.btn_live.isChecked()
+    assert widget.btn_live.text() == "Stop Live"
 
 
 def test_unticking_show_full_sensor_leaves_live_on(rig):
     widget, controller = rig
     controller.initialize_manual(SETTINGS)
     widget.full_sensor_checkbox.click()
-    try:
-        widget.full_sensor_checkbox.click()
 
-        assert controller.camera.get_region_of_interest() == (800, 900, 1536, 256)
-        assert controller.liveController.is_live
-        assert widget.btn_live.isChecked()
-    finally:
-        controller.liveController.stop_live()
+    widget.full_sensor_checkbox.click()
+
+    assert controller.camera.get_region_of_interest() == CROP_REGION
+    assert controller.liveController.is_live
+    assert widget.btn_live.isChecked()
 
 
 def test_a_full_sensor_view_that_the_controller_turns_on_starts_no_live(rig):
@@ -130,7 +112,7 @@ def test_stopping_live_leaves_the_full_sensor_view(rig):
     widget.stop_live()
 
     assert not widget.full_sensor_checkbox.isChecked()
-    assert controller.camera.get_region_of_interest() == (800, 900, 1536, 256)
+    assert controller.camera.get_region_of_interest() == CROP_REGION
 
 
 def test_checkbox_follows_the_controller(rig):
@@ -153,7 +135,7 @@ def test_box_stays_ticked_while_the_controller_has_no_crop_region_to_return_to(r
     widget.full_sensor_checkbox.setChecked(False)
 
     assert widget.full_sensor_checkbox.isChecked()
-    assert controller.camera.get_region_of_interest() == (0, 0, 1920, 1080)
+    assert controller.camera.get_region_of_interest() == WHOLE_SENSOR
 
 
 def test_the_panel_shows_the_crop_size_of_the_settings(rig):
@@ -186,7 +168,7 @@ def test_the_panel_shows_the_defaults_for_an_objective_without_saved_settings(ri
 
 def test_initialize_places_a_crop_region_of_the_size_in_the_panel(rig):
     widget, controller = rig
-    controller.get_new_frame = lambda: roi_frame(controller.camera, SENSOR)
+    controller.get_new_frame = lambda: roi_frame(controller.camera, SPOT_AT_THE_CENTRE)
     widget.spinboxes["width"].setValue(1024)
     widget.spinboxes["height"].setValue(224)
 
@@ -206,7 +188,7 @@ def test_initialize_places_a_crop_region_of_the_size_in_the_panel(rig):
 def test_the_panel_shows_the_crop_size_that_initialize_placed(rig, entered, placed):
     """Initialize fits the crop region to the sensor and to spot detection."""
     widget, controller = rig
-    controller.get_new_frame = lambda: roi_frame(controller.camera, SENSOR)
+    controller.get_new_frame = lambda: roi_frame(controller.camera, SPOT_AT_THE_CENTRE)
     widget.spinboxes["width"].setValue(entered[0])
     widget.spinboxes["height"].setValue(entered[1])
 

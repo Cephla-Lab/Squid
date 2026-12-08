@@ -201,12 +201,8 @@ class LaserAutofocusController(QObject):
         # Initialized only once the calibration has succeeded: a failure on the way leaves the controller, and the
         # saved profile, without a crop region that nothing can be measured on.
         self.is_initialized = False
-        # Announced also when the camera was on the whole sensor already: the crop region that the view's listeners
-        # outline is no longer the crop region of an initialized controller.
-        self._use_full_sensor(announce_again=True)
+        self._use_full_sensor()
 
-        # The sizes of the crop region and of the search area are the settings'. The machine configuration gives only
-        # their defaults, for an objective that has no settings yet.
         # The reference x is on the crop region that this Initialize replaces: a spot found on the whole sensor is not
         # to be held against it.
         self.laser_af_properties = self.laser_af_properties.model_copy(update={"has_reference": False})
@@ -261,8 +257,7 @@ class LaserAutofocusController(QObject):
         as far as the camera and spot detection can use it.
 
         - It lies on the sensor. A camera refuses a region that does not, and stays on the one it had.
-        - It is tall enough for the y window. Spot detection refuses a spot that is closer than the y window to the
-          top or the bottom of its frame, and the spot need not be on the centre row.
+        - It is tall enough for the y window (see _CROP_ROWS_BEYOND_Y_WINDOW).
         - It is no taller than fits around the row of the spot, down to that least height. The reference image and
           the alignment check read the rows around the centre row of the crop region, so a tall one that is moved
           onto the sensor would leave the spot out of them.
@@ -272,7 +267,7 @@ class LaserAutofocusController(QObject):
         width = min(settings.width, sensor_width)
         least_height = 2 * (settings.y_window + _CROP_ROWS_BEYOND_Y_WINDOW)
         height_around_the_spot = 2 * int(min(y, sensor_height - y))
-        height = min(max(settings.height, least_height), max(height_around_the_spot, least_height), sensor_height)
+        height = min(max(min(settings.height, height_around_the_spot), least_height), sensor_height)
         if (width, height) != (settings.width, settings.height):
             self._log.warning(
                 f"A laser AF crop of {settings.width} x {settings.height} px cannot be used around a spot at "
@@ -303,12 +298,13 @@ class LaserAutofocusController(QObject):
             # There is no crop region to return to: the camera stays on the whole sensor, and whoever asked is told.
             self.signal_full_sensor_view_changed.emit(True)
 
-    def _use_full_sensor(self, announce_again: bool = False) -> None:
+    def _use_full_sensor(self) -> None:
+        """The camera streams its whole sensor. Announced also when it did already: by then the crop region that the
+        view's listeners outline may be gone, as when Initialize starts or the objective changes."""
         width, height = self.camera.get_resolution()
         self.camera.set_region_of_interest(0, 0, width, height)
-        if announce_again and self._full_sensor_view:
-            self.signal_full_sensor_view_changed.emit(True)
-        self._full_sensor_view_is(True)
+        self._full_sensor_view = True
+        self.signal_full_sensor_view_changed.emit(True)
 
     def _use_crop_region(self) -> None:
         self.camera.set_region_of_interest(
@@ -317,13 +313,9 @@ class LaserAutofocusController(QObject):
             self.laser_af_properties.width,
             self.laser_af_properties.height,
         )
-        self._full_sensor_view_is(False)
-
-    def _full_sensor_view_is(self, enabled: bool) -> None:
-        """Record what the camera streams now, and announce a change."""
-        if enabled != self._full_sensor_view:
-            self._full_sensor_view = enabled
-            self.signal_full_sensor_view_changed.emit(enabled)
+        if self._full_sensor_view:
+            self._full_sensor_view = False
+            self.signal_full_sensor_view_changed.emit(False)
 
     def _calibrate_pixel_to_um(self) -> bool:
         """Calibrate pixel-to-um conversion.
@@ -701,9 +693,7 @@ class LaserAutofocusController(QObject):
         self.load_cached_configuration()
         if not self.is_initialized:
             self.signal_reference_changed.emit(False)
-            # Announced also when the camera was on the whole sensor already: the crop region that the view's listeners
-            # outline was the crop region of the one that was left.
-            self._use_full_sensor(announce_again=True)
+            self._use_full_sensor()
 
     def _verify_spot_alignment(self) -> Tuple[bool, np.array]:
         """Verify laser spot alignment using cross-correlation with reference image.

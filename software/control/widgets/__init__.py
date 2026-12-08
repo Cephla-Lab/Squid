@@ -3965,13 +3965,21 @@ class LaserAutofocusSettingWidget(QWidget):
         characterization_layout.addWidget(self.characterization_checkbox)
         characterization_group.setLayout(characterization_layout)
 
-        # Add to main layout
-        layout.addWidget(live_group)
-        layout.addWidget(non_threshold_group)
-        layout.addWidget(settings_group)
-        layout.addWidget(spot_detection_group)
-        layout.addWidget(initialize_group)
-        layout.addWidget(characterization_group)
+        # Everything that can be changed or started here is in one widget, which an acquisition disables as a whole
+        # (set_acquisition_running). The results are shown below it, and stay readable.
+        self._controls = QWidget()
+        controls_layout = QVBoxLayout(self._controls)
+        controls_layout.setContentsMargins(0, 0, 0, 0)
+        for group in (
+            live_group,
+            non_threshold_group,
+            settings_group,
+            spot_detection_group,
+            initialize_group,
+            characterization_group,
+        ):
+            controls_layout.addWidget(group)
+        layout.addWidget(self._controls)
         self.setLayout(layout)
 
         if not self.stretch:
@@ -4054,14 +4062,10 @@ class LaserAutofocusSettingWidget(QWidget):
         """An acquisition reads these settings and owns the focus camera while it runs: nothing here can be changed
         until it finishes. When it starts, the live view stops and the camera goes back to the crop region.
 
-        The groups of the panel are disabled, not the panel: the main window disables the panel for locks of its own
-        (an objective swap, the loading position), and each lock has to outlast the other.
+        The controls are disabled, not the panel: the main window disables the panel for locks of its own (an
+        objective swap, the loading position), and each lock has to outlast the other.
         """
-        layout = self.layout()
-        for index in range(layout.count()):
-            group = layout.itemAt(index).widget()
-            if group is not None and not isinstance(group, QLabel):  # the labels show results: they stay readable
-                group.setEnabled(not running)
+        self._controls.setEnabled(not running)
         if running:
             self.stop_live()
 
@@ -4139,15 +4143,10 @@ class LaserAutofocusSettingWidget(QWidget):
         try:
             self.laserAutofocusController.initialize_auto()
         finally:
-            # Also when Initialize raises: the panel shows the state that the controller is left in.
-            # Initialize fits the crop region to the sensor and to spot detection: show the size it placed
-            for dimension in ("width", "height"):
-                self.spinboxes[dimension].setValue(
-                    getattr(self.laserAutofocusController.laser_af_properties, dimension)
-                )
+            # Also when Initialize raises: the panel shows the state that the controller is left in, with the size of
+            # the crop region that Initialize placed, which it fits to the sensor and to spot detection.
+            self.update_values()
             self.signal_apply_settings.emit()
-            self.update_threshold_button.setEnabled(self.laserAutofocusController.is_initialized)
-            self.update_calibration_label()
 
     def update_threshold_settings(self):
         self.laserAutofocusController.update_threshold_properties(self._threshold_settings())

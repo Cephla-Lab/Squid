@@ -4,36 +4,15 @@ nothing in them can be changed, and nothing started from them, until it finishes
 import pytest
 from qtpy.QtWidgets import QAbstractButton, QAbstractSpinBox, QComboBox
 
-import control.microscope
-import tests.control.test_stubs as ts
-from control.core.core import QtStreamHandler
-from control.models import LaserAFConfig
-from control.widgets import LaserAutofocusControlWidget, LaserAutofocusSettingWidget
-from tests.control.test_laser_af_settings import CROP_REGION
-
-SETTINGS = LaserAFConfig(**CROP_REGION)
-
-
-@pytest.fixture(scope="module")
-def scope():
-    microscope = control.microscope.Microscope.build_from_global_config(True, skip_init=True)
-    yield microscope
-    microscope.close()
-
-
-@pytest.fixture
-def controller(scope, monkeypatch):
-    controller = ts.get_test_laser_autofocus_controller(scope)
-    # keep the test's settings out of the checkout's user profile
-    monkeypatch.setattr(controller._config_repo, "save_laser_af_config", lambda *args: None)
-    return controller
-
-
-@pytest.fixture
-def settings_panel(controller, qtbot):
-    panel = LaserAutofocusSettingWidget(QtStreamHandler(), controller.liveController, controller)
-    qtbot.addWidget(panel)
-    return panel
+from control.widgets import LaserAutofocusControlWidget
+from tests.control.laser_af_fixtures import (  # noqa: F401  (scope, controller and settings_panel are fixtures)
+    CROP_REGION,
+    SETTINGS,
+    WHOLE_SENSOR,
+    controller,
+    scope,
+    settings_panel,
+)
 
 
 @pytest.fixture
@@ -87,26 +66,23 @@ def test_the_settings_panel_is_as_it_was_when_the_acquisition_finishes(settings_
 def test_an_acquisition_takes_the_camera_back_to_the_crop_region(settings_panel, controller):
     controller.initialize_manual(SETTINGS)
     settings_panel.full_sensor_checkbox.setChecked(True)
-    assert controller.camera.get_region_of_interest() == (0, 0, 1920, 1080)  # the simulated focus camera
+    assert controller.camera.get_region_of_interest() == WHOLE_SENSOR
 
     settings_panel.set_acquisition_running(True)
 
-    assert controller.camera.get_region_of_interest() == (800, 900, 1536, 256)
+    assert controller.camera.get_region_of_interest() == CROP_REGION
     assert not settings_panel.full_sensor_checkbox.isChecked()
 
 
 def test_an_acquisition_stops_the_live_view_of_the_focus_camera(settings_panel, controller):
     settings_panel.btn_live.click()
-    try:
-        assert controller.liveController.is_live
+    assert controller.liveController.is_live
 
-        settings_panel.set_acquisition_running(True)
+    settings_panel.set_acquisition_running(True)
 
-        assert not controller.liveController.is_live
-        assert not settings_panel.btn_live.isChecked()
-        assert settings_panel.btn_live.text() == "Start Live"
-    finally:
-        controller.liveController.stop_live()
+    assert not controller.liveController.is_live
+    assert not settings_panel.btn_live.isChecked()
+    assert settings_panel.btn_live.text() == "Start Live"
 
 
 def test_the_results_in_the_settings_panel_stay_readable_while_an_acquisition_runs(settings_panel):
