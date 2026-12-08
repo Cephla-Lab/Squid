@@ -59,6 +59,7 @@ class QtImagingPort(QObject):
         self._start_error: Optional[ImagingStartError] = None
         self._restore_base_path = _NO_RESTORE  # the operator's base path while a protocol acquisition runs
         self._resume_focus_live_after = False  # the focus-camera live view was paused for a laser AF reading
+        self._focus_live_held = False  # paused for a series of readings (hold_focus_live), not per reading
         self._start_requested.connect(self._do_start, Qt.BlockingQueuedConnection)
         controller.acquisition_finished.connect(self._on_acquisition_finished)
 
@@ -87,7 +88,11 @@ class QtImagingPort(QObject):
         # (the reading disables the camera callbacks and turns the AF laser off, and only start_live turns them back
         # on; live triggers also contend with the AF laser commands on the serial link). Live is stopped and started
         # on the GUI thread, which owns it; the reading itself stays on this thread.
-        self._on_gui_thread("_pause_focus_live")
+        # During hold_focus_live() live is already off and stays off: no stop/start per reading (unless the
+        # operator turned it back on meanwhile: then it is paused again, and restored when the hold is released).
+        held = self._focus_live_held
+        if not held or laf.liveController.is_live:
+            self._on_gui_thread("_pause_focus_live")
         try:
             if should_stop is not None and should_stop():
                 return float("nan")
@@ -96,7 +101,24 @@ class QtImagingPort(QObject):
             self._log.warning(f"Laser AF displacement reading failed: {e}")
             return float("nan")
         finally:
-            self._on_gui_thread("_resume_focus_live")
+            if not held:
+                self._on_gui_thread("_resume_focus_live")
+
+    def hold_focus_live(self) -> Callable[[], None]:
+        """Pause the focus-camera live view (GUI thread) until the returned callable is called: for a series of
+        readings several times a second (the runner's focus trace), which must not stop and start it each time."""
+        laf = getattr(self._controller, "laserAutoFocusController", None)
+        if laf is None or self._focus_live_held:
+            return lambda: None
+        self._on_gui_thread("_pause_focus_live")
+        self._focus_live_held = True
+
+        def release() -> None:
+            if self._focus_live_held:
+                self._focus_live_held = False
+                self._on_gui_thread("_resume_focus_live")
+
+        return release
 
     def _on_gui_thread(self, slot: str) -> None:
         if QThread.currentThread() is self.thread():

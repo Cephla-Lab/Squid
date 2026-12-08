@@ -90,6 +90,10 @@ class ImagingPort(Protocol):
     def stage_position(self) -> Optional[Dict[str, float]]:
         """Where the stage is, read only: x_mm, y_mm, z_um (and piezo_um with a piezo); None when unknown."""
 
+    def hold_focus_live(self) -> Callable[[], None]:
+        """Pause the focus-camera live view until the returned callable is called, so many readings in a row
+        (imaging.focus_trace_hz) do not stop and start it each time. measure_focus_um works as before meanwhile."""
+
 
 def plan_seconds(plan: Sequence[Any]) -> float:
     return float(sum(getattr(entry, "duration_seconds", 0.0) for entry in plan))

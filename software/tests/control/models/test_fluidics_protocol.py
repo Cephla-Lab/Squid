@@ -167,6 +167,20 @@ def test_focus_log_is_off_by_default_and_written_only_when_on(tmp_path):
         ProtocolFile(imaging={"focus_log": "sometimes"})
 
 
+def test_focus_trace_is_off_by_default_and_written_only_when_on(tmp_path):
+    p = _protocol()
+    path = tmp_path / "p.yaml"
+    save_protocol(p, str(path))
+    assert p.imaging.focus_trace_hz is None and "focus_trace_hz" not in yaml.safe_load(path.read_text())["imaging"]
+    p.imaging.focus_trace_hz = 5
+    save_protocol(p, str(path))
+    assert yaml.safe_load(path.read_text())["imaging"]["focus_trace_hz"] == 5
+    assert load_protocol(str(path)).imaging.focus_trace_hz == 5.0
+    for bad in (0, -1, 50, "fast"):
+        with pytest.raises(ValueError):
+            ProtocolFile(imaging={"focus_trace_hz": bad})
+
+
 def test_folder_problems():
     p = _protocol()
     assert folder_problems(p) == []

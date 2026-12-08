@@ -70,10 +70,11 @@ def _protocol(rounds=1):
     return p
 
 
-def _runner(tmp_path, fluidics=None, imaging=None, rounds=1, events=None, focus_log=False):
+def _runner(tmp_path, fluidics=None, imaging=None, rounds=1, events=None, focus_log=False, focus_trace_hz=None):
     fluidics = fluidics or FakeFluidicsPort()
     imaging = imaging or FakeImagingPort()
     protocol = _protocol(rounds)
+    protocol.imaging.focus_trace_hz = focus_trace_hz
     if focus_log:
         protocol.imaging.focus_log = True
     resolved = resolve_protocol(protocol, tmp_path, fluidics=fluidics)
@@ -597,3 +598,107 @@ def test_a_step_abort_during_the_before_step_reading_holds_without_launching_the
     runner.hold_action(HoldAction.RESUME)
     assert runner.wait(10) and runner.outcome == "finished"
     assert len(fluidics.starts[0]["plan"]) == len(fluidics.plan(fluidics.starts[0]["rows"]))  # the whole step
+
+
+# ---- imaging.focus_trace_hz: a laser AF reading several times a second through each fluidics step ----
+
+
+def _trace_rows(run_dir):
+    with open(run_dir / manifest_io.FOCUS_TRACE_NAME, newline="") as f:
+        return list(csv.DictReader(f))
+
+
+def test_focus_trace_is_off_by_default(tmp_path):
+    imaging = FakeImagingPort(focus=lambda: 1.0)
+    runner, fluidics, imaging, run_dir = _runner(tmp_path, imaging=imaging)
+    runner.start()
+    assert runner.wait(10) and runner.outcome == "finished"
+    assert not (run_dir / manifest_io.FOCUS_TRACE_NAME).exists()
+    assert imaging.focus_reads == 0 and not hasattr(imaging, "live_holds")
+
+
+def test_focus_trace_reads_through_a_fluidics_step_at_the_asked_rate(tmp_path):
+    # the 2nd fluidics step (R01: probe, wash) parks in its 2nd sequence until released
+    fluidics = FakeFluidicsPort(script=[("finished",), ("hold",), ("finished",)])
+    heights = iter(range(100000))
+    position = {"x_mm": 12.5, "y_mm": 30.25, "z_um": 4321.0, "piezo_um": 150.0}
+    imaging = FakeImagingPort(focus=lambda: float(next(heights)), position=position)
+    runner, fluidics, imaging, run_dir = _runner(tmp_path, fluidics=fluidics, imaging=imaging, focus_trace_hz=20)
+    runner.start()
+    assert wait_until(lambda: len(fluidics.tickets) == 2 and fluidics.tickets[1] is not None)
+    time.sleep(1.0)  # a second of the step: about 20 readings
+    fluidics.tickets[1].release()
+    assert runner.wait(10) and runner.outcome == "finished"
+
+    rows = [r for r in _trace_rows(run_dir) if r["step"] == "1"]
+    assert 14 <= len(rows) <= 23  # 20 a second is the upper limit, never more
+    times = [float(r["elapsed_s"]) for r in rows]
+    gaps = [b - a for a, b in zip(times, times[1:])]
+    assert all(gap > 0.03 for gap in gaps) and sorted(gaps)[len(gaps) // 2] == pytest.approx(0.05, abs=0.02)
+    first = rows[0]
+    assert (first["round"], first["attempt"], first["sequence"]) == ("R01", "1", "1/2")
+    assert rows[-1]["sequence"] == "2/2"  # the sequence in progress is named on each row
+    assert (first["x_mm"], first["y_mm"], first["z_um"], first["piezo_um"]) == (
+        "12.5000",
+        "30.2500",
+        "4321.00",
+        "150.00",
+    )
+    values = [float(r["displacement_um"]) for r in rows]
+    assert values == sorted(values) and all(r["ok"] == "true" for r in rows) and "T" in first["time"]
+    # every reading on the runner thread; the live view was held once per fluidics step, and let go each time
+    assert set(imaging.focus_threads) == {"fluidics-protocol"}
+    assert imaging.live_holds == 3 and imaging.live_releases == 3
+    assert "Focus trace: step 1 (R01):" in (run_dir / "run.log").read_text()
+    # measurement only: the same runs started as without the trace, and nothing was read during imaging
+    assert [len(start["plan"]) for start in fluidics.starts] == [1, 2, 1]
+    assert all(r["step"] in ("0", "1", "3") for r in _trace_rows(run_dir))
+
+
+@pytest.mark.parametrize(
+    "focus, rows_expected",
+    [
+        (None, False),  # laser AF not usable: asked once per step, no rows
+        (lambda: float("nan"), True),  # no spot: rows with ok = false
+        (lambda: (_ for _ in ()).throw(TimeoutError("focus camera")), True),
+    ],
+)
+def test_focus_trace_never_changes_the_run_when_there_is_no_reading(tmp_path, focus, rows_expected):
+    fluidics = FakeFluidicsPort(script=[("hold",)])
+    imaging = FakeImagingPort(focus=focus)
+    runner, fluidics, imaging, run_dir = _runner(tmp_path, fluidics=fluidics, imaging=imaging, focus_trace_hz=20)
+    runner.start()
+    assert wait_until(lambda: len(fluidics.tickets) == 1 and fluidics.tickets[0] is not None)
+    time.sleep(0.3)
+    fluidics.tickets[0].release()
+    assert runner.wait(10) and runner.outcome == "finished"
+    man = manifest_io.read_manifest(run_dir)
+    assert [s.attempts[0].outcome for s in man.steps] == ["finished", "finished", "completed", "finished"]
+    if rows_expected:
+        rows = _trace_rows(run_dir)
+        assert rows and all(r["ok"] == "false" and r["displacement_um"] == "" for r in rows)
+    else:
+        assert not (run_dir / manifest_io.FOCUS_TRACE_NAME).exists() and imaging.focus_reads == 0
+        assert "laser AF not available" in (run_dir / "run.log").read_text()
+
+
+def test_focus_trace_stops_reading_on_abort_and_lets_the_live_view_go(tmp_path):
+    fluidics = FakeFluidicsPort(script=[("hold",)])
+    imaging = FakeImagingPort(focus=lambda: 1.0)
+    runner, fluidics, imaging, run_dir = _runner(tmp_path, fluidics=fluidics, imaging=imaging, focus_trace_hz=20)
+    runner.start()
+    assert wait_until(lambda: imaging.focus_reads >= 3)
+    runner.abort_run()
+    assert runner.wait(10) and runner.outcome == "stopped"
+    reads = imaging.focus_reads
+    time.sleep(0.2)
+    assert imaging.focus_reads == reads and imaging.live_holds == 1 and imaging.live_releases == 1
+
+
+def test_focus_trace_and_focus_log_work_together(tmp_path):
+    imaging = FakeImagingPort(focus=lambda: 2.0)
+    runner, fluidics, imaging, run_dir = _runner(tmp_path, imaging=imaging, focus_log=True, focus_trace_hz=20)
+    runner.start()
+    assert runner.wait(10) and runner.outcome == "finished"
+    rows = _focus_rows(run_dir)
+    assert len(rows) == 7 and all(r["ok"] == "true" and r["displacement_um"] == "2.000" for r in rows)

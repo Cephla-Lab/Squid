@@ -56,6 +56,24 @@ the one reading in flight: no new reading starts after that or after an abort (t
 taken). When a sequence boundary stopped waiting before its readings were done, the next sequence was already
 running while they were taken, so that row is marked late (`ok = false`, no displacement).
 
+The focus log has one row per sequence. To follow the coverslip through the fluidics, add a rate:
+
+```yaml
+imaging:
+  focus_trace_hz: 5   # default off; readings a second, at most 20
+```
+
+For as long as a fluidics step runs (draws, valve moves, incubations, a pause) the runner then takes one laser
+AF displacement reading every 1/hz seconds and appends it to `focus_trace.csv` in the run folder: time (to the
+ms), elapsed s, step, round, attempt, sequence in progress (`k/n`), stage x/y mm, z µm, piezo µm (read once
+when the step starts), displacement µm, `ok`. Nothing is read during imaging. The rate is an upper limit: a
+reading turns the AF laser on, takes the laser AF's frames and turns it off, so the rows come as fast as that
+allows and carry their own times; `run.log` says per step how many readings were taken and at what rate. A slot
+missed while the runner thread was busy (the focus log's own readings) is skipped. It only measures, like the
+focus log, and a failed reading is a row with `ok = false`. The focus-camera live view is paused once for the
+step and restored at its end. The AF laser flashes at this rate on the sample for the whole step; 5 a second
+over an hour is about 18 000 rows (roughly 1.5 MB).
+
 Models: `control/models/fluidics_protocol.py` (`ProtocolFile`, `SettingsBlock`, `CoordinatesBlock`,
 `split_into_steps`, `expand_rounds` for "Add rounds…") and `control/models/fluidics_run.py` (`RunManifest`).
 
@@ -70,6 +88,7 @@ Models: `control/models/fluidics_protocol.py` (`ProtocolFile`, `SettingsBlock`, 
   block of fluidics rows with the same round; one acquisition per imaging row; HELD actions resume-from-
   sequence / restart / skip / accept / end), `ports.py` (the two engines as `typing.Protocol`s),
   `library_port.py` (`LibraryFluidicsPort` over `FluidicsSystem`), `focus_log.py` (`imaging.focus_log`),
+  `focus_trace.py` (`imaging.focus_trace_hz`),
   `manifest.py` (run folder, atomic
   `run_manifest.json`, `find_unfinished_runs` for crash recovery).
 - `control/core/acquisition_settings.py` — Qt-free `apply_acquisition_settings` shared by the TCP command and

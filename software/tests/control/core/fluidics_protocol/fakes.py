@@ -210,6 +210,14 @@ class FakeImagingPort:
     def stage_position(self):
         return self.position() if callable(self.position) else self.position
 
+    def hold_focus_live(self):
+        self.live_holds = getattr(self, "live_holds", 0) + 1
+
+        def release():
+            self.live_releases = getattr(self, "live_releases", 0) + 1
+
+        return release
+
     def start(self, request: ImagingRequest) -> FakeHandle:
         entry = self.script.pop(0) if self.script else "completed"
         if entry == "raise":

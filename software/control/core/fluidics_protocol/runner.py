@@ -27,6 +27,7 @@ from control.core.fluidics_protocol.events import (
     StepStarted,
 )
 from control.core.fluidics_protocol.focus_log import FocusLog, sequence_context
+from control.core.fluidics_protocol.focus_trace import FocusTrace
 from control.core.fluidics_protocol.ports import (
     FluidicsOutcome,
     FluidicsPort,
@@ -130,6 +131,7 @@ class ProtocolRunner:
         self._active = None  # the ticket/handle being driven, aborted if the runner itself crashes
         self._tec_before: Optional[TecState] = None
         self._focus_log: Optional[FocusLog] = None  # imaging.focus_log: readings around each fluidics sequence
+        self._focus_trace: Optional[FocusTrace] = None  # imaging.focus_trace_hz: readings through each fluidics step
 
     # ---- public API (any thread) ----
 
@@ -256,8 +258,23 @@ class ProtocolRunner:
                 should_stop=lambda: self._abort_step_requested.is_set() or self._abort_run_requested.is_set(),
             )
             self._log.info("Focus log on: a laser AF reading before each fluidics step and after each sequence")
+        trace_hz = self._resolved.protocol.imaging.focus_trace_hz
+        if trace_hz:
+            self._focus_trace = FocusTrace(
+                self.run_dir / manifest_io.FOCUS_TRACE_NAME,
+                self._imaging,
+                trace_hz,
+                started_at=self._manifest.started_at,
+                should_stop=lambda: self._abort_step_requested.is_set() or self._abort_run_requested.is_set(),
+            )
+            self._log.info(
+                f"Focus trace on: a laser AF reading up to {trace_hz:g} times a second during fluidics steps"
+            )
 
     def _close_run(self, outcome: str) -> None:
+        trace, self._focus_trace = self._focus_trace, None
+        if trace is not None:
+            self._safe(trace.close, "closing the focus trace")
         with self._lock:
             self._outcome = outcome
             self._manifest.status = outcome
@@ -364,7 +381,15 @@ class ProtocolRunner:
         else:
             # _active stays set if the drive raises, so _run's crash handler can abort it; cleared on a clean return.
             self._active = ticket
-            outcome = self._drive_fluidics(ticket, step, offset, len(plan))
+            trace = self._focus_trace
+            if trace is not None:
+                trace.begin(self._focus_step(step, attempt))
+                trace.set_sequence(f"{offset + 1}/{len(plan)}")
+            try:
+                outcome = self._drive_fluidics(ticket, step, offset, len(plan))
+            finally:
+                if trace is not None:
+                    trace.end()  # also when the drive raises: the focus-camera live view comes back
             self._active = None
         position = None if outcome.position is None else offset + int(outcome.position)
         self._end_attempt(
@@ -409,7 +434,10 @@ class ProtocolRunner:
         while True:
             if self._focus_log is not None:
                 self._focus_log.serve()  # a sequence boundary waiting for its reading
-            result = ticket.wait(self._poll_s)
+            trace = self._focus_trace
+            if trace is not None:
+                trace.sample()  # one reading when one is due
+            result = ticket.wait(self._poll_s if trace is None else min(self._poll_s, max(0.001, trace.due_in())))
             if result is not None:
                 self._abort_step_requested.clear()
                 if pause_deferred or self._state in (RunnerState.PAUSE_REQUESTED, RunnerState.PAUSED):
@@ -422,6 +450,8 @@ class ProtocolRunner:
             if position is not None and position != last_position:
                 last_position = position
                 self._set_cursor_sequence(offset + int(position))
+                if trace is not None:
+                    trace.set_sequence(f"{offset + int(position) + 1}/{total}")
                 self._emit(SequenceProgress(step.index, offset + int(position), total, step.label))
             self._heartbeat()
             if (self._abort_step_requested.is_set() or self._abort_run_requested.is_set()) and not aborted:

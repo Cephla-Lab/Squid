@@ -316,3 +316,48 @@ def test_measure_focus_turns_the_af_laser_off_when_the_centroid_raises_with_live
     assert laser == ["on", "off"]  # the laser does not stay lit
     assert seen["live_during_reading"] == [False]
     assert seen["stop"] == [] and seen["start"] == [] and not laf.liveController.is_live  # live stays off
+
+
+def test_hold_focus_live_pauses_live_once_for_a_series_of_readings(qtbot, laser_af_controller, monkeypatch):
+    scope, controller = laser_af_controller
+    port = QtImagingPort(controller, controller.scanCoordinates, scope)
+    laf = controller.laserAutoFocusController
+    _with_reference(laf)
+    _focus_live_on(laf)
+    seen = _spy_focus_live(monkeypatch, laf)
+    try:
+        release = port.hold_focus_live()
+        assert not laf.liveController.is_live and len(seen["stop"]) == 1
+        for _ in range(5):
+            assert isinstance(port.measure_focus_um(), float)
+        assert seen["live_during_reading"] == [False] * 5
+        assert len(seen["stop"]) == 1 and seen["start"] == []  # not stopped and started per reading
+        release()
+        assert laf.liveController.is_live and laf.camera.get_callbacks_enabled() and len(seen["start"]) == 1
+        release()  # a second release does nothing
+        assert len(seen["start"]) == 1
+        assert isinstance(port.measure_focus_um(), float)  # after the hold: paused and restored per reading again
+        assert len(seen["stop"]) == 2 and len(seen["start"]) == 2
+    finally:
+        laf.liveController.stop_live()
+
+
+def test_hold_focus_live_leaves_live_off_when_it_was_off_and_repauses_live_turned_on_meanwhile(
+    qtbot, laser_af_controller, monkeypatch
+):
+    scope, controller = laser_af_controller
+    port = QtImagingPort(controller, controller.scanCoordinates, scope)
+    laf = controller.laserAutoFocusController
+    _with_reference(laf)
+    seen = _spy_focus_live(monkeypatch, laf)
+    try:
+        release = port.hold_focus_live()
+        assert isinstance(port.measure_focus_um(), float) and seen["stop"] == [] and seen["start"] == []
+        laf.liveController.start_live()  # the operator presses Live on the focus camera during the step
+        seen["start"].clear()
+        assert isinstance(port.measure_focus_um(), float)
+        assert seen["live_during_reading"] == [False, False] and len(seen["stop"]) == 1
+        release()
+        assert laf.liveController.is_live  # what the operator turned on comes back
+    finally:
+        laf.liveController.stop_live()

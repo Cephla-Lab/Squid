@@ -5,6 +5,7 @@
 |-- run_manifest.json                  status, cursor, attempts - atomic rewrite at every transition
 |-- run.log                            protocol + fluidics log for the run
 |-- focus_log.csv                      laser AF reading around each fluidics sequence (imaging.focus_log only)
+|-- focus_trace.csv                    laser AF reading through each fluidics step (imaging.focus_trace_hz only)
 `-- R01_image/ ...                     one Squid experiment folder per imaging attempt (never renamed)
 """
 
@@ -25,6 +26,7 @@ RUN_LOG_NAME = "run.log"
 ABORTED_MARKER = "aborted.json"
 STEP_INFO_NAME = "protocol_step.json"
 FOCUS_LOG_NAME = "focus_log.csv"
+FOCUS_TRACE_NAME = "focus_trace.csv"
 
 PathLike = Union[str, os.PathLike]
 

@@ -112,6 +112,9 @@ class ImagingHeader(BaseModel):
     # its sequences, into focus_log.csv in the run folder (measure only: nothing moves, a failed reading is
     # logged and the run goes on).
     focus_log: bool = False
+    # `imaging.focus_trace_hz: 5` - also a laser AF displacement reading that many times a second for as long as
+    # a fluidics step runs, into focus_trace.csv in the run folder (measure only; the rate is an upper limit).
+    focus_trace_hz: Optional[float] = Field(None, gt=0, le=20)
 
 
 class ImagingRow(BaseModel):
@@ -189,7 +192,7 @@ def _type_first(row: dict) -> dict:
 
 def protocol_to_dict(protocol: ProtocolFile) -> dict:
     header = protocol.imaging.model_dump(exclude_none=True)
-    for key in ("settings", "coordinates", "focus_log"):
+    for key in ("settings", "coordinates", "focus_log", "focus_trace_hz"):
         if not header.get(key):
             header.pop(key, None)
     out = {"version": protocol.version}
