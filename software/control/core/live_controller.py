@@ -403,9 +403,9 @@ class LiveController(QObject):
                 else:
                     micro.set_illumination_led_matrix(
                         illumination_source,
-                        r=(intensity / 100) * LED_MATRIX_R_FACTOR,
-                        g=(intensity / 100) * LED_MATRIX_G_FACTOR,
-                        b=(intensity / 100) * LED_MATRIX_B_FACTOR,
+                        r=(intensity / 100) * control._def.LED_MATRIX_R_FACTOR,
+                        g=(intensity / 100) * control._def.LED_MATRIX_G_FACTOR,
+                        b=(intensity / 100) * control._def.LED_MATRIX_B_FACTOR,
                     )
         else:
             # Laser/fluorescence illumination

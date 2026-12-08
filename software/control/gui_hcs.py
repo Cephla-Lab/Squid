@@ -15,7 +15,7 @@ from control.core.scan_coordinates import (
     ClearedScanCoordinates,
 )
 
-os.environ["QT_API"] = "pyqt5"
+os.environ["QT_API"] = "pyqt6"
 import re
 import time
 from enum import Enum, auto
@@ -1102,7 +1102,9 @@ class HighContentScreeningGui(QMainWindow):
         self.navigationWidget = widgets.NavigationWidget(
             self.stage, widget_configuration=f"{WELLPLATE_FORMAT} well plate"
         )
-        self.stageUtils = widgets.StageUtils(self.stage, self.liveController, is_wellplate=True)
+        self.stageUtils = widgets.StageUtils(
+            self.stage, self.liveController, is_wellplate=True, stage_motion=self.microscope.stage_motion
+        )
         if self.microscope.z_lift is not None:
             from control.widgets_z_lift import LoadingPositionButton, ZLiftWidget
 
@@ -1355,7 +1357,12 @@ class HighContentScreeningGui(QMainWindow):
             # NDV and napari both use vispy for OpenGL rendering. Initializing NDV first
             # can cause OpenGL context conflicts since both libraries share vispy state.
             self.ndviewerTab = None
-            if control._def.ENABLE_NDVIEWER:
+            if control._def.ENABLE_NDVIEWER and not widgets.NDViewerTab.viewer_importable():
+                self.log.warning(
+                    "NDViewer tab unavailable: the ndviewer_light submodule is not checked out "
+                    "(git submodule update --init software/control/ndviewer_light)"
+                )
+            elif control._def.ENABLE_NDVIEWER:
                 try:
                     self.ndviewerTab = widgets.NDViewerTab()
                     self.imageDisplayTabs.addTab(self.ndviewerTab, "NDViewer")
@@ -1375,7 +1382,8 @@ class HighContentScreeningGui(QMainWindow):
                 self.log.debug("NDViewer tab not available, FOV click navigation disabled")
 
             # Gallery of the acquisitions saved under the saving folder: one opens in the NDViewer tab, shows
-            # in the file browser, or hands its settings back to the multipoint tab it was run from.
+            # in the file browser, or hands its settings back to the multipoint tab it was run from. Its tab is
+            # hidden while Squid has no viewer to open one with (_update_gallery_tab_visibility).
             from control.widgets_gallery import AcquisitionGalleryWidget
 
             self.acquisitionGalleryWidget = AcquisitionGalleryWidget(
@@ -1383,7 +1391,7 @@ class HighContentScreeningGui(QMainWindow):
             )
             self.imageDisplayTabs.addTab(self.acquisitionGalleryWidget, "Gallery")
             self._set_gallery_open_in_squid(acquiring=False)
-            self._refresh_ndviewer_launcher()
+            self._refresh_viewers()
 
             # z plot
             self.zPlotWidget = widgets.SurfacePlotWidget()
@@ -1619,7 +1627,9 @@ class HighContentScreeningGui(QMainWindow):
             self.statusBar().addWidget(self.warningErrorWidget)  # Left-aligned
 
         # A transient message (e.g. "Stage homed") shows the status bar for as long as it is displayed
-        self.statusBar().messageChanged.connect(lambda _message: self._update_status_bar_visibility())
+        # A bound method, not a lambda: under PyQt6 a garbage collection can free a lambda slot while the window's
+        # C++ side still lives (a closed window awaiting deletion), and its status-bar timer then calls freed memory.
+        self.statusBar().messageChanged.connect(self._on_status_bar_message_changed)
 
     def _getMainWindowMinimumSize(self):
         """
@@ -1714,10 +1724,26 @@ class HighContentScreeningGui(QMainWindow):
             self.movement_updater.piezo_z_um.connect(self.piezoWidget.update_displacement_um_display)
         self.multipointController.signal_set_display_tabs.connect(self.setAcquisitionDisplayTabs)
 
-        # Unified mosaic widget save hooks: route the controller's start/finish
-        # signals over here, where self.unifiedMosaicWidget is reachable.
+        # Unified mosaic widget: save hooks and its data feed. The feed is not part of
+        # napari_connections because performance mode keeps it connected: the canvas still
+        # builds during the run and only its redraw is deferred, by keeping the tab hidden
+        # until the run finishes (UnifiedMosaicWidget.showEvent, toggleAcquisitionStart).
         self.multipointController.signal_acquisition_save_target.connect(self._on_acquisition_save_target)
         self.multipointController.timepoint_finished.connect(self._on_timepoint_finished)
+        if self.unifiedMosaicWidget is not None:
+            self.multipointController.mosaic_tile_update.connect(self.unifiedMosaicWidget.updateTile)
+            self.unifiedMosaicWidget.signal_coordinates_clicked.connect(self.move_from_click_mm)
+            self.unifiedMosaicWidget.signal_clear_viewer.connect(self.navigationViewer.clear_slide)
+            # plate_view_init can be emitted from the acquisition worker thread; the slot
+            # needs to run on the main thread.
+            self.multipointController.plate_view_init.connect(
+                self.unifiedMosaicWidget.setPlateLayout, Qt.QueuedConnection
+            )
+            if ENABLE_WELLPLATE_MULTIPOINT:  # ROI shape drawing in mosaic mode
+                self.wellplateMultiPointWidget.signal_manual_shape_mode.connect(
+                    self.unifiedMosaicWidget.enable_shape_drawing
+                )
+                self.unifiedMosaicWidget.signal_shape_drawn.connect(self.wellplateMultiPointWidget.update_manual_shape)
 
         # Laser engine readiness gate — modal progress dialog while waiting at timepoint boundaries.
         self.multipointController.signal_laser_engine_waiting.connect(self._show_laser_engine_dialog)
@@ -1779,7 +1805,9 @@ class HighContentScreeningGui(QMainWindow):
             self.multipointController.signal_acquisition_progress.connect(self._on_gallery_acquisition_progress)
             self.multipointController.signal_region_progress.connect(self._on_gallery_region_progress)
             self.multipointController.acquisition_finished.connect(self._refresh_gallery_after_acquisition)
-            QTimer.singleShot(0, gallery.offer_initial_import)
+            # Not while the tab is hidden for lack of a viewer: _update_gallery_tab_visibility offers it then.
+            if self.imageDisplayTabs.isTabVisible(self.imageDisplayTabs.indexOf(gallery)):
+                QTimer.singleShot(0, gallery.offer_initial_import)
 
         self.recordTabWidget.currentChanged.connect(self.onTabChanged)
         if not self.live_only_mode:
@@ -1854,13 +1882,17 @@ class HighContentScreeningGui(QMainWindow):
             )
             self.streamHandler_focus_camera.image_to_display.connect(self.imageDisplayWindow_focus.display_image)
 
-            self.streamHandler_focus_camera.image_to_display.connect(
-                self.displacementMeasurementController.update_measurement
-            )
-            self.displacementMeasurementController.signal_plots.connect(self.waveformDisplay.plot)
-            self.displacementMeasurementController.signal_readings.connect(
-                self.displacementMeasurementWidget.display_readings
-            )
+            # The legacy displacement measurement computes a whole-frame centroid on the GUI
+            # thread for every live frame, which makes full-sensor focus-camera live crawl.
+            # Only run it when its windows are actually shown.
+            if SHOW_LEGACY_DISPLACEMENT_MEASUREMENT_WINDOWS:
+                self.streamHandler_focus_camera.image_to_display.connect(
+                    self.displacementMeasurementController.update_measurement
+                )
+                self.displacementMeasurementController.signal_plots.connect(self.waveformDisplay.plot)
+                self.displacementMeasurementController.signal_readings.connect(
+                    self.displacementMeasurementWidget.display_readings
+                )
             self.laserAutofocusController.image_to_display.connect(self.imageDisplayWindow_focus.display_image)
 
             # Add connection for piezo position updates
@@ -1926,7 +1958,10 @@ class HighContentScreeningGui(QMainWindow):
         self.movement_update_timer.start()
 
     def makeNapariConnections(self):
-        """Collect the (signal, slot[, connection_type]) pairs that feed the napari display widgets."""
+        """Collect the (signal, slot[, connection_type]) pairs that performance mode disconnects.
+
+        That is the multichannel view's feed; the mosaic's is permanent (see make_connections).
+        """
         self.napari_connections = []
 
         if not self.live_only_mode:
@@ -1970,34 +2005,6 @@ class HighContentScreeningGui(QMainWindow):
                     ),
                 ]
 
-            # Unified mosaic/plate view connections.
-            # plate_view_init uses Qt.QueuedConnection because it can be emitted from
-            # the acquisition worker thread; the slot needs to run on the main thread.
-            if self.unifiedMosaicWidget is not None:
-                self.napari_connections += [
-                    (self.multipointController.mosaic_tile_update, self.unifiedMosaicWidget.updateTile),
-                    (self.unifiedMosaicWidget.signal_coordinates_clicked, self.move_from_click_mm),
-                    (self.unifiedMosaicWidget.signal_clear_viewer, self.navigationViewer.clear_slide),
-                    (
-                        self.multipointController.plate_view_init,
-                        self.unifiedMosaicWidget.setPlateLayout,
-                        Qt.QueuedConnection,
-                    ),
-                ]
-
-                # ROI shape drawing in mosaic mode (wellplate flow only).
-                if ENABLE_WELLPLATE_MULTIPOINT:
-                    self.napari_connections += [
-                        (
-                            self.wellplateMultiPointWidget.signal_manual_shape_mode,
-                            self.unifiedMosaicWidget.enable_shape_drawing,
-                        ),
-                        (
-                            self.unifiedMosaicWidget.signal_shape_drawn,
-                            self.wellplateMultiPointWidget.update_manual_shape,
-                        ),
-                    ]
-
             # Make initial connections
             self.updateNapariConnections()
 
@@ -2006,23 +2013,27 @@ class HighContentScreeningGui(QMainWindow):
             self.multipointController.acquisition_finished.connect(self.napariMultiChannelWidget.finishAcquisition)
 
     def updateNapariConnections(self):
-        """Performance mode disconnects the napari display widgets; leaving it reconnects them."""
+        """Performance mode disconnects the multichannel napari view; leaving it reconnects it.
+
+        Disconnect first so repeated calls are idempotent: plain connect() stacks a second
+        connection instead of raising. (Qt.UniqueConnection would do this but can't be OR'd
+        with the requested connection type under PyQt6.)
+        """
         for signal, slot, *connection_type in self.napari_connections:
             try:
-                if self.performance_mode:
-                    signal.disconnect(slot)
-                else:
-                    signal.connect(slot, *connection_type)
+                signal.disconnect(slot)
             except TypeError:
-                pass  # not connected / already connected
+                pass  # not connected yet
+            if not self.performance_mode:
+                signal.connect(slot, *connection_type)
 
-    def toggleNapariTabs(self):
-        # Enable/disable Napari tabs based on performance mode
+    def _set_napari_tabs_enabled(self, enabled: bool):
+        """Enable or disable the napari display tabs; disabling also returns to Live View."""
         for i in range(1, self.imageDisplayTabs.count()):
             if self.imageDisplayTabs.tabText(i) not in (self.LASER_BASED_FOCUS_TAB_NAME, self.FLUIDICS_TAB_NAME):
-                self.imageDisplayTabs.setTabEnabled(i, not self.performance_mode)
+                self.imageDisplayTabs.setTabEnabled(i, enabled)
 
-        if self.performance_mode:
+        if not enabled:
             self.imageDisplayTabs.setCurrentIndex(0)  # Live View
 
     def togglePerformanceMode(self):
@@ -2030,7 +2041,7 @@ class HighContentScreeningGui(QMainWindow):
         button_txt = "Disable" if self.performance_mode else "Enable"
         self.performanceModeToggle.setText(button_txt + " Performance Mode")
         self.updateNapariConnections()
-        self.toggleNapariTabs()
+        self._set_napari_tabs_enabled(not self.performance_mode)
         self.signal_performance_mode_changed.emit(self.performance_mode)
         print(f"Performance mode {'enabled' if self.performance_mode else 'disabled'}")
 
@@ -2220,8 +2231,9 @@ class HighContentScreeningGui(QMainWindow):
             dialog.signal_config_changed.connect(
                 lambda: self.navigationWidget.set_click_to_move(control._def.ENABLE_CLICK_TO_MOVE)
             )
-            # The ndviewer_light location preference applies live: the gallery re-resolves the launcher.
-            dialog.signal_config_changed.connect(self._refresh_ndviewer_launcher)
+            # The ndviewer_light location preference applies live: the gallery re-resolves the launcher, and its
+            # tab comes or goes with it.
+            dialog.signal_config_changed.connect(self._refresh_viewers)
             # The Z-stack order dropdown preference applies live: the tabs re-read the flag.
             for tab in (self.wellplateMultiPointWidget, self.flexibleMultiPointWidget, self.templateMultiPointWidget):
                 if tab is not None:
@@ -2618,8 +2630,7 @@ class HighContentScreeningGui(QMainWindow):
         """Squid was closed at the loading position: start in that state (StageUtils, the lift guard, the loading
         buttons and every lock follow its signal), with the Z and lift height to return to as they were."""
         squid.stage.utils.restore_loading_state(self.stage, self._restored_loading_state or {})
-        self.stageUtils._was_live = False
-        self.stageUtils._callback_loading_position_reached(True, None)
+        self.stageUtils.enter_restored_loading_position()
 
     def _connect_loading_position_lock(self):
         """Z lift system: nothing moves from the moment the loading toggle starts (the move to the loading position,
@@ -3131,9 +3142,6 @@ class HighContentScreeningGui(QMainWindow):
             self.toggleWellSelector(False)
 
     def onWellplateChanged(self, format_):
-        if isinstance(format_, QVariant):
-            format_ = format_.value()
-
         # TODO(imo): Not sure why glass slide is so special here?  It seems like it's just a "1 well plate".
         if format_ == "glass slide":
             self.toggleWellSelector(False)
@@ -3250,12 +3258,24 @@ class HighContentScreeningGui(QMainWindow):
                 self.live_scan_grid_was_on = False
             # NOTE: RAM monitor widget is connected via multipointController.signal_acquisition_start
             # which fires AFTER the memory monitor is created (see make_connections)
+
+            # Performance mode: hide the napari tabs for the run so the mosaic canvas builds
+            # without rendering (the previous run's completion re-enabled them).
+            if self.performance_mode:
+                self._set_napari_tabs_enabled(False)
         else:
             self.log.info("FINISHED ACQUISITION")
             if self.live_scan_grid_was_on:
                 self.toggle_live_scan_grid(on=True)
                 self.live_scan_grid_was_on = False
             # NOTE: RAM monitor widget is disconnected via multipointController.acquisition_finished
+
+            # Performance mode: show the assembled mosaic once, now that the run is done;
+            # becoming visible flushes its deferred redraw (UnifiedMosaicWidget.showEvent).
+            if self.performance_mode:
+                self._set_napari_tabs_enabled(True)
+                if self.unifiedMosaicWidget is not None:
+                    self.imageDisplayTabs.setCurrentWidget(self.unifiedMosaicWidget)
 
         # click to move off during acquisition
         self.navigationWidget.set_click_to_move(not acquisition_started)
@@ -3303,6 +3323,9 @@ class HighContentScreeningGui(QMainWindow):
             self.ramMonitorWidget.setVisible(False)
             self.log.debug("RAM monitor: disabled, hiding widget")
 
+        self._update_status_bar_visibility()
+
+    def _on_status_bar_message_changed(self, _message: str) -> None:
         self._update_status_bar_visibility()
 
     def _update_status_bar_visibility(self):
@@ -3771,6 +3794,36 @@ class HighContentScreeningGui(QMainWindow):
         self._ndviewer_launcher = resolution
         self.acquisitionGalleryWidget.set_open_in_window(resolution.command is not None, resolution.reason)
 
+    def _refresh_viewers(self) -> None:
+        """At startup and when the Preferences change: look for ndviewer_light again, then show or hide the
+        Gallery tab."""
+        self._refresh_ndviewer_launcher()
+        self._update_gallery_tab_visibility()
+
+    def _update_gallery_tab_visibility(self) -> None:
+        """The Gallery tab is shown only while Squid has a viewer to open an acquisition with: the NDViewer tab,
+        or an ndviewer_light it can start in a window. Without one the tab is hidden and the first-launch import
+        is not offered; the history is recorded all the same, so the runs are there once a viewer is.
+
+        Not called when the tab is shown (a tab must not vanish as the user opens it): a viewer that went away
+        since startup disables Open in window, which says why."""
+        gallery = self.acquisitionGalleryWidget
+        if gallery is None:  # live-only mode: no gallery and no display tabs, and the Preferences still call this
+            return
+        index = self.imageDisplayTabs.indexOf(gallery)
+        launcher = self._ndviewer_launcher
+        has_viewer = self.ndviewerTab is not None or (launcher is not None and launcher.command is not None)
+        if has_viewer == self.imageDisplayTabs.isTabVisible(index):
+            return
+        self.imageDisplayTabs.setTabVisible(index, has_viewer)
+        if has_viewer:
+            self.log.info("Gallery tab shown: a viewer for saved acquisitions is available")
+            QTimer.singleShot(0, gallery.offer_initial_import)
+        else:
+            reason = launcher.reason if launcher is not None else "ndviewer_light could not be looked for"
+            self.log.info(f"Gallery tab hidden: no viewer for saved acquisitions ({reason})")
+            gallery.withdraw_initial_import()  # a folder check still running asks nothing when it comes back
+
     def _open_acquisition_in_window(self, folder: str) -> None:
         if self._ndviewer_launcher is None:
             self._refresh_ndviewer_launcher()
@@ -3914,6 +3967,14 @@ class HighContentScreeningGui(QMainWindow):
                 self.multipointController.close()
             except Exception:
                 self.log.exception(f"Error closing multipoint controller during {context}")
+
+        # Stop the Slack notifier's worker thread. It is a plain daemon thread, so
+        # without this it outlives the window (and, in the test suite, the test).
+        if self.slackNotifier is not None:
+            try:
+                self.slackNotifier.close()
+            except Exception:
+                self.log.exception(f"Error closing Slack notifier during {context}")
 
         # Clean up NDViewer
         if self.ndviewerTab is not None:

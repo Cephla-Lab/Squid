@@ -1173,6 +1173,7 @@ def test_gallery_is_wired_to_the_history_viewer_and_launcher(qtbot, confirm_exit
     gallery = win.acquisitionGalleryWidget
     assert gallery._store is win.historyStore
     assert win.imageDisplayTabs.tabText(win.imageDisplayTabs.indexOf(gallery)) == "Gallery"
+    assert win.imageDisplayTabs.isTabVisible(win.imageDisplayTabs.indexOf(gallery))  # there is a viewer to start
     assert win._acquisition_saving_root() == win.multipointController.base_path
 
     gallery.reload()
@@ -1283,6 +1284,81 @@ def test_gallery_is_wired_to_the_history_viewer_and_launcher(qtbot, confirm_exit
     assert win._load_acquisition_settings_from_folder(str(flexible)) is False
     assert [title for title, _text in warnings] == ["Acquisition Running"]
     assert len(loaded) == 1
+
+
+def test_gallery_tab_is_shown_only_with_a_viewer(qtbot, confirm_exit_yes, monkeypatch):
+    """Without the NDViewer tab or an ndviewer_light to start, the Gallery tab is hidden and the first-launch import
+    is not offered; both come once the Preferences make a viewer available, and the tab goes again with it.
+
+    "Enable NDViewer" is on here, without the submodule the tab needs: the empty folder of one that was never
+    fetched imports without error, so the tab used to be made and failed when used. Now it is not made."""
+    import control.widgets_gallery
+    from control.ndviewer_launcher import LauncherResolution
+
+    none = LauncherResolution(None, "none", "ndviewer_light is not installed")
+    found = LauncherResolution(["ndviewer-light"], "preference", "the location set in Preferences")
+    resolutions = [none]
+    monkeypatch.setattr(control.gui_hcs, "resolve_ndviewer_light", lambda preference="": resolutions[-1])
+    monkeypatch.setattr(control._def, "ENABLE_NDVIEWER", True)
+    monkeypatch.setattr(control.widgets.NDViewerTab, "viewer_importable", staticmethod(lambda: False))
+    offers, withdrawn = [], []
+    monkeypatch.setattr(
+        control.widgets_gallery.AcquisitionGalleryWidget, "offer_initial_import", lambda self: offers.append(self)
+    )
+    monkeypatch.setattr(
+        control.widgets_gallery.AcquisitionGalleryWidget, "withdraw_initial_import", lambda self: withdrawn.append(self)
+    )
+
+    win = _gui(qtbot)
+    tabs, gallery = win.imageDisplayTabs, win.acquisitionGalleryWidget
+    index = tabs.indexOf(gallery)
+
+    assert win.ndviewerTab is None and tabs.tabText(index) == "Gallery"
+    assert not tabs.isTabVisible(index)
+    qtbot.wait(100)  # the offer is made from a zero-delay timer
+    assert offers == []
+    assert win.multipointController.history_recorder is win.historyRecorder  # runs are recorded all the same
+
+    # A viewer set in Preferences: the tab comes up without a restart, and the import is offered now.
+    resolutions.append(found)
+    win._refresh_viewers()
+    assert tabs.isTabVisible(index)
+    qtbot.waitUntil(lambda: offers == [gallery], timeout=2000)
+
+    # Applying the Preferences again changes nothing.
+    win._refresh_viewers()
+    qtbot.wait(100)
+    assert tabs.isTabVisible(index) and offers == [gallery]
+
+    # The viewer goes away while Squid runs. Showing the tab only looks for it again: the tab stays ...
+    resolutions.append(none)
+    tabs.setCurrentIndex(index)
+    gallery.signal_shown.emit()
+    assert tabs.isTabVisible(index) and tabs.currentWidget() is gallery
+    # ... and goes when the Preferences are applied; an offer whose folder check is still running is withdrawn.
+    withdrawn.clear()
+    win._refresh_viewers()
+    assert not tabs.isTabVisible(index) and tabs.currentWidget() is not gallery
+    assert withdrawn == [gallery]
+    qtbot.wait(100)
+    assert offers == [gallery]
+
+
+def test_ndviewer_tab_alone_is_viewer_enough_for_the_gallery_tab(qtbot, confirm_exit_yes, monkeypatch):
+    """With the NDViewer tab there, the Gallery tab is shown though no ndviewer_light can be started in a window."""
+    from control.ndviewer_launcher import LauncherResolution
+
+    none = LauncherResolution(None, "none", "ndviewer_light is not installed")
+    monkeypatch.setattr(control.gui_hcs, "resolve_ndviewer_light", lambda preference="": none)
+    monkeypatch.setattr(control._def, "ENABLE_NDVIEWER", True)
+    # CI does not fetch the submodule; making the tab imports nothing from it.
+    monkeypatch.setattr(control.widgets.NDViewerTab, "viewer_importable", staticmethod(lambda: True))
+
+    win = _gui(qtbot)
+    tabs = win.imageDisplayTabs
+
+    assert win.ndviewerTab is not None
+    assert tabs.isTabVisible(tabs.indexOf(win.acquisitionGalleryWidget))
 
 
 def _preview_timing_gui(qtbot, monkeypatch, tmp_path):
@@ -1465,3 +1541,33 @@ def test_previews_wait_for_the_running_acquisition_and_flush_when_it_ends(
     mpc.acquisition_finished.emit()
 
     assert sorted(submitted) == [("a", folder_a), ("b", folder_b)]
+
+
+def test_performance_mode_keeps_mosaic_fed_and_shows_it_at_completion(qtbot, monkeypatch, confirm_exit_yes):
+    """Performance mode keeps the mosaic's data feed connected (its canvas builds during the
+    run) and defers only the rendering: the tab is disabled for the run, then re-enabled and
+    shown at completion, which flushes the deferred redraw (UnifiedMosaicWidget.showEvent)."""
+    # gui_hcs star-imports _def; force the mosaic view on so the widget exists regardless
+    # of this machine's cached [VIEWS] config.
+    monkeypatch.setattr(control.gui_hcs, "USE_NAPARI_FOR_MOSAIC_DISPLAY", True)
+
+    scope = control.microscope.Microscope.build_from_global_config(True)
+    win = control.gui_hcs.HighContentScreeningGui(microscope=scope, is_simulation=True)
+    qtbot.add_widget(win)
+
+    mosaic = win.unifiedMosaicWidget
+    assert mosaic is not None, "mosaic widget should be created when USE_NAPARI_FOR_MOSAIC_DISPLAY is on"
+    mosaic_idx = win.imageDisplayTabs.indexOf(mosaic)
+    controller = win.multipointController
+    assert controller.receivers(controller.mosaic_tile_update) == 1
+
+    win.performanceModeToggle.click()
+    assert win.performance_mode is True
+    assert controller.receivers(controller.mosaic_tile_update) == 1, "mosaic feed must stay connected"
+
+    win.toggleAcquisitionStart(True)
+    assert not win.imageDisplayTabs.isTabEnabled(mosaic_idx)
+
+    win.toggleAcquisitionStart(False)
+    assert win.imageDisplayTabs.isTabEnabled(mosaic_idx)
+    assert win.imageDisplayTabs.currentWidget() is mosaic
