@@ -1459,7 +1459,19 @@ class HardwareTriggerMode:
     LEVEL = 1  # Variable pulse width (illumination_on_time)
 
 
+# [GENERAL] hardware_trigger_mode in the machine .ini: edge or level (or 0 / 1).
 HARDWARE_TRIGGER_MODE = HardwareTriggerMode.EDGE
+
+
+def _parse_hardware_trigger_mode(value):
+    """Map an .ini value (edge / level, any case, or 0 / 1) to a HardwareTriggerMode value."""
+    if isinstance(value, str):
+        names = {"edge": HardwareTriggerMode.EDGE, "level": HardwareTriggerMode.LEVEL}
+        if value.strip().lower() in names:
+            return names[value.strip().lower()]
+    elif not isinstance(value, bool) and value in (HardwareTriggerMode.EDGE, HardwareTriggerMode.LEVEL):
+        return value
+    raise ValueError(f"hardware_trigger_mode = {value!r} in the machine .ini: use edge or level")
 
 
 def read_objectives_csv(file_path):
@@ -2038,6 +2050,8 @@ else:
     else:
         log.error("machine-specific configuration not present, the program will exit")
         sys.exit(1)
+
+HARDWARE_TRIGGER_MODE = _parse_hardware_trigger_mode(HARDWARE_TRIGGER_MODE)
 
 import control.objectives_config as _objectives_config  # leaf module, see its docstring
 
