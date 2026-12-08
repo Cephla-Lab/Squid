@@ -93,6 +93,11 @@ also waits 1 s for them after a switch-on; live view and snap do not. A time-lap
 points keeps them running. LED-only imaging does not start them. The engine has no readback of their motion, and a
 despeckler the engine refuses to switch is logged and does not stop imaging.
 
+The **Despecklers** checkbox in the Laser Engine tab turns both on or off by hand. Switched off, they stay off in live view,
+snaps, autofocus and script images, until they are switched on again, Squid restarts, or an **acquisition** (each time point),
+tracking or a power calibration starts: those always switch them on, and the checkbox is locked while one of them images.
+Switched on by hand, they still go off after 15 min without use.
+
 A line is READY only with its TEC on and within **3 °C** of its set-point, and is not enabled before that. Line 3 on 400R /
 400HP also needs its heater within **0.5 °C**. The engine's own TOK signal is not enough: it only checks the TEC module's absolute
 limits, so it reads OK with the TEC off or the heater cold. A use switches on a TEC that is off (a TEC that does not stay on is left off after three tries, until the operator wakes the
@@ -109,6 +114,7 @@ needs to stay armed, so the engine disarms itself about 5 s after Squid stops.
   buttons **Arm**, **Disarm**, **Reset faults**, **Wake all**, **Sleep all**.
 - The startup bring-up while it runs or when it did not finish, the last engine event, and the last two notices
   (all recent ones in the tooltip).
+- The **Despecklers** checkbox (section 2).
 - One row per fitted line: line, wavelength(s) from the port map, state, set-point, maximum, and the reason when it
   is not READY. States: READY; STARTING; WARMING UP (TEC off or not at temperature yet); OFF; NOT ARMED; PAUSED (cover open, the
   engine resumes by itself); SOURCE OFF, NEEDS KEY, NOT CONFIGURED (DF 560); BLOCKED (a TEC left its window: Reset
