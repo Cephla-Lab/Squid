@@ -554,17 +554,22 @@ class SpotDetectionMode(Enum):
     """Specifies which spot to detect when multiple spots are present.
 
     SINGLE: Expect and detect single spot
-    DUAL_RIGHT: In dual-spot case, use rightmost spot
-    DUAL_LEFT: In dual-spot case, use leftmost spot
-    MULTI_RIGHT: In multi-spot case, use rightmost spot
-    MULTI_SECOND_RIGHT: In multi-spot case, use spot immediately left of rightmost spot
+    MULTI_LEFT: Use leftmost spot
+    MULTI_RIGHT: Use rightmost spot
+    MULTI_SECOND_RIGHT: Use spot immediately left of rightmost spot
+
+    multi_left and multi_right were named dual_left and dual_right. Saved profiles and a machine's .ini can still
+    have the former names.
     """
 
     SINGLE = "single"
-    DUAL_RIGHT = "dual_right"
-    DUAL_LEFT = "dual_left"
+    MULTI_LEFT = "multi_left"
     MULTI_RIGHT = "multi_right"
     MULTI_SECOND_RIGHT = "multi_second_right"
+
+    @classmethod
+    def _missing_(cls, value):
+        return {"dual_left": cls.MULTI_LEFT, "dual_right": cls.MULTI_RIGHT}.get(value)
 
 
 class FileSavingOption(Enum):
@@ -1074,9 +1079,9 @@ LASER_AF_AVERAGING_N = 3
 LASER_AF_DISPLAY_SPOT_IMAGE = True
 LASER_AF_CROP_WIDTH = 1536
 LASER_AF_CROP_HEIGHT = 256
-LASER_AF_SPOT_DETECTION_MODE = SpotDetectionMode.DUAL_LEFT.value
+LASER_AF_SPOT_DETECTION_MODE = SpotDetectionMode.MULTI_LEFT.value
 LASER_AF_RANGE = 100
-DISPLACEMENT_SUCCESS_WINDOW_UM = 1.0
+DISPLACEMENT_SUCCESS_WINDOW_PIXELS = 300  # a spot further than this from the reference x is not accepted
 SPOT_CROP_SIZE = 100
 CORRELATION_THRESHOLD = 0.7
 PIXEL_TO_UM_CALIBRATION_DISTANCE = 6.0
@@ -1090,6 +1095,12 @@ SHOW_LEGACY_DISPLACEMENT_MEASUREMENT_WINDOWS = False
 LASER_AF_FILTER_SIGMA = None
 LASER_AF_INITIALIZE_CROP_WIDTH = 1200
 LASER_AF_INITIALIZE_CROP_HEIGHT = 800
+
+# An autofocus move that finds no spot can look for it in z, in 10 um steps: the lower limit first, then the upper.
+# Up is toward the sample, so the upper limit is the shorter one.
+LASER_AF_SEARCH_FOR_SPOT = False
+LASER_AF_SEARCH_RANGE_DOWN_UM = 200
+LASER_AF_SEARCH_RANGE_UP_UM = 50
 
 MULTIPOINT_REFLECTION_AUTOFOCUS_ENABLE_BY_DEFAULT = False
 MULTIPOINT_CONTRAST_AUTOFOCUS_ENABLE_BY_DEFAULT = False
@@ -1128,6 +1139,23 @@ ENABLE_SPINNING_DISK_CONFOCAL = False
 USE_LDI_SERIAL_CONTROL = False
 LDI_INTENSITY_MODE = "PC"
 LDI_SHUTTER_MODE = "PC"
+# The LDI line (nm) that each channel wavelength (nm) uses. An LDI has a 470 or a 488 nm line; for one with 488, set
+# in the .ini: ldi_channel_mappings = {"405": 405, "470": 488, "488": 488, "545": 555, "550": 555, "555": 555,
+# "561": 555, "638": 640, "640": 640, "730": 730, "735": 730, "750": 730}. The keys are read as numbers.
+LDI_CHANNEL_MAPPINGS = {
+    405: 405,
+    470: 470,
+    488: 470,
+    545: 555,
+    550: 555,
+    555: 555,
+    561: 555,
+    638: 640,
+    640: 640,
+    730: 730,
+    735: 730,
+    750: 730,
+}
 USE_CELESTA_ETHERNET_CONTROL = False
 USE_ANDOR_LASER_CONTROL = False
 ANDOR_LASER_VID = 0x1BDB
@@ -1415,7 +1443,19 @@ class HardwareTriggerMode:
     LEVEL = 1  # Variable pulse width (illumination_on_time)
 
 
+# [GENERAL] hardware_trigger_mode in the machine .ini: edge or level (or 0 / 1).
 HARDWARE_TRIGGER_MODE = HardwareTriggerMode.EDGE
+
+
+def _parse_hardware_trigger_mode(value):
+    """Map an .ini value (edge / level, any case, or 0 / 1) to a HardwareTriggerMode value."""
+    if isinstance(value, str):
+        names = {"edge": HardwareTriggerMode.EDGE, "level": HardwareTriggerMode.LEVEL}
+        if value.strip().lower() in names:
+            return names[value.strip().lower()]
+    elif not isinstance(value, bool) and value in (HardwareTriggerMode.EDGE, HardwareTriggerMode.LEVEL):
+        return value
+    raise ValueError(f"hardware_trigger_mode = {value!r} in the machine .ini: use edge or level")
 
 
 def read_objectives_csv(file_path):
@@ -1985,6 +2025,8 @@ else:
     else:
         log.error("machine-specific configuration not present, the program will exit")
         sys.exit(1)
+
+HARDWARE_TRIGGER_MODE = _parse_hardware_trigger_mode(HARDWARE_TRIGGER_MODE)
 
 import control.objectives_config as _objectives_config  # leaf module, see its docstring
 
