@@ -400,28 +400,29 @@ def test_widget_shutter_button_while_the_560_is_used_or_not_ready_or_always_open
 
 def test_widget_despeckler_switch(qtbot, monkeypatch):
     engine, widget = _widget(qtbot)
-    fake, btn = engine.sim_engine, widget.despeckler_btn
+    fake, box, note = engine.sim_engine, widget.despeckler_checkbox, widget.despeckler_note
     line = engine.light_source.channel_mappings[405]
-    assert btn.text() == "Off" and not btn.isChecked() and "next live view" in widget.despeckler_note.text()
+    assert not box.isChecked() and note.text().startswith("Off: comes on with the next live view")
     live = engine.use("live", [line])
     engine.poll_once()
-    assert btn.text() == "On" and btn.isChecked() and btn.isEnabled()
-    btn.click()
-    assert fake.despecklers == [False, False] and btn.text() == "Off"
-    assert "next acquisition" in widget.despeckler_note.text()
+    assert box.isChecked() and box.isEnabled() and note.text().startswith("On: ")
+    box.click()
+    assert fake.despecklers == [False, False] and not box.isChecked()
+    assert note.text().startswith("Off: until you tick it")
     live.release()
     acquisition = engine.use("acquisition", [line])
     engine.poll_once()
-    assert fake.despecklers == [True, True] and btn.text() == "On" and not btn.isEnabled()
+    assert fake.despecklers == [True, True] and box.isChecked() and not box.isEnabled()
+    assert note.text() == "On: in use (acquisition)"
     acquisition.release()
     engine.poll_once()
-    assert btn.isEnabled()
+    assert box.isEnabled()
     fake.despeckler_refusal = "I2C write failed"
     shown = []
     monkeypatch.setattr(QMessageBox, "warning", lambda *a, **k: shown.append(a[2]))
-    btn.click()
+    box.click()
     assert len(shown) == 1 and "not switched off" in shown[0]
-    assert btn.isChecked() and btn.text() == "On"  # refused: back to what it was
+    assert box.isChecked() and note.text().startswith("On: ")  # refused: back to what it was
     engine.close()
 
 
@@ -429,4 +430,4 @@ def test_widget_despeckler_switch_is_disabled_without_the_engine(qtbot):
     engine, widget = _widget(qtbot)
     engine.sim_engine.unplug()
     engine.poll_once()
-    assert not widget.despeckler_btn.isEnabled()
+    assert not widget.despeckler_checkbox.isEnabled()

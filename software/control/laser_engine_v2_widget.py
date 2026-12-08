@@ -12,6 +12,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 from qtpy.QtCore import QSize, Qt
 from qtpy.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QDoubleSpinBox,
     QFrame,
@@ -226,12 +227,10 @@ class LaserEngineV2Widget(QWidget):
         self.notice_label.setWordWrap(True)
         layout.addWidget(self.notice_label)
 
-        despeckler_row = QHBoxLayout()  # Despecklers [On]  off 15 min after the last use
-        despeckler_row.addWidget(QLabel("Despecklers"))
-        self.despeckler_btn = QPushButton("Off")
-        self.despeckler_btn.setCheckable(True)  # checked = on
-        self.despeckler_btn.clicked.connect(lambda on: self.switch_despecklers(on))
-        despeckler_row.addWidget(self.despeckler_btn)
+        despeckler_row = QHBoxLayout()  # [x] Despecklers   On: goes off 15 min after the last use
+        self.despeckler_checkbox = QCheckBox("Despecklers")  # not an On / Off button: that reads as state or as action
+        self.despeckler_checkbox.clicked.connect(lambda on: self.switch_despecklers(on))
+        despeckler_row.addWidget(self.despeckler_checkbox)
         self.despeckler_note = QLabel("")
         theme.set_role(self.despeckler_note, "note-engine")
         despeckler_row.addWidget(self.despeckler_note, 1)
@@ -367,22 +366,21 @@ class LaserEngineV2Widget(QWidget):
     # ---- despecklers -------------------------------------------------------------------------------------------------
     def switch_despecklers(self, on: bool) -> None:
         self._run(lambda: self._engine.set_despecklers(on))
-        self._update_despeckler_switch()  # also after a refusal: the click has already flipped the button
+        self._update_despeckler_switch()  # also after a refusal: the click has already flipped the checkbox
 
     def _update_despeckler_switch(self) -> None:
         """Locked while an acquisition, tracking or a calibration images: those always run the despecklers."""
         control = self._engine.despeckler_control()
         if control.locked_by:
-            note = f"in use ({', '.join(control.locked_by)})"
+            note = f"On: in use ({', '.join(control.locked_by)})"
         elif control.on:
-            note = f"off {self._engine.DESPECKLER_IDLE_OFF_S / 60:.0f} min after the last use"
+            note = f"On: goes off {self._engine.DESPECKLER_IDLE_OFF_S / 60:.0f} min after the last use"
         elif control.off_by_operator:
-            note = "off until switched on, or the next acquisition"
+            note = "Off: until you tick it, or the next acquisition"
         else:
-            note = "on with the next live view or acquisition"
-        self.despeckler_btn.setChecked(control.on)
-        self.despeckler_btn.setText("On" if control.on else "Off")
-        self.despeckler_btn.setEnabled(not control.locked_by and not self._engine.is_connection_lost())
+            note = "Off: comes on with the next live view or acquisition"
+        self.despeckler_checkbox.setChecked(control.on)
+        self.despeckler_checkbox.setEnabled(not control.locked_by and not self._engine.is_connection_lost())
         self.despeckler_note.setText(note)
 
     # ---- 560 nm laser power, idle-off and shutter mode ---------------------------------------------------------------
