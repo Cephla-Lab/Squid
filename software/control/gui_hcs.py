@@ -1880,6 +1880,16 @@ class HighContentScreeningGui(QMainWindow):
                 self.laserAutofocusSettingWidget.show_cross_correlation_result
             )
 
+            # A run reads the laser autofocus settings and owns the focus camera and z: both panels are locked from
+            # preparing until it finishes, like Live and Snap above.
+            def lock_laser_af_panels(running: bool):
+                self.laserAutofocusSettingWidget.set_acquisition_running(running)
+                self.laserAutofocusControlWidget.set_acquisition_running(running)
+
+            self.multipointController.acquisition_preparing.connect(lambda: lock_laser_af_panels(True))
+            self.multipointController.signal_acquisition_start.connect(lambda: lock_laser_af_panels(True))
+            self.multipointController.acquisition_finished.connect(lambda: lock_laser_af_panels(False))
+
             def slot_full_sensor_view(enabled: bool):
                 # while the focus camera streams its whole sensor, outline where the detection strip sits
                 strip = self.laserAutofocusController.laser_af_properties

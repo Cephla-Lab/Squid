@@ -217,6 +217,29 @@ def test_live_and_snap_are_locked_while_an_acquisition_runs(qtbot, confirm_exit_
     assert live_widget.btn_snap.isEnabled()
 
 
+def test_the_laser_af_panels_are_locked_while_an_acquisition_runs(qtbot, confirm_exit_yes):
+    """From preparing, like Live and Snap: the run reads the laser autofocus settings and owns the focus camera."""
+    scope = control.microscope.Microscope.build_from_global_config(True)
+    win = control.gui_hcs.HighContentScreeningGui(microscope=scope, is_simulation=True)
+    qtbot.add_widget(win)
+    run = win.multipointController
+
+    def usable():
+        return (
+            win.laserAutofocusSettingWidget.full_sensor_checkbox.isEnabled(),
+            win.laserAutofocusSettingWidget.initialize_button.isEnabled(),
+            win.laserAutofocusControlWidget.entry_target.isEnabled(),
+        )
+
+    assert usable() == (True, True, True)
+    for announced in (run.acquisition_preparing, run.signal_acquisition_start):
+        announced.emit()
+        assert usable() == (False, False, False)
+
+        run.acquisition_finished.emit()  # every failed start sends it too
+        assert usable() == (True, True, True)
+
+
 def test_a_run_on_another_thread_waits_for_live_and_snap_to_lock_before_preparing(qtbot, confirm_exit_yes, monkeypatch):
     """A TCP run prepares on the server's thread while the GUI still takes clicks. Its preparing callback must not
     return until the GUI thread has locked Live and Snap, or the run could stop live and use the camera first."""

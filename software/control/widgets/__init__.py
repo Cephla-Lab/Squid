@@ -4041,6 +4041,21 @@ class LaserAutofocusSettingWidget(QWidget):
         """Used for stopping live when switching to other tabs"""
         self.toggle_live(False)
 
+    def set_acquisition_running(self, running: bool) -> None:
+        """An acquisition reads these settings and owns the focus camera while it runs: nothing here can be changed
+        until it finishes. When it starts, the live view stops and the camera goes back to the detection strip.
+
+        The groups of the panel are disabled, not the panel: the main window disables the panel for locks of its own
+        (an objective swap, the loading position), and each lock has to outlast the other.
+        """
+        layout = self.layout()
+        for index in range(layout.count()):
+            group = layout.itemAt(index).widget()
+            if group is not None and not isinstance(group, QLabel):  # the labels show results: they stay readable
+                group.setEnabled(not running)
+        if running:
+            self.stop_live()
+
     def toggle_characterization_mode(self, state):
         self.laserAutofocusController.characterization_mode = state
 
@@ -12136,6 +12151,7 @@ class LaserAutofocusControlWidget(QFrame):
         # restore the applied channel offset after). May be None in tests / contexts
         # where the live widget isn't available.
         self.liveControlWidget = liveControlWidget
+        self._acquisition_running = False
         self.add_components()
         self.update_init_state()
         self.setFrameStyle(QFrame.Panel | QFrame.Raised)
@@ -12193,9 +12209,18 @@ class LaserAutofocusControlWidget(QFrame):
         self.laserAutofocusController.signal_displacement_um.connect(self.label_displacement.setNum)
 
     def update_init_state(self):
-        self.btn_set_reference.setEnabled(self.laserAutofocusController.is_initialized)
-        self.btn_measure_displacement.setEnabled(self.laserAutofocusController.laser_af_properties.has_reference)
-        self.btn_move_to_target.setEnabled(self.laserAutofocusController.laser_af_properties.has_reference)
+        usable = not self._acquisition_running
+        has_reference = self.laserAutofocusController.laser_af_properties.has_reference
+        self.btn_set_reference.setEnabled(usable and self.laserAutofocusController.is_initialized)
+        self.btn_measure_displacement.setEnabled(usable and has_reference)
+        self.btn_move_to_target.setEnabled(usable and has_reference)
+        self.entry_target.setEnabled(usable)
+
+    def set_acquisition_running(self, running: bool) -> None:
+        """An acquisition measures and moves z with laser autofocus itself: no reference can be set, and nothing
+        measured or moved from here, until it finishes."""
+        self._acquisition_running = running
+        self.update_init_state()
 
     def move_to_target(self):
         was_live = self.liveController.is_live
