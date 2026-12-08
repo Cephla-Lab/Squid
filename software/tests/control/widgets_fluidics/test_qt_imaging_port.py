@@ -287,3 +287,32 @@ def test_measure_focus_leaves_focus_live_off_when_it_was_off(qtbot, laser_af_con
     seen = _spy_focus_live(monkeypatch, laf)
     assert isinstance(port.measure_focus_um(), float)
     assert seen["stop"] == [] and seen["start"] == [] and not laf.liveController.is_live
+
+
+def test_measure_focus_turns_the_af_laser_off_when_the_centroid_raises_with_live_off(
+    qtbot, laser_af_controller, monkeypatch
+):
+    """With the focus-camera live view off there is no live restart to fall back on: the reading itself must
+    send laser-off when the centroid read raises, or the protocol carries on with the AF laser lit."""
+    scope, controller = laser_af_controller
+    port = QtImagingPort(controller, controller.scanCoordinates, scope)
+    laf = controller.laserAutoFocusController
+    _with_reference(laf)
+    assert not laf.liveController.is_live
+    seen = _spy_focus_live(monkeypatch, laf)
+    mcu = laf.microcontroller
+    laser = []
+    laser_on, laser_off = mcu.turn_on_AF_laser, mcu.turn_off_AF_laser
+    monkeypatch.setattr(mcu, "turn_on_AF_laser", lambda: (laser.append("on"), laser_on())[1])
+    monkeypatch.setattr(mcu, "turn_off_AF_laser", lambda: (laser.append("off"), laser_off())[1])
+
+    def failing_centroid(*a, **k):
+        assert laser == ["on"]  # the laser is lit when the read fails
+        raise TimeoutError("focus camera frame")
+
+    monkeypatch.setattr(laf, "_get_laser_spot_centroid", failing_centroid)
+    value = port.measure_focus_um()
+    assert value != value  # nan: the reading raised
+    assert laser == ["on", "off"]  # the laser does not stay lit
+    assert seen["live_during_reading"] == [False]
+    assert seen["stop"] == [] and seen["start"] == [] and not laf.liveController.is_live  # live stays off
