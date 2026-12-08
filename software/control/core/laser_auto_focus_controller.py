@@ -263,16 +263,21 @@ class LaserAutofocusController(QObject):
         - It lies on the sensor. A camera refuses a region that does not, and stays on the one it had.
         - It is tall enough for the y window. Spot detection refuses a spot that is closer than the y window to the
           top or the bottom of its frame, and the spot need not be on the centre row.
+        - It is no taller than fits around the row of the spot, down to that least height. The reference image and
+          the alignment check read the rows around the centre row of the strip, so a tall strip that is moved onto
+          the sensor would leave the spot out of them.
         """
         sensor_width, sensor_height = self.camera.get_resolution()
         settings = self.laser_af_properties
         width = min(settings.width, sensor_width)
-        height = min(max(settings.height, 2 * (settings.y_window + _STRIP_ROWS_BEYOND_Y_WINDOW)), sensor_height)
+        least_height = 2 * (settings.y_window + _STRIP_ROWS_BEYOND_Y_WINDOW)
+        height_around_the_spot = 2 * int(min(y, sensor_height - y))
+        height = min(max(settings.height, least_height), max(height_around_the_spot, least_height), sensor_height)
         if (width, height) != (settings.width, settings.height):
             self._log.warning(
-                f"A detection strip of {settings.width} x {settings.height} px cannot be used on a sensor of "
-                f"{sensor_width} x {sensor_height} px with a y window of {settings.y_window} px: "
-                f"placing one of {width} x {height} px."
+                f"A detection strip of {settings.width} x {settings.height} px cannot be used around a spot at "
+                f"({x:.0f}, {y:.0f}) on a sensor of {sensor_width} x {sensor_height} px with a y window of "
+                f"{settings.y_window} px: placing one of {width} x {height} px."
             )
         return {
             "width": width,

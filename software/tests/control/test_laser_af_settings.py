@@ -191,6 +191,40 @@ def test_initialize_places_a_strip_tall_enough_for_the_y_window(
     assert saved[-1].height == strip[3]
 
 
+@pytest.mark.parametrize(
+    "spot_y, strip",
+    [
+        (300, (448, 0, 1024, 600)),  # 300 rows fit above the spot
+        (800, (448, 520, 1024, 560)),  # 280 rows fit below it
+    ],
+)
+def test_initialize_centres_a_tall_strip_on_the_row_of_the_spot(laser_af, initialize_on, spot_y, strip):
+    """The reference image and the alignment check read the rows around the centre row of the strip. A strip of 1000
+    rows that is moved onto the 1080 rows of the sensor has the spot far from that row: it is made as tall as fits
+    around the spot."""
+    sensor = spots_image([(960.0, 1.0, 5.0)], shape=(1080, 1920), y_px=spot_y)
+
+    succeeded, saved = initialize_on(sensor, height=1000)
+
+    assert succeeded
+    assert laser_af.camera.get_region_of_interest() == strip
+    assert saved[-1].height == strip[3]
+
+
+def test_the_reference_of_a_spot_near_the_edge_of_the_sensor_shows_the_spot(laser_af, initialize_on):
+    """With a strip as tall as the sensor nearly is. The alignment check of every autofocus move compares the spot
+    with the reference image."""
+    sensor = spots_image([(960.0, 1.0, 5.0)], shape=(1080, 1920), y_px=300)
+    succeeded, _ = initialize_on(sensor, height=1000)
+    assert succeeded
+
+    assert laser_af.set_reference()
+    aligned, _ = laser_af._verify_spot_alignment()
+
+    assert laser_af.reference_crop.max() > 0.5
+    assert aligned
+
+
 def test_initialize_whose_calibration_raises_leaves_the_whole_sensor_on(laser_af, initialize_on, monkeypatch):
     """As when the calibration fails. Its z moves can raise, as a piezo move out of its travel does."""
 
