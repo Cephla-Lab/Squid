@@ -760,6 +760,7 @@ class HighContentScreeningGui(QMainWindow):
         self.slackSettingsDialog: Optional[SlackSettingsDialog] = None
         self.workflowRunnerDialog = None
         self.workflowRunner = None
+        self.control_server = None  # the MCP control server, set by main_hcs.py
 
         # Load Slack settings from cache
         load_slack_settings_from_cache()
@@ -3881,6 +3882,17 @@ class HighContentScreeningGui(QMainWindow):
         protocol_name = getattr(getattr(resolved, "protocol", None), "name", None) or run_name
         self.historyRecorder.protocol_started(run_dir, run_name, protocol_name)
 
+    def _restart_args(self) -> list:
+        """The command of the new process: the original arguments and --skip-init. Without --enable-python-exec when
+        python_exec is off now: the operator has switched it off since."""
+        argv = list(sys.argv)
+        if self.control_server is not None and not self.control_server.is_python_exec_enabled():
+            # argparse also takes a shortened option (--enable)
+            argv = argv[:1] + [a for a in argv[1:] if len(a) <= 2 or not "--enable-python-exec".startswith(a)]
+        if "--skip-init" not in argv:
+            argv.append("--skip-init")
+        return [sys.executable] + argv
+
     def restart_application(self):
         """Restart the application with --skip-init flag.
 
@@ -3895,10 +3907,7 @@ class HighContentScreeningGui(QMainWindow):
 
         self.log.info("Restarting application with --skip-init...")
 
-        # Build new args list, preserving original arguments but adding --skip-init
-        args = [sys.executable] + sys.argv
-        if "--skip-init" not in args:
-            args.append("--skip-init")
+        args = self._restart_args()
 
         # Clean up hardware BEFORE spawning new process to release resources
         self._cleanup_for_restart()

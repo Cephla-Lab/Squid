@@ -1955,11 +1955,16 @@ USE_JUPYTER_CONSOLE = False
 # MCP Control Server - allows external tools (like Claude Code) to control the microscope
 # When enabled, MCP-related menu items appear in Settings (Launch Claude Code, etc.)
 # The server itself starts on-demand when user clicks "Launch Claude Code" or enables it manually.
-# Security note: Server listens only on localhost (127.0.0.1).
-# The python_exec command is disabled by default and must be explicitly enabled in the GUI.
+# Security note: the server listens on localhost (127.0.0.1) unless control_server_host says otherwise.
+# The python_exec command is off by default: it is enabled in the GUI, with --enable-python-exec, or by
+# keep_mcp_python_exec_enabled (below).
 ENABLE_MCP_SERVER_SUPPORT = True  # Set to False to hide all MCP-related menu items
 CONTROL_SERVER_HOST = "127.0.0.1"
 CONTROL_SERVER_PORT = 5050
+# [GENERAL] keep_mcp_python_exec_enabled: when True, Squid starts with python_exec enabled, without the confirmation
+# dialog, so an unattended relaunch can carry on (Settings > Keep MCP Python Exec Enabled Across Restarts). Off by
+# default; only the value True turns it on. Whoever can reach CONTROL_SERVER_HOST can then run Python in Squid.
+KEEP_MCP_PYTHON_EXEC_ENABLED = False
 ANTHROPIC_API_KEY = None  # Set via GUI (Settings > Set Anthropic API Key...)
 
 
