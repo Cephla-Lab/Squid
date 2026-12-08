@@ -33,7 +33,9 @@ COLUMNS = (
     "y_mm",
     "z_before_um",  # focus height before / after: stage z, plus the piezo when laser AF moves the piezo (um)
     "z_after_um",
-    "displacement_um",  # the first measurement of the call (nan: no spot)
+    "displacement_um",  # the first measurement of the call, where z was before any search (nan: no spot there)
+    "z_search",  # the opt-in z search for a lost spot: empty (none ran), "found" or "not found"
+    "z_search_found_um",  # where the search found the spot (laser AF z: the piezo, else the stage; nan: not found)
     "correlation",  # the alignment check of the last move (nan: not reached)
     "ok",
     "target_um",  # the displacement laser AF was asked to reach (the region's laser AF offset)

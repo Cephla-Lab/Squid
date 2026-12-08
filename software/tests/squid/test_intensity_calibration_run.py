@@ -992,6 +992,9 @@ class FakeLineOutput:
         self.candidates_seen.append(self.candidate)
         self.drive = self.candidate.commanded_percent(requested, 1.0, 1.0)[0]
 
+    def settling(self):
+        return ""
+
     def check(self):
         self.checks += 1
         if self.fail_check_after is not None and self.checks > self.fail_check_after:

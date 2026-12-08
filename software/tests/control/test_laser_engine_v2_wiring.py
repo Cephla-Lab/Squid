@@ -171,6 +171,7 @@ def test_the_acquisition_uses_its_channels_and_the_contrast_autofocus_channel():
     worker.selected_configurations = [channel(488), channel(None)]  # None: an LED matrix channel
     worker.liveController = SimpleNamespace(get_channel_by_name=lambda objective, name: channel(561))
     worker.objectiveStore = SimpleNamespace(current_objective="10x")
+    worker._autofocus_channel_name = "Fluorescence 561 nm Ex"  # taken from the settings when a run starts
     worker.do_autofocus, worker.do_reflection_af = True, False  # contrast autofocus
     assert worker._compute_illumination_wavelengths() == [488, 561]
     worker.do_reflection_af = True  # laser autofocus: no autofocus channel is imaged
@@ -391,6 +392,7 @@ def test_after_a_restart_the_shutter_is_open_when_the_acquisition_sees_l3_ready(
     from control.laser_engine_v2_link import EngineLink
 
     monkeypatch.setattr(EngineLink, "RESYNC_WAIT_S", 0.0)
+    monkeypatch.setattr(LaserEngineV2, "DESPECKLER_SPINUP_S", 0.0)  # test_laser_engine_v2_despeckler.py
     engine, fake, source = _ready_df_engine()
     try:
         engine.use("acquisition", [EngineLine(3, 561)])  # what MultiPointWorker.run() holds for the time point

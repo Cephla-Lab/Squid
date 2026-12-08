@@ -32,6 +32,7 @@ from control.models import AcquisitionChannel
 from squid.abc import AbstractCamera, CameraFrame, CameraFrameFormat
 import squid.acquisition_state
 import squid.stage.utils
+from squid.exceptions import SquidReplyTimeout
 from control.rcm_scan_trigger import ConfocalScanFailedError
 import squid.logging
 import control.core.job_processing
@@ -112,6 +113,7 @@ class MultiPointWorker:
         # Slack notification tracking counters
         self._timepoint_image_count = 0
         self._timepoint_fov_count = 0
+        self._timepoint_number = 0  # no time point started yet
         self._timepoint_start_time = 0.0
         self._acquisition_error_count = 0
         self._laser_af_successes = 0
@@ -143,6 +145,9 @@ class MultiPointWorker:
         self.dt = acquisition_parameters.deltat
 
         self.do_autofocus = acquisition_parameters.do_autofocus
+        # The contrast autofocus channel, taken when the run starts. Preferences can change the setting while
+        # a run is in progress; that change is for the next run, not for this one.
+        self._autofocus_channel_name = control._def.MULTIPOINT_AUTOFOCUS_CHANNEL
         self.do_reflection_af = acquisition_parameters.do_reflection_autofocus
         self.use_piezo = acquisition_parameters.use_piezo
         self.apply_channel_offset = acquisition_parameters.apply_channel_offset
@@ -469,6 +474,19 @@ class MultiPointWorker:
         self._abort_cause = "error"
         self.request_abort_fn()
 
+    def progress(self) -> Dict[str, int]:
+        """Where the run is, for a caller on another thread (the control server). Plain counts, read without
+        a lock; each is written by this worker's thread only."""
+        return {
+            # The time point last started, counted from 1; 0 before the first one starts. Between two time
+            # points this is the one just finished, with all its FOVs done.
+            "current_timepoint": self._timepoint_number,
+            "total_timepoints": self.Nt,
+            "fovs_done": self._timepoint_fov_count,  # finished in that time point
+            "total_fovs": sum(len(fovs) for fovs in self.scan_region_fov_coords_mm.values()),  # per time point
+            "images_acquired": self.image_count,  # in the whole run
+        }
+
     def _run_state_beat(self) -> None:
         self._run_state.beat(
             {
@@ -625,7 +643,7 @@ class MultiPointWorker:
         configs = list(self.selected_configurations)
         if self.do_autofocus and not self.do_reflection_af:
             config_af = self.liveController.get_channel_by_name(
-                self.objectiveStore.current_objective, MULTIPOINT_AUTOFOCUS_CHANNEL
+                self.objectiveStore.current_objective, self._autofocus_channel_name
             )
             if config_af is not None:
                 configs.append(config_af)
@@ -765,6 +783,9 @@ class MultiPointWorker:
             self._timepoint_start_time = start
             self._timepoint_image_count = 0
             self._timepoint_fov_count = 0
+            # Counted from 1. Set together with the counts above: self.time_point moves on to the next time
+            # point while the worker still waits for it, and the counts are then still those of this one.
+            self._timepoint_number = self.time_point + 1
             self._laser_af_successes = 0
             self._laser_af_failures = 0
             self._laser_af_per_stack_successes = 0
@@ -863,7 +884,73 @@ class MultiPointWorker:
 
         self.coordinates_pd = pd.concat([self.coordinates_pd, new_row], ignore_index=True)
 
-    def move_to_coordinate(self, coordinate_mm, region_id, fov):
+    # The stage's reply was lost or unreadable (in the Prior driver: the '$,S' status polled during a move, or the
+    # position 'P' read once it stopped): SquidReplyTimeout when no readable reply came within the driver's timeout,
+    # ValueError from a reply that could not be parsed. The moves are to absolute targets, so making them again goes
+    # to the same place. Not retried: a plain SquidTimeout (wait_for_idle: the stage is still busy, stuck or moving),
+    # a plain TimeoutError (the microcontroller's move may still be running), CommandAborted, StageMotionRefused, an
+    # error the controller reported (a limit), and anything else.
+    _RETRIABLE_FOV_MOVE_ERRORS = (SquidReplyTimeout, ValueError)
+    # How often a retry asks the stage whether it stopped (MULTIPOINT_FOV_MOVE_RETRY_STOP_WAIT_S)
+    _FOV_MOVE_RETRY_STOP_POLL_S = 0.05
+
+    def move_to_coordinate(self, coordinate_mm, region_id, fov) -> bool:
+        """Move to a FOV, making the move again after a lost stage reply (MULTIPOINT_FOV_MOVE_RETRIES times).
+
+        A lost reply can come while the move is still running, so a retry first needs the stage to report afresh
+        that it stopped; a stage still moving, or one whose state cannot be read, is not commanded again.
+
+        Returns True once at the FOV, False if an abort came while a failed move waited to be made again: the move
+        error is then not raised, so the run ends as the abort it is. With retries off, a failed move always raises."""
+        retries = max(0, int(control._def.MULTIPOINT_FOV_MOVE_RETRIES))
+        attempt = 0
+        while True:
+            try:
+                self._move_to_coordinate_once(coordinate_mm, region_id, fov)
+                return True
+            except self._RETRIABLE_FOV_MOVE_ERRORS as e:
+                if retries and self.abort_requested_fn():
+                    return self._fov_move_given_up_on_abort(region_id, fov, e)
+                if attempt >= retries:
+                    raise
+                attempt += 1
+                self._sleep(control._def.MULTIPOINT_FOV_MOVE_RETRY_DELAY_S)
+                if self.abort_requested_fn():
+                    return self._fov_move_given_up_on_abort(region_id, fov, e)
+                stop_wait_s = control._def.MULTIPOINT_FOV_MOVE_RETRY_STOP_WAIT_S
+                stopped = self._stage_reports_stopped_within(stop_wait_s)
+                # An abort that came during the wait ends the run, also when the stage reports it stopped.
+                if self.abort_requested_fn():
+                    return self._fov_move_given_up_on_abort(region_id, fov, e)
+                if not stopped:
+                    self._log.error(
+                        f"Move to region {region_id} fov {fov} failed ({type(e).__name__}: {e}) and the stage did "
+                        f"not report it stopped within {stop_wait_s} s: not moving it again"
+                    )
+                    raise
+                self._log.warning(
+                    f"Move to region {region_id} fov {fov} failed ({type(e).__name__}: {e}); the stage reports "
+                    f"stopped, moving again (retry {attempt} of {retries})"
+                )
+
+    def _fov_move_given_up_on_abort(self, region_id, fov, error: Exception) -> bool:
+        self._log.warning(
+            f"Move to region {region_id} fov {fov} failed ({type(error).__name__}: {error}); not moving again: the "
+            "acquisition was aborted"
+        )
+        return False
+
+    def _stage_reports_stopped_within(self, timeout_s: float) -> bool:
+        """True once the stage reports afresh that it stopped (AbstractStage.reports_stopped); False if it has not
+        within timeout_s. An abort ends the wait early (False); the caller decides what the abort means."""
+        deadline = time.monotonic() + timeout_s
+        while not self.stage.reports_stopped():
+            if time.monotonic() >= deadline or self.abort_requested_fn():
+                return False
+            self._sleep(self._FOV_MOVE_RETRY_STOP_POLL_S)
+        return True
+
+    def _move_to_coordinate_once(self, coordinate_mm, region_id, fov):
         x_mm = coordinate_mm[0]
         y_mm = coordinate_mm[1]
 
@@ -1130,7 +1217,10 @@ class MultiPointWorker:
                         return
 
                 with self._timing.get_timer("move_to_coordinate"):
-                    self.move_to_coordinate(coordinate_mm, region_id, fov)
+                    at_fov = self.move_to_coordinate(coordinate_mm, region_id, fov)
+                if not at_fov:  # aborted while a failed move waited to be made again
+                    self.handle_acquisition_abort(current_path)
+                    return
                 with self._timing.get_timer("acquire_at_position"):
                     self.acquire_at_position(region_id, current_path, fov)
 
@@ -1142,8 +1232,16 @@ class MultiPointWorker:
         self._applied_config = None
         af_succeeded = self.perform_autofocus(region_id, fov)
         if not af_succeeded:
+            stage_z_mm = self.stage.get_pos().z_mm
+            if self.piezo is None:
+                current_z = f"z={stage_z_mm} [mm]"
+            else:
+                # The laser AF focuses with the piezo whenever the scope has one, so the stage z alone (0 on a
+                # stage with no z) does not say where this FOV is imaged. piezo.position is the tracked value,
+                # not a hardware read; the worker's z_piezo_um is stale here (re-read below) or not yet set.
+                current_z = f"piezo z={self.piezo.position:.2f} [um], stage z={stage_z_mm} [mm]"
             self._log.error(
-                f"Autofocus failed in acquire_at_position.  Continuing to acquire anyway using the current z position (z={self.stage.get_pos().z_mm} [mm])"
+                f"Autofocus failed in acquire_at_position.  Continuing to acquire anyway using the current z position ({current_z})"
             )
 
         if self.use_piezo:
@@ -1163,8 +1261,10 @@ class MultiPointWorker:
             # Undo only the steps actually taken: an abort leaves the loop before the last plane.
             self.move_z_back_after_stack(z_steps_taken)
 
-        # Increment FOV counter for Slack notification stats
-        self._timepoint_fov_count += 1
+        # A finished FOV, for progress and the Slack notification stats. A FOV during which the run was
+        # aborted is not finished: the stack loops leave before its last plane.
+        if not self.abort_requested_fn():
+            self._timepoint_fov_count += 1
 
     def _acquire_channel_first(self, region_id, current_path, fov, af_succeeded) -> int:
         """At each z level, acquire every selected channel before stepping to the next z level.
@@ -1332,7 +1432,7 @@ class MultiPointWorker:
                 and (self.do_autofocus)
                 and (self.af_fov_count % Acquisition.NUMBER_OF_FOVS_PER_AF == 0)
             ):
-                configuration_name_AF = MULTIPOINT_AUTOFOCUS_CHANNEL
+                configuration_name_AF = self._autofocus_channel_name
                 config_AF = self.liveController.get_channel_by_name(
                     self.objectiveStore.current_objective, configuration_name_AF
                 )
@@ -1396,6 +1496,8 @@ class MultiPointWorker:
                 "z_before_um": round(z_before_um, 3),
                 "z_after_um": round(self._laser_af_z_um(), 3),
                 "displacement_um": round(float(laser_af.last_displacement_um), 3),
+                "z_search": getattr(laser_af, "last_search", ""),
+                "z_search_found_um": round(float(getattr(laser_af, "last_search_found_z_um", math.nan)), 3),
                 "correlation": round(float(laser_af.last_correlation), 4),
                 "ok": bool(ok),
                 "target_um": self.region_laser_af_offsets.get(region_id, 0.0),
@@ -1461,13 +1563,20 @@ class MultiPointWorker:
 
         Named per region and FOV, plus the channel for a per-stack re-AF, so one failure never overwrites another.
         """
+        image = self.laser_auto_focus_controller.image
+        if image is None:
+            self._log.warning(
+                f"Laser AF for region '{region_id}' FOV {fov} captured no focus-camera frame before it failed: "
+                "no focus-camera frame to save."
+            )
+            return
         try:
             file_ID = f"{region_id}_{fov:0{FILE_ID_PADDING}}"
             if channel_name:
                 file_ID += "_" + channel_name.replace(" ", "_")
             file_ID += "_focus_camera.bmp"
             saving_path = os.path.join(self.base_path, self.experiment_ID, str(self.time_point), file_ID)
-            iio.imwrite(saving_path, self.laser_auto_focus_controller.image)
+            iio.imwrite(saving_path, image)
         except Exception as e:
             self._log.warning(f"Could not save the laser AF focus-camera image for region '{region_id}': {e}")
 
@@ -1892,6 +2001,9 @@ class MultiPointWorker:
             # If monochrome, reconstruct RGB image
             self._log.debug("constructing RGB image")
             self.construct_rgb_image(images, current_capture_info)
+        # One image of the run. This path reads its frames itself, so _image_callback never counts them.
+        self._timepoint_image_count += 1
+        self.image_count += 1
 
     @staticmethod
     def handle_rgb_generation(current_round_images, capture_info: CaptureInfo):

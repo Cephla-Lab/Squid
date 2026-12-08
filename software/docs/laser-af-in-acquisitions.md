@@ -12,7 +12,9 @@ per-FOV laser AF has an empty `channel`; a Z First "AF per stack" row names the 
 | `time_point`, `region`, `fov`, `channel` | Where |
 | `x_mm`, `y_mm` | Stage position |
 | `z_before_um`, `z_after_um` | Focus height before and after: stage z, plus the piezo when laser AF moves the piezo (µm) |
-| `displacement_um` | The call's first measurement (`nan`: no spot) |
+| `displacement_um` | The call's first measurement, where z was before any search (`nan`: no spot there) |
+| `z_search` | The z search for a lost spot (opt-in, the laser AF settings): empty when none ran, `found` or `not found` |
+| `z_search_found_um` | Where the search found the spot, in laser AF z: the piezo, else the stage (`nan`: not found) |
 | `correlation` | The alignment check of the last move (`nan`: not reached) |
 | `ok` | Laser AF succeeded |
 | `target_um` | The region's laser AF offset |
@@ -29,6 +31,9 @@ z(x, y) of the reference plane (`z_after_um - target_um` of the FOVs where laser
 | `residual_rms_um` | RMS of the FOVs about the fit |
 | `model`, `n_points` | `quadratic`; `plane` or `constant` when the FOVs cannot hold a quadratic (fewer than 6, or in a line) |
 
+After a search `z_after_um` is where z ended: at the target when the move from where the spot was found succeeded,
+back at `z_before_um` when the search found nothing or the move then failed.
+
 Comparing `centre_z_um` and `dome_um` between the rounds of a fluidics protocol shows how the coverslip moved.
 
 ```ini
@@ -38,6 +43,6 @@ laser_af_save_frames = true    # also every call's focus-camera frame (default o
 ```
 
 With `laser_af_save_frames` each call also saves the focus-camera frame it ended on (the alignment check's frame
-after a successful move, the frame where the spot was lost otherwise) to `laser_af_frames/<time point>/`, as an 8-bit
-BMP: 0.4 MB for a 1536 × 256 crop, about 350 MB for 900 FOVs. Saving one takes about a millisecond, on the acquisition
+after a successful move, the frame where the spot was lost otherwise: after a search that found nothing, the frame of
+the last position searched) to `laser_af_frames/<time point>/`, as an 8-bit BMP: 0.4 MB for a 1536 × 256 crop, about 350 MB for 900 FOVs. Saving one takes about a millisecond, on the acquisition
 thread, as the focus-camera image of a failed laser AF already is.

@@ -82,3 +82,16 @@ def test_initialize_takes_the_crop_sizes_from_the_machine_config(laser_af, monke
 
     assert laser_af.initialize_auto()
     assert laser_af.camera.get_region_of_interest() == (88, 288, 1024, 224)
+
+
+def test_initialize_finds_the_spot_of_a_controller_that_has_a_reference(laser_af, monkeypatch):
+    """The reference x is on the strip of the last Initialize, and the search is on the whole sensor: a spot is not
+    held against that reference."""
+    monkeypatch.setattr(laser_af._config_repo, "save_laser_af_config", lambda *args: None)
+    laser_af.laser_af_properties = LaserAFConfig(
+        spot_detection_mode=SpotDetectionMode.SINGLE, laser_af_averaging_n=1, x_reference=100.0, has_reference=True
+    )
+    sensor = spots_image([(960.0, 1.0, 5.0)], shape=(1080, 1920), y_px=540)
+    laser_af.get_new_frame = lambda: roi_frame(laser_af.camera, sensor)
+
+    assert laser_af.initialize_auto()

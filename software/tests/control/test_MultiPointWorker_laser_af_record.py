@@ -47,6 +47,35 @@ class _SurfaceLaserAF:
         self.piezo.move_to(self.piezo.position + offset_um)
 
 
+class _SearchingLaserAF(_SurfaceLaserAF):
+    """With the spot out of view where the AF starts, a z search finds it within `search_um` of the surface; the
+    move then fails or succeeds as `move_succeeds` says, and z returns to where it started when it fails."""
+
+    def __init__(self, piezo, surface_um, search_um=30.0, move_succeeds=True):
+        super().__init__(piezo, surface_um)
+        self.search_um = search_um
+        self.move_succeeds = move_succeeds
+        self.last_search, self.last_search_found_z_um = "", math.nan
+
+    def move_to_target(self, target_um):
+        start_um = self.piezo.position
+        self.last_search, self.last_search_found_z_um = "", math.nan
+        d = start_um - self.surface_um
+        if abs(d) <= self.capture_um:
+            return super().move_to_target(target_um)
+        self.last_displacement_um, self.last_correlation = math.nan, math.nan  # no spot where it started
+        if abs(d) > self.search_um:
+            self.last_search = "not found"
+            return False
+        self.last_search, self.last_search_found_z_um = "found", self.surface_um + 2.0
+        if not self.move_succeeds:
+            self.piezo.move_to(start_um)
+            return False
+        self.piezo.move_to(self.surface_um + target_um)
+        self.last_correlation = 0.95
+        return True
+
+
 def _record_worker(surface_um, start_um=100.0):
     w = _worker("CHANNEL FIRST", nz=1, channels=("A",), use_piezo=True)
     w.piezo = _FakePiezo(position=start_um)
@@ -77,6 +106,30 @@ def test_one_row_per_per_fov_laser_af(tmp_path):
     assert math.isnan(float(rows[1]["displacement_um"]))  # no spot
     assert math.isnan(float(rows[1]["correlation"]))  # not reached
     assert (rows[0]["x_mm"], rows[0]["y_mm"], rows[0]["channel"], rows[0]["target_um"]) == ("10.0", "20.0", "", "0.0")
+
+
+@pytest.mark.parametrize(
+    "surface_um, move_succeeds, expected",
+    [
+        (120.0, True, ("True", "found", 122.0, 1120.0)),  # found, moved to the surface
+        (120.0, False, ("False", "found", 122.0, 1100.0)),  # found, the move failed: z back where it started
+        (150.0, True, ("False", "not found", math.nan, 1100.0)),  # not within the search: z back too
+        (102.0, True, ("True", "", math.nan, 1102.0)),  # in view: no search
+    ],
+)
+def test_a_row_records_the_z_search(tmp_path, surface_um, move_succeeds, expected):
+    w = _record_worker(surface_um=surface_um)
+    w.laser_auto_focus_controller = _SearchingLaserAF(w.piezo, surface_um, move_succeeds=move_succeeds)
+    w._laser_af_record = LaserAFRecord(str(tmp_path))
+    w.acquire_at_position("A1", "/tmp", 0)
+    (row,) = _rows(tmp_path)
+
+    ok, search, found_um, z_after_um = expected
+    assert (row["ok"], row["z_search"], float(row["z_before_um"])) == (ok, search, 1100.0)
+    assert float(row["z_search_found_um"]) == pytest.approx(found_um, nan_ok=True)
+    assert float(row["z_after_um"]) == pytest.approx(z_after_um)  # where z ended
+    if search:  # the first measurement, where z was: no spot there
+        assert math.isnan(float(row["displacement_um"]))
 
 
 def test_a_frame_is_saved_only_for_the_call_that_read_it(tmp_path):
@@ -212,6 +265,7 @@ def test_the_laser_af_controller_keeps_the_frame_of_its_last_move_to_target_only
     monkeypatch.setattr(laser_af, "get_new_frame", lambda: None)  # every read of the next call fails
     assert not laser_af.move_to_target(0.0)
     assert laser_af.last_frame is None
-    assert laser_af.image is frame  # unchanged for its other users (the failed-AF diagnostic image)
+    # Nor does the failed-AF diagnostic image show the frame of an earlier call.
+    assert laser_af.image is None
     mpc.close()
     scope.close()

@@ -1357,7 +1357,12 @@ class HighContentScreeningGui(QMainWindow):
             # NDV and napari both use vispy for OpenGL rendering. Initializing NDV first
             # can cause OpenGL context conflicts since both libraries share vispy state.
             self.ndviewerTab = None
-            if control._def.ENABLE_NDVIEWER:
+            if control._def.ENABLE_NDVIEWER and not widgets.NDViewerTab.viewer_importable():
+                self.log.warning(
+                    "NDViewer tab unavailable: the ndviewer_light submodule is not checked out "
+                    "(git submodule update --init software/control/ndviewer_light)"
+                )
+            elif control._def.ENABLE_NDVIEWER:
                 try:
                     self.ndviewerTab = widgets.NDViewerTab()
                     self.imageDisplayTabs.addTab(self.ndviewerTab, "NDViewer")
@@ -1377,7 +1382,8 @@ class HighContentScreeningGui(QMainWindow):
                 self.log.debug("NDViewer tab not available, FOV click navigation disabled")
 
             # Gallery of the acquisitions saved under the saving folder: one opens in the NDViewer tab, shows
-            # in the file browser, or hands its settings back to the multipoint tab it was run from.
+            # in the file browser, or hands its settings back to the multipoint tab it was run from. Its tab is
+            # hidden while Squid has no viewer to open one with (_update_gallery_tab_visibility).
             from control.widgets_gallery import AcquisitionGalleryWidget
 
             self.acquisitionGalleryWidget = AcquisitionGalleryWidget(
@@ -1385,7 +1391,7 @@ class HighContentScreeningGui(QMainWindow):
             )
             self.imageDisplayTabs.addTab(self.acquisitionGalleryWidget, "Gallery")
             self._set_gallery_open_in_squid(acquiring=False)
-            self._refresh_ndviewer_launcher()
+            self._refresh_viewers()
 
             # z plot
             self.zPlotWidget = widgets.SurfacePlotWidget()
@@ -1685,6 +1691,8 @@ class HighContentScreeningGui(QMainWindow):
                 lambda: self.imageDisplayTabs.setCurrentWidget(self.fluidicsDisplayTab)
             )
             self.fluidicsProtocolWidget.signal_run_notification.connect(self._handle_fluidics_notification)
+            # the record tab's height is fitted to its page; refit it when the run card or HELD panel appears
+            self.fluidicsProtocolWidget.signal_size_changed.connect(lambda: self.resizeCurrentTab(self.recordTabWidget))
 
         self.profileWidget.signal_profile_changed.connect(self.liveControlWidget.refresh_mode_list)
 
@@ -1799,7 +1807,9 @@ class HighContentScreeningGui(QMainWindow):
             self.multipointController.signal_acquisition_progress.connect(self._on_gallery_acquisition_progress)
             self.multipointController.signal_region_progress.connect(self._on_gallery_region_progress)
             self.multipointController.acquisition_finished.connect(self._refresh_gallery_after_acquisition)
-            QTimer.singleShot(0, gallery.offer_initial_import)
+            # Not while the tab is hidden for lack of a viewer: _update_gallery_tab_visibility offers it then.
+            if self.imageDisplayTabs.isTabVisible(self.imageDisplayTabs.indexOf(gallery)):
+                QTimer.singleShot(0, gallery.offer_initial_import)
 
         self.recordTabWidget.currentChanged.connect(self.onTabChanged)
         if not self.live_only_mode:
@@ -1874,13 +1884,17 @@ class HighContentScreeningGui(QMainWindow):
             )
             self.streamHandler_focus_camera.image_to_display.connect(self.imageDisplayWindow_focus.display_image)
 
-            self.streamHandler_focus_camera.image_to_display.connect(
-                self.displacementMeasurementController.update_measurement
-            )
-            self.displacementMeasurementController.signal_plots.connect(self.waveformDisplay.plot)
-            self.displacementMeasurementController.signal_readings.connect(
-                self.displacementMeasurementWidget.display_readings
-            )
+            # The legacy displacement measurement computes a whole-frame centroid on the GUI
+            # thread for every live frame, which makes full-sensor focus-camera live crawl.
+            # Only run it when its windows are actually shown.
+            if SHOW_LEGACY_DISPLACEMENT_MEASUREMENT_WINDOWS:
+                self.streamHandler_focus_camera.image_to_display.connect(
+                    self.displacementMeasurementController.update_measurement
+                )
+                self.displacementMeasurementController.signal_plots.connect(self.waveformDisplay.plot)
+                self.displacementMeasurementController.signal_readings.connect(
+                    self.displacementMeasurementWidget.display_readings
+                )
             self.laserAutofocusController.image_to_display.connect(self.imageDisplayWindow_focus.display_image)
 
             # Add connection for piezo position updates
@@ -1890,6 +1904,13 @@ class HighContentScreeningGui(QMainWindow):
                 )
 
         if ENABLE_SPINNING_DISK_CONFOCAL:
+            self.spinningDiskConfocalWidget.prepare_for_widefield = self.liveController.prepare_for_widefield
+            for signal, running in (
+                (self.multipointController.acquisition_preparing, True),
+                (self.multipointController.signal_acquisition_start, True),
+                (self.multipointController.acquisition_finished, False),
+            ):
+                signal.connect(lambda running=running: self.spinningDiskConfocalWidget.set_acquisition_running(running))
             self.spinningDiskConfocalWidget.signal_toggle_confocal_widefield.connect(
                 self.liveController.toggle_confocal_widefield
             )
@@ -2212,12 +2233,15 @@ class HighContentScreeningGui(QMainWindow):
                 on_restart=self.restart_application,
                 stage=self.stage,
             )
+            self._widefield_limit_applied = control._def.WIDEFIELD_MAX_INTENSITY_PERCENT
+            dialog.signal_config_changed.connect(self._reapply_widefield_limit)
             dialog.signal_config_changed.connect(self._update_ram_monitor_visibility)
             dialog.signal_config_changed.connect(
                 lambda: self.navigationWidget.set_click_to_move(control._def.ENABLE_CLICK_TO_MOVE)
             )
-            # The ndviewer_light location preference applies live: the gallery re-resolves the launcher.
-            dialog.signal_config_changed.connect(self._refresh_ndviewer_launcher)
+            # The ndviewer_light location preference applies live: the gallery re-resolves the launcher, and its
+            # tab comes or goes with it.
+            dialog.signal_config_changed.connect(self._refresh_viewers)
             # The Z-stack order dropdown preference applies live: the tabs re-read the flag.
             for tab in (self.wellplateMultiPointWidget, self.flexibleMultiPointWidget, self.templateMultiPointWidget):
                 if tab is not None:
@@ -2225,6 +2249,17 @@ class HighContentScreeningGui(QMainWindow):
             dialog.exec_()
         else:
             self.log.warning("No configuration file found")
+
+    def _reapply_widefield_limit(self) -> None:
+        """A changed widefield laser limit applies to the live channel at once; an acquisition takes it at its next channel
+        switch."""
+        limit = control._def.WIDEFIELD_MAX_INTENSITY_PERCENT
+        if not ENABLE_SPINNING_DISK_CONFOCAL or limit == self._widefield_limit_applied:
+            return
+        self._widefield_limit_applied = limit
+        config = self.liveControlWidget.currentConfiguration
+        if config is not None and not self.multipointController.acquisition_in_progress():
+            self.liveControlWidget.select_new_microscope_mode_by_name(config.name)
 
     def _setup_slack_notifier(self):
         """Initialize the Slack notifier and wire up connections."""
@@ -3767,6 +3802,36 @@ class HighContentScreeningGui(QMainWindow):
         self._ndviewer_launcher = resolution
         self.acquisitionGalleryWidget.set_open_in_window(resolution.command is not None, resolution.reason)
 
+    def _refresh_viewers(self) -> None:
+        """At startup and when the Preferences change: look for ndviewer_light again, then show or hide the
+        Gallery tab."""
+        self._refresh_ndviewer_launcher()
+        self._update_gallery_tab_visibility()
+
+    def _update_gallery_tab_visibility(self) -> None:
+        """The Gallery tab is shown only while Squid has a viewer to open an acquisition with: the NDViewer tab,
+        or an ndviewer_light it can start in a window. Without one the tab is hidden and the first-launch import
+        is not offered; the history is recorded all the same, so the runs are there once a viewer is.
+
+        Not called when the tab is shown (a tab must not vanish as the user opens it): a viewer that went away
+        since startup disables Open in window, which says why."""
+        gallery = self.acquisitionGalleryWidget
+        if gallery is None:  # live-only mode: no gallery and no display tabs, and the Preferences still call this
+            return
+        index = self.imageDisplayTabs.indexOf(gallery)
+        launcher = self._ndviewer_launcher
+        has_viewer = self.ndviewerTab is not None or (launcher is not None and launcher.command is not None)
+        if has_viewer == self.imageDisplayTabs.isTabVisible(index):
+            return
+        self.imageDisplayTabs.setTabVisible(index, has_viewer)
+        if has_viewer:
+            self.log.info("Gallery tab shown: a viewer for saved acquisitions is available")
+            QTimer.singleShot(0, gallery.offer_initial_import)
+        else:
+            reason = launcher.reason if launcher is not None else "ndviewer_light could not be looked for"
+            self.log.info(f"Gallery tab hidden: no viewer for saved acquisitions ({reason})")
+            gallery.withdraw_initial_import()  # a folder check still running asks nothing when it comes back
+
     def _open_acquisition_in_window(self, folder: str) -> None:
         if self._ndviewer_launcher is None:
             self._refresh_ndviewer_launcher()
@@ -3849,12 +3914,13 @@ class HighContentScreeningGui(QMainWindow):
                 f"Failed to restart the application.\n\nError: {e}\n\n"
                 "The application will now close. Please restart manually.",
             )
-            # Still quit since hardware is already cleaned up
-            QApplication.instance().quit()
+            # Still exit since hardware is already cleaned up
+            QApplication.exit(0)
             return
 
-        # Quit the application
-        QApplication.instance().quit()
+        # exit(), not quit(): on Qt 6 quit() first closes every window, so closeEvent would ask "Are you sure you want to
+        # exit?" (and clean up a second time) while the new process finds the single-instance lock still held.
+        QApplication.exit(0)
 
     def _cleanup_common(self, for_restart: bool = False):
         """Common cleanup logic shared between closeEvent and restart.
