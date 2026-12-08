@@ -471,19 +471,14 @@ def find_spot_location(
             if len(peak_locations) > 1:
                 raise ValueError(f"Found {len(peak_locations)} peaks but expected single peak")
             peak_x = peak_locations[0]
-        elif mode == SpotDetectionMode.DUAL_RIGHT:
-            peak_x = peak_locations[-1]
-        elif mode == SpotDetectionMode.DUAL_LEFT:
+        elif mode == SpotDetectionMode.MULTI_LEFT:
             peak_x = peak_locations[0]
         elif mode == SpotDetectionMode.MULTI_RIGHT:
             peak_x = peak_locations[-1]
         elif mode == SpotDetectionMode.MULTI_SECOND_RIGHT:
-            raise NotImplementedError("MULTI_SECOND_RIGHT is not supported")
-            # if len(peak_locations) < 2:
-            #     raise ValueError("Not enough peaks for MULTI_SECOND_RIGHT mode")
-            # peak_x = peak_locations[-2]
-            # (peak_x, _) = _calculate_spot_centroid(cropped_image, peak_x, peak_y, p)
-            # peak_x = peak_x - p["spot_spacing"]
+            if len(peak_locations) < 2:
+                raise ValueError(f"Found {len(peak_locations)} peak but expected at least two")
+            peak_x = peak_locations[-2]
         else:
             raise ValueError(f"Unknown spot detection mode: {mode}")
 

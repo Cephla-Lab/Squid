@@ -1,5 +1,6 @@
 import logging
 import os
+import platform
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -414,6 +415,24 @@ class TestRAMMonitorWidget:
         assert widget.label_current.text() != "--" and widget.label_available.text() != "--"
 
         widget.stop_monitoring()
+
+    @pytest.mark.skipif(platform.system() != "Linux", reason="Linux-specific test")
+    def test_timer_update_does_not_read_smaps(self, ram_monitor_widget):
+        """The once-a-second display update must not read /proc/<pid>/smaps(_rollup): it stalls the process."""
+        import builtins
+
+        real_open = builtins.open
+        opened = []
+
+        def recording_open(file, *args, **kwargs):
+            opened.append(str(file))
+            return real_open(file, *args, **kwargs)
+
+        with patch("builtins.open", side_effect=recording_open):
+            ram_monitor_widget._update_memory_display()
+
+        assert not [p for p in opened if "smaps" in p], opened
+        assert ram_monitor_widget.label_current.text().endswith(" GB")
 
     def test_connect_monitor_stops_timer(self, ram_monitor_widget):
         """Test that connecting to a monitor stops the timer."""
@@ -1061,6 +1080,21 @@ def ndviewer_tab(qtbot):
     widget = NDViewerTab()
     qtbot.addWidget(widget)
     return widget
+
+
+def test_ndviewer_tab_tells_a_submodule_that_was_never_fetched_from_the_package(tmp_path, monkeypatch):
+    # git leaves an empty folder for a submodule that was never fetched, and Python imports an empty folder
+    # without error (a namespace package): the tab must not go by the import.
+    (tmp_path / "viewer_never_fetched").mkdir()
+    (tmp_path / "viewer_fetched").mkdir()
+    (tmp_path / "viewer_fetched" / "__init__.py").write_text("")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    assert not NDViewerTab.viewer_importable("viewer_missing")
+    assert not NDViewerTab.viewer_importable("viewer_never_fetched")
+    assert NDViewerTab.viewer_importable("viewer_fetched")
+    # Squid's own, by default: not there on CI, which does not fetch it.
+    shim = Path(control.widgets.__file__).parents[1] / "ndviewer_light" / "__init__.py"
+    assert NDViewerTab.viewer_importable() == shim.is_file()
 
 
 class TestNDViewerTab:
@@ -2380,7 +2414,7 @@ class TestWarningErrorWidgetDroppedCount:
 
 @pytest.fixture
 def recording_widget(qtbot, tmp_path, monkeypatch):
-    # `widgets.py` imports DEFAULT_SAVING_PATH via `from control._def import *`, which binds a
+    # `control.widgets` imports DEFAULT_SAVING_PATH via `from control._def import *`, which binds a
     # separate name in the widgets module — both bindings must be patched.
     monkeypatch.setattr(control._def, "DEFAULT_SAVING_PATH", str(tmp_path))
     monkeypatch.setattr(control.widgets, "DEFAULT_SAVING_PATH", str(tmp_path))
