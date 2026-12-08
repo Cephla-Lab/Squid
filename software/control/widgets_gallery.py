@@ -496,6 +496,7 @@ class AcquisitionGalleryWidget(QWidget):
         self._history_write_error: Optional[str] = None  # the import worker's last failed history write
         self._deferred_import: Optional[str] = None  # the first-launch import accepted during an acquisition
         self._offer_pending = False  # the first-launch offer's folder check is running
+        self._offer_withdrawn = False  # ... and its answer is to ask nothing: the Gallery tab was hidden since
 
         self._events = _GalleryEvents()
         self._events.loaded.connect(self._on_loaded)
@@ -809,10 +810,16 @@ class AcquisitionGalleryWidget(QWidget):
         """At first launch, with an empty history and acquisitions in the saving folder, offer once to add them.
 
         The history and the marker (local files) are checked here; whether the saving folder (possibly on a slow
-        network drive) holds acquisitions is checked on the scan worker, and the question comes after."""
+        network drive) holds acquisitions is checked on the scan worker, and the question comes after.
+
+        Called again whenever the Gallery tab comes back after being hidden: it does nothing while an earlier
+        call's folder check is running or its question is open."""
+        self._offer_withdrawn = False
+        if self._offer_pending:
+            return
         marker = IMPORT_OFFER_MARKER
         try:
-            if self._store.load() or os.path.exists(marker):
+            if os.path.exists(marker) or self._store.load():
                 return
             root = self._import_root_provider()
         except Exception:
@@ -825,6 +832,11 @@ class AcquisitionGalleryWidget(QWidget):
             self._scan_executor.submit(self._check_offer_in_background, root)
         except RuntimeError:  # shut down
             self._offer_pending = False
+
+    def withdraw_initial_import(self) -> None:
+        """The Gallery tab was hidden: a folder check of offer_initial_import that is still running asks nothing
+        when it comes back. The next offer_initial_import makes the offer again."""
+        self._offer_withdrawn = True
 
     @staticmethod
     def _holds_acquisitions(root: str) -> bool:
@@ -852,16 +864,19 @@ class AcquisitionGalleryWidget(QWidget):
         self._emit(self._events.offer_checked, root, found)
 
     def _on_offer_checked(self, root: str, found: bool) -> None:
-        self._offer_pending = False
-        if self._closed or not found:
+        if self._closed or not found or self._offer_withdrawn:
+            self._offer_pending = False
             return
         marker = IMPORT_OFFER_MARKER
-        answer = QMessageBox.question(
-            self,
-            "Add existing acquisitions?",
-            f"Add the acquisitions already in\n{root}\nto the history?",
-            QMessageBox.Yes | QMessageBox.No,
-        )
+        try:  # pending while the question is open: offer_initial_import called meanwhile does nothing
+            answer = QMessageBox.question(
+                self,
+                "Add existing acquisitions?",
+                f"Add the acquisitions already in\n{root}\nto the history?",
+                QMessageBox.Yes | QMessageBox.No,
+            )
+        finally:
+            self._offer_pending = False
         try:
             os.makedirs(os.path.dirname(os.path.abspath(marker)), exist_ok=True)
             with open(marker, "w", encoding="utf-8") as f:
