@@ -206,7 +206,7 @@ class LaserEngineV2(QObject):
         self._wake_when_warm: Dict[str, bool] = {}
         self._wake_lock = threading.RLock()
         self._wake_cancels: Dict[str, int] = {}  # Sleep / Disarm / close() so far: a wake in flight across one gives up
-        self._tec_on_tries: Dict[int, int] = {}  # TEC<n>:OUT 1 sent since line n was last READY (TEC_ON_TRIES)
+        self._tec_on_tries: Dict[int, int] = {}  # tries to switch TEC n on since line n was last READY (TEC_ON_TRIES)
         self._tec_on_at: Dict[int, float] = {}  # time.monotonic() of the last one
         self._tec_on_lock = threading.Lock()  # the two above; nothing is sent or locked inside it
         self._arm_wait_reason: Optional[str] = None  # last transient ARM refusal, until an ARM is accepted
@@ -856,8 +856,9 @@ class LaserEngineV2(QObject):
             # a TEC reported off (it does not come back by itself after an engine power cycle), and once per wait in any
             # case: covers a TCM that was silent at on_startup()
             retry = tec_retried is not None and channel_key not in tec_retried
-            if retry or any(tec.get("out") == 0 for tec in line_tecs(self._latest_raw or {}, n)):
-                if self._switch_tec_on(n) and tec_retried is not None:
+            off = any(tec.get("out") == 0 for tec in line_tecs(self._latest_raw or {}, n))
+            if retry or off:
+                if self._switch_tec_on(n, count=off) and tec_retried is not None:
                     tec_retried.add(channel_key)
         elif info.state == LineState.OFF:
             if is560:
@@ -875,18 +876,21 @@ class LaserEngineV2(QObject):
             self._wake_source()
         # STARTING / PAUSED / READY: nothing to do; the firmware or the source moves on by itself
 
-    def _switch_tec_on(self, n: int) -> bool:
+    def _switch_tec_on(self, n: int, count: bool = True) -> bool:
         """At most TEC_ON_TRIES times until line n is READY again or the operator wakes it: a TEC that keeps switching off
-        is protecting itself. False: too soon after the last one, try again later."""
+        is protecting itself. count=False: it is not reported off (only warming up), so this is not one of the tries.
+        False: too soon after the last one, try again later."""
         now = time.monotonic()
         with self._tec_on_lock:
             tries = self._tec_on_tries.get(n, 0)
             if tries > self.TEC_ON_TRIES:
                 return True
-            if tries and now - self._tec_on_at[n] < self.TEC_RETRY_S:
+            if n in self._tec_on_at and now - self._tec_on_at[n] < self.TEC_RETRY_S:
                 return False
-            self._tec_on_tries[n], self._tec_on_at[n] = tries + 1, now
-        if tries == self.TEC_ON_TRIES:
+            self._tec_on_at[n] = now
+            if count:
+                self._tec_on_tries[n] = tries + 1
+        if count and tries == self.TEC_ON_TRIES:
             self._notice(
                 f"L{n} TEC does not stay on: left off. Check the TEC, then wake the line in the Laser Engine tab"
             )
@@ -900,6 +904,7 @@ class LaserEngineV2(QObject):
     def _forget_tec_tries(self, n: int) -> None:
         with self._tec_on_lock:
             self._tec_on_tries.pop(n, None)
+            self._tec_on_at.pop(n, None)
 
     def _cancel_wakes(self, keys: List[str]) -> None:
         """The operator (or close()) wants these lines off: waits out a step that is enabling one, and drops the queued

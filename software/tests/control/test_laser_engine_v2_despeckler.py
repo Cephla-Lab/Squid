@@ -101,21 +101,21 @@ def test_a_new_use_switches_them_on_again_after_the_board_lost_power(opened):
 
 
 def test_readiness_waits_for_the_spin_up_only_after_a_switch_on(opened, monkeypatch):
-    monkeypatch.setattr(LaserEngineV2, "DESPECKLER_SPINUP_S", 0.3)
+    monkeypatch.setattr(LaserEngineV2, "DESPECKLER_SPINUP_S", 60.0)  # far longer than a slow CI machine pauses
     engine, fake = opened
-    t0 = time.monotonic()
     hold = engine.use("acquisition", [EngineLine(1, WAVELENGTH[1])])
     engine.poll_once()
     assert engine.get_latest_status().is_ready_for(["L1"]) and not engine.is_ready_to_image(["L1"])
+    engine._despecklers_on_at -= 59.8
+    ready_at = engine._despecklers_on_at + 60.0
     assert hold.wait_until_ready(timeout_s=5)
-    assert time.monotonic() - t0 >= 0.3
+    assert time.monotonic() >= ready_at
     hold.release()
     engine.use("acquisition", [EngineLine(1, WAVELENGTH[1])])  # the next time point: already running
     assert engine.is_ready_to_image(["L1"])
 
 
-def test_a_refusal_does_not_stop_imaging(opened, monkeypatch):
-    monkeypatch.setattr(LaserEngineV2, "DESPECKLER_SPINUP_S", 60.0)
+def test_a_refusal_does_not_stop_imaging(opened):
     engine, fake = opened
     fake.despeckler_refusal = "I2C write failed"
     assert engine.use("acquisition", [EngineLine(1, WAVELENGTH[1])]).wait_until_ready(timeout_s=5)

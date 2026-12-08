@@ -354,8 +354,11 @@ class _Measurer:
         while True:
             self._wait_settled(begin)
             set_level()
-            if not self.output.settling():
+            reason = self.output.settling()
+            if not reason:
                 return
+            if self.clock() - begin > SETTLING_TIMEOUT_S:  # in and out of its window: _wait_settled() may see only "in"
+                raise LightSourceStopped(f"not settled within {SETTLING_TIMEOUT_S:g} s: {reason}")
 
     def _wait_settled(self, begin: float) -> None:
         """Light off until the source is fit for the next pulse, feeding the watchdog and reading the dark meanwhile."""

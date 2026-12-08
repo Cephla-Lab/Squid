@@ -279,3 +279,13 @@ def test_a_tec_that_is_slow_to_report_on_does_not_use_up_its_tries(cold, monkeyp
         engine.poll_once()
     assert fake.sent.count("TEC1:OUT 1") == 1
     assert not any("does not stay on" in n for n in engine.notices)
+
+
+def test_waits_for_a_tec_that_is_on_and_warming_up_are_not_tries(cold):
+    """Three acquisition starts during the warm-up used to give "does not stay on"."""
+    engine, fake = cold
+    fake.tec[0]["out"] = 1
+    engine.on_startup()
+    for _ in range(5):
+        assert not engine.wait_until_ready(["L1"], timeout_s=0.05)
+    assert not any("does not stay on" in n for n in engine.notices)

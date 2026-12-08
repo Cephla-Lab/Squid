@@ -408,6 +408,41 @@ def test_an_intensity_chosen_in_confocal_mode_is_not_sent_after_the_laser_was_lo
     assert disk_live.sent == [(405, 60.0), (405, 10.0)]
 
 
+def test_the_limit_stays_after_a_failed_disk_move_when_the_next_try_cannot_lower_the_laser(disk_live, monkeypatch):
+    disk_live.toggle_confocal_widefield(True)
+    disk_live.currentConfiguration = _acquisition_channel("Fluorescence 405 nm Ex", intensity=60.0)
+    assert disk_live.prepare_for_widefield()  # the disk move then fails: the disk may be out
+    with monkeypatch.context() as m:
+        m.setattr(
+            disk_live.microscope.illumination_controller, "set_intensity", MagicMock(side_effect=RuntimeError("serial"))
+        )
+        assert not disk_live.prepare_for_widefield()
+    disk_live.update_illumination()
+    assert disk_live.sent == [(405, 10.0), (405, 10.0)]
+
+
+def test_a_channel_change_waits_for_an_intensity_being_sent(disk_live, monkeypatch):
+    """Another client selects 488 nm while the 405 nm intensity is being sent: 405 nm must not get 488's intensity."""
+    disk_live.toggle_confocal_widefield(True)
+    disk_live.currentConfiguration = _acquisition_channel("Fluorescence 405 nm Ex", intensity=4.0)
+    chosen, real_wavelength = threading.Event(), disk_live._get_illumination_wavelength
+
+    def wavelength():
+        value = real_wavelength()
+        if threading.current_thread() is worker and not chosen.is_set():
+            chosen.set()
+            time.sleep(0.3)
+        return value
+
+    monkeypatch.setattr(disk_live, "_get_illumination_wavelength", wavelength)
+    worker = threading.Thread(target=disk_live.update_illumination)
+    worker.start()
+    assert chosen.wait(5)
+    disk_live.set_microscope_mode(_acquisition_channel("Fluorescence 488 nm Ex", intensity=60.0))
+    worker.join(5)
+    assert disk_live.sent[0] == (405, 4.0) and (405, 60.0) not in disk_live.sent
+
+
 def test_a_limit_below_the_lowest_power_keeps_the_laser_off_in_widefield(disk_live, monkeypatch):
     # a calibrated source that jumps on at 12 %: asked for 10 % it would give 12 %
     monkeypatch.setattr(

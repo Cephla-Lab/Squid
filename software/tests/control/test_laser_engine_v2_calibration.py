@@ -650,3 +650,18 @@ def test_no_light_when_the_tec_drifts_while_the_level_is_set():
     sweep._wait_settled = lambda begin: _Measurer._wait_settled(sweep, begin)
     _Measurer._set_level_settled(sweep, lambda: events.append("set"))
     assert events == ["set", "set"] and next(temperatures, "used up") == "used up"
+
+
+def test_a_tec_in_and_out_of_its_window_stops_at_the_settling_timeout():
+    from itertools import cycle
+    from types import SimpleNamespace
+    from squid.intensity_calibration_run import SETTLING_TIMEOUT_S, LightSourceStopped, _Measurer
+
+    now, readings = [0.0], cycle(["", "L1 TEC at 21.9 C"])  # in before the level is set, out after it
+    sweep = SimpleNamespace(
+        output=SimpleNamespace(settling=lambda: next(readings)), clock=lambda: now[0], cancelled=lambda: now[0] > 1000
+    )
+    sweep._wait_settled = lambda begin: _Measurer._wait_settled(sweep, begin)
+    with pytest.raises(LightSourceStopped, match="not settled"):
+        _Measurer._set_level_settled(sweep, lambda: now.__setitem__(0, now[0] + 1.0))
+    assert now[0] <= SETTLING_TIMEOUT_S + 1.0
