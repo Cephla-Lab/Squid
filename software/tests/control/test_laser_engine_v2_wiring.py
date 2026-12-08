@@ -392,6 +392,7 @@ def test_after_a_restart_the_shutter_is_open_when_the_acquisition_sees_l3_ready(
     from control.laser_engine_v2_link import EngineLink
 
     monkeypatch.setattr(EngineLink, "RESYNC_WAIT_S", 0.0)
+    monkeypatch.setattr(LaserEngineV2, "DESPECKLER_SPINUP_S", 0.0)  # test_laser_engine_v2_despeckler.py
     engine, fake, source = _ready_df_engine()
     try:
         engine.use("acquisition", [EngineLine(3, 561)])  # what MultiPointWorker.run() holds for the time point

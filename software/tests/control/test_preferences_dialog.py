@@ -1742,3 +1742,36 @@ class TestPriorStageSettings:
         with patch.object(QMessageBox, "warning"):
             assert dialog._apply_settings()
         assert stage.sent == []
+
+
+class TestWidefieldLimit:
+    KEY = ("GENERAL", "widefield_max_intensity_percent")
+
+    def _dialog(self, qtbot, config, path, value=None):
+        if value is not None:
+            config.set(*self.KEY, value)
+        dialog = control.widgets.PreferencesDialog(config, str(path))
+        qtbot.addWidget(dialog)
+        return dialog
+
+    @pytest.mark.parametrize("value", ["0.005", "33.333"])
+    def test_a_hand_written_limit_is_kept(
+        self, qtbot, sample_config, temp_config_file, sync_def_with_config, monkeypatch, value
+    ):
+        monkeypatch.setattr(control._def, "WIDEFIELD_MAX_INTENSITY_PERCENT", float(value))
+        dialog = self._dialog(qtbot, sample_config, temp_config_file, value)
+        assert not any(change[0] == "Widefield Laser Limit" for change in dialog._get_changes())
+        assert dialog._apply_settings()
+        assert sample_config.get(*self.KEY) == value
+        assert control._def.WIDEFIELD_MAX_INTENSITY_PERCENT == float(value)
+        dialog.widefield_limit_spinbox.setValue(12.5)
+        assert dialog._apply_settings()
+        assert sample_config.get(*self.KEY) == "12.5"
+
+    def test_the_key_is_not_added_without_a_limit(
+        self, qtbot, sample_config, temp_config_file, sync_def_with_config, monkeypatch
+    ):
+        monkeypatch.setattr(control._def, "WIDEFIELD_MAX_INTENSITY_PERCENT", 100.0)
+        dialog = self._dialog(qtbot, sample_config, temp_config_file)
+        assert dialog._apply_settings()
+        assert not sample_config.has_option(*self.KEY)
