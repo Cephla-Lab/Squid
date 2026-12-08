@@ -181,6 +181,19 @@ def test_focus_trace_is_off_by_default_and_written_only_when_on(tmp_path):
             ProtocolFile(imaging={"focus_trace_hz": bad})
 
 
+def test_focus_trace_flow_is_off_by_default_and_needs_the_trace(tmp_path):
+    p = _protocol()
+    path = tmp_path / "p.yaml"
+    save_protocol(p, str(path))
+    assert "focus_trace_flow" not in yaml.safe_load(path.read_text())["imaging"]
+    p = ProtocolFile(imaging={"focus_trace_hz": 5, "focus_trace_flow": True}, sequences=p.sequences)
+    save_protocol(p, str(path))
+    assert yaml.safe_load(path.read_text())["imaging"]["focus_trace_flow"] is True
+    assert load_protocol(str(path)).imaging.focus_trace_flow is True
+    with pytest.raises(ValueError, match="focus_trace_flow needs imaging.focus_trace_hz"):
+        ProtocolFile(imaging={"focus_trace_flow": True})
+
+
 def test_folder_problems():
     p = _protocol()
     assert folder_problems(p) == []

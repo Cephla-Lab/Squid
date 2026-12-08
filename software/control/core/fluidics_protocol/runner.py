@@ -27,7 +27,7 @@ from control.core.fluidics_protocol.events import (
     StepStarted,
 )
 from control.core.fluidics_protocol.focus_log import FocusLog, sequence_context
-from control.core.fluidics_protocol.focus_trace import FocusTrace
+from control.core.fluidics_protocol.focus_trace import FlowSampler, FocusTrace
 from control.core.fluidics_protocol.ports import (
     FluidicsOutcome,
     FluidicsPort,
@@ -132,6 +132,7 @@ class ProtocolRunner:
         self._tec_before: Optional[TecState] = None
         self._focus_log: Optional[FocusLog] = None  # imaging.focus_log: readings around each fluidics sequence
         self._focus_trace: Optional[FocusTrace] = None  # imaging.focus_trace_hz: readings through each fluidics step
+        self._trace_flow: Optional[FlowSampler] = None  # imaging.focus_trace_flow: the sensor between trace rows
 
     # ---- public API (any thread) ----
 
@@ -260,12 +261,24 @@ class ProtocolRunner:
             self._log.info("Focus log on: a laser AF reading before each fluidics step and after each sequence")
         trace_hz = self._resolved.protocol.imaging.focus_trace_hz
         if trace_hz:
+            sampler = None
+            if self._resolved.protocol.imaging.focus_trace_flow:
+                try:  # listening only: without it the trace and the run go on
+                    sampler = FlowSampler(self._fluidics)
+                    if not sampler.available:
+                        sampler = None
+                        self._log.warning("Focus trace: no flow sensor on this rig, the flow columns stay empty")
+                except Exception as e:
+                    sampler = None
+                    self._log.warning(f"Focus trace: could not listen to the flow sensor, flow columns empty: {e}")
+            self._trace_flow = sampler
             self._focus_trace = FocusTrace(
                 self.run_dir / manifest_io.FOCUS_TRACE_NAME,
                 self._imaging,
                 trace_hz,
                 started_at=self._manifest.started_at,
                 should_stop=lambda: self._abort_step_requested.is_set() or self._abort_run_requested.is_set(),
+                flow=sampler,
             )
             self._log.info(
                 f"Focus trace on: a laser AF reading up to {trace_hz:g} times a second during fluidics steps"
@@ -275,6 +288,9 @@ class ProtocolRunner:
         trace, self._focus_trace = self._focus_trace, None
         if trace is not None:
             self._safe(trace.close, "closing the focus trace")
+        sampler, self._trace_flow = self._trace_flow, None
+        if sampler is not None:
+            sampler.close()
         with self._lock:
             self._outcome = outcome
             self._manifest.status = outcome

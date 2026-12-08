@@ -74,6 +74,12 @@ focus log, and a failed reading is a row with `ok = false`. The focus-camera liv
 step and restored at its end. The AF laser flashes at this rate on the sample for the whole step; 5 a second
 over an hour is about 18 000 rows (roughly 1.5 MB).
 
+To have the flow on the same time axis, add `focus_trace_flow: true` (it needs `focus_trace_hz`). Each row then
+also has `flow_ul_min`, the mean of what the first flow sensor read since the previous row (its raw reading,
+positive in the draw direction), and `pump_moving`, whether the syringe pump said it was moving in that time.
+The sensor and the pump are only listened to. With this on, rows are written also when laser AF cannot be used
+(displacement blank), so the flow is traced either way; without a flow sensor the two columns stay empty.
+
 Models: `control/models/fluidics_protocol.py` (`ProtocolFile`, `SettingsBlock`, `CoordinatesBlock`,
 `split_into_steps`, `expand_rounds` for "Add rounds…") and `control/models/fluidics_run.py` (`RunManifest`).
 

@@ -11,10 +11,16 @@ its poll loop, like the focus log's: the rate is what the readings allow (a read
 takes the laser AF's frames and turns it off), so `hz` is an upper limit and the rows carry their own times;
 a slot missed while something else had the thread is skipped, not made up. A reading that fails is a row with
 ok = false; it never changes the run. The focus-camera live view is paused once for the step, not per reading.
+
+With `imaging.focus_trace_flow` each row also has what the first flow sensor read since the previous row (its
+mean) and whether the syringe pump was moving, so the coverslip and the flow are on one time axis. The sensor is
+only listened to. Rows are then written also when laser AF cannot be used (displacement blank), so the flow is
+traced either way.
 Qt-free."""
 
 import csv
 import math
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
@@ -37,11 +43,54 @@ COLUMNS = (
     "piezo_um",
     "displacement_um",  # one reading; blank: no spot, or no reading
     "ok",
+    # imaging.focus_trace_flow: the first flow sensor since the previous row (raw reading, positive = draw direction)
+    "flow_ul_min",  # mean of its readings; blank: none, or the option is off
+    "pump_moving",  # true when the syringe pump said it was moving at any of them
 )
 
 
 def _fmt(value, digits: int) -> str:
     return "" if value is None else f"{value:.{digits}f}"
+
+
+class FlowSampler:
+    """The flow sensor between two rows of the focus trace (`imaging.focus_trace_flow`): take() gives the mean of
+    the readings since the last take() and whether the pump was moving at any of them. Listening only.
+    `available` is False without a flow sensor."""
+
+    def __init__(self, fluidics):
+        self._lock = threading.Lock()
+        self._sum = 0.0
+        self._count = 0
+        self._moving: Optional[bool] = None
+
+        def on_sample(flow_ul_min, _timestamp):
+            moving = fluidics.pump_moving()
+            with self._lock:
+                if flow_ul_min is not None:
+                    self._sum += float(flow_ul_min)
+                    self._count += 1
+                if moving is not None:
+                    self._moving = bool(moving) or bool(self._moving)
+
+        self._unsubscribe = fluidics.subscribe_flow(on_sample)
+        self.available = self._unsubscribe is not None
+
+    def take(self):
+        """(mean flow uL/min | None: no valid reading, pump moving | None: unknown) since the last take()."""
+        with self._lock:
+            mean = self._sum / self._count if self._count else None
+            moving = self._moving
+            self._sum, self._count, self._moving = 0.0, 0, None
+        return mean, moving
+
+    def close(self) -> None:
+        unsubscribe, self._unsubscribe = self._unsubscribe, None
+        if unsubscribe is not None:
+            try:
+                unsubscribe()
+            except Exception:
+                pass
 
 
 class FocusTrace:
@@ -56,6 +105,7 @@ class FocusTrace:
         should_stop: Callable[[], bool] = lambda: False,
         clock: Callable[[], float] = time.time,
         monotonic: Callable[[], float] = time.monotonic,
+        flow=None,
     ):
         self._log = squid.logging.get_logger(__name__)
         self.path = Path(path)
@@ -65,6 +115,7 @@ class FocusTrace:
         self._should_stop = should_stop
         self._clock = clock
         self._monotonic = monotonic
+        self._flow = flow  # FlowSampler, or None
         self._file = None
         self._writer = None
         self._context: Optional[dict] = None  # None: no step in progress
@@ -96,6 +147,11 @@ class FocusTrace:
         self._available = True
         self._rows = self._found = 0
         self._begun_at = self._next_due = self._monotonic()
+        if self._flow is not None:
+            try:
+                self._flow.take()  # what the sensor read before the step is not the first row's
+            except Exception:
+                pass
         try:
             self._release_live = self._imaging.hold_focus_live()
         except Exception as e:
@@ -108,29 +164,34 @@ class FocusTrace:
 
     def due_in(self) -> float:
         """Seconds until the next reading is due (0: now); a long time when nothing is to be read."""
-        if self._context is None or not self._available:
+        if self._context is None or not (self._available or self._flow is not None):
             return 3600.0
         return max(0.0, self._next_due - self._monotonic())
 
     def sample(self) -> None:
         """One reading if one is due. Call from the poll loop."""
-        if self._context is None or not self._available or self._should_stop():
+        if self._context is None or self._should_stop():
+            return
+        if not self._available and self._flow is None:
             return
         now = self._monotonic()
-        if now < self._next_due:
+        if now < self._next_due - 1e-6:  # the tolerance: a slot's time is a sum of floats
             return
         # the next slot on the same grid; slots that passed meanwhile are skipped
-        self._next_due += self._interval * (math.floor((now - self._next_due) / self._interval) + 1)
+        self._next_due += self._interval * (max(0, math.floor((now - self._next_due) / self._interval + 1e-6)) + 1)
         t = self._clock()
-        try:
-            value = self._imaging.measure_focus_um(should_stop=self._should_stop)
-        except Exception as e:
-            self._log.warning(f"Focus trace: reading failed: {e}")
-            value = float("nan")
-        if value is None:  # laser AF not initialized, no reference, or an acquisition is running
-            self._available = False
-            self._log.warning("Focus trace: laser AF not available, no readings during this fluidics step")
-            return
+        value = float("nan")
+        if self._available:
+            try:
+                value = self._imaging.measure_focus_um(should_stop=self._should_stop)
+            except Exception as e:
+                self._log.warning(f"Focus trace: reading failed: {e}")
+            if value is None:  # laser AF not initialized, no reference, or an acquisition is running
+                self._available = False
+                self._log.warning("Focus trace: laser AF not available, no readings during this fluidics step")
+                if self._flow is None:
+                    return
+                value = float("nan")
         found = not math.isnan(value)
         row = {
             **self._context,
@@ -139,6 +200,13 @@ class FocusTrace:
             "displacement_um": _fmt(float(value), 3) if found else "",
             "ok": "true" if found else "false",
         }
+        if self._flow is not None:
+            try:
+                flow_ul_min, moving = self._flow.take()
+            except Exception:
+                flow_ul_min, moving = None, None
+            row["flow_ul_min"] = _fmt(flow_ul_min, 1)
+            row["pump_moving"] = "" if moving is None else ("true" if moving else "false")
         self._rows += 1
         self._found += int(found)
         self._write(row)

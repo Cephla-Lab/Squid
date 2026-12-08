@@ -138,3 +138,17 @@ class LibraryFluidicsPort:
         for channel, (target, on) in enumerate(zip(state.targets, state.output_enabled), start=1):
             tc.set_target_temperature(channel, target)
             tc.set_output_enabled(channel, on)
+
+    # ---- listening only (imaging.focus_trace_flow): the first flow sensor and the syringe pump's own word ----
+
+    def subscribe_flow(self, callback) -> Optional[Callable[[], None]]:
+        sensors = list(self._system.devices.flow_sensors or [])
+        if not sensors:
+            return None
+        sensor = sensors[0]
+        sensor.subscribe(callback)
+        return lambda: sensor.unsubscribe(callback)
+
+    def pump_moving(self) -> Optional[bool]:
+        moving = getattr(getattr(self._system.devices, "syringe_pump", None), "moving", None)
+        return None if moving is None else bool(moving)

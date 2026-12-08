@@ -4,8 +4,8 @@ import csv
 
 import pytest
 
-from control.core.fluidics_protocol.focus_trace import COLUMNS, FocusTrace
-from tests.control.core.fluidics_protocol.fakes import FakeImagingPort
+from control.core.fluidics_protocol.focus_trace import COLUMNS, FlowSampler, FocusTrace
+from tests.control.core.fluidics_protocol.fakes import FakeFluidicsPort, FakeImagingPort
 
 
 class Clock:
@@ -19,7 +19,7 @@ class Clock:
         return 1_800_000_000.0 + self.t
 
 
-def _trace(tmp_path, imaging, hz=5.0, should_stop=lambda: False):
+def _trace(tmp_path, imaging, hz=5.0, should_stop=lambda: False, flow=None):
     clock = Clock()
     trace = FocusTrace(
         tmp_path / "focus_trace.csv",
@@ -29,6 +29,7 @@ def _trace(tmp_path, imaging, hz=5.0, should_stop=lambda: False):
         should_stop=should_stop,
         clock=clock.wall,
         monotonic=clock.monotonic,
+        flow=flow,
     )
     return trace, clock
 
@@ -110,3 +111,70 @@ def test_a_file_that_cannot_be_written_does_not_raise(tmp_path):
     _poll(trace, clock, 1.0)
     trace.close()
     assert imaging.focus_reads == 5
+
+
+# ---- imaging.focus_trace_flow: the flow sensor on the same rows ----
+
+
+def _sensor():
+    fluidics = FakeFluidicsPort()
+    fluidics.has_flow_sensor = True
+    return fluidics
+
+
+def test_without_the_flow_option_the_flow_columns_are_blank(tmp_path):
+    trace, clock = _trace(tmp_path, FakeImagingPort(focus=lambda: 0.0))
+    trace.begin({"step": 0})
+    _poll(trace, clock, 0.5)
+    trace.close()
+    assert all(r["flow_ul_min"] == "" and r["pump_moving"] == "" for r in _rows(tmp_path))
+
+
+def test_each_row_has_the_flow_since_the_previous_row_and_whether_the_pump_moved(tmp_path):
+    fluidics = _sensor()
+    sampler = FlowSampler(fluidics)
+    assert sampler.available and len(fluidics.flow_callbacks) == 1
+    fluidics.publish_flow(999.0, 1.0)  # before the step: not the first row's
+    trace, clock = _trace(tmp_path, FakeImagingPort(focus=lambda: 1.0), flow=sampler)
+    trace.begin({"step": 1, "round": "R01", "attempt": 1})
+    for flow_ul_min, moving in [(0.0, False), (1160.0, True), (1160.0, True), (24.0, False), (None, False)]:
+        trace.sample()
+        fluidics.publish_flow(flow_ul_min, 0.2, moving=moving)  # what the sensor reads until the next row
+        clock.t = round(clock.t + 0.2, 6)
+    trace.sample()
+    trace.close()
+    sampler.close()
+    rows = _rows(tmp_path)
+    assert [(r["flow_ul_min"], r["pump_moving"]) for r in rows] == [
+        ("", ""),  # nothing read yet in this step
+        ("0.0", "false"),
+        ("1160.0", "true"),
+        ("1160.0", "true"),
+        ("24.0", "false"),
+        ("", "false"),  # the sensor's readings were invalid: no flow, the pump still known
+    ]
+    assert all(r["displacement_um"] == "1.000" and r["ok"] == "true" for r in rows)
+    assert fluidics.flow_callbacks == []
+
+
+def test_the_flow_is_traced_also_when_laser_af_cannot_be_used(tmp_path):
+    fluidics = _sensor()
+    sampler = FlowSampler(fluidics)
+    imaging = FakeImagingPort(focus=None)
+    trace, clock = _trace(tmp_path, imaging, flow=sampler)
+    trace.begin({"step": 0})
+    for _ in range(4):
+        trace.sample()
+        fluidics.publish_flow(600.0, 0.2, moving=True)
+        clock.t = round(clock.t + 0.2, 6)
+    trace.close()
+    rows = _rows(tmp_path)
+    assert len(rows) == 4 and all(r["displacement_um"] == "" and r["ok"] == "false" for r in rows)
+    assert [r["flow_ul_min"] for r in rows[1:]] == ["600.0"] * 3
+    assert imaging.focus_reads == 0  # laser AF was asked once, found unusable, and not asked again
+
+
+def test_without_a_flow_sensor_the_sampler_says_so(tmp_path):
+    sampler = FlowSampler(FakeFluidicsPort())
+    assert sampler.available is False and sampler.take() == (None, None)
+    sampler.close()

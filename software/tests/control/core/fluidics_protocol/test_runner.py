@@ -70,11 +70,21 @@ def _protocol(rounds=1):
     return p
 
 
-def _runner(tmp_path, fluidics=None, imaging=None, rounds=1, events=None, focus_log=False, focus_trace_hz=None):
+def _runner(
+    tmp_path,
+    fluidics=None,
+    imaging=None,
+    rounds=1,
+    events=None,
+    focus_log=False,
+    focus_trace_hz=None,
+    focus_trace_flow=False,
+):
     fluidics = fluidics or FakeFluidicsPort()
     imaging = imaging or FakeImagingPort()
     protocol = _protocol(rounds)
     protocol.imaging.focus_trace_hz = focus_trace_hz
+    protocol.imaging.focus_trace_flow = focus_trace_flow
     if focus_log:
         protocol.imaging.focus_log = True
     resolved = resolve_protocol(protocol, tmp_path, fluidics=fluidics)
@@ -702,3 +712,56 @@ def test_focus_trace_and_focus_log_work_together(tmp_path):
     assert runner.wait(10) and runner.outcome == "finished"
     rows = _focus_rows(run_dir)
     assert len(rows) == 7 and all(r["ok"] == "true" and r["displacement_um"] == "2.000" for r in rows)
+
+
+def _traced_step_with_flow(tmp_path, focus, **options):
+    fluidics = FakeFluidicsPort(script=[("hold",)])
+    fluidics.has_flow_sensor = True
+    imaging = FakeImagingPort(focus=focus)
+    runner, fluidics, imaging, run_dir = _runner(tmp_path, fluidics=fluidics, imaging=imaging, **options)
+    runner.start()
+    assert wait_until(lambda: len(fluidics.tickets) == 1 and fluidics.tickets[0] is not None)
+    for _ in range(10):  # the pump draws for half a second: the sensor reads 1160 uL/min
+        fluidics.publish_flow(1160.0, 0.1, moving=True)
+        time.sleep(0.05)
+    fluidics.tickets[0].release()
+    assert runner.wait(10) and runner.outcome == "finished"
+    return fluidics, imaging, run_dir
+
+
+def test_focus_trace_flow_is_off_by_default_and_nothing_listens(tmp_path):
+    fluidics, imaging, run_dir = _traced_step_with_flow(tmp_path, lambda: 1.0, focus_trace_hz=20)
+    rows = _trace_rows(run_dir)
+    assert rows and all(r["flow_ul_min"] == "" and r["pump_moving"] == "" for r in rows)
+
+
+def test_focus_trace_flow_puts_the_flow_and_the_pump_on_the_trace_rows(tmp_path):
+    fluidics, imaging, run_dir = _traced_step_with_flow(tmp_path, lambda: 1.0, focus_trace_hz=20, focus_trace_flow=True)
+    rows = [r for r in _trace_rows(run_dir) if r["step"] == "0"]
+    drawing = [r for r in rows if r["pump_moving"] == "true"]
+    assert len(drawing) >= 4 and all(r["flow_ul_min"] == "1160.0" for r in drawing)
+    assert all(r["displacement_um"] == "1.000" for r in rows)  # focus and flow on the same rows
+    assert fluidics.flow_callbacks == []  # let go when the run ended
+    man = manifest_io.read_manifest(run_dir)
+    assert [s.attempts[0].outcome for s in man.steps] == ["finished", "finished", "completed", "finished"]
+
+
+def test_focus_trace_flow_is_traced_without_laser_af(tmp_path):
+    fluidics, imaging, run_dir = _traced_step_with_flow(tmp_path, None, focus_trace_hz=20, focus_trace_flow=True)
+    rows = _trace_rows(run_dir)
+    assert any(r["flow_ul_min"] == "1160.0" for r in rows)
+    assert all(r["displacement_um"] == "" and r["ok"] == "false" for r in rows) and imaging.focus_reads == 0
+
+
+def test_focus_trace_flow_without_a_flow_sensor_leaves_the_columns_empty(tmp_path):
+    imaging = FakeImagingPort(focus=lambda: 1.0)
+    fluidics = FakeFluidicsPort(script=[("hold",)])
+    runner, fluidics, imaging, run_dir = _runner(
+        tmp_path, fluidics=fluidics, imaging=imaging, focus_trace_hz=20, focus_trace_flow=True
+    )
+    runner.start()
+    assert wait_until(lambda: imaging.focus_reads >= 3)
+    fluidics.tickets[0].release()
+    assert runner.wait(10) and runner.outcome == "finished"
+    assert all(r["flow_ul_min"] == "" for r in _trace_rows(run_dir))
+    assert "no flow sensor on this rig" in (run_dir / "run.log").read_text()

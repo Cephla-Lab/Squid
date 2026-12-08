@@ -89,6 +89,46 @@ class FakeFluidicsPort:
         self.make_safe_calls = 0
         self.restored: List[TecState] = []
         self._tec = tec
+        # imaging.focus_log_flow: a flow sensor and a pump that are only listened to. `flow_script(self, position)`
+        # runs on the engine's thread while sequence `position` is "running" (use draw_through_sensor()).
+        self.has_flow_sensor = False
+        self.flow_script = None
+        self.flow_callbacks: List = []
+        self.draw_callbacks: List = []
+        self.moving = False
+        self.flow_clock = 1000.0
+
+    def subscribe_flow(self, callback):
+        if not self.has_flow_sensor:
+            return None
+        self.flow_callbacks.append(callback)
+        return lambda: self.flow_callbacks.remove(callback)
+
+    def subscribe_draws(self, callback):
+        self.draw_callbacks.append(callback)
+        return lambda: self.draw_callbacks.remove(callback)
+
+    def pump_moving(self):
+        return self.moving
+
+    def publish_flow(self, flow_ul_min, seconds, moving=False, dt=0.1):
+        """The sensor reads `flow_ul_min` for `seconds` (its own clock: nothing sleeps)."""
+        self.moving = moving
+        for _ in range(round(seconds / dt)):
+            self.flow_clock += dt
+            for callback in list(self.flow_callbacks):
+                callback(flow_ul_min, self.flow_clock)
+        self.moving = False
+
+    def draw_through_sensor(self, commanded_ul, rate_ul_min, reads=0.58, held_ul=0.0, rest_s=40.0):
+        """A draw as a rig shows it: the pump reports it, moves for volume/rate while the sensor reads
+        `reads` x the rate, then `held_ul` still comes in over 10 s and the line rests."""
+        for callback in list(self.draw_callbacks):
+            callback(commanded_ul)
+        self.publish_flow(0.0, 0.2)
+        self.publish_flow(reads * rate_ul_min, commanded_ul / rate_ul_min * 60.0, moving=True)
+        self.publish_flow(held_ul * 6.0, 10.0)
+        self.publish_flow(0.0, rest_s - 10.0)
 
     def validate(self, rows):
         self.validated.append(rows)
@@ -112,6 +152,8 @@ class FakeFluidicsPort:
 
             def engine():
                 for position in range(completed):
+                    if self.flow_script is not None:
+                        self.flow_script(self, position)
                     after_sequence(position)
                 ticket.release()
 

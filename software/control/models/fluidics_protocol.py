@@ -115,6 +115,17 @@ class ImagingHeader(BaseModel):
     # `imaging.focus_trace_hz: 5` - also a laser AF displacement reading that many times a second for as long as
     # a fluidics step runs, into focus_trace.csv in the run folder (measure only; the rate is an upper limit).
     focus_trace_hz: Optional[float] = Field(None, gt=0, le=20)
+    # `imaging.focus_trace_flow: true` (with focus_trace_hz) - each row of focus_trace.csv also has the flow
+    # sensor's reading since the previous row and whether the syringe pump was moving (listening only).
+    focus_trace_flow: bool = False
+
+    @model_validator(mode="after")
+    def _trace_flow_needs_the_trace(self):
+        if self.focus_trace_flow and not self.focus_trace_hz:
+            raise ValueError(
+                "imaging.focus_trace_flow needs imaging.focus_trace_hz (its columns are in focus_trace.csv)"
+            )
+        return self
 
 
 class ImagingRow(BaseModel):
@@ -192,7 +203,7 @@ def _type_first(row: dict) -> dict:
 
 def protocol_to_dict(protocol: ProtocolFile) -> dict:
     header = protocol.imaging.model_dump(exclude_none=True)
-    for key in ("settings", "coordinates", "focus_log", "focus_trace_hz"):
+    for key in ("settings", "coordinates", "focus_log", "focus_trace_hz", "focus_trace_flow"):
         if not header.get(key):
             header.pop(key, None)
     out = {"version": protocol.version}
