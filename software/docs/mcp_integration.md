@@ -93,7 +93,14 @@ The `python_exec` command is disabled by default for security. To enable it:
 
 1. In Squid GUI, go to **Settings → Enable MCP Python Exec**
 2. Read and accept the security warning
-3. The setting resets to disabled when the GUI restarts
+3. The setting resets to disabled when the GUI restarts, unless it is kept on (below)
+
+For unattended runs, where a script relaunches Squid after a crash and must not wait on the warning dialog, python_exec can be on from the start in two ways:
+
+- **Settings → Keep MCP Python Exec Enabled Across Restarts** (off by default). Saved as `keep_mcp_python_exec_enabled = True` in `[GENERAL]` of the machine `.ini`; every start then has python_exec on, with no dialog. Checking it also enables python_exec now (asking first if it is off). Unchecking **Enable MCP Python Exec** turns it off too; unchecking only **Keep...** leaves this session as it is.
+- `python3 main_hcs.py --start-server --enable-python-exec` for that one start (nothing is saved). `--enable-python-exec` needs `--start-server`.
+
+Either way Squid logs a warning at startup, the **Enable MCP Python Exec** checkbox shows it as on, and the server still listens on `127.0.0.1` only.
 
 ## Available Commands
 
@@ -174,7 +181,7 @@ stage until the stage reports it stopped.
 | `python_exec` | `code` | Execute Python with direct access to all microscope objects |
 | `get_python_exec_status` | - | Check if python_exec is enabled |
 
-> **Note:** `python_exec` is disabled by default. Enable it via **Settings → Enable MCP Python Exec** in the GUI.
+> **Note:** `python_exec` is disabled by default. Enable it via **Settings → Enable MCP Python Exec** in the GUI (or see [Enable Python Exec](#enable-python-exec-optional) for keeping it on across restarts).
 
 **Available objects in `python_exec`:**
 - `microscope` - Main Microscope instance

@@ -1,7 +1,9 @@
-"""Anthropic API key dialog for Claude Code integration.
+"""Anthropic API key dialog and MCP Python Exec menu items for Claude Code integration.
 
 Provides a dialog for entering the Anthropic API key used when launching
 Claude Code from the GUI. The key is cached locally in cache/claude_api_key.yaml.
+Also adds the "Enable MCP Python Exec" and "Keep MCP Python Exec Enabled Across Restarts"
+Settings menu items.
 """
 
 import os
@@ -9,17 +11,20 @@ import os
 import yaml
 
 from qtpy.QtCore import Qt
+from qtpy.QtGui import QAction
 from qtpy.QtWidgets import (
     QDialog,
     QVBoxLayout,
     QHBoxLayout,
     QLabel,
+    QMessageBox,
     QPlainTextEdit,
     QPushButton,
 )
 
 import control.theme as theme
 import control._def
+from control.microscope_control_server import save_keep_python_exec_enabled
 import squid.logging
 
 log = squid.logging.get_logger(__name__)
@@ -175,3 +180,83 @@ class ClaudeApiKeyDialog(QDialog):
         self._stored_key = ""
         self.textedit_api_key.clear()
         self._save_key()
+
+
+PYTHON_EXEC_WARNING = (
+    "Enabling MCP Python Exec allows AI agents to execute arbitrary Python code "
+    "with full access to microscope hardware and system resources.\n\n"
+    "Only enable this if you trust the connected MCP client.\n\n"
+    "Warning: Even trusted clients can execute code that may cause unintended "
+    "damage to hardware or samples due to bugs or mistakes.\n\n"
+    "Do you want to continue?"
+)
+
+
+def add_python_exec_menu_actions(menu, parent, control_server):
+    """Add "Enable MCP Python Exec" and "Keep MCP Python Exec Enabled Across Restarts" to menu; returns both actions.
+
+    Enable: checking it asks for confirmation, then turns python_exec on for this session. Unchecking it turns
+    python_exec off and also unchecks Keep, so it stays off after a restart too.
+    Keep: saved as [GENERAL] keep_mcp_python_exec_enabled in the machine ini; while it is on, Squid starts with
+    python_exec on and no confirmation dialog (for unattended relaunches). Checking it turns python_exec on now as
+    well, asking for confirmation if it is off. Unchecking it leaves this session as it is and only stops python_exec
+    coming back on at the next start.
+    Both start from the actual state, so python_exec turned on at start-up shows as checked.
+    """
+    exec_action = QAction("Enable MCP Python Exec", parent)
+    exec_action.setCheckable(True)
+    exec_action.setChecked(control_server.is_python_exec_enabled())
+    exec_action.setToolTip("Allow MCP clients (e.g., Claude Code) to execute arbitrary Python code")
+
+    keep_action = QAction("Keep MCP Python Exec Enabled Across Restarts", parent)
+    keep_action.setCheckable(True)
+    keep_action.setChecked(control._def.KEEP_MCP_PYTHON_EXEC_ENABLED is True)
+    keep_action.setToolTip(
+        "Start Squid with MCP Python Exec already enabled, without asking, e.g. for unattended relaunches.\n"
+        "Saved in the machine configuration file. Turning off Enable MCP Python Exec turns this off too."
+    )
+
+    def set_checked_quietly(action, checked):
+        blocked = action.blockSignals(True)
+        action.setChecked(checked)
+        action.blockSignals(blocked)
+
+    def on_exec_toggled(checked):
+        if checked:
+            reply = QMessageBox.warning(
+                parent, "Security Warning", PYTHON_EXEC_WARNING, QMessageBox.Yes | QMessageBox.No, QMessageBox.No
+            )
+            if reply == QMessageBox.Yes:
+                control_server.set_python_exec_enabled(True)
+            else:
+                set_checked_quietly(exec_action, False)
+        else:
+            control_server.set_python_exec_enabled(False)
+            if keep_action.isChecked():
+                keep_action.setChecked(False)  # on_keep_toggled saves it
+
+    def on_keep_toggled(checked):
+        if checked and not exec_action.isChecked():
+            exec_action.setChecked(True)  # asks for confirmation
+            if not exec_action.isChecked():  # declined
+                set_checked_quietly(keep_action, False)
+                return
+        if save_keep_python_exec_enabled(control._def.CACHED_CONFIG_FILE_PATH, checked):
+            control._def.KEEP_MCP_PYTHON_EXEC_ENABLED = checked
+            log.info(f"keep_mcp_python_exec_enabled = {checked} saved to {control._def.CACHED_CONFIG_FILE_PATH}")
+            return
+        set_checked_quietly(keep_action, not checked)
+        log.error("Could not save keep_mcp_python_exec_enabled to the machine configuration file")
+        next_start = "will still start" if not checked else "will not start"
+        QMessageBox.warning(
+            parent,
+            "MCP Python Exec",
+            f"The setting could not be saved to the machine configuration file, so Squid {next_start} "
+            "with MCP Python Exec enabled.",
+        )
+
+    exec_action.toggled.connect(on_exec_toggled)
+    keep_action.toggled.connect(on_keep_toggled)
+    menu.addAction(exec_action)
+    menu.addAction(keep_action)
+    return exec_action, keep_action
