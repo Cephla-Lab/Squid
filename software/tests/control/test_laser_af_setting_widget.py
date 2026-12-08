@@ -79,6 +79,49 @@ def test_full_sensor_checkbox_drives_the_camera(rig):
     assert controller.camera.get_region_of_interest() == (800, 900, 1536, 256)
 
 
+def test_ticking_show_full_sensor_shows_the_whole_sensor_live(rig):
+    """The frame on screen is replaced only by the next one from the camera. With live off, the last frame stayed on
+    screen, under the outline that is drawn for a frame of the whole sensor."""
+    widget, controller = rig
+    controller.initialize_manual(STRIP)
+    assert not controller.liveController.is_live
+
+    widget.full_sensor_checkbox.click()
+    try:
+        assert controller.camera.get_region_of_interest() == (0, 0, 1920, 1080)
+        assert controller.liveController.is_live
+        assert widget.btn_live.isChecked()
+        assert widget.btn_live.text() == "Stop Live"
+    finally:
+        controller.liveController.stop_live()
+
+
+def test_unticking_show_full_sensor_leaves_live_on(rig):
+    widget, controller = rig
+    controller.initialize_manual(STRIP)
+    widget.full_sensor_checkbox.click()
+    try:
+        widget.full_sensor_checkbox.click()
+
+        assert controller.camera.get_region_of_interest() == (800, 900, 1536, 256)
+        assert controller.liveController.is_live
+        assert widget.btn_live.isChecked()
+    finally:
+        controller.liveController.stop_live()
+
+
+def test_a_full_sensor_view_that_the_controller_turns_on_starts_no_live(rig):
+    """As after an Initialize that fails: the camera is left on the whole sensor, and the laser stays off."""
+    widget, controller = rig
+    controller.initialize_manual(STRIP)
+
+    controller.set_full_sensor_view(True)
+
+    assert widget.full_sensor_checkbox.isChecked()
+    assert not controller.liveController.is_live
+    assert not widget.btn_live.isChecked()
+
+
 def test_stopping_live_leaves_the_full_sensor_view(rig):
     widget, controller = rig
     controller.initialize_manual(STRIP)

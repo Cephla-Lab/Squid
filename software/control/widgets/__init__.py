@@ -3986,6 +3986,7 @@ class LaserAutofocusSettingWidget(QWidget):
         self.initialize_button.clicked.connect(self.apply_and_initialize)
         self.characterization_checkbox.toggled.connect(self.toggle_characterization_mode)
         self.full_sensor_checkbox.toggled.connect(self.laserAutofocusController.set_full_sensor_view)
+        self.full_sensor_checkbox.clicked.connect(self._show_the_full_sensor_live)
         # measurements and initialization put the strip back on their own; the box follows the controller
         self.laserAutofocusController.signal_full_sensor_view_changed.connect(self.full_sensor_checkbox.setChecked)
 
@@ -4041,6 +4042,13 @@ class LaserAutofocusSettingWidget(QWidget):
     def stop_live(self):
         """Used for stopping live when switching to other tabs"""
         self.toggle_live(False)
+
+    def _show_the_full_sensor_live(self, ticked: bool) -> None:
+        """The box was ticked or unticked by hand. The frame on screen is replaced only by the next one from the
+        camera, so a view of the whole sensor that is asked for with live off starts live. A box that the controller
+        ticks, as after an Initialize that failed, starts nothing."""
+        if ticked and not self.liveController.is_live:
+            self.toggle_live(True)
 
     def set_acquisition_running(self, running: bool) -> None:
         """An acquisition reads these settings and owns the focus camera while it runs: nothing here can be changed
