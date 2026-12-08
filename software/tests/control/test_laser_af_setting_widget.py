@@ -1,4 +1,4 @@
-"""LaserAutofocusSettingWidget: the full-sensor live view, the size of the detection strip, and the Apply button after
+"""LaserAutofocusSettingWidget: the full-sensor live view, the size of the crop region, and the Apply button after
 Initialize."""
 
 import pytest
@@ -8,10 +8,10 @@ import tests.control.test_stubs as ts
 from control.core.core import QtStreamHandler
 from control.models import LaserAFConfig
 from control.widgets import LaserAutofocusSettingWidget
-from tests.control.test_laser_af_settings import STRIP as STRIP_REGION
+from tests.control.test_laser_af_settings import CROP_REGION
 from tests.control.test_laser_af_settings import roi_frame, spots_image
 
-STRIP = LaserAFConfig(**STRIP_REGION)
+SETTINGS = LaserAFConfig(**CROP_REGION)
 # one spot at the centre of the simulated focus camera's sensor
 SENSOR = spots_image([(960.0, 1.0, 5.0)], shape=(1080, 1920), y_px=540)
 
@@ -49,7 +49,7 @@ def test_initialize_that_raises_leaves_the_apply_button_disabled(rig, monkeypatc
     """Its calibration can raise, as on a piezo move out of its travel. The controller is left uninitialized, and
     the panel must not offer to save settings on top of the calibration of the Initialize before."""
     widget, controller = rig
-    controller.initialize_manual(STRIP)
+    controller.initialize_manual(SETTINGS)
     widget.update_values()
     assert widget.update_threshold_button.isEnabled()
     told = []
@@ -70,7 +70,7 @@ def test_initialize_that_raises_leaves_the_apply_button_disabled(rig, monkeypatc
 
 def test_full_sensor_checkbox_drives_the_camera(rig):
     widget, controller = rig
-    controller.initialize_manual(STRIP)
+    controller.initialize_manual(SETTINGS)
 
     widget.full_sensor_checkbox.setChecked(True)
     assert controller.camera.get_region_of_interest() == (0, 0, 1920, 1080)  # the simulated focus camera
@@ -83,7 +83,7 @@ def test_ticking_show_full_sensor_shows_the_whole_sensor_live(rig):
     """The frame on screen is replaced only by the next one from the camera. With live off, the last frame stayed on
     screen, under the outline that is drawn for a frame of the whole sensor."""
     widget, controller = rig
-    controller.initialize_manual(STRIP)
+    controller.initialize_manual(SETTINGS)
     assert not controller.liveController.is_live
 
     widget.full_sensor_checkbox.click()
@@ -98,7 +98,7 @@ def test_ticking_show_full_sensor_shows_the_whole_sensor_live(rig):
 
 def test_unticking_show_full_sensor_leaves_live_on(rig):
     widget, controller = rig
-    controller.initialize_manual(STRIP)
+    controller.initialize_manual(SETTINGS)
     widget.full_sensor_checkbox.click()
     try:
         widget.full_sensor_checkbox.click()
@@ -113,7 +113,7 @@ def test_unticking_show_full_sensor_leaves_live_on(rig):
 def test_a_full_sensor_view_that_the_controller_turns_on_starts_no_live(rig):
     """As after an Initialize that fails: the camera is left on the whole sensor, and the laser stays off."""
     widget, controller = rig
-    controller.initialize_manual(STRIP)
+    controller.initialize_manual(SETTINGS)
 
     controller.set_full_sensor_view(True)
 
@@ -124,7 +124,7 @@ def test_a_full_sensor_view_that_the_controller_turns_on_starts_no_live(rig):
 
 def test_stopping_live_leaves_the_full_sensor_view(rig):
     widget, controller = rig
-    controller.initialize_manual(STRIP)
+    controller.initialize_manual(SETTINGS)
     widget.full_sensor_checkbox.setChecked(True)
 
     widget.stop_live()
@@ -134,17 +134,17 @@ def test_stopping_live_leaves_the_full_sensor_view(rig):
 
 
 def test_checkbox_follows_the_controller(rig):
-    """Measurements and initialization put the strip back on their own; the box must show that."""
+    """Measurements and initialization put the crop region back on their own; the box must show that."""
     widget, controller = rig
-    controller.initialize_manual(STRIP)
+    controller.initialize_manual(SETTINGS)
     widget.full_sensor_checkbox.setChecked(True)
 
-    controller.initialize_manual(STRIP)
+    controller.initialize_manual(SETTINGS)
 
     assert not widget.full_sensor_checkbox.isChecked()
 
 
-def test_box_stays_ticked_while_the_controller_has_no_strip_to_return_to(rig):
+def test_box_stays_ticked_while_the_controller_has_no_crop_region_to_return_to(rig):
     """After an Initialize that failed, the camera is on the whole sensor and stays there."""
     widget, controller = rig
     controller.is_initialized = False
@@ -156,7 +156,7 @@ def test_box_stays_ticked_while_the_controller_has_no_strip_to_return_to(rig):
     assert controller.camera.get_region_of_interest() == (0, 0, 1920, 1080)
 
 
-def test_the_panel_shows_the_strip_size_of_the_settings(rig):
+def test_the_panel_shows_the_crop_size_of_the_settings(rig):
     widget, controller = rig
     controller.laser_af_properties = controller.laser_af_properties.model_copy(update={"width": 1024, "height": 224})
 
@@ -168,7 +168,7 @@ def test_the_panel_shows_the_strip_size_of_the_settings(rig):
 def test_the_panel_shows_the_defaults_for_an_objective_without_saved_settings(rig, monkeypatch):
     """As the GUI does on a change of objective: the controller takes the settings of the new one, then the panel."""
     widget, controller = rig
-    controller.initialize_manual(STRIP.model_copy(update={"width": 800, "height": 400, "laser_af_range": 55.0}))
+    controller.initialize_manual(SETTINGS.model_copy(update={"width": 800, "height": 400, "laser_af_range": 55.0}))
     widget.update_values()
     assert (widget.spinboxes["width"].value(), widget.spinboxes["laser_af_range"].value()) == (800, 55.0)
     monkeypatch.setattr(controller._config_repo, "get_laser_af_config", lambda *args, **kwargs: None)
@@ -181,10 +181,10 @@ def test_the_panel_shows_the_defaults_for_an_objective_without_saved_settings(ri
     assert widget.spinboxes["height"].value() == defaults.height
     assert widget.spinboxes["laser_af_range"].value() == defaults.laser_af_range
     assert not widget.update_threshold_button.isEnabled()
-    assert widget.full_sensor_checkbox.isChecked()  # the camera has no strip: it is on the whole sensor
+    assert widget.full_sensor_checkbox.isChecked()  # the camera has no crop region: it is on the whole sensor
 
 
-def test_initialize_places_a_strip_of_the_size_in_the_panel(rig):
+def test_initialize_places_a_crop_region_of_the_size_in_the_panel(rig):
     widget, controller = rig
     controller.get_new_frame = lambda: roi_frame(controller.camera, SENSOR)
     widget.spinboxes["width"].setValue(1024)
@@ -203,8 +203,8 @@ def test_initialize_places_a_strip_of_the_size_in_the_panel(rig):
         ((4000, 3000), (1920, 1080)),  # the sensor of the simulated focus camera
     ],
 )
-def test_the_panel_shows_the_strip_size_that_initialize_placed(rig, entered, placed):
-    """Initialize fits the strip to the sensor and to spot detection."""
+def test_the_panel_shows_the_crop_size_that_initialize_placed(rig, entered, placed):
+    """Initialize fits the crop region to the sensor and to spot detection."""
     widget, controller = rig
     controller.get_new_frame = lambda: roi_frame(controller.camera, SENSOR)
     widget.spinboxes["width"].setValue(entered[0])

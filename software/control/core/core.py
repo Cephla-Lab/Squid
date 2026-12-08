@@ -1084,7 +1084,7 @@ class ImageDisplayWindow(QMainWindow):
         self.frame_item.setZValue(Z_FRAME)
         self._active_view().addItem(self.frame_item)
 
-        # Outline of a sensor region in image pixels (the laser AF detection strip while the focus
+        # Outline of a sensor region in image pixels (the laser AF crop region while the focus
         # camera shows its whole sensor); hidden until show_region_outline
         self.region_outline_item = QGraphicsRectItem()
         self.region_outline_item.setPen(pg.mkPen((255, 200, 0), width=2))

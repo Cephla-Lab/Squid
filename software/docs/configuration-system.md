@@ -491,7 +491,7 @@ Where the settings come from:
 ```yaml
 version: 1.0
 
-# Detection strip: the region of the focus camera that is read. Initialize centres it on the spot.
+# Crop region: the region of the focus camera that is read. Initialize centres it on the spot.
 x_offset: 0
 y_offset: 0
 width: 1536

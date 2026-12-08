@@ -1217,7 +1217,7 @@ class HighContentScreeningGui(QMainWindow):
                 self.liveController,
                 liveControlWidget=self.liveControlWidget,
             )
-            # the focus camera switches between its detection strip and its whole sensor
+            # the focus camera switches between its crop region and its whole sensor
             self.imageDisplayWindow_focus = core.ImageDisplayWindow(
                 liveController=self.liveController, refit_on_new_frame_size=True
             )
@@ -1891,11 +1891,11 @@ class HighContentScreeningGui(QMainWindow):
             self.multipointController.acquisition_finished.connect(lambda: lock_laser_af_panels(False))
 
             def slot_full_sensor_view(enabled: bool):
-                # while the focus camera streams its whole sensor, outline where the detection strip sits
-                strip = self.laserAutofocusController.laser_af_properties
+                # while the focus camera streams its whole sensor, outline where the crop region sits
+                settings = self.laserAutofocusController.laser_af_properties
                 if enabled and self.laserAutofocusController.is_initialized:
                     self.imageDisplayWindow_focus.show_region_outline(
-                        strip.x_offset, strip.y_offset, strip.width, strip.height
+                        settings.x_offset, settings.y_offset, settings.width, settings.height
                     )
                 else:
                     self.imageDisplayWindow_focus.hide_region_outline()

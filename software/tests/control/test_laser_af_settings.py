@@ -60,7 +60,8 @@ def test_saved_peak_setting_reaches_spot_detection(laser_af, setting, saved_valu
 
 
 def test_initialize_takes_the_crop_sizes_from_the_machine_config(laser_af, monkeypatch):
-    """For an objective that has no settings yet: the .ini gives the defaults, of the strip and of the search area."""
+    """For an objective that has no settings yet: the .ini gives the defaults, of the crop region and of the search
+    area."""
     monkeypatch.setattr(control._def, "LASER_AF_CROP_WIDTH", 1024)
     # tall enough for spot detection's y window (96 rows either side of the spot), and not the stock 256
     monkeypatch.setattr(control._def, "LASER_AF_CROP_HEIGHT", 224)
@@ -107,7 +108,7 @@ def test_initialize_searches_the_sensor_the_camera_reports(laser_af, initialize_
     succeeded, _ = initialize_on(sensor, initialize_crop=(4000, 3000), resolution=(4000, 3000))
 
     assert succeeded
-    # the strip centred on the spot would end 12 px past the sensor: it is moved in
+    # the crop region centred on the spot would end 12 px past the sensor: it is moved in
     assert laser_af.camera.get_region_of_interest() == (2976, 1388, 1024, 224)
 
 
@@ -122,8 +123,8 @@ def test_initialize_finds_the_spot_when_the_initialize_crop_exceeds_the_sensor(l
     assert laser_af.camera.get_region_of_interest() == (88, 288, 1024, 224)
 
 
-def test_initialize_takes_the_strip_and_the_search_area_from_the_settings(laser_af, initialize_on):
-    """The .ini sizes (a strip of 1024 x 224 and a search area of 1200 x 800 here) are only the defaults of an
+def test_initialize_takes_the_crop_region_and_the_search_area_from_the_settings(laser_af, initialize_on):
+    """The .ini sizes (a crop region of 1024 x 224 and a search area of 1200 x 800 here) are only the defaults of an
     objective that has no settings yet."""
     # 60 px left of the search area of the .ini, which is 1200 x 800 around the centre of the 1920 x 1080 sensor
     sensor = spots_image([(300.0, 1.0, 5.0)], shape=(1080, 1920), y_px=540)
@@ -139,25 +140,25 @@ def test_initialize_takes_the_strip_and_the_search_area_from_the_settings(laser_
 
 
 @pytest.mark.parametrize(
-    "spot_x, spot_y, strip",
+    "spot_x, spot_y, region",
     [
-        (300.0, 540, (0, 428, 1024, 224)),  # 512 px of strip do not fit left of the spot
+        (300.0, 540, (0, 428, 1024, 224)),  # 512 px of crop region do not fit left of the spot
         (1800.0, 540, (896, 428, 1024, 224)),  # nor right of it
         (960.0, 100, (448, 0, 1024, 224)),  # 112 rows do not fit above it
     ],
 )
-def test_initialize_keeps_the_strip_on_the_sensor(laser_af, initialize_on, spot_x, spot_y, strip):
+def test_initialize_keeps_the_crop_region_on_the_sensor(laser_af, initialize_on, spot_x, spot_y, region):
     """A camera refuses a region that leaves its sensor, and stays on the one it had."""
     sensor = spots_image([(spot_x, 1.0, 5.0)], shape=(1080, 1920), y_px=spot_y)
 
     succeeded, saved = initialize_on(sensor, initialize_crop=(1920, 1080))  # search the whole sensor for the spot
 
     assert succeeded
-    assert laser_af.camera.get_region_of_interest() == strip
-    assert (saved[-1].x_offset, saved[-1].y_offset) == strip[:2]
+    assert laser_af.camera.get_region_of_interest() == region
+    assert (saved[-1].x_offset, saved[-1].y_offset) == region[:2]
 
 
-def test_initialize_places_no_strip_larger_than_the_sensor(laser_af, initialize_on):
+def test_initialize_places_no_crop_region_larger_than_the_sensor(laser_af, initialize_on):
     sensor = spots_image([(960.0, 1.0, 5.0)], shape=(1080, 1920), y_px=540)
 
     succeeded, saved = initialize_on(sensor, width=4000, height=3000)
@@ -168,51 +169,51 @@ def test_initialize_places_no_strip_larger_than_the_sensor(laser_af, initialize_
 
 
 @pytest.mark.parametrize(
-    "y_window, height, spot_y, strip",
+    "y_window, height, spot_y, region",
     [
         # spot detection refuses a spot less than 96 rows from the top or the bottom of its frame
         (96, 100, 540, (448, 428, 1024, 224)),
-        # the strip starts on an even row, so this spot is a row below its centre row
+        # the crop region starts on an even row, so this spot is a row below its centre row
         (96, 100, 541, (448, 428, 1024, 224)),
         (20, 100, 540, (448, 490, 1024, 100)),
     ],
 )
-def test_initialize_places_a_strip_tall_enough_for_the_y_window(
-    laser_af, initialize_on, y_window, height, spot_y, strip
+def test_initialize_places_a_crop_region_tall_enough_for_the_y_window(
+    laser_af, initialize_on, y_window, height, spot_y, region
 ):
-    """On a strip of twice the y window, spot detection accepts a spot on the centre row only: the strip has 16 rows
-    more on each side."""
+    """On a crop region of twice the y window, spot detection accepts a spot on the centre row only: the crop region
+    has 16 rows more on each side."""
     sensor = spots_image([(960.0, 1.0, 5.0)], shape=(1080, 1920), y_px=spot_y)
 
     succeeded, saved = initialize_on(sensor, height=height, y_window=y_window)
 
     assert succeeded
-    assert laser_af.camera.get_region_of_interest() == strip
-    assert saved[-1].height == strip[3]
+    assert laser_af.camera.get_region_of_interest() == region
+    assert saved[-1].height == region[3]
 
 
 @pytest.mark.parametrize(
-    "spot_y, strip",
+    "spot_y, region",
     [
         (300, (448, 0, 1024, 600)),  # 300 rows fit above the spot
         (800, (448, 520, 1024, 560)),  # 280 rows fit below it
     ],
 )
-def test_initialize_centres_a_tall_strip_on_the_row_of_the_spot(laser_af, initialize_on, spot_y, strip):
-    """The reference image and the alignment check read the rows around the centre row of the strip. A strip of 1000
-    rows that is moved onto the 1080 rows of the sensor has the spot far from that row: it is made as tall as fits
-    around the spot."""
+def test_initialize_centres_a_tall_crop_region_on_the_row_of_the_spot(laser_af, initialize_on, spot_y, region):
+    """The reference image and the alignment check read the rows around the centre row of the crop region. One of
+    1000 rows that is moved onto the 1080 rows of the sensor has the spot far from that row: it is made as tall as
+    fits around the spot."""
     sensor = spots_image([(960.0, 1.0, 5.0)], shape=(1080, 1920), y_px=spot_y)
 
     succeeded, saved = initialize_on(sensor, height=1000)
 
     assert succeeded
-    assert laser_af.camera.get_region_of_interest() == strip
-    assert saved[-1].height == strip[3]
+    assert laser_af.camera.get_region_of_interest() == region
+    assert saved[-1].height == region[3]
 
 
 def test_the_reference_of_a_spot_near_the_edge_of_the_sensor_shows_the_spot(laser_af, initialize_on):
-    """With a strip as tall as the sensor nearly is. The alignment check of every autofocus move compares the spot
+    """With a crop region as tall as the sensor nearly is. The alignment check of every autofocus move compares the spot
     with the reference image."""
     sensor = spots_image([(960.0, 1.0, 5.0)], shape=(1080, 1920), y_px=300)
     succeeded, _ = initialize_on(sensor, height=1000)
@@ -247,8 +248,8 @@ def test_initialize_whose_calibration_raises_leaves_the_whole_sensor_on(laser_af
 
 
 def test_no_displacement_is_measured_on_the_whole_sensor(laser_af, initialize_on):
-    """After an Initialize that failed there is no strip, and the reference x that is left is on the strip that was:
-    a spot on the whole sensor is not compared with it."""
+    """After an Initialize that failed there is no crop region, and the reference x that is left is on the one that
+    was: a spot on the whole sensor is not compared with it."""
     succeeded, _ = initialize_on(np.zeros((1080, 1920), dtype=np.uint8), x_reference=100.0, pixel_to_um=0.2)
     assert not succeeded
     frames_read = []
@@ -264,7 +265,7 @@ def test_no_displacement_is_measured_on_the_whole_sensor(laser_af, initialize_on
 
 
 def test_initialize_whose_calibration_fails_is_not_initialized_and_saves_nothing(laser_af, initialize_on, monkeypatch):
-    """The strip is on the camera by then, but nothing can be measured on it without the calibration, and the
+    """The crop region is on the camera by then, but nothing can be measured on it without the calibration, and the
     profile keeps what the last Initialize that succeeded saved."""
     monkeypatch.setattr(laser_af, "_calibrate_pixel_to_um", lambda: False)
     sensor = spots_image([(960.0, 1.0, 5.0)], shape=(1080, 1920), y_px=540)
@@ -297,16 +298,16 @@ def test_initialize_that_finds_no_spot_is_not_initialized_and_shows_the_full_sen
     laser_af.set_full_sensor_view(False)
 
 
-STRIP = dict(x_offset=800, y_offset=900, width=1536, height=256)
+CROP_REGION = dict(x_offset=800, y_offset=900, width=1536, height=256)
 
 
 @pytest.fixture
-def on_the_strip(laser_af, monkeypatch):
-    """The controller set up on a strip away from the sensor corner, reference 512 px into the strip."""
+def on_the_crop_region(laser_af, monkeypatch):
+    """The controller set up on a crop region away from the sensor corner, reference 512 px into the crop region."""
     monkeypatch.setattr(laser_af._config_repo, "save_laser_af_config", lambda *args: None)
     laser_af.initialize_manual(
         LaserAFConfig(
-            **STRIP,
+            **CROP_REGION,
             x_reference=800 + 512.0,
             pixel_to_um=0.2,
             has_reference=True,
@@ -323,8 +324,8 @@ def on_the_strip(laser_af, monkeypatch):
     laser_af.signal_full_sensor_view_changed.disconnect(seen.append)
 
 
-def test_full_sensor_view_streams_the_whole_sensor_then_the_strip_again(on_the_strip):
-    laser_af, seen = on_the_strip
+def test_full_sensor_view_streams_the_whole_sensor_then_the_crop_region_again(on_the_crop_region):
+    laser_af, seen = on_the_crop_region
 
     laser_af.set_full_sensor_view(True)
     assert laser_af.camera.get_region_of_interest() == (0, 0, 1920, 1080)  # the simulated focus camera
@@ -334,9 +335,9 @@ def test_full_sensor_view_streams_the_whole_sensor_then_the_strip_again(on_the_s
     assert seen == [True, False]
 
 
-def test_measuring_returns_to_the_strip_first(on_the_strip):
-    """x_reference is relative to the strip, so a measurement taken on the full sensor would be nonsense."""
-    laser_af, seen = on_the_strip
+def test_measuring_returns_to_the_crop_region_first(on_the_crop_region):
+    """x_reference is relative to the crop region, so a measurement taken on the full sensor would be nonsense."""
+    laser_af, seen = on_the_crop_region
     laser_af.set_full_sensor_view(True)
 
     assert laser_af.measure_displacement() == pytest.approx(2.0, abs=0.05)
@@ -344,8 +345,8 @@ def test_measuring_returns_to_the_strip_first(on_the_strip):
     assert seen == [True, False]
 
 
-def test_setting_the_reference_returns_to_the_strip_first(on_the_strip):
-    laser_af, seen = on_the_strip
+def test_setting_the_reference_returns_to_the_crop_region_first(on_the_crop_region):
+    laser_af, seen = on_the_crop_region
     laser_af.set_full_sensor_view(True)
 
     assert laser_af.set_reference()
@@ -353,9 +354,9 @@ def test_setting_the_reference_returns_to_the_strip_first(on_the_strip):
     assert seen == [True, False]
 
 
-def test_capturing_an_image_returns_to_the_strip_first(on_the_strip, monkeypatch):
-    """An acquisition in characterization mode saves these images, of the strip."""
-    laser_af, seen = on_the_strip
+def test_capturing_an_image_returns_to_the_crop_region_first(on_the_crop_region, monkeypatch):
+    """An acquisition in characterization mode saves these images, of the crop region."""
+    laser_af, seen = on_the_crop_region
     monkeypatch.setattr(laser_af.camera, "send_trigger", lambda *args: None)
     monkeypatch.setattr(laser_af.camera, "read_frame", lambda: spots_image([(SPOT_X_PX, 1.0, 5.0)]))
     laser_af.set_full_sensor_view(True)
@@ -365,9 +366,9 @@ def test_capturing_an_image_returns_to_the_strip_first(on_the_strip, monkeypatch
     assert seen == [True, False]
 
 
-def test_the_view_stays_on_the_whole_sensor_while_there_is_no_strip_to_return_to(laser_af, initialize_on):
-    """After an Initialize that failed, the camera is on the whole sensor. Asking for the strip changes nothing, and
-    says so, so that the box of the panel stays ticked."""
+def test_the_view_stays_on_the_whole_sensor_while_there_is_no_crop_region_to_return_to(laser_af, initialize_on):
+    """After an Initialize that failed, the camera is on the whole sensor. Asking for the crop region changes
+    nothing, and says so, so that the box of the panel stays ticked."""
     initialize_on(np.zeros((1080, 1920), dtype=np.uint8))
     seen = []
     laser_af.signal_full_sensor_view_changed.connect(seen.append)
@@ -384,7 +385,8 @@ def test_loading_saved_settings_writes_nothing_to_the_profile(laser_af, monkeypa
     """A profile is written when settings are saved, not when it is read at start or on a change of objective."""
     written = []
     monkeypatch.setattr(laser_af._config_repo, "save_laser_af_config", lambda *args: written.append(args))
-    monkeypatch.setattr(laser_af._config_repo, "get_laser_af_config", lambda *args, **kwargs: LaserAFConfig(**STRIP))
+    saved_settings = LaserAFConfig(**CROP_REGION)
+    monkeypatch.setattr(laser_af._config_repo, "get_laser_af_config", lambda *args, **kwargs: saved_settings)
 
     laser_af.on_settings_changed()
 
@@ -393,10 +395,10 @@ def test_loading_saved_settings_writes_nothing_to_the_profile(laser_af, monkeypa
     assert written == []
 
 
-def test_an_objective_without_saved_settings_starts_from_the_defaults(on_the_strip, monkeypatch):
-    """Not from the settings of the objective that was left: its strip, its reference and its calibration are not
-    this objective's. The camera goes to the whole sensor, as there is no strip."""
-    laser_af, seen = on_the_strip
+def test_an_objective_without_saved_settings_starts_from_the_defaults(on_the_crop_region, monkeypatch):
+    """Not from the settings of the objective that was left: its crop region, its reference and its calibration are not
+    this objective's. The camera goes to the whole sensor, as there is no crop region."""
+    laser_af, seen = on_the_crop_region
     laser_af.laser_af_properties = laser_af.laser_af_properties.model_copy(update={"laser_af_range": 55.0})
     laser_af.reference_crop = spots_image([(SPOT_X_PX, 1.0, 5.0)])
     monkeypatch.setattr(laser_af._config_repo, "get_laser_af_config", lambda *args, **kwargs: None)
@@ -416,10 +418,10 @@ def test_an_objective_without_saved_settings_starts_from_the_defaults(on_the_str
 
 
 def test_an_objective_without_saved_settings_is_announced_when_the_whole_sensor_was_on_already(
-    on_the_strip, monkeypatch
+    on_the_crop_region, monkeypatch
 ):
-    """The strip that the view's listeners outline was the strip of the objective that was left."""
-    laser_af, seen = on_the_strip
+    """The crop region that the view's listeners outline was the crop region of the objective that was left."""
+    laser_af, seen = on_the_crop_region
     laser_af.set_full_sensor_view(True)
     monkeypatch.setattr(laser_af._config_repo, "get_laser_af_config", lambda *args, **kwargs: None)
 
@@ -429,9 +431,9 @@ def test_an_objective_without_saved_settings_is_announced_when_the_whole_sensor_
     assert seen == [True, True]
 
 
-def test_initialize_announces_the_view_again_when_it_was_on_the_whole_sensor_already(on_the_strip):
-    """The strip that its listeners outline is no longer the strip of an initialized controller."""
-    laser_af, seen = on_the_strip
+def test_initialize_announces_the_view_again_when_it_was_on_the_whole_sensor_already(on_the_crop_region):
+    """The crop region that its listeners outline is no longer the crop region of an initialized controller."""
+    laser_af, seen = on_the_crop_region
     laser_af.set_full_sensor_view(True)
     laser_af.get_new_frame = lambda: np.zeros((1080, 1920), dtype=np.uint8)
 
@@ -441,18 +443,18 @@ def test_initialize_announces_the_view_again_when_it_was_on_the_whole_sensor_alr
     assert seen == [True, True]
 
 
-def test_initializing_leaves_the_full_sensor_view(on_the_strip):
-    laser_af, seen = on_the_strip
+def test_initializing_leaves_the_full_sensor_view(on_the_crop_region):
+    laser_af, seen = on_the_crop_region
     laser_af.set_full_sensor_view(True)
 
-    laser_af.initialize_manual(LaserAFConfig(**STRIP))
+    laser_af.initialize_manual(LaserAFConfig(**CROP_REGION))
     assert laser_af.camera.get_region_of_interest() == (800, 900, 1536, 256)
     assert seen == [True, False]
 
 
 def test_initialize_finds_the_spot_of_a_controller_that_has_a_reference(initialize_on):
-    """The reference x is on the strip of the last Initialize, and the search is on the whole sensor: a spot is not
-    held against that reference."""
+    """The reference x is on the crop region of the last Initialize, and the search is on the whole sensor: a spot is
+    not held against that reference."""
     sensor = spots_image([(960.0, 1.0, 5.0)], shape=(1080, 1920), y_px=540)
 
     succeeded, _ = initialize_on(sensor, x_reference=100.0, has_reference=True)

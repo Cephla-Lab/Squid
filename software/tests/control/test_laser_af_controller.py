@@ -493,7 +493,7 @@ def test_a_profile_with_a_reference_but_no_reference_image_has_no_reference(make
 
 def test_settings_applied_without_reinitialization_keep_the_reference_of_the_profile(make_controller):
     """The profile has the reference x on the full sensor and the reference image. The controller has the x on its
-    detection strip, and the image apart."""
+    crop region, and the image apart."""
     controller, hardware = make_controller([AT_REFERENCE], with_profile=True, x_offset=800.0)
     assert controller.set_reference()
     saved_with_the_reference = hardware.saved_profiles[-1]

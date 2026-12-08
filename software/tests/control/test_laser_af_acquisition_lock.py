@@ -9,9 +9,9 @@ import tests.control.test_stubs as ts
 from control.core.core import QtStreamHandler
 from control.models import LaserAFConfig
 from control.widgets import LaserAutofocusControlWidget, LaserAutofocusSettingWidget
-from tests.control.test_laser_af_settings import STRIP as STRIP_REGION
+from tests.control.test_laser_af_settings import CROP_REGION
 
-STRIP = LaserAFConfig(**STRIP_REGION)
+SETTINGS = LaserAFConfig(**CROP_REGION)
 
 
 @pytest.fixture(scope="module")
@@ -51,7 +51,7 @@ def controls(panel) -> dict:
 
 
 def test_nothing_in_the_settings_panel_can_be_changed_while_an_acquisition_runs(settings_panel, controller):
-    controller.initialize_manual(STRIP)
+    controller.initialize_manual(SETTINGS)
     settings_panel.update_values()
     assert settings_panel.full_sensor_checkbox.isEnabled()
     assert settings_panel.update_threshold_button.isEnabled()
@@ -71,7 +71,7 @@ def test_nothing_in_the_settings_panel_can_be_changed_while_an_acquisition_runs(
 def test_the_settings_panel_is_as_it_was_when_the_acquisition_finishes(settings_panel, controller, initialized):
     """What was disabled for a reason of its own, like Apply before an Initialize, stays disabled."""
     if initialized:
-        controller.initialize_manual(STRIP)
+        controller.initialize_manual(SETTINGS)
     settings_panel.update_values()
     settings_panel.stop_live()  # as the main window does on every change of tab
     before = controls(settings_panel)
@@ -84,8 +84,8 @@ def test_the_settings_panel_is_as_it_was_when_the_acquisition_finishes(settings_
     assert controls(settings_panel) == before
 
 
-def test_an_acquisition_takes_the_camera_back_to_the_detection_strip(settings_panel, controller):
-    controller.initialize_manual(STRIP)
+def test_an_acquisition_takes_the_camera_back_to_the_crop_region(settings_panel, controller):
+    controller.initialize_manual(SETTINGS)
     settings_panel.full_sensor_checkbox.setChecked(True)
     assert controller.camera.get_region_of_interest() == (0, 0, 1920, 1080)  # the simulated focus camera
 
@@ -143,7 +143,7 @@ def test_the_acquisition_outlasts_a_lock_of_the_main_window(settings_panel):
 
 
 def with_a_reference(controller, control_panel):
-    controller.initialize_manual(STRIP)
+    controller.initialize_manual(SETTINGS)
     controller.laser_af_properties = controller.laser_af_properties.model_copy(update={"has_reference": True})
     control_panel.update_init_state()
 

@@ -3847,11 +3847,11 @@ class LaserAutofocusSettingWidget(QWidget):
         self.analog_gain_spinbox.setValue(self.laserAutofocusController.laser_af_properties.focus_camera_analog_gain)
         analog_gain_layout.addWidget(self.analog_gain_spinbox)
 
-        # Full-sensor view: see where every reflection falls, with the detection strip outlined
+        # Full-sensor view: see where every reflection falls, with the crop region outlined
         self.full_sensor_checkbox = QCheckBox("Show full sensor")
         self.full_sensor_checkbox.setToolTip(
-            "Stream the whole focus camera sensor with the detection strip outlined.\n"
-            "Measurements and Initialize switch back to the strip on their own."
+            "Show the whole focus camera sensor, live, with the laser AF crop outlined.\n"
+            "Measurements and Initialize switch back to the laser AF crop on their own."
         )
 
         # Add to live group
@@ -3867,14 +3867,14 @@ class LaserAutofocusSettingWidget(QWidget):
         non_threshold_layout = QVBoxLayout()
 
         # Add non-threshold property spinboxes
-        # The detection strip: the region of the focus camera that Initialize centres on the spot. The steps are the
+        # The crop region: the region of the focus camera that Initialize centres on the spot. The steps are the
         # ones its region is rounded down to. Initialize limits it to the sensor, and shows the size it placed.
-        self._add_spinbox(non_threshold_layout, "Detection Strip Width (pixels):", "width", 64, 10000, 0, 8)
+        self._add_spinbox(non_threshold_layout, "Laser AF Crop Width (pixels):", "width", 64, 10000, 0, 8)
         self.spinboxes["width"].setToolTip(
             "Width of the region of the focus camera that laser autofocus reads, set by Initialize.\n"
-            "The spot moves along it with z, so a narrower strip follows the spot over a shorter range."
+            "The spot moves along it with z, so a narrower crop follows the spot over a shorter range."
         )
-        self._add_spinbox(non_threshold_layout, "Detection Strip Height (pixels):", "height", 16, 10000, 0, 2)
+        self._add_spinbox(non_threshold_layout, "Laser AF Crop Height (pixels):", "height", 16, 10000, 0, 2)
         self.spinboxes["height"].setToolTip(
             "Height of the region of the focus camera that laser autofocus reads, set by Initialize.\n"
             "Initialize makes it tall enough for the Y Window, which spot detection needs above and below the spot,\n"
@@ -3987,7 +3987,7 @@ class LaserAutofocusSettingWidget(QWidget):
         self.characterization_checkbox.toggled.connect(self.toggle_characterization_mode)
         self.full_sensor_checkbox.toggled.connect(self.laserAutofocusController.set_full_sensor_view)
         self.full_sensor_checkbox.clicked.connect(self._show_the_full_sensor_live)
-        # measurements and initialization put the strip back on their own; the box follows the controller
+        # measurements and initialization put the crop region back on their own; the box follows the controller
         self.laserAutofocusController.signal_full_sensor_view_changed.connect(self.full_sensor_checkbox.setChecked)
 
     def _add_spinbox(
@@ -4036,7 +4036,7 @@ class LaserAutofocusSettingWidget(QWidget):
         finally:
             _sync_live_button(self, "Stop Live", "Start Live", self.run_spot_detection_button)
             if not pressed:
-                # the full-sensor view is for looking at live frames; everything else runs on the strip
+                # the full-sensor view is for looking at live frames; everything else runs on the crop region
                 self.full_sensor_checkbox.setChecked(False)
 
     def stop_live(self):
@@ -4052,7 +4052,7 @@ class LaserAutofocusSettingWidget(QWidget):
 
     def set_acquisition_running(self, running: bool) -> None:
         """An acquisition reads these settings and owns the focus camera while it runs: nothing here can be changed
-        until it finishes. When it starts, the live view stops and the camera goes back to the detection strip.
+        until it finishes. When it starts, the live view stops and the camera goes back to the crop region.
 
         The groups of the panel are disabled, not the panel: the main window disables the panel for locks of its own
         (an objective swap, the loading position), and each lock has to outlast the other.
@@ -4140,7 +4140,7 @@ class LaserAutofocusSettingWidget(QWidget):
             self.laserAutofocusController.initialize_auto()
         finally:
             # Also when Initialize raises: the panel shows the state that the controller is left in.
-            # Initialize fits the strip to the sensor and to spot detection: show the size it placed
+            # Initialize fits the crop region to the sensor and to spot detection: show the size it placed
             for dimension in ("width", "height"):
                 self.spinboxes[dimension].setValue(
                     getattr(self.laserAutofocusController.laser_af_properties, dimension)
