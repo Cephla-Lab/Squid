@@ -7,12 +7,15 @@ import signal
 import subprocess
 import sys
 import textwrap
+import threading
 import time
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import psutil
 import pytest
 
+from control.core.job_processing import JobRunner
 from control.single_instance import acquire_single_instance_lock
 
 SOFTWARE_DIR = Path(__file__).resolve().parents[3]
@@ -88,3 +91,16 @@ def test_the_runner_ends_and_the_lock_is_free_after_a_crash(tmp_path, start_meth
     finally:
         if _is_running(runner):
             runner.kill()
+
+
+def test_only_one_thread_closes_the_zarr_files(monkeypatch):
+    """The last job ends just as the watching thread's grace period does: run() has claimed the clean-up."""
+    exits = []
+    monkeypatch.setattr(os, "_exit", exits.append)
+    runner = MagicMock(MAIN_PROCESS_GONE_GRACE_S=0.01, _running_job=False)
+    runner._loop_ended = threading.Event()
+    runner._cleanup_claim = threading.Lock()
+    runner._cleanup_claim.acquire()
+    JobRunner._end_with_main_process(runner, MagicMock())
+    runner._finalize_zarr_writers.assert_not_called()
+    assert exits == []

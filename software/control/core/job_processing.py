@@ -965,6 +965,8 @@ class JobRunner(multiprocessing.Process):
         while not self._loop_ended.wait(self.MAIN_PROCESS_GONE_GRACE_S):
             if self._running_job:
                 continue
+            if not self._cleanup_claim.acquire(blocking=False):
+                return  # run() has just left its loop and cleans up itself
             # run() waits for the rest of a job that the main process was still sending
             self._log.error("The main process ended while sending a job: exiting")
             self._finalize_zarr_writers()
@@ -1011,6 +1013,7 @@ class JobRunner(multiprocessing.Process):
         self._main_process_gone = False
         self._running_job = False
         self._loop_ended = threading.Event()
+        self._cleanup_claim = threading.Lock()  # taken once, by the thread that closes the zarr files and exits
         main_process = multiprocessing.parent_process()
         if main_process is not None:  # None when run() is called in the main process
             threading.Thread(
@@ -1085,6 +1088,7 @@ class JobRunner(multiprocessing.Process):
                             self._bp_capacity_event.set()
 
         self._loop_ended.set()
+        self._cleanup_claim.acquire()  # held by _end_with_main_process: it is ending this process, so wait for that
 
         # Finalize any zarr writers that are still open
         self._finalize_zarr_writers()
