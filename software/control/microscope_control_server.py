@@ -89,6 +89,37 @@ MAX_BUFFER_SIZE = 1 * 1024 * 1024  # 1 MB limit to prevent memory exhaustion
 MAX_CONNECTIONS = 5  # Maximum concurrent client connections
 
 
+# [GENERAL] key in the machine ini (control._def.KEEP_MCP_PYTHON_EXEC_ENABLED) that keeps python_exec on across restarts
+KEEP_PYTHON_EXEC_INI_KEY = "keep_mcp_python_exec_enabled"
+
+
+def python_exec_enabled_at_startup(enable_python_exec_flag: bool, keep_enabled_setting) -> Optional[str]:
+    """Why python_exec should be on as Squid starts, or None to leave it off (the default).
+
+    enable_python_exec_flag is main_hcs.py's --enable-python-exec; keep_enabled_setting is
+    control._def.KEEP_MCP_PYTHON_EXEC_ENABLED. Only the value True counts for the setting, so a typo such as
+    "yes" leaves python_exec off (with a warning) rather than turning on arbitrary code execution.
+    """
+    if keep_enabled_setting is not True and keep_enabled_setting is not False:
+        squid.logging.get_logger(__name__).warning(
+            f"{KEEP_PYTHON_EXEC_INI_KEY} = {keep_enabled_setting!r} is not True or False; treating it as False"
+        )
+    if enable_python_exec_flag:
+        return "--enable-python-exec"
+    if keep_enabled_setting is True:
+        return f"{KEEP_PYTHON_EXEC_INI_KEY} = True in the machine configuration file"
+    return None
+
+
+def save_keep_python_exec_enabled(ini_path: Optional[str], enabled: bool) -> bool:
+    """Save [GENERAL] keep_mcp_python_exec_enabled in the machine ini; False (ini untouched) if it cannot be saved."""
+    return control.utils.save_general_ini_values(
+        ini_path,
+        {KEEP_PYTHON_EXEC_INI_KEY: bool(enabled)},
+        "MCP python_exec on at every start (Settings > Keep MCP Python Exec Enabled Across Restarts)",
+    )
+
+
 def schema_method(func: Callable) -> Callable:
     """
     Decorator that marks a method as a schema-documented command.
@@ -1474,22 +1505,28 @@ class MicroscopeControlServer:
         """Check if python_exec is currently enabled."""
         return {"enabled": self._python_exec_enabled}
 
-    def set_python_exec_enabled(self, enabled: bool):
+    def set_python_exec_enabled(self, enabled: bool, source: str = "GUI"):
         """
         Enable or disable python_exec command.
 
-        This method should be called from the GUI (e.g., checkbox toggle).
+        This method should be called from the GUI (e.g., checkbox toggle), or at start-up
+        when --enable-python-exec or keep_mcp_python_exec_enabled asks for it.
         python_exec is disabled by default for security - users must
         explicitly enable it.
 
         Args:
             enabled: True to enable python_exec, False to disable.
+            source: What turned it on or off, for the log.
         """
         self._python_exec_enabled = enabled
         if enabled:
-            self._log.warning("python_exec has been ENABLED via GUI")
+            self._log.warning(f"python_exec has been ENABLED via {source}")
         else:
-            self._log.info("python_exec has been disabled via GUI")
+            self._log.info(f"python_exec has been disabled via {source}")
+
+    def is_python_exec_enabled(self) -> bool:
+        """True while python_exec is enabled."""
+        return self._python_exec_enabled
 
 
 def send_command(

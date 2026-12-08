@@ -1933,6 +1933,10 @@ USE_JUPYTER_CONSOLE = False
 ENABLE_MCP_SERVER_SUPPORT = True  # Set to False to hide all MCP-related menu items
 CONTROL_SERVER_HOST = "127.0.0.1"
 CONTROL_SERVER_PORT = 5050
+# [GENERAL] keep_mcp_python_exec_enabled: when True, Squid starts with python_exec enabled, without the confirmation
+# dialog, so an unattended relaunch can carry on (Settings > Keep MCP Python Exec Enabled Across Restarts). Off by
+# default; only the value True turns it on. The server still listens on localhost only.
+KEEP_MCP_PYTHON_EXEC_ENABLED = False
 ANTHROPIC_API_KEY = None  # Set via GUI (Settings > Set Anthropic API Key...)
 # An agent session locks the control panel (joystick, focus wheel), which needs controller firmware 1.8 or
 # later. True lets a session begin on a controller that cannot lock its panel; the banner then tells the
