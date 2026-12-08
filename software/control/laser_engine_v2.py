@@ -583,38 +583,38 @@ class LaserEngineV2(QObject):
             except EngineCommandError as e:
                 self._log.warning(f"laser engine despeckler {n} not switched off at connect: {e.reason}")
 
-    def _switch_despecklers(self, on: bool) -> bool:
-        """Under _despeckler_lock: both, each on its own; True when both took it. Never raises: imaging goes on without
+    def _switch_despecklers(self, on: bool) -> int:
+        """Under _despeckler_lock: both, each on its own; returns how many took it. Never raises: imaging goes on without
         them."""
-        ok = True
+        taken = 0
         for n in (1, 2):
             try:
                 self._cmd(f"DSPK{n} {int(on)}")
+                taken += 1
             except EngineCommandError as e:
                 self._log.warning(f"laser engine despeckler {n} not switched {'on' if on else 'off'}: {e.reason}")
-                ok = False
             except LaserEngineV2Error as e:  # the link is gone: no point in trying the other one
                 self._log.warning(f"laser engine despecklers not switched {'on' if on else 'off'}: {e}")
-                return False
-        return ok
+                break
+        return taken
 
-    def _start_despecklers(self, always: bool) -> bool:
+    def _start_despecklers(self, always: bool) -> int:
         """A use starts; always=False leaves them off when the operator switched them off. Sent even when they should be on
-        already: the engine forgets them when its board loses power. False when one did not take it."""
+        already: the engine forgets them when its board loses power. Returns how many took it."""
         with self._despeckler_lock:
             self._despeckler_last_use = time.monotonic()
             if self._despecklers_off_by_operator and not always:
-                return True
+                return 0
             self._despecklers_off_by_operator = False
             if self._lost:
-                return False
+                return 0
             self._despecklers_lost = False
-            ok = self._switch_despecklers(True)
+            taken = self._switch_despecklers(True)
             # also after a refusal: one of the two may be on, so the spin-up wait and the idle-off still apply
             self._despecklers_on = True
             if self._despecklers_on_at is None:
                 self._despecklers_on_at = time.monotonic()
-            return ok
+            return taken
 
     def despeckler_control(self) -> DespecklerControl:
         with self._shutter_lock:
@@ -628,17 +628,22 @@ class LaserEngineV2(QObject):
             if self._lost:
                 raise LaserEngineV2Error("engine", "connection lost")
             if on:
-                ok = self._start_despecklers(always=True)
+                was_on, was_off_by_operator = self._despecklers_on, self._despecklers_off_by_operator
+                taken = self._start_despecklers(always=True)
+                if not taken and not was_on:  # still off, as before
+                    self._despecklers_on, self._despecklers_on_at = False, None
+                    self._despecklers_off_by_operator = was_off_by_operator
             else:
                 locked_by = self.despeckler_control().locked_by
                 if locked_by:
                     raise LaserEngineV2Error("engine", f"despecklers stay on: in use ({', '.join(locked_by)})")
-                ok = self._switch_despecklers(False)
-                if ok:
+                taken = self._switch_despecklers(False)
+                if taken == 2:
                     self._despecklers_on, self._despecklers_on_at = False, None
                     self._despecklers_off_by_operator = True
-        if not ok:
-            raise LaserEngineV2Error("engine", f"despecklers not switched {'on' if on else 'off'} (see the log)")
+        if taken < 2:
+            what = "only one despeckler" if taken else "despecklers not"
+            raise LaserEngineV2Error("engine", f"{what} switched {'on' if on else 'off'} (see the log)")
         self._log.info(f"laser engine despecklers switched {'on' if on else 'off'} by the operator")
 
     def _despeckler_step(self, raw: dict) -> None:
@@ -658,7 +663,7 @@ class LaserEngineV2(QObject):
             if held or time.monotonic() - self._despeckler_last_use < self.DESPECKLER_IDLE_OFF_S:
                 return
             self._despecklers_on_at = None
-            if self._switch_despecklers(False):
+            if self._switch_despecklers(False) == 2:
                 self._despecklers_on = False
                 self._log.info(f"laser engine idle for {self.DESPECKLER_IDLE_OFF_S / 60:.0f} min: despecklers off")
             else:

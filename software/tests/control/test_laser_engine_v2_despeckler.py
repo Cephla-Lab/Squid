@@ -230,3 +230,24 @@ def test_a_refused_switch_raises_and_is_not_taken_for_off(opened):
     engine.poll_once()
     with pytest.raises(LaserEngineV2Error, match="connection lost"):
         engine.set_despecklers(True)
+
+
+def test_a_refused_switch_on_leaves_them_off_as_before(opened):
+    engine, fake = opened
+    engine.set_despecklers(False)
+    fake.despeckler_refusal = "I2C write failed"
+    with pytest.raises(LaserEngineV2Error, match="despecklers not switched on"):
+        engine.set_despecklers(True)
+    assert not engine.despeckler_control().on and engine.despeckler_control().off_by_operator
+    fake.despeckler_refusal = ""
+    engine.use("live", [EngineLine(1, 405)])
+    assert fake.despecklers == [False, False]
+
+
+def test_switched_on_by_hand_with_one_refused_the_other_runs_and_counts_as_on(opened, monkeypatch):
+    engine, fake = opened
+    reply = fake._reply
+    monkeypatch.setattr(fake, "_reply", lambda cmd: "ERR I2C write failed" if cmd.startswith("DSPK1") else reply(cmd))
+    with pytest.raises(LaserEngineV2Error, match="only one despeckler switched on"):
+        engine.set_despecklers(True)
+    assert fake.despecklers == [False, True] and engine.despeckler_control().on  # so the idle-off still applies

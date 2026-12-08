@@ -229,6 +229,7 @@ class LaserEngineV2Widget(QWidget):
 
         despeckler_row = QHBoxLayout()  # [x] Despecklers   On: goes off 15 min after the last use
         self.despeckler_checkbox = QCheckBox("Despecklers")  # not an On / Off button: that reads as state or as action
+        self.despeckler_checkbox.setToolTip("An acquisition, tracking or a power calibration always switches them on")
         self.despeckler_checkbox.clicked.connect(lambda on: self.switch_despecklers(on))
         despeckler_row.addWidget(self.despeckler_checkbox)
         self.despeckler_note = QLabel("")
