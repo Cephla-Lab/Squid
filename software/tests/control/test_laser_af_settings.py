@@ -353,6 +353,38 @@ def test_initialize_centres_a_tall_crop_region_on_the_row_of_the_spot(laser_af, 
     assert saved[-1].height == region[3]
 
 
+@pytest.mark.parametrize("enabled", [True, False])
+def test_a_measurement_leaves_the_callbacks_of_the_camera_as_they_were(laser_af, enabled):
+    """It reads its frames itself, with the callbacks off. They were left off, so the live view that was on showed no
+    frame any more, with live still on."""
+    during = []
+
+    def frame():
+        during.append(laser_af.camera.get_callbacks_enabled())
+        return SPOT_AT_THE_CENTRE
+
+    laser_af.laser_af_properties = LaserAFConfig(spot_detection_mode=SpotDetectionMode.SINGLE, laser_af_averaging_n=2)
+    laser_af.get_new_frame = frame
+    laser_af.camera.enable_callbacks(enabled)
+
+    assert laser_af._get_laser_spot_centroid() is not None
+
+    assert during == [False, False]
+    assert laser_af.camera.get_callbacks_enabled() is enabled
+
+
+def test_a_measurement_that_gets_no_frame_leaves_the_callbacks_of_the_camera_as_they_were(laser_af):
+    def no_frame():
+        raise RuntimeError("the camera gave no frame")
+
+    laser_af.get_new_frame = no_frame
+    laser_af.camera.enable_callbacks(True)
+
+    assert laser_af._get_laser_spot_centroid() is None
+
+    assert laser_af.camera.get_callbacks_enabled()
+
+
 def test_the_reference_of_a_spot_near_the_edge_of_the_sensor_shows_the_spot(laser_af, initialize_on):
     """With a crop region as tall as the sensor nearly is. The alignment check of every autofocus move compares the spot
     with the reference image."""

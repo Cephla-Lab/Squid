@@ -836,7 +836,9 @@ class LaserAutofocusController(QObject):
         Returns:
             Optional[Tuple[float, float]]: (x,y) coordinates of spot centroid, or None if detection fails
         """
-        # disable camera callback
+        # The frames of a measurement are read here, not by the callbacks of the camera: they are off while it
+        # reads, and then as they were, so a live view that was on goes on.
+        callbacks_were_enabled = self.camera.get_callbacks_enabled()
         self.camera.enable_callbacks(False)
 
         successful_detections = 0
@@ -916,6 +918,8 @@ class LaserAutofocusController(QObject):
                     f"Error processing frame {i + 1}/{self.laser_af_properties.laser_af_averaging_n}: {str(e)}"
                 )
                 continue
+
+        self.camera.enable_callbacks(callbacks_were_enabled)
 
         # optionally display the image; there is none when the last frame could not be read. The frame as it was
         # read, not the part of it that was searched: the display of the whole sensor takes the clicks for the place

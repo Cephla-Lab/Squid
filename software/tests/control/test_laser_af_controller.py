@@ -53,6 +53,7 @@ class Hardware:
         self.relative_move_error_um = 0.0
         # the last frame repeats
         self._frames = itertools.chain(frames, itertools.repeat(frames[-1]))
+        self.callbacks_enabled = True
 
     @property
     def moves_um(self):
@@ -91,7 +92,10 @@ class Hardware:
         self.position = round(position_um, 6)
 
     def enable_callbacks(self, enabled):
-        pass
+        self.callbacks_enabled = enabled
+
+    def get_callbacks_enabled(self):
+        return self.callbacks_enabled
 
     def set_region_of_interest(self, x, y, width, height):
         pass

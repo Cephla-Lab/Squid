@@ -168,6 +168,21 @@ def test_the_panel_shows_the_defaults_for_an_objective_without_saved_settings(ri
     assert widget.full_sensor_checkbox.isChecked()  # the camera has no crop region: it is on the whole sensor
 
 
+def test_the_live_view_goes_on_after_an_initialize(rig):
+    """Initialize reads its frames itself, with the callbacks of the camera off. Left off, live stayed on and showed
+    nothing new: Show full sensor then changed the region of a view that stood still."""
+    widget, controller = rig
+    controller.get_new_frame = lambda: roi_frame(controller.camera, SPOT_AT_THE_CENTRE)
+    widget.btn_live.click()
+    assert controller.liveController.is_live and controller.camera.get_callbacks_enabled()
+
+    widget.initialize_button.click()
+
+    assert controller.is_initialized
+    assert controller.liveController.is_live
+    assert controller.camera.get_callbacks_enabled()
+
+
 def test_initialize_places_a_crop_region_of_the_size_in_the_panel(rig):
     widget, controller = rig
     controller.get_new_frame = lambda: roi_frame(controller.camera, SPOT_AT_THE_CENTRE)
