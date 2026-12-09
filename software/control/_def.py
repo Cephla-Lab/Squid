@@ -1856,6 +1856,15 @@ OBJECTIVE_TURRET_DIRECTION_INVERTED = False
 # Toggling on an existing machine requires re-homing: the sensor edge found by
 # fine search (and thus the physical zero) sits on the other side of the window.
 OBJECTIVE_TURRET_DI_INVERT = False
+# Which drive runs the turret motor:
+#   "nimotion" - its own NiMotion RS-485 drive (OBJECTIVE_TURRET_SERIAL_NUMBER etc. above).
+#   "squid_w"  - the Squid controller's 4th stepper channel (W), origin sensor on W's home input
+#                (control/objective_turret_squid_w.py). The motor runs on the W settings (MICROSTEPPING_DEFAULT_W,
+#                W_MOTOR_RMS_CURRENT_mA, W_MOTOR_I_HOLD, MAX_VELOCITY_W_mm / MAX_ACCELERATION_W_mm in motor
+#                revolutions with SCREW_PITCH_W_MM = 1), OBJECTIVE_TURRET_OFFSET_PULSES counts W microsteps and
+#                OBJECTIVE_TURRET_DI_INVERT does not apply. W then cannot also drive a SQUID filter wheel.
+OBJECTIVE_TURRET_DRIVER = "nimotion"
+OBJECTIVE_TURRET_DRIVERS = ("nimotion", "squid_w")
 
 
 def _validate_objective_changer_flags(use_xeryon: bool, use_turret: bool) -> None:
@@ -1863,6 +1872,30 @@ def _validate_objective_changer_flags(use_xeryon: bool, use_turret: bool) -> Non
         raise ValueError(
             "USE_XERYON and USE_OBJECTIVE_TURRET are mutually exclusive " "(set only one to True in the machine .ini)"
         )
+
+
+def _validate_objective_turret_driver(driver, use_turret: bool, squid_filter_wheel_motor_slots) -> str:
+    """OBJECTIVE_TURRET_DRIVER from the machine .ini, checked. squid_filter_wheel_motor_slots: the motor slots (3 = W,
+    4 = W2) of the SQUID filter wheels in use; a turret on W cannot share W with one."""
+    if driver not in OBJECTIVE_TURRET_DRIVERS:
+        raise ValueError(f"OBJECTIVE_TURRET_DRIVER={driver!r} is not one of {', '.join(OBJECTIVE_TURRET_DRIVERS)}")
+    if use_turret and driver == "squid_w" and 3 in squid_filter_wheel_motor_slots:
+        raise ValueError(
+            "OBJECTIVE_TURRET_DRIVER = squid_w puts the turret on the W axis, which a SQUID filter wheel "
+            "(motor_slot_index 3) also uses; move the wheel to W2 (motor_slot_index 4) or turn one of them off"
+        )
+    return driver
+
+
+def _squid_filter_wheel_motor_slots() -> set:
+    """Motor slots of the SQUID emission filter wheels this configuration turns on."""
+    if not USE_EMISSION_FILTER_WHEEL or EMISSION_FILTER_WHEEL_TYPE != "SQUID":
+        return set()
+    return {
+        SQUID_FILTERWHEEL_CONFIGS[i]["motor_slot_index"]
+        for i in EMISSION_FILTER_WHEEL_INDICES
+        if i in SQUID_FILTERWHEEL_CONFIGS
+    }
 
 
 def _validate_widefield_limit(value) -> float:
@@ -2038,6 +2071,9 @@ if config_files:
         populate_class_from_dict(myclass, pop_items)
 
     _validate_objective_changer_flags(USE_XERYON, USE_OBJECTIVE_TURRET)
+    OBJECTIVE_TURRET_DRIVER = _validate_objective_turret_driver(
+        OBJECTIVE_TURRET_DRIVER, USE_OBJECTIVE_TURRET, _squid_filter_wheel_motor_slots()
+    )
     WIDEFIELD_MAX_INTENSITY_PERCENT = _validate_widefield_limit(WIDEFIELD_MAX_INTENSITY_PERCENT)
     LASER_ENGINE, LASER_ENGINE_SN = _resolve_laser_engine(
         LASER_ENGINE, LASER_ENGINE_SN, USE_SQUID_LASER_ENGINE, SQUID_LASER_ENGINE_SN
@@ -2056,6 +2092,9 @@ else:
         log.info("load machine-specific configuration")
         exec(open(config_files[0]).read())
         _validate_objective_changer_flags(USE_XERYON, USE_OBJECTIVE_TURRET)
+        OBJECTIVE_TURRET_DRIVER = _validate_objective_turret_driver(
+            OBJECTIVE_TURRET_DRIVER, USE_OBJECTIVE_TURRET, _squid_filter_wheel_motor_slots()
+        )
         WIDEFIELD_MAX_INTENSITY_PERCENT = _validate_widefield_limit(WIDEFIELD_MAX_INTENSITY_PERCENT)
         LASER_ENGINE, LASER_ENGINE_SN = _resolve_laser_engine(
             LASER_ENGINE, LASER_ENGINE_SN, USE_SQUID_LASER_ENGINE, SQUID_LASER_ENGINE_SN

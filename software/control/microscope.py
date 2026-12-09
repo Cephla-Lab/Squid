@@ -70,6 +70,7 @@ if control._def.USE_OBJECTIVE_TURRET:
         ObjectiveTurret4PosController,
         ObjectiveTurret4PosControllerSimulation,
     )
+    from control.objective_turret_squid_w import ObjectiveTurretSquidW
 else:
     ObjectiveTurret4PosController = None
 
@@ -280,6 +281,24 @@ class MicroscopeAddons:
                 if not objective_changer_simulated
                 else ObjectiveChanger2PosController_Simulation(sn=control._def.XERYON_SERIAL_NUMBER, stage=stage)
             )
+        elif control._def.USE_OBJECTIVE_TURRET and control._def.OBJECTIVE_TURRET_DRIVER == "squid_w":
+            if objective_changer_simulated:
+                objective_changer = ObjectiveTurret4PosControllerSimulation(
+                    positions=control._def.OBJECTIVE_TURRET_POSITIONS, stage=stage
+                )
+            else:
+                if not micro:
+                    raise ValueError(
+                        "The objective turret on W (OBJECTIVE_TURRET_DRIVER = squid_w) needs a Microcontroller."
+                    )
+                objective_changer = ObjectiveTurretSquidW(
+                    micro,
+                    positions=control._def.OBJECTIVE_TURRET_POSITIONS,
+                    stage=stage,
+                    offset_usteps=control._def.OBJECTIVE_TURRET_OFFSET_PULSES,
+                    backlash_deg=control._def.OBJECTIVE_TURRET_BACKLASH_DEG,
+                    direction_inverted=control._def.OBJECTIVE_TURRET_DIRECTION_INVERTED,
+                )
         elif control._def.USE_OBJECTIVE_TURRET:
             turret_kwargs = dict(
                 serial_number=control._def.OBJECTIVE_TURRET_SERIAL_NUMBER,
