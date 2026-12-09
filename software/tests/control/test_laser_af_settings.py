@@ -191,12 +191,13 @@ def test_around_a_point_the_area_has_the_size_of_the_crop_region_of_the_settings
         (430.0, 540, False),
         (1460.0, 540, True),
         (1490.0, 540, False),
-        # spot detection refuses a spot less than its y window from the edge of its frame: the frame it is given
-        # has those rows more than the area, so a spot near the top or the bottom of the area is found
+        # spot detection refuses a spot less than its y window from the top or the bottom of its frame: it is given
+        # the area between that many empty rows, so a spot near the top or the bottom of the area is found. One
+        # outside is not seen, unless it is so close that it reaches into the area.
         (960.0, 432, True),
-        (960.0, 420, False),
+        (960.0, 400, False),
         (960.0, 648, True),
-        (960.0, 660, False),
+        (960.0, 680, False),
     ],
 )
 def test_initialize_finds_a_spot_anywhere_in_the_area_around_the_point_and_none_outside(
@@ -209,7 +210,7 @@ def test_initialize_finds_a_spot_anywhere_in_the_area_around_the_point_and_none_
     assert succeeded is found
 
 
-@pytest.mark.parametrize("spot_y, found", [(150, True), (130, False), (930, True), (950, False)])
+@pytest.mark.parametrize("spot_y, found", [(150, True), (100, False), (930, True), (980, False)])
 def test_initialize_finds_a_spot_near_the_top_and_the_bottom_of_the_initialize_crop(initialize_on, spot_y, found):
     """Rows 140 to 939 of the 1920 x 1080 sensor, for the stock 1200 x 800."""
     sensor = spots_image([(960.0, 1.0, 5.0)], shape=(1080, 1920), y_px=spot_y)
@@ -217,6 +218,28 @@ def test_initialize_finds_a_spot_near_the_top_and_the_bottom_of_the_initialize_c
     succeeded, _ = initialize_on(sensor, initialize_crop=(1200, 800))
 
     assert succeeded is found
+
+
+@pytest.mark.parametrize(
+    "centre, row_outside",
+    [
+        (None, 100),  # the initialize crop is rows 140 to 939: 40 rows above it
+        ((960, 540), 380),  # the area around the point is rows 428 to 651: 48 rows above it
+        ((960, 540), 700),  # and 48 rows below it
+    ],
+)
+def test_a_brighter_spot_just_outside_the_area_does_not_hide_the_one_inside(
+    laser_af, initialize_on, centre, row_outside
+):
+    """Spot detection takes the brightest row of the frame it is given, and refuses one near the top or the bottom of
+    that frame. So it is given the area and nothing of the rows around it."""
+    inside = spots_image([(960.0, 1.0, 5.0)], shape=(1080, 1920), y_px=540) // 2
+    outside = spots_image([(700.0, 1.0, 5.0)], shape=(1080, 1920), y_px=row_outside)
+
+    succeeded, _ = initialize_on(np.maximum(inside, outside), initialize_crop=(1200, 800), centre=centre)
+
+    assert succeeded
+    assert laser_af.camera.get_region_of_interest() == (448, 428, 1024, 224)  # centred on the spot inside
 
 
 def test_the_frame_shown_after_a_search_is_the_whole_sensor(laser_af, initialize_on, recorded):
