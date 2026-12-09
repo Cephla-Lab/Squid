@@ -698,17 +698,17 @@ def test_region_outline_marks_the_given_sensor_region(qtbot, show_lut):
     qtbot.addWidget(win)
     win.display_image(np.zeros((1080, 1920), dtype=np.uint8))
 
-    win.show_region_outline(800, 900, 1536, 256)
+    win.show_region_outline(192, 412, 1536, 256)
 
     item = win.region_outline_item
     assert item in win._active_view().addedItems
     assert item.isVisible()
-    assert item.rect() == QRectF(800, 900, 1536, 256)
+    assert item.rect() == QRectF(192, 412, 1536, 256)
 
 
 def test_hide_region_outline_keeps_the_frame_outline(image_display_window):
     win = image_display_window
-    win.show_region_outline(800, 900, 1536, 256)
+    win.show_region_outline(192, 412, 1536, 256)
 
     win.hide_region_outline()
 
@@ -719,12 +719,46 @@ def test_hide_region_outline_keeps_the_frame_outline(image_display_window):
 def test_region_outline_survives_new_frames(image_display_window):
     """The outline marks sensor coordinates; a new live frame must not move or clear it."""
     win = image_display_window
-    win.show_region_outline(800, 900, 1536, 256)
+    win.show_region_outline(192, 412, 1536, 256)
 
     win.display_image(np.zeros((1080, 1920), dtype=np.uint8))
 
     assert win.region_outline_item.isVisible()
-    assert win.region_outline_item.rect() == QRectF(800, 900, 1536, 256)
+    assert win.region_outline_item.rect() == QRectF(192, 412, 1536, 256)
+
+
+def test_region_outline_comes_with_the_first_frame_that_it_lies_on(image_display_window):
+    """It is asked for when the focus camera changes to its whole sensor. The frame on screen is then still one of
+    the crop region, and the outline would lie beside it: it comes with the first frame of the whole sensor."""
+    win = image_display_window
+    win.display_image(np.zeros((256, 1536), dtype=np.uint8))
+
+    win.show_region_outline(192, 412, 1536, 256)
+    assert not win.region_outline_item.isVisible()
+
+    win.display_image(np.zeros((1080, 1920), dtype=np.uint8))
+    assert win.region_outline_item.isVisible()
+
+
+def test_region_outline_waits_for_a_frame_when_none_is_shown(image_display_window):
+    win = image_display_window
+
+    win.show_region_outline(192, 412, 1536, 256)
+    assert not win.region_outline_item.isVisible()
+
+    win.display_image(np.zeros((1080, 1920), dtype=np.uint8))
+    assert win.region_outline_item.isVisible()
+
+
+def test_a_hidden_region_outline_stays_hidden_on_new_frames(image_display_window):
+    win = image_display_window
+    win.display_image(np.zeros((1080, 1920), dtype=np.uint8))
+    win.show_region_outline(192, 412, 1536, 256)
+
+    win.hide_region_outline()
+    win.display_image(np.zeros((1080, 1920), dtype=np.uint8))
+
+    assert not win.region_outline_item.isVisible()
 
 
 @pytest.fixture

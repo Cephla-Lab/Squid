@@ -1085,11 +1085,12 @@ class ImageDisplayWindow(QMainWindow):
         self._active_view().addItem(self.frame_item)
 
         # Outline of a sensor region in image pixels (the laser AF crop region while the focus
-        # camera shows its whole sensor); hidden until show_region_outline
+        # camera shows its whole sensor); hidden until show_region_outline, and on a frame that it does not lie on
         self.region_outline_item = QGraphicsRectItem()
         self.region_outline_item.setPen(pg.mkPen((255, 200, 0), width=2))
         self.region_outline_item.setZValue(Z_REGION_OUTLINE)
         self.region_outline_item.hide()
+        self._region_outline_wanted = False
         self._active_view().addItem(self.region_outline_item)
 
         ## Create ROI
@@ -1274,6 +1275,7 @@ class ImageDisplayWindow(QMainWindow):
         """Keep the overlays in step with the live image and its contrast range."""
         image_rect = self.graphics_widget.img.boundingRect()
         self.frame_item.setRect(image_rect)
+        self._show_region_outline_on_a_frame_it_lies_on()
         if self.live_tint_item is not None:
             self.live_tint_item.setRect(image_rect)
         levels = self.graphics_widget.img.getLevels()
@@ -1874,12 +1876,25 @@ class ImageDisplayWindow(QMainWindow):
         self.display_image(marked_image)
 
     def show_region_outline(self, x: int, y: int, width: int, height: int) -> None:
-        """Outline a region of the sensor, in image pixels, on top of the live image."""
+        """Outline a region of the sensor, in image pixels, on top of the live image.
+
+        It is drawn on a frame that the region lies on. The frame on screen may not be one: the outline is asked for
+        when the camera changes to its whole sensor, and the first frame of the whole sensor comes later. The outline
+        comes with it.
+        """
         self.region_outline_item.setRect(QRectF(x, y, width, height))
-        self.region_outline_item.show()
+        self._region_outline_wanted = True
+        self._show_region_outline_on_a_frame_it_lies_on()
 
     def hide_region_outline(self) -> None:
+        self._region_outline_wanted = False
         self.region_outline_item.hide()
+
+    def _show_region_outline_on_a_frame_it_lies_on(self) -> None:
+        frame = self.graphics_widget.img.boundingRect()
+        self.region_outline_item.setVisible(
+            self._region_outline_wanted and frame.contains(self.region_outline_item.rect())
+        )
 
     def update_contrast_limits(self):
         if self.show_LUT and self.contrastManager and self.contrastManager.acquisition_dtype:
