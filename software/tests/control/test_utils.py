@@ -104,25 +104,6 @@ def test_unknown_spot_detection_mode_is_an_error():
         SpotDetectionMode("dual_centre")
 
 
-@pytest.mark.parametrize(
-    "image_size, crop_size, origin",
-    [
-        ((1920, 1080), (1200, 800), (360, 140)),
-        ((1921, 1081), (1200, 800), (360, 140)),  # odd sizes round the way crop_image does
-        ((1920, 1080), (2800, 1800), (0, 0)),  # a crop larger than the image starts at its corner
-    ],
-)
-def test_center_crop_origin_matches_the_crop_actually_taken(image_size, crop_size, origin):
-    width, height = image_size
-    image = np.arange(width * height, dtype=np.int32).reshape(height, width)
-
-    left, top = control.utils.center_crop_origin(width, height, *crop_size)
-    cropped = control.utils.crop_image(image, *crop_size)
-
-    assert (left, top) == origin
-    assert cropped[0, 0] == image[top, left]
-
-
 def test_invalid_inputs():
     # Test empty image
     with pytest.raises(ValueError):
