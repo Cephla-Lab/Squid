@@ -16680,6 +16680,10 @@ class WarningErrorWidget(QWidget):
     RATE_LIMIT_MAX_MESSAGES = 10  # Max messages per window
     POLL_INTERVAL_MS = 100  # How often to poll handler for new messages
 
+    # The widget shows itself with a first message and hides without one. What holds it shows and hides itself too:
+    # this is emitted whenever the messages change, with has_messages() already up to date.
+    messages_changed = Signal()
+
     def __init__(self, parent=None):
         super().__init__(parent)
         # List of dicts with keys: id, level, logger_name, message, count, datetime
@@ -17051,6 +17055,7 @@ class WarningErrorWidget(QWidget):
 
     def _update_display(self):
         """Update the main widget display."""
+        self.messages_changed.emit()
         if not self._messages:
             self.setVisible(False)
             return

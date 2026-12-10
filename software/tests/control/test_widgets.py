@@ -1690,6 +1690,17 @@ class TestWarningErrorWidgetBasics:
         assert widget.has_messages()
         assert len(widget._messages) == 1
 
+    def test_messages_changed_is_emitted_with_the_first_message_and_when_the_last_one_goes(self, warning_widget):
+        """What holds the widget (the main window's status bar) shows and hides itself on this signal."""
+        widget = warning_widget
+        had_messages = []
+        widget.messages_changed.connect(lambda: had_messages.append(widget.has_messages()))
+
+        widget.add_message(logging.WARNING, "test", "2026-01-23 12:00:00.000 - 123 - test - WARNING - Test message")
+        widget.dismiss_current()
+
+        assert had_messages == [True, False]
+
     def test_add_warning_message(self, warning_widget):
         """Test adding a warning message."""
         widget = warning_widget
