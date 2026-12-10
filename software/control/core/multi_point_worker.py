@@ -1524,7 +1524,7 @@ class MultiPointWorker:
         (its _move_z). The per-FOV caller re-reads the cache itself in acquire_at_position.
         """
         # The controller moves the piezo whenever the scope has one (its _move_z), whichever actuator runs
-        # the stack; so the restore and the settle below must follow the controller, not use_piezo.
+        # the stack; so the restore below must follow the controller, not use_piezo.
         af_moves_piezo = self.laser_auto_focus_controller.piezo is not None
         if restore_on_failure:
             pre_af = self.piezo.position if af_moves_piezo else self.stage.get_pos().z_mm
@@ -1554,11 +1554,8 @@ class MultiPointWorker:
             # Settle as prepare_z_stack does, in both trigger modes: after a partial AF move and its
             # rollback the next exposure must not start before the actuator has settled.
             self._sleep(squid.stage.utils.z_stabilization_time_s())
-        elif af_moves_piezo:
-            # Every way through the controller moved the piezo (the closed-loop correction, its revert after a
-            # failed verification, the open-loop region offset) and the controller waits for none of them;
-            # the next light is this FOV's first exposure, or the stack move before it: the mover waits.
-            self._sleep(self._piezo_settle_s())
+        # The controller settles every piezo move it makes before the next frame (the correction before its
+        # verification image, the return after a failure, the open-loop region offset): nothing is owed here.
         if restore_on_failure and self.use_piezo:
             self.z_piezo_um = self.piezo.position
         return af_succeeded
@@ -1621,7 +1618,7 @@ class MultiPointWorker:
             # has no z to move, and on a stage + piezo system a stage move here was never undone.
             self.z_piezo_um -= self.deltaZ * 1000 * _z_steps_below_center(self.NZ)
             self.piezo.move_to(self.z_piezo_um)
-            self._sleep(self._piezo_settle_s())
+            self._sleep(self._piezo_settle_s(before_laser_af=self._characterization_capture_follows()))
         else:
             self.stage.move_z(-self.deltaZ * _z_steps_below_center(self.NZ))
             self._sleep(squid.stage.utils.z_stabilization_time_s())
@@ -1951,8 +1948,9 @@ class MultiPointWorker:
         comes on the camera's strobe time after the trigger edge (a rolling shutter's readout; nothing, or only
         the trigger latency, under global reset). Every other next light comes on at once and gets the whole
         MULTIPOINT_PIEZO_DELAY_MS: a software-triggered exposure (the light is on before the trigger), a
-        confocal scan the scan unit runs and triggers the camera from, continuous illumination, and the laser
-        AF measurement (before_laser_af) a Z FIRST re-anchor makes right after the move back to the stack start.
+        confocal scan the scan unit runs and triggers the camera from, continuous illumination, and a frame of
+        the laser AF camera (before_laser_af): the measurement a Z FIRST re-anchor makes right after the move
+        back to the stack start, or the characterization capture of the next z level.
         """
         controller_strobes_the_next_light = (
             not before_laser_af
@@ -1961,6 +1959,11 @@ class MultiPointWorker:
         )
         light_on_delay_ms = self.camera.get_strobe_time() if controller_strobes_the_next_light else 0.0
         return control.piezo.settle_time_s(light_on_delay_ms=light_on_delay_ms)
+
+    def _characterization_capture_follows(self) -> bool:
+        """Laser-AF characterization saves a frame of the laser AF camera at every z level before the main camera
+        exposes (_begin_z_level), and the controller turns the AF laser on at once for it."""
+        return bool(self.laser_auto_focus_controller and self.laser_auto_focus_controller.characterization_mode)
 
     def _sleep(self, sec):
         time_to_sleep = max(sec, 1e-6)
@@ -2131,7 +2134,7 @@ class MultiPointWorker:
         if self.use_piezo:
             self.z_piezo_um += self.deltaZ * 1000
             self.piezo.move_to(self.z_piezo_um)
-            self._sleep(self._piezo_settle_s())
+            self._sleep(self._piezo_settle_s(before_laser_af=self._characterization_capture_follows()))
         else:
             self.stage.move_z(self.deltaZ)
             self._sleep(squid.stage.utils.z_stabilization_time_s())
