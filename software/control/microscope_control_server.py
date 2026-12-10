@@ -292,6 +292,8 @@ class MicroscopeControlServer:
         self._server_socket: Optional[socket.socket] = None
         self._running = False
         self._thread: Optional[threading.Thread] = None
+        # start() and stop() take turns: the look at the state and its change are one step
+        self._start_lock = threading.Lock()
         self._python_exec_enabled = False  # Disabled by default for security
         self._connection_semaphore = threading.Semaphore(MAX_CONNECTIONS)
 
@@ -303,44 +305,56 @@ class MicroscopeControlServer:
                 self._commands[command_name] = method
 
     def start(self):
-        """Start the control server in a background thread."""
-        if self._running:
-            self._log.warning("Control server is already running")
-            return
-
-        self._running = True
-        self._thread = threading.Thread(target=self._run_server, daemon=True, name="MicroscopeControlServer")
-        self._thread.start()
+        """Start the control server: take its port, then serve it in a background thread. When this returns, the
+        server listens. Raises OSError when the port cannot be taken (a different program has it): the server then
+        does not run, and is_running() says so. A start of a server that runs does nothing."""
+        with self._start_lock:
+            if self._running:
+                self._log.warning("Control server is already running")
+                return
+            server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                server_socket.bind((self.host, self.port))
+                server_socket.listen(5)
+                server_socket.settimeout(1.0)  # Allow periodic check of _running flag
+            except OSError:
+                server_socket.close()
+                raise
+            self._server_socket = server_socket
+            self._running = True
+            self._thread = threading.Thread(
+                target=self._run_server, args=(server_socket,), daemon=True, name="MicroscopeControlServer"
+            )
+            self._thread.start()
         self._log.info(f"Microscope control server started on {self.host}:{self.port}")
 
     def stop(self):
         """Stop the control server."""
-        self._running = False
-        if self._server_socket:
+        with self._start_lock:
+            self._running = False
+            server_socket, self._server_socket = self._server_socket, None
+            thread = self._thread
+        if server_socket:
             try:
-                self._server_socket.close()
+                server_socket.close()
             except Exception:
                 pass  # Ignore errors during socket cleanup on shutdown
-        if self._thread:
-            self._thread.join(timeout=2.0)
+        if thread:
+            thread.join(timeout=2.0)
         self._log.info("Microscope control server stopped")
 
     def is_running(self) -> bool:
         """Check if the control server is currently running."""
         return self._running
 
-    def _run_server(self):
-        """Main server loop - runs in background thread."""
+    def _run_server(self, server_socket: socket.socket):
+        """Main server loop - runs in background thread. It serves the socket that its start() made, and ends
+        when the server stops or has a different socket (a stop and a new start)."""
         try:
-            self._server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            self._server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            self._server_socket.bind((self.host, self.port))
-            self._server_socket.listen(5)
-            self._server_socket.settimeout(1.0)  # Allow periodic check of _running flag
-
-            while self._running:
+            while self._running and self._server_socket is server_socket:
                 try:
-                    client_socket, address = self._server_socket.accept()
+                    client_socket, address = server_socket.accept()
                     self._log.debug(f"Connection from {address}")
                     # Limit concurrent connections to prevent resource exhaustion
                     if self._connection_semaphore.acquire(blocking=False):
@@ -362,8 +376,7 @@ class MicroscopeControlServer:
         except Exception as e:
             self._log.error(f"Server error: {e}")
         finally:
-            if self._server_socket:
-                self._server_socket.close()
+            server_socket.close()
 
     def _execute(self, command: str, params: dict) -> dict:
         """Run one command and return the response dict."""
