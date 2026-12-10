@@ -1321,13 +1321,9 @@ class SciMicroscopyLEDArray:
 
 
 class SciMicroscopyLEDArray_Simulation:
-    """Wrapper for communicating with SciMicroscopy over serial"""
+    """In-memory stand-in for SciMicroscopyLEDArray. Opens no serial port."""
 
     def __init__(self, SN, array_distance=50, turn_on_delay=0.03):
-        """
-        Provide serial number
-        """
-        self.serial_connection.open_ser()
         self.check_about()
         self.set_distance(array_distance)
         self.set_brightness(1)
@@ -1443,21 +1439,11 @@ class CellX:
 
 
 class CellX_Simulation:
-    """Wrapper for communicating with LDI over serial"""
+    """In-memory stand-in for CellX. Opens no serial port (it used to look the SN up and open it)."""
 
     def __init__(self, SN=""):
-        self.serial_connection = SerialDevice(
-            SN=SN,
-            baudrate=115200,
-            bytesize=serial.EIGHTBITS,
-            stopbits=serial.STOPBITS_ONE,
-            parity=serial.PARITY_NONE,
-            xonxoff=False,
-            rtscts=False,
-            dsrdtr=False,
-        )
-        self.serial_connection.open_ser()
         self.power = {}
+        self.modulation = {}
 
     def turn_on(self, channel):
         pass
@@ -1477,9 +1463,7 @@ class CellX_Simulation:
     def set_modulation(self, channel, modulation):
         if modulation not in CellX.VALID_MODULATIONS:
             raise ValueError(f"modulation '{modulation}' not in valid choices: {CellX.VALID_MODULATIONS}")
-        self.serial_connection.write_and_check(
-            "SOUR" + str(channel) + "AM:" + modulation + "\r", "OK", read_delay=0.01, print_response=False
-        )
+        self.modulation[channel] = modulation
 
     def close(self):
         pass

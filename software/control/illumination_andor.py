@@ -28,7 +28,7 @@ from dataclasses import dataclass, field
 from enum import IntEnum
 from typing import Dict, Optional, Tuple
 
-import hid
+from control.lazy_hid import hid  # imported on first use: importing hidapi starts libusb
 
 import squid.logging
 from control.lighting import (

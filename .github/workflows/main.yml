@@ -41,12 +41,9 @@ jobs:
       - name: Run the setup script for Ubuntu ${{ matrix.ubuntu }}
         run: ./setup_${{ matrix.ubuntu }}.sh -r=${{ github.workspace }}
         working-directory: ./software
-      - name: "Copy a valid config into the repo software root"
-        run: |
-          cp configurations/configuration_Squid+.ini .
-          # Disable memory profiling in CI to avoid fork+threads deadlock issue
-          sed -i '/^\[GENERAL\]/a enable_memory_profiling = false' configuration_Squid+.ini
-        working-directory: ./software
+      # No machine .ini is copied into software/: the tests load a hardware-free copy of
+      # configurations/configuration_Squid+.ini (memory profiling off) through SQUID_MACHINE_CONFIG,
+      # set up in tests/conftest.py -- see tests/hardware_safety.py.
       - name: "Populate illumination_channel_config from .example template"
         # The illumination channel config is gitignored but required for
         # default-profile config generation. Other machine_configs templates

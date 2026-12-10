@@ -371,6 +371,18 @@ def test_positional_arguments_keep_their_places(fake):
     assert use_encoders.kind is inspect.Parameter.KEYWORD_ONLY  # the encoder setting only by name
 
 
+def _build_with_only_the_prior_real(monkeypatch):
+    """A microscope whose Prior stage is the real class (on the fake port) and everything else simulated per
+    component. simulated=True would not do: a simulated microscope never builds the real Prior stage."""
+    import control._def
+    import control.microscope
+
+    for component in ("CAMERA", "MICROCONTROLLER", "SPINNING_DISK", "FILTER_WHEEL", "OBJECTIVE_CHANGER"):
+        monkeypatch.setattr(control._def, f"SIMULATE_{component}", True)
+    monkeypatch.setattr(control._def, "SIMULATE_LASER_AF_CAMERA", True)
+    return control.microscope.Microscope.build_from_global_config(simulated=False)
+
+
 def test_microscope_build_passes_the_ini_encoder_setting(fake, monkeypatch):
     import control._def
     import control.microscope
@@ -378,7 +390,7 @@ def test_microscope_build_passes_the_ini_encoder_setting(fake, monkeypatch):
     monkeypatch.setattr(control._def, "USE_PRIOR_STAGE", True)
     monkeypatch.setattr(control._def, "PRIOR_STAGE_SN", "FAKE_SN")
     monkeypatch.setattr(control._def, "PRIOR_STAGE_USE_ENCODERS", False)
-    scope = control.microscope.Microscope.build_from_global_config(simulated=True)
+    scope = _build_with_only_the_prior_real(monkeypatch)
     try:
         assert {"SENCODER,X,0", "SENCODER,Y,0"} <= set(fake["fake"].commands)
         assert scope.stage.encoder_axes == 0
@@ -394,7 +406,7 @@ def test_microscope_build_passes_ini_speed_to_prior_stage(fake, monkeypatch):
     monkeypatch.setattr(control._def, "PRIOR_STAGE_SN", "FAKE_SN")
     monkeypatch.setattr(control._def, "PRIOR_STAGE_MAX_SPEED", 500)
     monkeypatch.setattr(control._def, "PRIOR_STAGE_ACCELERATION", 300)
-    scope = control.microscope.Microscope.build_from_global_config(simulated=True)
+    scope = _build_with_only_the_prior_real(monkeypatch)
     try:
         assert isinstance(scope.stage, squid.stage.prior.PriorStage)
         assert fake["fake"].sms == 500
@@ -624,7 +636,7 @@ def test_microscope_build_passes_the_ini_ceilings_to_prior_stage(fake, monkeypat
     monkeypatch.setattr(control._def, "PRIOR_STAGE_ACCELERATION", 250)
     monkeypatch.setattr(control._def, "PRIOR_STAGE_MAX_SPEED_LIMIT", 200)
     monkeypatch.setattr(control._def, "PRIOR_STAGE_ACCELERATION_LIMIT", 500)
-    scope = control.microscope.Microscope.build_from_global_config(simulated=True)
+    scope = _build_with_only_the_prior_real(monkeypatch)
     try:
         assert (scope.stage.max_speed_limit, scope.stage.acceleration_limit) == (200, 500)
         assert (fake["fake"].sms, fake["fake"].sas) == (200, 250)

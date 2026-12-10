@@ -94,7 +94,9 @@ def run_def(
             """
         )
     )
-    env = {**os.environ, "PYTHONPATH": str(SOFTWARE_DIR)}
+    # The machine .ini is the one written above: the suite's own (SQUID_MACHINE_CONFIG, tests/hardware_safety.py)
+    # would otherwise be inherited, and _def loads that instead of searching the working directory.
+    env = {**os.environ, "PYTHONPATH": str(SOFTWARE_DIR), "SQUID_MACHINE_CONFIG": str(work / "configuration_test.ini")}
     proc = subprocess.run(
         [sys.executable, "-c", "\n".join(lines)],
         cwd=work,

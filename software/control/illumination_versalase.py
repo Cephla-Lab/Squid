@@ -27,7 +27,7 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Dict, List, Optional
 
-import hid
+from control.lazy_hid import hid  # imported on first use: importing hidapi starts libusb
 
 import control.versalase_guard
 from control.lighting import CHANNEL_GROUPS, IntensityControlMode, ShutterControlMode, channel_group_for
