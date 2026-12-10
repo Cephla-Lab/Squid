@@ -556,6 +556,30 @@ class SequencerProgram(_Replaceable):
                     f"camera_mask 0b{channel.camera_mask:b} selects a camera the program does not configure "
                     f"({self.n_cameras} cameras)",
                 )
+            if channel.filter_wheel != NONE_ID and not 0 <= channel.filter_wheel < N_AXES:
+                raise ProgramValidationError(
+                    SeqError.BAD_CHANNEL, i, f"filter_wheel {channel.filter_wheel} must be 0..{N_AXES - 1} or NONE_ID"
+                )
+            if channel.intensity_dac != NONE_ID and not 0 <= channel.intensity_dac < N_DACS:
+                raise ProgramValidationError(
+                    SeqError.BAD_CHANNEL, i, f"intensity_dac {channel.intensity_dac} must be 0..{N_DACS - 1} or NONE_ID"
+                )
+            if self.loop.stack_axis_type == StackAxisType.NONE and channel.z_offset != 0:
+                raise ProgramValidationError(SeqError.BAD_CHANNEL, i, "channel z_offset needs a stack axis")
+            # A piezo stack lives on a DAC too, and the firmware's PREP writes the stack target before the
+            # intensity pre-arm: on the same DAC the intensity would replace the layer's position.
+            if (
+                self.loop.stack_axis_type == StackAxisType.PIEZO
+                and channel.intensity_dac != NONE_ID
+                and channel.intensity_dac == self.loop.stack_axis_id
+            ):
+                raise ProgramValidationError(
+                    SeqError.BAD_CHANNEL,
+                    i,
+                    f"intensity_dac {channel.intensity_dac} is the piezo stack DAC: the intensity pre-arm would "
+                    "overwrite the layer's stack target",
+                )
+            # After the channel's own fields, as in seq::validate(), so both sides name the same first fault.
             # Every deadline the engine derives from one exposure lies lead + strobe + exposure + readout
             # past the trigger (seq_engine.cpp schedule_exposures): the SUM has to respect the bound as
             # well as each term, or the wrap-safe comparisons break for that frame. And a TTL channel
@@ -581,29 +605,6 @@ class SequencerProgram(_Replaceable):
                     i,
                     f"channel {i} lights a TTL port for cameras with different strobe delays {sorted(strobe_delays)}: "
                     "one shared illumination needs one strobe delay",
-                )
-            if channel.filter_wheel != NONE_ID and not 0 <= channel.filter_wheel < N_AXES:
-                raise ProgramValidationError(
-                    SeqError.BAD_CHANNEL, i, f"filter_wheel {channel.filter_wheel} must be 0..{N_AXES - 1} or NONE_ID"
-                )
-            if channel.intensity_dac != NONE_ID and not 0 <= channel.intensity_dac < N_DACS:
-                raise ProgramValidationError(
-                    SeqError.BAD_CHANNEL, i, f"intensity_dac {channel.intensity_dac} must be 0..{N_DACS - 1} or NONE_ID"
-                )
-            if self.loop.stack_axis_type == StackAxisType.NONE and channel.z_offset != 0:
-                raise ProgramValidationError(SeqError.BAD_CHANNEL, i, "channel z_offset needs a stack axis")
-            # A piezo stack lives on a DAC too, and the firmware's PREP writes the stack target before the
-            # intensity pre-arm: on the same DAC the intensity would replace the layer's position.
-            if (
-                self.loop.stack_axis_type == StackAxisType.PIEZO
-                and channel.intensity_dac != NONE_ID
-                and channel.intensity_dac == self.loop.stack_axis_id
-            ):
-                raise ProgramValidationError(
-                    SeqError.BAD_CHANNEL,
-                    i,
-                    f"intensity_dac {channel.intensity_dac} is the piezo stack DAC: the intensity pre-arm would "
-                    "overwrite the layer's stack target",
                 )
 
         # Anything still out of range is a field that does not fit its wire type.

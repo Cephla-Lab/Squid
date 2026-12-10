@@ -58,6 +58,9 @@ class RecordingSerial(AbstractCephlaMicroSerial):
         self.firmware_version = firmware_version
         self.status = status
         self.sequencer = sequencer
+        # A SeqError: the program's SEQ_COMMIT alone is refused with it, every SEQ_WRITE before it taken, as the
+        # firmware refuses a program it validates at the commit (seq::validate()).
+        self.refuse_commit = None
         self.flags = (1 << SEQ_FLAG_STATUS) if sequencer else 0
         self.theta = 0
         self.commands = []
@@ -78,6 +81,9 @@ class RecordingSerial(AbstractCephlaMicroSerial):
                 # in the status bytes of the same packet.
                 status = CMD_EXECUTION_STATUS.CMD_EXECUTION_ERROR
                 theta = status_as_theta(sp.SeqState.IDLE, sp.SeqError.BAD_PROGRAM)
+            elif self.refuse_commit is not None and command[1] == CMD_SET.SEQ_COMMIT:
+                status = CMD_EXECUTION_STATUS.CMD_EXECUTION_ERROR
+                theta = status_as_theta(sp.SeqState.IDLE, self.refuse_commit)
             self._buffer.extend(
                 SimSerial.response_bytes_for(
                     data[0],
@@ -485,27 +491,42 @@ class TestSequencerFailureReporting:
         assert "BAD_PROGRAM" in str(exc.value)
         assert exc.value.recoverable  # refused before acting: safe to resend
 
-    def test_a_flat_program_refused_with_bad_stack_axis_names_the_firmware_as_the_remedy(self, mcu_and_serial):
+    @staticmethod
+    def _refuse_with_bad_stack_axis(serial, at: str) -> None:
+        """Old firmware takes every SEQ_WRITE and refuses the program at its SEQ_COMMIT, where it validates; a
+        link that fails answers the first write. The hint has to come with either."""
+        if at == "commit":
+            serial.refuse_commit = sp.SeqError.BAD_STACK_AXIS
+        else:
+            serial.theta = status_as_theta(sp.SeqState.IDLE, sp.SeqError.BAD_STACK_AXIS)
+            serial.status = CMD_EXECUTION_STATUS.CMD_EXECUTION_ERROR
+
+    @pytest.mark.parametrize("refused_at", ["commit", "first write"])
+    def test_a_flat_program_refused_with_bad_stack_axis_names_the_firmware_as_the_remedy(
+        self, mcu_and_serial, refused_at
+    ):
         """Sequencer firmware from before StackAxisType.NONE answers BAD_STACK_AXIS to every flat program, which
         the host's own validate() admitted. The refusal alone does not say why; the host adds the remedy."""
         mcu, serial = mcu_and_serial
-        serial.theta = status_as_theta(sp.SeqState.IDLE, sp.SeqError.BAD_STACK_AXIS)
-        serial.status = CMD_EXECUTION_STATUS.CMD_EXECUTION_ERROR
+        self._refuse_with_bad_stack_axis(serial, refused_at)
 
         with pytest.raises(CommandAborted) as exc:
             mcu.seq_upload(flat_program())
 
+        if refused_at == "commit":  # the whole program went over the wire before the firmware answered
+            assert len(serial.commands_of_type(CMD_SET.SEQ_WRITE)) == len(list(flat_program().words()))
+            assert len(program_commits(serial)) == 1
         assert "BAD_STACK_AXIS" in str(exc.value)
         assert "predates the flat (NONE) stack axis" in str(exc.value) and "flash" in str(exc.value)
         assert exc.value.recoverable and exc.value.seq_status.error == sp.SeqError.BAD_STACK_AXIS
         with pytest.raises(CommandAborted, match="predates"):  # a later wait tells the same story
             mcu.wait_till_operation_is_completed()
 
-    def test_a_piezo_program_refused_with_bad_stack_axis_gets_no_firmware_hint(self, mcu_and_serial):
+    @pytest.mark.parametrize("refused_at", ["commit", "first write"])
+    def test_a_piezo_program_refused_with_bad_stack_axis_gets_no_firmware_hint(self, mcu_and_serial, refused_at):
         """The hint is for the one refusal the program cannot explain; a piezo program's BAD_STACK_AXIS is its own."""
         mcu, serial = mcu_and_serial
-        serial.theta = status_as_theta(sp.SeqState.IDLE, sp.SeqError.BAD_STACK_AXIS)
-        serial.status = CMD_EXECUTION_STATUS.CMD_EXECUTION_ERROR
+        self._refuse_with_bad_stack_axis(serial, refused_at)
 
         with pytest.raises(CommandAborted) as exc:
             mcu.seq_upload(golden_program())

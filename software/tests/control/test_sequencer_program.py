@@ -499,6 +499,19 @@ class TestFlatGolden:
             program.validate()
         assert (exc.value.error, exc.value.detail) == (SeqError.BAD_CHANNEL, 1)
 
+    def test_a_channel_z_offset_is_named_before_an_over_bound_deadline_as_the_firmware_names_it(self):
+        # seq::validate() checks a channel's own fields (filter wheel, intensity DAC, the flat z offset) before the
+        # deadline sum of its exposure; the host names the same first fault, so the two refusals agree.
+        camera = flat_program().cameras[0].replace(strobe_delay_us=sp.MAX_DURATION_US // 2, readout_time_us=2)
+        first, second = flat_program().channels
+        offset_and_long = first.replace(exposure_us=sp.MAX_DURATION_US // 2, z_offset=1)
+        with pytest.raises(ProgramValidationError) as exc:
+            flat_program().replace(channels=(offset_and_long, second), cameras=(camera,)).validate()
+        assert (exc.value.error, exc.value.detail) == (SeqError.BAD_CHANNEL, 0)
+        with pytest.raises(ProgramValidationError) as exc:  # the offset gone, the deadline is the fault
+            flat_program().replace(channels=(offset_and_long.replace(z_offset=0), second), cameras=(camera,)).validate()
+        assert (exc.value.error, exc.value.detail) == (SeqError.BAD_DURATION, 0)
+
     def test_check_stack_range_is_a_no_op_for_a_flat_program(self):
         flat_program().check_stack_range(10**9)
         flat_program().check_stack_range(-7)

@@ -2,6 +2,8 @@
 up front into one MCU program; when a burst may run at all; and when a finished burst may be saved.
 """
 
+from unittest.mock import MagicMock
+
 import pytest
 
 from control.core.sequenced_acquisition import (
@@ -227,6 +229,35 @@ def test_a_hand_built_piezo_plan_needs_the_piezo_range():
     with pytest.raises(ValueError, match="piezo range"):
         StackPlan(StackAxisType.PIEZO, None, False)
     assert StackPlan(StackAxisType.NONE, None, False).piezo_range_um is None  # a flat plan without a piezo is fine
+
+
+def test_a_plan_for_an_axis_without_conversions_is_refused():
+    """Every conversion of the plan is the piezo's; a stepper stack axis must not fall through to them."""
+    with pytest.raises(ValueError, match="STEPPER"):
+        StackPlan(StackAxisType.STEPPER, None, False)
+
+
+def test_the_laser_af_region_offset_a_flat_burst_follows_is_settled_by_the_controller(monkeypatch):
+    """A flat program sends z_settle_us = 0 (StackPlan.settle_us): the one settle between a FOV's open-loop
+    laser-AF region offset and the burst's first exposure is the laser AF controller's own, which #885 adds
+    (apply_relative_offset_um waits MULTIPOINT_PIEZO_DELAY_MS with a piezo). On a base without #885 this test is
+    red: this branch must not merge before it."""
+    import control._def
+    import control.core.laser_auto_focus_controller as laf
+
+    events = []
+    monkeypatch.setattr(laf.time, "sleep", lambda seconds: events.append(("sleep", seconds)))
+    piezo = MagicMock()
+    piezo.move_relative.side_effect = lambda um: events.append(("move", um))
+    live_controller = MagicMock()
+    live_controller.microscope.config_repo.current_profile = None  # nothing cached to load
+    controller = laf.LaserAutofocusController(
+        microcontroller=MagicMock(), camera=MagicMock(), liveController=live_controller, stage=MagicMock(), piezo=piezo
+    )
+
+    controller.apply_relative_offset_um(3.0)
+
+    assert events == [("move", 3.0), ("sleep", control._def.MULTIPOINT_PIEZO_DELAY_MS / 1000)]
 
 
 def test_flat_stack_start_is_zero_and_a_piezo_start_converts():

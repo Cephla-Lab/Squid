@@ -151,6 +151,9 @@ class StackPlan:
     piezo_flip: bool
 
     def __post_init__(self) -> None:
+        if self.axis not in (StackAxisType.PIEZO, StackAxisType.NONE):
+            # Every conversion below is the piezo's; an axis they do not know must not fall through to them.
+            raise ValueError(f"a stack plan has no conversions for the {self.axis.name} stack axis")
         if self.axis is StackAxisType.PIEZO and self.piezo_range_um is None:
             raise ValueError("a piezo stack plan needs the piezo range")
 
@@ -175,8 +178,8 @@ class StackPlan:
 
     def settle_us(self, z_settle_ms: float) -> int:
         """The program's settle for the moves the program makes: the piezo settle before every layer for PIEZO,
-        0 for NONE, which moves nothing. A piezo the host moved before the burst (laser AF) is the host's to
-        settle, and the worker does (its _piezo_settle_s after every piezo move), with or without a piezo here."""
+        0 for NONE, which moves nothing. A piezo moved before the burst is its mover's to settle: the laser AF
+        controller settles its own moves (the region offset included), the worker its own (_piezo_settle_s)."""
         if self.axis is StackAxisType.NONE:
             return 0
         return round(z_settle_ms * 1000)
