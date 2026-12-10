@@ -12,6 +12,7 @@ import pandas as pd
 
 from control._def import *
 import control._def
+import control.piezo
 from control import utils
 from control.slack_notifier import TimepointStats, AcquisitionStats
 from control.core.auto_focus_controller import AutoFocusController
@@ -859,7 +860,7 @@ class MultiPointWorker:
         if self.piezo_z_range_um is not None:
             piezo_min_um, piezo_max_um = self.piezo_z_range_um
             self.piezo.move_to(piezo_max_um if self.z_stacking_config == "FROM TOP" else piezo_min_um)
-            self._sleep(MULTIPOINT_PIEZO_DELAY_MS / 1000)
+            self._sleep(control._def.MULTIPOINT_PIEZO_DELAY_MS / 1000)
 
         self.z_pos = self.stage.get_pos().z_mm  # zpos at the beginning of the scan
 
@@ -1320,9 +1321,10 @@ class MultiPointWorker:
                 if self.abort_requested_fn():
                     break
                 if config_idx > 0:
-                    self._move_z_to_stack_start(stack_start)
+                    re_anchor = self.laser_af_per_stack and self.do_reflection_af
+                    self._move_z_to_stack_start(stack_start, before_laser_af=re_anchor)
                     z_steps_taken = 0
-                    if self.laser_af_per_stack and self.do_reflection_af:
+                    if re_anchor:
                         if self.abort_requested_fn():
                             break
                         af_succeeded = self._re_anchor_before_stack(config, region_id, fov, af_succeeded)
@@ -1521,10 +1523,10 @@ class MultiPointWorker:
         piezo cache is re-read on every outcome, since the laser AF controller moves the piezo directly
         (its _move_z). The per-FOV caller re-reads the cache itself in acquire_at_position.
         """
+        # The controller moves the piezo whenever the scope has one (its _move_z), whichever actuator runs
+        # the stack; so the restore below must follow the controller, not use_piezo.
+        af_moves_piezo = self.laser_auto_focus_controller.piezo is not None
         if restore_on_failure:
-            # The controller moves the piezo whenever the scope has one (its _move_z), whichever actuator runs
-            # the stack; so the restore must follow the controller, not use_piezo.
-            af_moves_piezo = getattr(self.laser_auto_focus_controller, "piezo", None) is not None
             pre_af = self.piezo.position if af_moves_piezo else self.stage.get_pos().z_mm
         try:
             target_um = self.region_laser_af_offsets.get(region_id, 0.0)
@@ -1543,19 +1545,19 @@ class MultiPointWorker:
             )
             self._save_laser_af_diagnostic(region_id, fov, channel_name)  # best effort: never blocks the restore
             af_succeeded = False
-        if restore_on_failure:
-            if not af_succeeded:
-                if af_moves_piezo:
-                    self.piezo.move_to(pre_af)
-                    if self.liveController.trigger_mode == TriggerMode.SOFTWARE:
-                        self._sleep(MULTIPOINT_PIEZO_DELAY_MS / 1000)
-                else:
-                    self.stage.move_z_to(pre_af)
-                # Settle as prepare_z_stack does, in both trigger modes: after a partial AF move and its
-                # rollback the next exposure must not start before the actuator has settled.
-                self._sleep(squid.stage.utils.z_stabilization_time_s())
-            if self.use_piezo:
-                self.z_piezo_um = self.piezo.position
+        if restore_on_failure and not af_succeeded:
+            if af_moves_piezo:
+                self.piezo.move_to(pre_af)
+                self._sleep(self._piezo_settle_s())
+            else:
+                self.stage.move_z_to(pre_af)
+            # Settle as prepare_z_stack does, in both trigger modes: after a partial AF move and its
+            # rollback the next exposure must not start before the actuator has settled.
+            self._sleep(squid.stage.utils.z_stabilization_time_s())
+        # The controller settles every piezo move it makes before the next frame (the correction before its
+        # verification image, the return after a failure, the open-loop region offset): nothing is owed here.
+        if restore_on_failure and self.use_piezo:
+            self.z_piezo_um = self.piezo.position
         return af_succeeded
 
     def _save_laser_af_diagnostic(self, region_id, fov, channel_name=None) -> None:
@@ -1616,8 +1618,7 @@ class MultiPointWorker:
             # has no z to move, and on a stage + piezo system a stage move here was never undone.
             self.z_piezo_um -= self.deltaZ * 1000 * _z_steps_below_center(self.NZ)
             self.piezo.move_to(self.z_piezo_um)
-            if self.liveController.trigger_mode == TriggerMode.SOFTWARE:
-                self._sleep(MULTIPOINT_PIEZO_DELAY_MS / 1000)
+            self._sleep(self._piezo_settle_s())
         else:
             self.stage.move_z(-self.deltaZ * _z_steps_below_center(self.NZ))
             self._sleep(squid.stage.utils.z_stabilization_time_s())
@@ -1648,8 +1649,7 @@ class MultiPointWorker:
             # the hardware never reached, biasing every subsequent z_stack step.
             self.piezo.move_to(clamped)
             self.z_piezo_um = clamped
-            if self.liveController.trigger_mode == TriggerMode.SOFTWARE:
-                self._sleep(MULTIPOINT_PIEZO_DELAY_MS / 1000)
+            self._sleep(self._piezo_settle_s())
             self._log.info(
                 f"[z-offset] moved {actual_delta_um:+.2f} µm via piezo; piezo at {self.z_piezo_um:.2f} µm, "
                 f"actual stage z = {self.stage.get_pos().z_mm:.5f} mm"
@@ -1941,6 +1941,34 @@ class MultiPointWorker:
         if self.liveController.trigger_mode == TriggerMode.SOFTWARE:
             self.liveController.turn_off_illumination()
 
+    def _piezo_settle_s(self, *, before_laser_af: bool = False) -> float:
+        """The wait a piezo move owes before the next light comes on, net of what the trigger path provides.
+
+        Only one path provides anything: a hardware-triggered exposure the controller strobes, where the light
+        comes on the camera's strobe time after the trigger edge (a rolling shutter's readout; nothing, or only
+        the trigger latency, under global reset). Every other next light comes on at once and gets the whole
+        MULTIPOINT_PIEZO_DELAY_MS: a software-triggered exposure (the light is on before the trigger), a
+        confocal scan the scan unit runs and triggers the camera from, continuous illumination, and a frame of
+        the laser AF camera: the measurement a Z FIRST re-anchor makes right after the move back to the stack
+        start (before_laser_af), or the characterization capture of every z level, which can follow any move of
+        the stack path (so in that mode no move gets the strobe credit).
+        """
+        controller_strobes_the_next_light = (
+            not before_laser_af
+            and not self._characterization_capture_follows()
+            and self.liveController.trigger_mode == TriggerMode.HARDWARE
+            and not self._scan_unit_triggers_camera()
+        )
+        light_on_delay_ms = self.camera.get_strobe_time() if controller_strobes_the_next_light else 0.0
+        return control.piezo.settle_time_s(light_on_delay_ms=light_on_delay_ms)
+
+    def _characterization_capture_follows(self) -> bool:
+        """Laser-AF characterization saves a frame of the laser AF camera at every z level before the main camera
+        exposes (_begin_z_level), and the controller turns the AF laser on at once for it. It can follow a stack
+        step, the From Center half stack or a channel offset: every piezo move in that mode waits the whole delay
+        (a later channel's stack in Z FIRST has no capture, and waits it too; the mode is a diagnostic)."""
+        return bool(self.laser_auto_focus_controller and self.laser_auto_focus_controller.characterization_mode)
+
     def _sleep(self, sec):
         time_to_sleep = max(sec, 1e-6)
         # self._log.debug(f"Sleeping for {time_to_sleep} [s]")
@@ -2110,26 +2138,23 @@ class MultiPointWorker:
         if self.use_piezo:
             self.z_piezo_um += self.deltaZ * 1000
             self.piezo.move_to(self.z_piezo_um)
-            if (
-                self.liveController.trigger_mode == TriggerMode.SOFTWARE
-            ):  # for hardware trigger, delay is in waiting for the last row to start exposure
-                self._sleep(MULTIPOINT_PIEZO_DELAY_MS / 1000)
+            self._sleep(self._piezo_settle_s())
         else:
             self.stage.move_z(self.deltaZ)
             self._sleep(squid.stage.utils.z_stabilization_time_s())
 
-    def _move_z_to_stack_start(self, stack_start: float):
+    def _move_z_to_stack_start(self, stack_start: float, *, before_laser_af: bool = False):
         """Return to the first z level of the stack (z-first order, between channels).
 
         An absolute move to the recorded start (piezo um, or stage mm): a relative move back would not
         exactly undo the stack's steps, since the stage rounds each move to whole microsteps, and the
-        error would build up channel after channel.
+        error would build up channel after channel. before_laser_af: a per-stack re-anchor follows, so the
+        next light is the AF laser and the piezo settle cannot be netted against the camera's strobe.
         """
         if self.use_piezo:
             self.z_piezo_um = stack_start
             self.piezo.move_to(self.z_piezo_um)
-            if self.liveController.trigger_mode == TriggerMode.SOFTWARE:
-                self._sleep(MULTIPOINT_PIEZO_DELAY_MS / 1000)
+            self._sleep(self._piezo_settle_s(before_laser_af=before_laser_af))
         else:
             self.stage.move_z_to(stack_start)
             self._sleep(squid.stage.utils.z_stabilization_time_s())
@@ -2145,9 +2170,6 @@ class MultiPointWorker:
         if self.use_piezo:
             self.z_piezo_um = self.z_piezo_um + self.deltaZ * 1000 * steps_to_start
             self.piezo.move_to(self.z_piezo_um)
-            if (
-                self.liveController.trigger_mode == TriggerMode.SOFTWARE
-            ):  # for hardware trigger, delay is in waiting for the last row to start exposure
-                self._sleep(MULTIPOINT_PIEZO_DELAY_MS / 1000)
+            self._sleep(self._piezo_settle_s())
         else:
             self.stage.move_z(self.deltaZ * steps_to_start)

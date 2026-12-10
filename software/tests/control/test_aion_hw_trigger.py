@@ -542,6 +542,9 @@ def test_piezo_stack_undoes_only_the_steps_taken(stacking, steps_taken, expected
         z_stacking_config=stacking,
         piezo=PiezoStub(),
         liveController=types.SimpleNamespace(trigger_mode=TriggerMode.HARDWARE),
+        # The move settles the piezo afterwards (test_MultiPointWorker_piezo_settle.py); this test is about where it goes.
+        _piezo_settle_s=lambda: 0.0,
+        _sleep=lambda s: None,
     )
     MultiPointWorker.move_z_back_after_stack(worker, steps_taken)
     assert worker.piezo.moves == [pytest.approx(expected_um)]
