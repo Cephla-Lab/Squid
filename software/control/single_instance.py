@@ -14,8 +14,10 @@ import os
 os.environ["QT_API"] = "pyqt6"
 
 import getpass
+import time
 from typing import NamedTuple, Optional
 
+import psutil
 from qtpy.QtCore import QDir, QLockFile
 
 
@@ -38,8 +40,23 @@ def _default_lock_path() -> str:
     return os.path.join(QDir.tempPath(), f"squid-{getpass.getuser()}.lock")
 
 
-def acquire_single_instance_lock(lock_path: Optional[str] = None) -> LockAcquireResult:
+# A Squid that crashed is gone, but on Linux its image-saving processes (forked, so they share its lock) hold the lock
+# until they have finished their current image and ended: how long a new Squid waits for them.
+DEAD_HOLDER_WAIT_S = 30.0
+RETRY_INTERVAL_S = 0.1
+
+
+def _holder_is_dead(lock: QLockFile) -> bool:
+    """The process recorded in the lock file is no longer running (False when the file cannot be read)."""
+    known, pid, _hostname, _appname = lock.getLockInfo()
+    return known and pid > 0 and not psutil.pid_exists(pid)
+
+
+def acquire_single_instance_lock(lock_path: Optional[str] = None, wait_s: float = 0.0) -> LockAcquireResult:
     """Try to acquire the Squid single-instance lock.
+
+    While another instance holds it, try again for up to `wait_s` (an in-app restart: the old instance is on its way
+    out), or DEAD_HOLDER_WAIT_S once that instance is dead.
 
     The caller MUST keep the returned QLockFile alive for the app's lifetime;
     QLockFile releases the lock when its destructor runs.
@@ -54,8 +71,12 @@ def acquire_single_instance_lock(lock_path: Optional[str] = None) -> LockAcquire
     # but alive instance is never reclaimed by a wall-clock heuristic.
     lock.setStaleLockTime(0)
 
-    if lock.tryLock(0):
-        return LockAcquireResult(lock=lock, path=lock_path, busy=False)
-
-    busy = lock.error() == QLockFile.LockFailedError
-    return LockAcquireResult(lock=None, path=lock_path, busy=busy)
+    begin = time.monotonic()
+    while not lock.tryLock(0):
+        if lock.error() != QLockFile.LockFailedError:
+            return LockAcquireResult(lock=None, path=lock_path, busy=False)
+        waited_s = time.monotonic() - begin
+        if waited_s >= wait_s and not (waited_s < DEAD_HOLDER_WAIT_S and _holder_is_dead(lock)):
+            return LockAcquireResult(lock=None, path=lock_path, busy=True)
+        time.sleep(RETRY_INTERVAL_S)
+    return LockAcquireResult(lock=lock, path=lock_path, busy=False)

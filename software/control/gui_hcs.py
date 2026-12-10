@@ -725,7 +725,7 @@ class HighContentScreeningGui(QMainWindow):
                 accept_new_frame_fn=lambda: self.liveController_focus_camera.is_live
             )
             self.imageDisplayWindow_focus = core.ImageDisplayWindow(
-                liveController=self.liveController, show_LUT=False, autoLevels=False
+                liveController=self.liveController, show_LUT=False, autoLevels=False, refit_on_new_frame_size=True
             )
             self.displacementMeasurementController = core_displacement_measurement.DisplacementMeasurementController()
             self.laserAutofocusController = LaserAutofocusController(
@@ -760,6 +760,7 @@ class HighContentScreeningGui(QMainWindow):
         self.slackSettingsDialog: Optional[SlackSettingsDialog] = None
         self.workflowRunnerDialog = None
         self.workflowRunner = None
+        self.control_server = None  # the MCP control server, set by main_hcs.py
 
         # Load Slack settings from cache
         load_slack_settings_from_cache()
@@ -1217,7 +1218,10 @@ class HighContentScreeningGui(QMainWindow):
                 self.liveController,
                 liveControlWidget=self.liveControlWidget,
             )
-            self.imageDisplayWindow_focus = core.ImageDisplayWindow(liveController=self.liveController)
+            # the focus camera switches between its crop region and its whole sensor
+            self.imageDisplayWindow_focus = core.ImageDisplayWindow(
+                liveController=self.liveController, refit_on_new_frame_size=True
+            )
 
         self.imageDisplayWindow = self._create_live_image_display()
         if self.live_only_mode:
@@ -1691,6 +1695,8 @@ class HighContentScreeningGui(QMainWindow):
                 lambda: self.imageDisplayTabs.setCurrentWidget(self.fluidicsDisplayTab)
             )
             self.fluidicsProtocolWidget.signal_run_notification.connect(self._handle_fluidics_notification)
+            # the record tab's height is fitted to its page; refit it when the run card or HELD panel appears
+            self.fluidicsProtocolWidget.signal_size_changed.connect(lambda: self.resizeCurrentTab(self.recordTabWidget))
 
         self.profileWidget.signal_profile_changed.connect(self.liveControlWidget.refresh_mode_list)
 
@@ -1877,6 +1883,42 @@ class HighContentScreeningGui(QMainWindow):
                 self.laserAutofocusSettingWidget.show_cross_correlation_result
             )
 
+            # A run reads the laser autofocus settings and owns the focus camera and z: both panels are locked from
+            # preparing until it finishes, like Live and Snap above.
+            def lock_laser_af_panels(running: bool):
+                self.laserAutofocusSettingWidget.set_acquisition_running(running)
+                self.laserAutofocusControlWidget.set_acquisition_running(running)
+
+            self.multipointController.acquisition_preparing.connect(lambda: lock_laser_af_panels(True))
+            self.multipointController.signal_acquisition_start.connect(lambda: lock_laser_af_panels(True))
+            self.multipointController.acquisition_finished.connect(lambda: lock_laser_af_panels(False))
+
+            def slot_full_sensor_view(enabled: bool):
+                # while the focus camera streams its whole sensor, outline where the crop region sits
+                settings = self.laserAutofocusController.laser_af_properties
+                if enabled and self.laserAutofocusController.is_initialized:
+                    self.imageDisplayWindow_focus.show_region_outline(
+                        settings.x_offset, settings.y_offset, settings.width, settings.height
+                    )
+                else:
+                    self.imageDisplayWindow_focus.hide_region_outline()
+
+            self.laserAutofocusController.signal_full_sensor_view_changed.connect(slot_full_sensor_view)
+
+            def slot_initialize_region(region):
+                # While the area that Initialize will search is being selected, it is drawn on the frame of the whole
+                # sensor, and a click on the frame moves it. None: it is not being selected.
+                self.imageDisplayWindow_focus.set_point_selection(region is not None)
+                if region is None:
+                    self.imageDisplayWindow_focus.hide_selected_region()
+                else:
+                    self.imageDisplayWindow_focus.show_selected_region(*region)
+
+            self.laserAutofocusSettingWidget.signal_initialize_region.connect(slot_initialize_region)
+            self.imageDisplayWindow_focus.signal_point_selected.connect(
+                self.laserAutofocusSettingWidget.set_initialize_region_centre
+            )
+
             self.streamHandler_focus_camera.signal_new_frame_received.connect(
                 self.liveController_focus_camera.on_new_frame
             )
@@ -1902,6 +1944,13 @@ class HighContentScreeningGui(QMainWindow):
                 )
 
         if ENABLE_SPINNING_DISK_CONFOCAL:
+            self.spinningDiskConfocalWidget.prepare_for_widefield = self.liveController.prepare_for_widefield
+            for signal, running in (
+                (self.multipointController.acquisition_preparing, True),
+                (self.multipointController.signal_acquisition_start, True),
+                (self.multipointController.acquisition_finished, False),
+            ):
+                signal.connect(lambda running=running: self.spinningDiskConfocalWidget.set_acquisition_running(running))
             self.spinningDiskConfocalWidget.signal_toggle_confocal_widefield.connect(
                 self.liveController.toggle_confocal_widefield
             )
@@ -2224,6 +2273,8 @@ class HighContentScreeningGui(QMainWindow):
                 on_restart=self.restart_application,
                 stage=self.stage,
             )
+            self._widefield_limit_applied = control._def.WIDEFIELD_MAX_INTENSITY_PERCENT
+            dialog.signal_config_changed.connect(self._reapply_widefield_limit)
             dialog.signal_config_changed.connect(self._update_ram_monitor_visibility)
             dialog.signal_config_changed.connect(
                 lambda: self.navigationWidget.set_click_to_move(control._def.ENABLE_CLICK_TO_MOVE)
@@ -2238,6 +2289,17 @@ class HighContentScreeningGui(QMainWindow):
             dialog.exec_()
         else:
             self.log.warning("No configuration file found")
+
+    def _reapply_widefield_limit(self) -> None:
+        """A changed widefield laser limit applies to the live channel at once; an acquisition takes it at its next channel
+        switch."""
+        limit = control._def.WIDEFIELD_MAX_INTENSITY_PERCENT
+        if not ENABLE_SPINNING_DISK_CONFOCAL or limit == self._widefield_limit_applied:
+            return
+        self._widefield_limit_applied = limit
+        config = self.liveControlWidget.currentConfiguration
+        if config is not None and not self.multipointController.acquisition_in_progress():
+            self.liveControlWidget.select_new_microscope_mode_by_name(config.name)
 
     def _setup_slack_notifier(self):
         """Initialize the Slack notifier and wire up connections."""
@@ -3859,6 +3921,17 @@ class HighContentScreeningGui(QMainWindow):
         protocol_name = getattr(getattr(resolved, "protocol", None), "name", None) or run_name
         self.historyRecorder.protocol_started(run_dir, run_name, protocol_name)
 
+    def _restart_args(self) -> list:
+        """The command of the new process: the original arguments and --skip-init. Without --enable-python-exec when
+        python_exec is off now: the operator has switched it off since."""
+        argv = list(sys.argv)
+        if self.control_server is not None and not self.control_server.is_python_exec_enabled():
+            # argparse also takes a shortened option (--enable)
+            argv = argv[:1] + [a for a in argv[1:] if len(a) <= 2 or not "--enable-python-exec".startswith(a)]
+        if "--skip-init" not in argv:
+            argv.append("--skip-init")
+        return [sys.executable] + argv
+
     def restart_application(self):
         """Restart the application with --skip-init flag.
 
@@ -3873,10 +3946,7 @@ class HighContentScreeningGui(QMainWindow):
 
         self.log.info("Restarting application with --skip-init...")
 
-        # Build new args list, preserving original arguments but adding --skip-init
-        args = [sys.executable] + sys.argv
-        if "--skip-init" not in args:
-            args.append("--skip-init")
+        args = self._restart_args()
 
         # Clean up hardware BEFORE spawning new process to release resources
         self._cleanup_for_restart()
@@ -3892,12 +3962,13 @@ class HighContentScreeningGui(QMainWindow):
                 f"Failed to restart the application.\n\nError: {e}\n\n"
                 "The application will now close. Please restart manually.",
             )
-            # Still quit since hardware is already cleaned up
-            QApplication.instance().quit()
+            # Still exit since hardware is already cleaned up
+            QApplication.exit(0)
             return
 
-        # Quit the application
-        QApplication.instance().quit()
+        # exit(), not quit(): on Qt 6 quit() first closes every window, so closeEvent would ask "Are you sure you want to
+        # exit?" (and clean up a second time) while the new process finds the single-instance lock still held.
+        QApplication.exit(0)
 
     def _cleanup_common(self, for_restart: bool = False):
         """Common cleanup logic shared between closeEvent and restart.

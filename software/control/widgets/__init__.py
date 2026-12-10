@@ -1855,6 +1855,22 @@ class PreferencesDialog(QDialog):
         )
         hw_layout.addRow("Illumination Intensity Factor:", self.illumination_factor_label)
 
+        self.widefield_limit_spinbox = QDoubleSpinBox()
+        self.widefield_limit_spinbox.setRange(0.01, 100.0)
+        self.widefield_limit_spinbox.setDecimals(2)
+        self.widefield_limit_spinbox.setSuffix(" %")
+        saved_limit = self._get_config_float(
+            "GENERAL", "widefield_max_intensity_percent", control._def.WIDEFIELD_MAX_INTENSITY_PERCENT
+        )
+        self.widefield_limit_spinbox.setValue(saved_limit)
+        self._widefield_limit_at_open = (saved_limit, self.widefield_limit_spinbox.value())
+        self.widefield_limit_spinbox.setToolTip(
+            "Spinning disk microscopes: the highest laser intensity in widefield mode, where the disk no longer\n"
+            "blocks most of the light. Channels set higher run at this limit. 100 % = no limit.\n"
+            "Confocal mode and LED matrix channels are not limited."
+        )
+        hw_layout.addRow("Widefield Laser Limit:", self.widefield_limit_spinbox)
+
         hw_group.content.addLayout(hw_layout)
         layout.addWidget(hw_group)
 
@@ -2395,6 +2411,12 @@ class PreferencesDialog(QDialog):
         row_layout.addStretch()
         return spinbox, physical_label, row
 
+    def _widefield_limit(self) -> float:
+        """The widefield laser limit: the ini's own number, which the box may show rounded, until the box is changed."""
+        saved, shown = self._widefield_limit_at_open
+        value = self.widefield_limit_spinbox.value()
+        return saved if value == shown else value
+
     def _floats_equal(self, a, b, epsilon=1e-4):
         """Compare two floats with epsilon tolerance to avoid precision issues."""
         return abs(a - b) < epsilon
@@ -2534,6 +2556,9 @@ class PreferencesDialog(QDialog):
         self.config.set("GENERAL", "led_matrix_r_factor", str(self.led_r_factor.value()))
         self.config.set("GENERAL", "led_matrix_g_factor", str(self.led_g_factor.value()))
         self.config.set("GENERAL", "led_matrix_b_factor", str(self.led_b_factor.value()))
+        limit = self._widefield_limit()
+        if limit != 100.0 or self.config.has_option("GENERAL", "widefield_max_intensity_percent"):
+            self.config.set("GENERAL", "widefield_max_intensity_percent", f"{limit:.12g}")
 
         # Advanced - Development Settings
         self.config.set(
@@ -2708,6 +2733,7 @@ class PreferencesDialog(QDialog):
         control._def.LED_MATRIX_R_FACTOR = self.led_r_factor.value()
         control._def.LED_MATRIX_G_FACTOR = self.led_g_factor.value()
         control._def.LED_MATRIX_B_FACTOR = self.led_b_factor.value()
+        control._def.WIDEFIELD_MAX_INTENSITY_PERCENT = self._widefield_limit()
 
         # Development settings - simulated disk I/O
         control._def.SIMULATED_DISK_IO_ENABLED = self.simulated_io_checkbox.isChecked()
@@ -3016,6 +3042,13 @@ class PreferencesDialog(QDialog):
         new_val = self.led_b_factor.value()
         if not self._floats_equal(old_val, new_val):
             changes.append(("LED Matrix B Factor", str(old_val), str(new_val), False))
+
+        old_val = self._get_config_float(
+            "GENERAL", "widefield_max_intensity_percent", control._def.WIDEFIELD_MAX_INTENSITY_PERCENT
+        )
+        new_val = self._widefield_limit()
+        if not self._floats_equal(old_val, new_val):
+            changes.append(("Widefield Laser Limit", f"{old_val:g} %", f"{new_val:g} %", False))
 
         # Advanced - Development Settings
         # Enable/disable requires restart (for warning banner/dialog), but speed/compression
@@ -3784,6 +3817,8 @@ class LaserAutofocusSettingWidget(QWidget):
     signal_newAnalogGain = Signal(float)
     signal_apply_settings = Signal()
     signal_laser_spot_location = Signal(np.ndarray, float, float)
+    # (x, y, width, height) of the area that Initialize will search, while it is being selected; None when it is not
+    signal_initialize_region = Signal(object)
 
     def _recolour_background(self):
         palette = self.palette()
@@ -3807,6 +3842,8 @@ class LaserAutofocusSettingWidget(QWidget):
         self._recolour_background()
 
         self.spinboxes = {}
+        # The point of the sensor that was clicked while the initialize region is selected; None: none yet
+        self._initialize_centre = None
         self.init_ui()
         self.update_calibration_label()
 
@@ -3847,8 +3884,16 @@ class LaserAutofocusSettingWidget(QWidget):
         self.analog_gain_spinbox.setValue(self.laserAutofocusController.laser_af_properties.focus_camera_analog_gain)
         analog_gain_layout.addWidget(self.analog_gain_spinbox)
 
+        # Full-sensor view: see where every reflection falls, with the crop region outlined
+        self.full_sensor_checkbox = QCheckBox("Show full sensor")
+        self.full_sensor_checkbox.setToolTip(
+            "Show the whole focus camera sensor, live, with the laser AF crop outlined.\n"
+            "Measurements and Initialize switch back to the laser AF crop on their own."
+        )
+
         # Add to live group
         live_layout.addWidget(self.btn_live)
+        live_layout.addWidget(self.full_sensor_checkbox)
         live_layout.addLayout(exposure_layout)
         live_layout.addLayout(analog_gain_layout)
         live_group.setLayout(live_layout)
@@ -3859,6 +3904,19 @@ class LaserAutofocusSettingWidget(QWidget):
         non_threshold_layout = QVBoxLayout()
 
         # Add non-threshold property spinboxes
+        # The crop region: the region of the focus camera that Initialize centres on the spot. The steps are the
+        # ones its region is rounded down to. Initialize limits it to the sensor, and shows the size it placed.
+        self._add_spinbox(non_threshold_layout, "Laser AF Crop Width (pixels):", "width", 64, 10000, 0, 8)
+        self.spinboxes["width"].setToolTip(
+            "Width of the region of the focus camera that laser autofocus reads, set by Initialize.\n"
+            "The spot moves along it with z, so a narrower crop follows the spot over a shorter range."
+        )
+        self._add_spinbox(non_threshold_layout, "Laser AF Crop Height (pixels):", "height", 16, 10000, 0, 2)
+        self.spinboxes["height"].setToolTip(
+            "Height of the region of the focus camera that laser autofocus reads, set by Initialize.\n"
+            "Initialize makes it tall enough for the Y Window, which spot detection needs above and below the spot,\n"
+            "and no taller than fits around the spot on the sensor."
+        )
         self._add_spinbox(non_threshold_layout, "Spot Crop Size (pixels):", "spot_crop_size", 1, 500, 0)
         self._add_spinbox(
             non_threshold_layout, "Calibration Distance (μm):", "pixel_to_um_calibration_distance", 0.1, 20.0, 2
@@ -3970,6 +4028,12 @@ class LaserAutofocusSettingWidget(QWidget):
         # Initialize button
         initialize_group = QFrame()
         initialize_layout = QVBoxLayout()
+        self.select_region_checkbox = QCheckBox("Select initialize region")
+        self.select_region_checkbox.setToolTip(
+            "Show the whole focus camera sensor, with the area that Initialize will look for the spot in.\n"
+            "Click on a spot on the frame to look only around it, in an area of the size of the laser AF crop."
+        )
+        initialize_layout.addWidget(self.select_region_checkbox)
         self.initialize_button = QPushButton("Initialize")
         theme.set_role(self.initialize_button, "action")
         initialize_layout.addWidget(self.initialize_button)
@@ -3983,13 +4047,21 @@ class LaserAutofocusSettingWidget(QWidget):
         characterization_layout.addWidget(self.characterization_checkbox)
         characterization_group.setLayout(characterization_layout)
 
-        # Add to main layout
-        layout.addWidget(live_group)
-        layout.addWidget(non_threshold_group)
-        layout.addWidget(settings_group)
-        layout.addWidget(spot_detection_group)
-        layout.addWidget(initialize_group)
-        layout.addWidget(characterization_group)
+        # Everything that can be changed or started here is in one widget, which an acquisition disables as a whole
+        # (set_acquisition_running). The results are shown below it, and stay readable.
+        self._controls = QWidget()
+        controls_layout = QVBoxLayout(self._controls)
+        controls_layout.setContentsMargins(0, 0, 0, 0)
+        for group in (
+            live_group,
+            non_threshold_group,
+            settings_group,
+            spot_detection_group,
+            initialize_group,
+            characterization_group,
+        ):
+            controls_layout.addWidget(group)
+        layout.addWidget(self._controls)
         self.setLayout(layout)
 
         if not self.stretch:
@@ -4003,6 +4075,14 @@ class LaserAutofocusSettingWidget(QWidget):
         self.run_spot_detection_button.clicked.connect(self.run_spot_detection)
         self.initialize_button.clicked.connect(self.apply_and_initialize)
         self.characterization_checkbox.toggled.connect(self.toggle_characterization_mode)
+        self.full_sensor_checkbox.toggled.connect(self.laserAutofocusController.set_full_sensor_view)
+        self.full_sensor_checkbox.clicked.connect(self._show_the_full_sensor_live)
+        # measurements and initialization put the crop region back on their own; the box follows the controller
+        self.laserAutofocusController.signal_full_sensor_view_changed.connect(self.full_sensor_checkbox.setChecked)
+        self.select_region_checkbox.toggled.connect(self.select_initialize_region)
+        self.laserAutofocusController.signal_full_sensor_view_changed.connect(self._selection_needs_the_full_sensor)
+        for dimension in ("width", "height"):
+            self.spinboxes[dimension].valueChanged.connect(self._show_initialize_region)
 
     def _add_spinbox(
         self,
@@ -4049,10 +4129,61 @@ class LaserAutofocusSettingWidget(QWidget):
                 self.liveController.stop_live()
         finally:
             _sync_live_button(self, "Stop Live", "Start Live", self.run_spot_detection_button)
+            if not pressed:
+                # the full-sensor view is for looking at live frames; everything else runs on the crop region
+                self.full_sensor_checkbox.setChecked(False)
 
     def stop_live(self):
         """Used for stopping live when switching to other tabs"""
         self.toggle_live(False)
+
+    def _show_the_full_sensor_live(self, ticked: bool) -> None:
+        """The box was ticked or unticked by hand. The frame on screen is replaced only by the next one from the
+        camera, so a view of the whole sensor that is asked for with live off starts live. A box that the controller
+        ticks, as after an Initialize that failed, starts nothing."""
+        if ticked and not self.liveController.is_live:
+            self.toggle_live(True)
+
+    def select_initialize_region(self, selecting: bool) -> None:
+        """While selecting, the focus camera streams its whole sensor, live, with the area that Initialize will search
+        drawn on it: the one it searches by itself, until a click on the frame gives it a point to look around
+        (set_initialize_region_centre)."""
+        self._initialize_centre = None
+        if selecting:
+            self.laserAutofocusController.set_full_sensor_view(True)
+            self._show_the_full_sensor_live(True)
+        self._show_initialize_region()
+
+    def set_initialize_region_centre(self, x: float, y: float) -> None:
+        """A click on the frame of the whole sensor, at (x, y)."""
+        if self.select_region_checkbox.isChecked():
+            self._initialize_centre = (x, y)
+            self._show_initialize_region()
+
+    def _show_initialize_region(self) -> None:
+        region = None
+        if self.select_region_checkbox.isChecked():
+            # around a point, it has the size in the boxes, which Initialize applies
+            size = (int(self.spinboxes["width"].value()), int(self.spinboxes["height"].value()))
+            region = self.laserAutofocusController.initialize_region(self._initialize_centre, size)
+        self.signal_initialize_region.emit(region)
+
+    def _selection_needs_the_full_sensor(self, full_sensor: bool) -> None:
+        # on a frame of the crop region, a click is not a point of the sensor
+        if not full_sensor:
+            self.select_region_checkbox.setChecked(False)
+
+    def set_acquisition_running(self, running: bool) -> None:
+        """An acquisition reads these settings and owns the focus camera while it runs: nothing here can be changed
+        until it finishes. When it starts, the live view stops and the camera goes back to the crop region.
+
+        The controls are disabled, not the panel: the main window disables the panel for locks of its own (an
+        objective swap, the loading position), and each lock has to outlast the other.
+        """
+        self._controls.setEnabled(not running)
+        if running:
+            self.select_region_checkbox.setChecked(False)
+            self.stop_live()
 
     def toggle_characterization_mode(self, state):
         self.laserAutofocusController.characterization_mode = state
@@ -4064,6 +4195,12 @@ class LaserAutofocusSettingWidget(QWidget):
         self.signal_newAnalogGain.emit(value)
 
     def update_values(self):
+        """The controller has other settings, as after a change of objective: show them. A selection of the initialize
+        region was made on the ones before, and ends."""
+        self.select_region_checkbox.setChecked(False)
+        self._show_values()
+
+    def _show_values(self):
         """Update all widget values from the controller properties"""
         self.clear_labels()
 
@@ -4137,13 +4274,18 @@ class LaserAutofocusSettingWidget(QWidget):
             "pixel_to_um_calibration_distance": self.spinboxes["pixel_to_um_calibration_distance"].value(),
             "focus_camera_exposure_time_ms": self.exposure_spinbox.value(),
             "focus_camera_analog_gain": self.analog_gain_spinbox.value(),
+            "width": int(self.spinboxes["width"].value()),
+            "height": int(self.spinboxes["height"].value()),
             "has_reference": False,
         }
         self.laserAutofocusController.set_laser_af_properties(updates)
-        self.laserAutofocusController.initialize_auto()
-        self.signal_apply_settings.emit()
-        self.update_threshold_button.setEnabled(True)
-        self.update_calibration_label()
+        try:
+            self.laserAutofocusController.initialize_auto(self._initialize_centre)
+        finally:
+            # Also when Initialize raises: the panel shows the state that the controller is left in, with the size of
+            # the crop region that Initialize placed, which it fits to the sensor and to spot detection.
+            self._show_values()
+            self.signal_apply_settings.emit()
 
     def update_threshold_settings(self):
         self.laserAutofocusController.update_threshold_properties(self._threshold_settings())
@@ -4246,6 +4388,9 @@ class SpinningDiskConfocalWidget(QWidget):
 
         self._log = squid.logging.get_logger(self.__class__.__name__)
         self.xlight = xlight
+        # Asked before the disk moves out, which it does only on True: LiveController.prepare_for_widefield
+        self.prepare_for_widefield: Callable[[], bool] = lambda: True
+        self._acquisition_running = False
 
         self.init_ui()
 
@@ -4369,7 +4514,7 @@ class SpinningDiskConfocalWidget(QWidget):
             self.dropdown_emission_filter.setEnabled(enable)
         if self.dropdown_dichroic:
             self.dropdown_dichroic.setEnabled(enable)
-        self.btn_toggle_widefield.setEnabled(enable)
+        self.btn_toggle_widefield.setEnabled(enable and not self._acquisition_running)
         self.btn_toggle_motor.setEnabled(enable)
         self.slider_illumination_iris.setEnabled(enable)
         self.spinbox_illumination_iris.setEnabled(enable)
@@ -4384,6 +4529,11 @@ class SpinningDiskConfocalWidget(QWidget):
         self.slider_emission_iris.blockSignals(block)
         self.spinbox_emission_iris.blockSignals(block)
 
+    def set_acquisition_running(self, running: bool):
+        """The disk does not move in or out during an acquisition: its laser intensities belong to the mode."""
+        self._acquisition_running = running
+        self.btn_toggle_widefield.setEnabled(not running)
+
     def toggle_disk_position(self):
         self.enable_all_buttons(False)
         target_position = 0 if self.disk_position_state == 1 else 1
@@ -4397,6 +4547,9 @@ class SpinningDiskConfocalWidget(QWidget):
                 # The disk did not move, so stay in the current mode
                 QMetaObject.invokeMethod(self, "enable_all_buttons", Qt.QueuedConnection, Q_ARG(bool, True))
 
+        if target_position == 0 and not self.prepare_for_widefield():
+            self.enable_all_buttons(True)
+            return
         utils.threaded_operation_helper(self.xlight.set_disk_position, on_finished, position=target_position)
 
     @Slot(int)
@@ -4546,6 +4699,9 @@ class DragonflyConfocalWidget(QWidget):
         self._log = squid.logging.get_logger(self.__class__.__name__)
 
         self.dragonfly = dragonfly
+        # Asked before the disk moves out, which it does only on True: LiveController.prepare_for_widefield
+        self.prepare_for_widefield: Callable[[], bool] = lambda: True
+        self._acquisition_running = False
         self.confocal_mode = False  # what we assume until the unit answers the modality query
 
         self.init_ui()
@@ -4660,7 +4816,7 @@ class DragonflyConfocalWidget(QWidget):
 
     def enable_all_buttons(self, enable: bool):
         """Enable or disable all controls"""
-        self.btn_toggle_confocal.setEnabled(enable)
+        self.btn_toggle_confocal.setEnabled(enable and not self._acquisition_running)
         self.btn_disk_motor.setEnabled(enable)
         self.btn_refresh.setEnabled(enable)
         self.dropdown_dichroic.setEnabled(enable)
@@ -4668,12 +4824,19 @@ class DragonflyConfocalWidget(QWidget):
         self.dropdown_port2_emission_filter.setEnabled(enable)
         self.dropdown_field_aperture.setEnabled(enable)
 
+    def set_acquisition_running(self, running: bool):
+        """The disk does not move in or out during an acquisition: its laser intensities belong to the mode."""
+        self._acquisition_running = running
+        self.btn_toggle_confocal.setEnabled(not running)
+
     def toggle_confocal_mode(self):
         """Toggle between confocal and widefield modes"""
         self.enable_all_buttons(False)
         try:
             if self.confocal_mode:
                 # Switch to widefield
+                if not self.prepare_for_widefield():
+                    return
                 self.dragonfly.set_modality("BF")  # or whatever widefield mode string is
                 self.confocal_mode = False
                 self.btn_toggle_confocal.setText("Switch to Confocal")
@@ -12161,6 +12324,7 @@ class LaserAutofocusControlWidget(QFrame):
         # restore the applied channel offset after). May be None in tests / contexts
         # where the live widget isn't available.
         self.liveControlWidget = liveControlWidget
+        self._acquisition_running = False
         self.add_components()
         self.update_init_state()
         self.setFrameStyle(QFrame.Panel | QFrame.Raised)
@@ -12218,9 +12382,18 @@ class LaserAutofocusControlWidget(QFrame):
         self.laserAutofocusController.signal_displacement_um.connect(self.label_displacement.setNum)
 
     def update_init_state(self):
-        self.btn_set_reference.setEnabled(self.laserAutofocusController.is_initialized)
-        self.btn_measure_displacement.setEnabled(self.laserAutofocusController.laser_af_properties.has_reference)
-        self.btn_move_to_target.setEnabled(self.laserAutofocusController.laser_af_properties.has_reference)
+        usable = not self._acquisition_running
+        has_reference = self.laserAutofocusController.laser_af_properties.has_reference
+        self.btn_set_reference.setEnabled(usable and self.laserAutofocusController.is_initialized)
+        self.btn_measure_displacement.setEnabled(usable and has_reference)
+        self.btn_move_to_target.setEnabled(usable and has_reference)
+        self.entry_target.setEnabled(usable)
+
+    def set_acquisition_running(self, running: bool) -> None:
+        """An acquisition measures and moves z with laser autofocus itself: no reference can be set, and nothing
+        measured or moved from here, until it finishes."""
+        self._acquisition_running = running
+        self.update_init_state()
 
     def move_to_target(self):
         was_live = self.liveController.is_live

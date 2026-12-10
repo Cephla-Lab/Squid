@@ -396,3 +396,49 @@ def test_widget_shutter_button_while_the_560_is_used_or_not_ready_or_always_open
     widget.shutter_combo.setCurrentIndex(widget.shutter_combo.findData("on_use"))
     assert btn.isVisibleTo(widget)
     engine.close()
+
+
+def test_widget_despeckler_switch(qtbot, monkeypatch):
+    engine, widget = _widget(qtbot)
+    fake, box, note = engine.sim_engine, widget.despeckler_checkbox, widget.despeckler_note
+    line = engine.light_source.channel_mappings[405]
+    assert not box.isChecked() and note.text().startswith("Off: comes on with the next live view")
+    live = engine.use("live", [line])
+    engine.poll_once()
+    assert box.isChecked() and box.isEnabled() and note.text().startswith("On: ")
+    box.click()
+    assert fake.despecklers == [False, False] and not box.isChecked()
+    assert note.text().startswith("Off: until you tick it")
+    live.release()
+    acquisition = engine.use("acquisition", [line])
+    engine.poll_once()
+    assert fake.despecklers == [True, True] and box.isChecked() and not box.isEnabled()
+    assert note.text() == "On: in use (acquisition)"
+    acquisition.release()
+    engine.poll_once()
+    assert box.isEnabled()
+    fake.despeckler_refusal = "I2C write failed"
+    shown = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a, **k: shown.append(a[2]))
+    box.click()
+    assert len(shown) == 1 and "not switched off" in shown[0]
+    assert box.isChecked() and note.text().startswith("On: ")  # refused: back to what it was
+    engine.close()
+
+
+def test_widget_despeckler_switch_is_disabled_without_the_engine(qtbot):
+    engine, widget = _widget(qtbot)
+    engine.sim_engine.unplug()
+    engine.poll_once()
+    assert not widget.despeckler_checkbox.isEnabled()
+
+
+def test_widget_despeckler_checkbox_stays_off_when_live_view_could_not_switch_them_on(qtbot):
+    engine, widget = _widget(qtbot)
+    engine.sim_engine.despeckler_refusal = "I2C write failed"
+    for name in ("live", "acquisition"):
+        with engine.use(name, [engine.light_source.channel_mappings[405]]):
+            engine.poll_once()
+            assert not widget.despeckler_checkbox.isChecked()
+            assert "did not switch them on" in widget.despeckler_note.text()
+    engine.close()

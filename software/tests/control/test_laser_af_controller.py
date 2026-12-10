@@ -53,6 +53,7 @@ class Hardware:
         self.relative_move_error_um = 0.0
         # the last frame repeats
         self._frames = itertools.chain(frames, itertools.repeat(frames[-1]))
+        self.callbacks_enabled = True
 
     @property
     def moves_um(self):
@@ -91,7 +92,10 @@ class Hardware:
         self.position = round(position_um, 6)
 
     def enable_callbacks(self, enabled):
-        pass
+        self.callbacks_enabled = enabled
+
+    def get_callbacks_enabled(self):
+        return self.callbacks_enabled
 
     def set_region_of_interest(self, x, y, width, height):
         pass
@@ -286,6 +290,32 @@ def test_the_search_passes_over_a_spot_that_is_not_near_the_reference(make_contr
 
     assert len(hardware.frame_positions_um) == 1 + 1 + 5  # the reference, the start of the move, every position
     assert hardware.position == pytest.approx(START_Z_UM)
+
+
+def test_the_controller_keeps_what_the_search_did_for_the_record(make_controller):
+    found_2_um_from_the_reference = spot_frame(REFERENCE_X_PX + 2 / PIXEL_TO_UM)
+    frames = [AT_REFERENCE, BLANK, BLANK, found_2_um_from_the_reference, AT_REFERENCE]
+    controller, hardware = make_controller(frames, search_for_spot=True)
+    assert controller.set_reference()
+
+    assert controller.move_to_target(0.0)
+    assert (controller.last_search, controller.last_search_found_z_um) == ("found", 130.0)
+    assert math.isnan(controller.last_displacement_um)  # the first measurement, where the move started: no spot
+    assert controller.last_correlation > 0.9
+
+    # the next call: in view, no search; its results replace the last call's
+    assert controller.move_to_target(0.0)
+    assert (controller.last_search, controller.last_displacement_um) == ("", 0.0)
+    assert math.isnan(controller.last_search_found_z_um)
+
+
+def test_the_controller_keeps_a_search_that_found_nothing_for_the_record(make_controller):
+    controller, hardware = make_controller([BLANK], search_for_spot=True)
+
+    assert not controller.move_to_target(0.0)
+    assert controller.last_search == "not found"
+    assert math.isnan(controller.last_search_found_z_um) and math.isnan(controller.last_displacement_um)
+    assert controller.last_frame is not None  # the frame of the last position searched
 
 
 def test_z_returns_to_where_the_move_started_when_the_alignment_check_fails_after_a_search(make_controller):
@@ -493,7 +523,7 @@ def test_a_profile_with_a_reference_but_no_reference_image_has_no_reference(make
 
 def test_settings_applied_without_reinitialization_keep_the_reference_of_the_profile(make_controller):
     """The profile has the reference x on the full sensor and the reference image. The controller has the x on its
-    detection strip, and the image apart."""
+    crop region, and the image apart."""
     controller, hardware = make_controller([AT_REFERENCE], with_profile=True, x_offset=800.0)
     assert controller.set_reference()
     saved_with_the_reference = hardware.saved_profiles[-1]
@@ -566,7 +596,7 @@ def test_search_settings_and_success_window_are_applied_without_reinitialization
 
 def test_search_settings_and_success_window_are_applied_on_initialize(settings_widget, monkeypatch):
     widget, controller = settings_widget
-    monkeypatch.setattr(controller, "initialize_auto", lambda: True)
+    monkeypatch.setattr(controller, "initialize_auto", lambda centre=None: True)
 
     _change_the_search_settings_and_the_success_window(widget)
     widget.apply_and_initialize()
