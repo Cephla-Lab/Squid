@@ -588,6 +588,22 @@ def _start_a_move_that_stays_under_way(gui):
     return sim
 
 
+def _hold_motion_from_the_start_of_the_homing_move(gui, monkeypatch):
+    """The controller keeps reporting motion from the moment the homing move is sent, so the move runs into its
+    time limit. Not from before the request: a start of homing first waits for a report that the stage stopped
+    after the last command, and a command of a different thread in that moment then got no such report (the
+    request was refused with "the stage is still moving", seen in the CI)."""
+    sim = gui.microscope.low_level_drivers.microcontroller._serial
+    home = gui.stage.home
+
+    def hold_then_home(*args, **kwargs):
+        sim.hold_in_progress = True
+        return home(*args, **kwargs)
+
+    monkeypatch.setattr(gui.stage, "home", hold_then_home)
+    return sim
+
+
 def _run(fn, **kw):
     """As threaded_operation_helper calls its callback: (True, None) or (False, the error)."""
     try:
@@ -666,9 +682,9 @@ def test_home_stage_timeout_keeps_gui_locked_until_stopped(qtbot, confirm_exit_y
     gui = _gui(qtbot)
     _auto_confirm(monkeypatch)
     warnings = _capture_warnings(monkeypatch)
-    sim = gui.microscope.low_level_drivers.microcontroller._serial
     monkeypatch.setattr(squid.stage.cephla.CephlaStage, "_calc_move_timeout", staticmethod(lambda d, s: 0.3))
-    sim.hold_in_progress = True
+    sim = _hold_motion_from_the_start_of_the_homing_move(gui, monkeypatch)
+    gui.microscope.low_level_drivers.microcontroller.turn_off_all_ports()  # as a command of a different thread
     gui._on_home_stage_requested()
     qtbot.waitUntil(lambda: bool(warnings), timeout=5000)
     assert "still reports motion" in warnings[0]
@@ -1063,9 +1079,9 @@ def test_home_x_timeout_says_homing_did_not_finish(qtbot, confirm_exit_yes, monk
     gui = _gui(qtbot)
     _auto_confirm(monkeypatch)
     warnings = _capture_warnings(monkeypatch)
-    sim = gui.microscope.low_level_drivers.microcontroller._serial
     monkeypatch.setattr(squid.stage.cephla.CephlaStage, "_calc_move_timeout", staticmethod(lambda d, s: 0.3))
-    sim.hold_in_progress = True
+    sim = _hold_motion_from_the_start_of_the_homing_move(gui, monkeypatch)
+    gui.microscope.low_level_drivers.microcontroller.turn_off_all_ports()  # as a command of a different thread
     gui.stageUtils.home_x()  # the failure is shown, not raised out of the click
     assert len(warnings) == 1 and warnings[0].startswith("Homing did not finish (")
     assert warnings[0].endswith("The stage still reports motion: motion controls stay locked until it stops.")
