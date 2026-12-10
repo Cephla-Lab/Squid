@@ -2358,11 +2358,18 @@ class Microcontroller:
                 self._last_successful_read_time = time.time()
                 self._cmd_id_mcu = msg[0]
                 self._cmd_execution_status = msg[1]
-
-                # Firmware version from byte 22: high nibble = major, low nibble = minor.
-                # Legacy firmware (pre-v1.0) sends 0x00, which gives version (0, 0).
-                version_byte = msg[RESPONSE_BYTE_FIRMWARE_VERSION]
-                self.firmware_version = (version_byte >> 4, version_byte & 0x0F)
+                # What the packet says about the stage is stored before the branches below end a caller's wait:
+                # a caller that waits for a move and then asks for the position (or a limit switch) must get
+                # this packet's, not the one before it. In the simulator that is the position before the move.
+                self.x_pos = self._payload_to_int(
+                    msg[2:6], MicrocontrollerDef.N_BYTES_POS
+                )  # unit: microstep or encoder resolution
+                self.y_pos = self._payload_to_int(
+                    msg[6:10], MicrocontrollerDef.N_BYTES_POS
+                )  # unit: microstep or encoder resolution
+                self.z_pos = self._payload_to_int(
+                    msg[10:14], MicrocontrollerDef.N_BYTES_POS
+                )  # unit: microstep or encoder resolution
                 # Bytes 14..17 are the sequencer's status whenever byte 19 says so. Parsed here,
                 # before the command-status branches below, because a failing SEQ_* command has
                 # to report the SeqError those bytes carry.
@@ -2374,6 +2381,47 @@ class Microcontroller:
                         msg[sequencer_program.STATUS_BYTE_FRAMES_HI],
                         msg[sequencer_program.STATUS_BYTE_FRAMES_LO],
                     )
+                theta_field = self._payload_to_int(msg[14:18], MicrocontrollerDef.N_BYTES_POS)
+                # Firmware >= 1.6 with encoder reporting on: the theta field is the reported axis's
+                # ENC_POS, byte 19 its flags and bytes 20-21 the clipped ENC_POS - XACTUAL. It is then
+                # not a theta position, so theta_pos keeps its last value (a stage position readback
+                # must not show a wheel encoder as an angle). With reporting off, and on older
+                # firmware, byte 19 bit 0 is clear and the field is theta as it always was.
+                # Firmware >= 1.8 with the focus wheel routed to the host: the field is the wheel's tick count,
+                # flagged by FOCUS_WHEEL_FLAG_REPORTING (the firmware refuses this and encoder reporting together).
+                # While the hardware sequencer owns the field (SEQ_FLAG_STATUS, parsed above) every other owner
+                # keeps its last value: the firmware keeps counting and reports again once the sequencer lets go.
+                # Firmware >= 1.9: a startup reply packet's bytes 14-21 are the reply (taken below), so these
+                # fields keep their last values then too.
+                if sequencer_owns_field or msg[1] in _STARTUP_VERDICT_STATUSES:
+                    pass
+                elif msg[19] & (1 << ENC_FLAG.REPORTING):
+                    self.encoder_flags = msg[19]
+                    self.encoder_pos = theta_field
+                    self.encoder_deviation = self._payload_to_int(msg[20:22], 2)
+                    self.focus_wheel_count = None
+                elif msg[19] & (1 << FOCUS_WHEEL_FLAG_REPORTING):
+                    self.encoder_flags = 0
+                    self.focus_wheel_count = theta_field
+                else:
+                    self.encoder_flags = 0
+                    self.focus_wheel_count = None
+                    self.theta_pos = theta_field  # unit: microstep or encoder resolution
+
+                self.button_and_switch_state = msg[18]
+                # switch
+                tmp = self.button_and_switch_state & (1 << BIT_POS_SWITCH)
+                self.switch_state = tmp > 0
+
+                # Z limit switches (firmware >= LIMIT_SWITCH_CONFIG_MIN_FIRMWARE; older firmware leaves the bits 0)
+                self.z_limit_left_triggered, self.z_limit_right_triggered = decode_z_limits(
+                    self.button_and_switch_state
+                )
+
+                # Firmware version from byte 22: high nibble = major, low nibble = minor
+                # Legacy firmware (pre-v1.0) sends 0x00, which gives version (0, 0)
+                version_byte = msg[RESPONSE_BYTE_FIRMWARE_VERSION]
+                self.firmware_version = (version_byte >> 4, version_byte & 0x0F)
 
                 # Recorded before the branches below clear the host's in-progress flag, so a caller whose wait
                 # ends on this packet already finds it in reported_idle_since_last_command().
@@ -2453,43 +2501,6 @@ class Microcontroller:
                         f"[MCU] !!! received ack for command {self._cmd_id_mcu}, but waiting for command {self._cmd_id}"
                     )
 
-                self.x_pos = self._payload_to_int(
-                    msg[2:6], MicrocontrollerDef.N_BYTES_POS
-                )  # unit: microstep or encoder resolution
-                self.y_pos = self._payload_to_int(
-                    msg[6:10], MicrocontrollerDef.N_BYTES_POS
-                )  # unit: microstep or encoder resolution
-                self.z_pos = self._payload_to_int(
-                    msg[10:14], MicrocontrollerDef.N_BYTES_POS
-                )  # unit: microstep or encoder resolution
-                theta_field = self._payload_to_int(msg[14:18], MicrocontrollerDef.N_BYTES_POS)
-                # Firmware >= 1.6 with encoder reporting on: the theta field is the reported axis's
-                # ENC_POS, byte 19 its flags and bytes 20-21 the clipped ENC_POS - XACTUAL. It is then
-                # not a theta position, so theta_pos keeps its last value (a stage position readback
-                # must not show a wheel encoder as an angle). With reporting off, and on older
-                # firmware, byte 19 bit 0 is clear and the field is theta as it always was.
-                # Firmware >= 1.8 with the focus wheel routed to the host: the field is the wheel's tick count,
-                # flagged by FOCUS_WHEEL_FLAG_REPORTING (the firmware refuses this and encoder reporting together).
-                # While the hardware sequencer owns the field (SEQ_FLAG_STATUS, parsed above) every other owner
-                # keeps its last value: the firmware keeps counting and reports again once the sequencer lets go.
-                # Firmware >= 1.9: a startup reply packet's bytes 14-21 are the reply (taken above), so these
-                # fields keep their last values then too.
-                if sequencer_owns_field or msg[1] in _STARTUP_VERDICT_STATUSES:
-                    pass
-                elif msg[19] & (1 << ENC_FLAG.REPORTING):
-                    self.encoder_flags = msg[19]
-                    self.encoder_pos = theta_field
-                    self.encoder_deviation = self._payload_to_int(msg[20:22], 2)
-                    self.focus_wheel_count = None
-                elif msg[19] & (1 << FOCUS_WHEEL_FLAG_REPORTING):
-                    self.encoder_flags = 0
-                    self.focus_wheel_count = theta_field
-                else:
-                    self.encoder_flags = 0
-                    self.focus_wheel_count = None
-                    self.theta_pos = theta_field  # unit: microstep or encoder resolution
-
-                self.button_and_switch_state = msg[18]
                 # joystick button
                 tmp = self.button_and_switch_state & (1 << BIT_POS_JOYSTICK_BUTTON)
                 joystick_button_pressed = tmp > 0
@@ -2503,20 +2514,6 @@ class Microcontroller:
                     if joystick_button_pressed:
                         self.ack_joystick_button_pressed()
                 self.joystick_button_pressed = joystick_button_pressed
-
-                # switch
-                tmp = self.button_and_switch_state & (1 << BIT_POS_SWITCH)
-                self.switch_state = tmp > 0
-
-                # Z limit switches (firmware >= LIMIT_SWITCH_CONFIG_MIN_FIRMWARE; older firmware leaves the bits 0)
-                self.z_limit_left_triggered, self.z_limit_right_triggered = decode_z_limits(
-                    self.button_and_switch_state
-                )
-
-                # Firmware version from byte 22: high nibble = major, low nibble = minor
-                # Legacy firmware (pre-v1.0) sends 0x00, which gives version (0, 0)
-                version_byte = msg[RESPONSE_BYTE_FIRMWARE_VERSION]
-                self.firmware_version = (version_byte >> 4, version_byte & 0x0F)
 
                 with self._received_packet_cv:
                     self._handshake_answered = True
