@@ -31,6 +31,7 @@ class _Stub:
         self.liveController.trigger_mode = TriggerMode.SOFTWARE
         self.camera = MagicMock()
         self.camera.get_strobe_time.return_value = 0.0  # read only in hardware trigger mode
+        self.laser_auto_focus_controller = None  # the AF tests below give one
         self._current_z_offset_um = 0.0
         self._log = MagicMock()
         self.wait_till_operation_is_completed = MagicMock()
@@ -43,6 +44,7 @@ class _Stub:
     _save_laser_af_diagnostic = MultiPointWorker._save_laser_af_diagnostic
     _move_z_for_offset = MultiPointWorker._move_z_for_offset
     _piezo_settle_s = MultiPointWorker._piezo_settle_s
+    _characterization_capture_follows = MultiPointWorker._characterization_capture_follows
     _laser_af_record = MultiPointWorker._laser_af_record  # None: not recorded
     _laser_af_record_start = MultiPointWorker._laser_af_record_start
     _laser_af_record_add = MultiPointWorker._laser_af_record_add

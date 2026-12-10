@@ -650,6 +650,35 @@ def test_the_move_back_to_the_stack_start_before_a_re_anchor_waits_the_whole_pie
     assert sleeps[sleeps_at_af_call[1] - 1] == pytest.approx(control._def.MULTIPOINT_PIEZO_DELAY_MS / 1000)
 
 
+def test_a_channel_offset_before_the_first_characterization_capture_waits_the_whole_piezo_delay(tmp_path):
+    """Codex finding on #885: in Z FIRST the first channel's offset move comes right before _begin_z_level, which in
+    characterization mode saves a frame of the laser AF camera; the main camera's strobe cannot cover that move."""
+    import control._def
+
+    piezo = _FakePiezo()
+    af = _FakeLaserAF(piezo, references=[100.0])
+    af.characterization_mode = True
+    w = _worker("Z FIRST", use_piezo=True, offsets={"A": 2.0}, laser_af=af, tmp_path=tmp_path)
+    w.piezo = piezo
+    w.liveController.trigger_mode = TriggerMode.HARDWARE
+    w.camera.get_strobe_time.return_value = 62.0  # a long readout: an exposure would net the piezo settle to nothing
+    sleeps = _sleep_recorder(w)
+    sleeps_at_capture, piezo_at_capture = [], []
+
+    def capture():
+        sleeps_at_capture.append(len(sleeps))
+        piezo_at_capture.append(piezo.position)
+        return np.zeros((4, 4), dtype=np.uint8)
+
+    af.get_image = capture
+
+    w.acquire_at_position("A1", str(tmp_path), 0)
+
+    assert len(sleeps_at_capture) == 3  # one capture per z level, on the first channel's pass
+    assert piezo_at_capture[0] == pytest.approx(102.0)  # the anchor (100), then the channel offset, then the capture
+    assert sleeps[sleeps_at_capture[0] - 1] == pytest.approx(control._def.MULTIPOINT_PIEZO_DELAY_MS / 1000)
+
+
 def test_a_successful_re_anchor_lands_at_reference_plus_region_and_channel_offsets(tmp_path):
     """Review minor: the success path applies the per-region laser-AF offset, then the channel offset."""
     piezo = _FakePiezo()

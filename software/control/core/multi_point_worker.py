@@ -1618,7 +1618,7 @@ class MultiPointWorker:
             # has no z to move, and on a stage + piezo system a stage move here was never undone.
             self.z_piezo_um -= self.deltaZ * 1000 * _z_steps_below_center(self.NZ)
             self.piezo.move_to(self.z_piezo_um)
-            self._sleep(self._piezo_settle_s(before_laser_af=self._characterization_capture_follows()))
+            self._sleep(self._piezo_settle_s())
         else:
             self.stage.move_z(-self.deltaZ * _z_steps_below_center(self.NZ))
             self._sleep(squid.stage.utils.z_stabilization_time_s())
@@ -1949,11 +1949,13 @@ class MultiPointWorker:
         the trigger latency, under global reset). Every other next light comes on at once and gets the whole
         MULTIPOINT_PIEZO_DELAY_MS: a software-triggered exposure (the light is on before the trigger), a
         confocal scan the scan unit runs and triggers the camera from, continuous illumination, and a frame of
-        the laser AF camera (before_laser_af): the measurement a Z FIRST re-anchor makes right after the move
-        back to the stack start, or the characterization capture of the next z level.
+        the laser AF camera: the measurement a Z FIRST re-anchor makes right after the move back to the stack
+        start (before_laser_af), or the characterization capture of every z level, which can follow any move of
+        the stack path (so in that mode no move gets the strobe credit).
         """
         controller_strobes_the_next_light = (
             not before_laser_af
+            and not self._characterization_capture_follows()
             and self.liveController.trigger_mode == TriggerMode.HARDWARE
             and not self._scan_unit_triggers_camera()
         )
@@ -1962,7 +1964,9 @@ class MultiPointWorker:
 
     def _characterization_capture_follows(self) -> bool:
         """Laser-AF characterization saves a frame of the laser AF camera at every z level before the main camera
-        exposes (_begin_z_level), and the controller turns the AF laser on at once for it."""
+        exposes (_begin_z_level), and the controller turns the AF laser on at once for it. It can follow a stack
+        step, the From Center half stack or a channel offset: every piezo move in that mode waits the whole delay
+        (a later channel's stack in Z FIRST has no capture, and waits it too; the mode is a diagnostic)."""
         return bool(self.laser_auto_focus_controller and self.laser_auto_focus_controller.characterization_mode)
 
     def _sleep(self, sec):
@@ -2134,7 +2138,7 @@ class MultiPointWorker:
         if self.use_piezo:
             self.z_piezo_um += self.deltaZ * 1000
             self.piezo.move_to(self.z_piezo_um)
-            self._sleep(self._piezo_settle_s(before_laser_af=self._characterization_capture_follows()))
+            self._sleep(self._piezo_settle_s())
         else:
             self.stage.move_z(self.deltaZ)
             self._sleep(squid.stage.utils.z_stabilization_time_s())

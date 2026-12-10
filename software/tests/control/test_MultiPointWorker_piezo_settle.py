@@ -82,9 +82,10 @@ def test_hardware_trigger_with_a_long_readout_waits_nothing():
     assert w._piezo_settle_s() == 0.0
 
 
-def test_hardware_trigger_under_global_reset_waits_almost_the_whole_delay():
-    w = _Stub(trigger_mode=TriggerMode.HARDWARE, strobe_time_ms=0.05)  # the camera's trigger latency only
-    assert w._piezo_settle_s() == pytest.approx(0.01995)
+@pytest.mark.parametrize("strobe_time_ms", [0.0, 0.05], ids=["ToupCam: 0", "a trigger latency only"])
+def test_hardware_trigger_under_global_reset_waits_the_whole_delay_less_the_trigger_latency(strobe_time_ms):
+    w = _Stub(trigger_mode=TriggerMode.HARDWARE, strobe_time_ms=strobe_time_ms)
+    assert w._piezo_settle_s() == pytest.approx(0.020 - strobe_time_ms / 1000)
 
 
 def test_hardware_trigger_with_a_short_readout_waits_the_remainder():
@@ -99,6 +100,14 @@ def test_a_confocal_scan_unit_that_triggers_the_camera_gets_the_whole_delay(monk
     w = _Stub(trigger_mode=TriggerMode.HARDWARE, strobe_time_ms=62.0)
     w.microscope.addons.nl5 = MagicMock()
     assert w._piezo_settle_s() == pytest.approx(0.020)
+
+
+def test_a_confocal_scan_unit_the_controller_still_triggers_the_camera_for_leaves_the_strobe_credit(monkeypatch):
+    """NL5_USE_DOUT off: the controller sends the trigger and strobes the scan unit's light like any source."""
+    monkeypatch.setattr(control._def, "NL5_USE_DOUT", False)
+    w = _Stub(trigger_mode=TriggerMode.HARDWARE, strobe_time_ms=62.0)
+    w.microscope.addons.nl5 = MagicMock()
+    assert w._piezo_settle_s() == 0.0
 
 
 def test_continuous_illumination_gets_the_whole_delay():
@@ -142,22 +151,26 @@ def test_a_stack_step_in_software_trigger_mode_still_waits_the_whole_delay():
     assert _sleeps(w) == [pytest.approx(0.020)]
 
 
-# --- a characterization capture is a frame of the laser AF camera: no strobe credit for the move before it ---
+# --- a characterization capture is a frame of the laser AF camera: no strobe credit for any move before it ---
 
 
-def test_a_stack_step_before_a_characterization_capture_gets_the_whole_delay():
+_STACK_PATH_MOVES = {
+    "stack step": lambda w: w.move_z_for_stack(),
+    "back to the stack start": lambda w: w._move_z_to_stack_start(120.0),
+    "back after the stack": lambda w: w.move_z_back_after_stack(2),
+    "From Center half stack": lambda w: w._move_down_half_stack(),
+    "channel z offset": lambda w: w._move_z_for_offset(2.0),
+}
+
+
+@pytest.mark.parametrize("move", _STACK_PATH_MOVES.values(), ids=_STACK_PATH_MOVES.keys())
+def test_in_characterization_mode_every_piezo_move_waits_the_whole_delay(move):
     """With LASER_AF_CHARACTERIZATION_MODE the worker saves a frame of the laser AF camera at every z level before
-    the main camera exposes (_begin_z_level), and the controller turns the AF laser on at once for it."""
+    the main camera exposes (_begin_z_level), and the controller turns the AF laser on at once for it. That frame
+    can follow a stack step, the half-stack move or a channel offset, so no move gets the main camera's credit."""
     w = _Stub(trigger_mode=TriggerMode.HARDWARE, strobe_time_ms=62.0)
     w.laser_auto_focus_controller = MagicMock(characterization_mode=True)
-    w.move_z_for_stack()
-    assert _sleeps(w) == [pytest.approx(0.020)]
-
-
-def test_the_from_center_half_stack_move_before_a_characterization_capture_gets_the_whole_delay():
-    w = _Stub(trigger_mode=TriggerMode.HARDWARE, strobe_time_ms=62.0)
-    w.laser_auto_focus_controller = MagicMock(characterization_mode=True)
-    w._move_down_half_stack()
+    move(w)
     assert _sleeps(w) == [pytest.approx(0.020)]
 
 
