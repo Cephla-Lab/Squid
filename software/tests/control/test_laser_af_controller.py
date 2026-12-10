@@ -53,6 +53,7 @@ class Hardware:
         self.relative_move_error_um = 0.0
         # the last frame repeats
         self._frames = itertools.chain(frames, itertools.repeat(frames[-1]))
+        self.callbacks_enabled = True
 
     @property
     def moves_um(self):
@@ -91,7 +92,10 @@ class Hardware:
         self.position = round(position_um, 6)
 
     def enable_callbacks(self, enabled):
-        pass
+        self.callbacks_enabled = enabled
+
+    def get_callbacks_enabled(self):
+        return self.callbacks_enabled
 
     def set_region_of_interest(self, x, y, width, height):
         pass
@@ -519,7 +523,7 @@ def test_a_profile_with_a_reference_but_no_reference_image_has_no_reference(make
 
 def test_settings_applied_without_reinitialization_keep_the_reference_of_the_profile(make_controller):
     """The profile has the reference x on the full sensor and the reference image. The controller has the x on its
-    detection strip, and the image apart."""
+    crop region, and the image apart."""
     controller, hardware = make_controller([AT_REFERENCE], with_profile=True, x_offset=800.0)
     assert controller.set_reference()
     saved_with_the_reference = hardware.saved_profiles[-1]
@@ -592,7 +596,7 @@ def test_search_settings_and_success_window_are_applied_without_reinitialization
 
 def test_search_settings_and_success_window_are_applied_on_initialize(settings_widget, monkeypatch):
     widget, controller = settings_widget
-    monkeypatch.setattr(controller, "initialize_auto", lambda: True)
+    monkeypatch.setattr(controller, "initialize_auto", lambda centre=None: True)
 
     _change_the_search_settings_and_the_success_window(widget)
     widget.apply_and_initialize()

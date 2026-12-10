@@ -3,6 +3,7 @@ import threading
 import time
 import unittest.mock
 
+import numpy as np
 import pytest
 
 import control._def
@@ -10,7 +11,7 @@ import control._def
 import control.gui_hcs
 import control.utils
 import control.widgets
-from qtpy.QtCore import QCoreApplication, QEvent
+from qtpy.QtCore import QCoreApplication, QEvent, QPointF, QRectF, QSizeF
 from qtpy.QtGui import QCloseEvent
 from qtpy.QtWidgets import QMessageBox
 
@@ -215,6 +216,60 @@ def test_live_and_snap_are_locked_while_an_acquisition_runs(qtbot, confirm_exit_
     win.multipointController.acquisition_finished.emit()
     assert live_widget.btn_live.isEnabled()
     assert live_widget.btn_snap.isEnabled()
+
+
+def test_the_laser_af_panels_are_locked_while_an_acquisition_runs(qtbot, confirm_exit_yes):
+    """From preparing, like Live and Snap: the run reads the laser autofocus settings and owns the focus camera."""
+    scope = control.microscope.Microscope.build_from_global_config(True)
+    win = control.gui_hcs.HighContentScreeningGui(microscope=scope, is_simulation=True)
+    qtbot.add_widget(win)
+    run = win.multipointController
+
+    def usable():
+        return (
+            win.laserAutofocusSettingWidget.full_sensor_checkbox.isEnabled(),
+            win.laserAutofocusSettingWidget.initialize_button.isEnabled(),
+            win.laserAutofocusControlWidget.entry_target.isEnabled(),
+        )
+
+    assert usable() == (True, True, True)
+    for announced in (run.acquisition_preparing, run.signal_acquisition_start):
+        announced.emit()
+        assert usable() == (False, False, False)
+
+        run.acquisition_finished.emit()  # every failed start sends it too
+        assert usable() == (True, True, True)
+
+
+def test_the_initialize_region_of_laser_af_is_selected_on_the_focus_display(qtbot, confirm_exit_yes):
+    """Select initialize region draws the area that Initialize will search on the frame of the whole sensor: the
+    initialize crop, until a click on the frame gives a point to look around."""
+    scope = control.microscope.Microscope.build_from_global_config(True)
+    win = control.gui_hcs.HighContentScreeningGui(microscope=scope, is_simulation=True)
+    qtbot.add_widget(win)
+    panel, display = win.laserAutofocusSettingWidget, win.imageDisplayWindow_focus
+    settings = win.laserAutofocusController.laser_af_properties
+    sensor_width, sensor_height = win.laserAutofocusController.camera.get_resolution()
+    panel.spinboxes["width"].setValue(1024)
+    panel.spinboxes["height"].setValue(224)
+    try:
+        panel.select_region_checkbox.setChecked(True)
+        display.display_image(np.zeros((sensor_height, sensor_width), dtype=np.uint8))  # it comes with the frame
+        assert display.selected_region_item.isVisible()
+        assert display.selected_region_item.rect().size() == QSizeF(
+            settings.initialize_crop_width, settings.initialize_crop_height
+        )
+        assert display.selected_region_item.rect().center() == QPointF(sensor_width / 2, sensor_height / 2)
+
+        display.signal_point_selected.emit(700.0, 300.0)  # a click on the frame, while points are selected
+        assert display._selecting_points
+        assert display.selected_region_item.rect() == QRectF(188, 188, 1024, 224)
+
+        panel.select_region_checkbox.setChecked(False)
+        assert not display.selected_region_item.isVisible()
+        assert not display._selecting_points
+    finally:
+        panel.stop_live()
 
 
 def test_a_run_on_another_thread_waits_for_live_and_snap_to_lock_before_preparing(qtbot, confirm_exit_yes, monkeypatch):
