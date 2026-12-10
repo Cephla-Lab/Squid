@@ -1,9 +1,11 @@
 """ProtocolRunner - executes a resolved protocol step by step on its own thread.
 
 States: IDLE -> RUNNING <-> (PAUSE_REQUESTED ->) PAUSED; RUNNING/PAUSED -> HELD -> RUNNING | ENDED;
-RUNNING -> ENDED(finished | stopped | failed). Failure of any kind parks the run in HELD with four
-actions (resume from sequence k / restart step / skip / end run). The runner blocks only on Events, is the
-only writer of run_manifest.json, and never opens a dialog - the GUI adapts its events (phase 2).
+RUNNING -> ENDED(finished | stopped | failed). While paused right after an imaging step, reimage() images that round
+again as a new attempt of its step (same FOVs; the protocol's settings or adjusted ones) and the run stays paused.
+Failure of any kind parks the run in HELD with four actions (resume from sequence k / restart step / skip / end run).
+The runner blocks only on Events, is the only writer of run_manifest.json, and never opens a dialog - the GUI adapts
+its events (phase 2).
 
 A control blocker (set_control_blocker) can refuse the run's controls for a while: the GUI refuses them while an
 agent session gives the microscope to an agent, so the run stays exactly where it is.
@@ -40,6 +42,7 @@ from control.core.fluidics_protocol.resolve import ResolvedProtocol
 from control.models.fluidics_protocol import (
     FluidicsStep,
     ImagingStep,
+    SettingsBlock,
     load_protocol,
     protocol_to_dict,
     save_protocol,
@@ -136,14 +139,17 @@ class ProtocolRunner:
         self._tec_before: Optional[TecState] = None
         self._control_blocker: Optional[Callable[[], Optional[str]]] = None
         self._at_pause_gate = False  # the runner thread waits in _pause_gate, between two steps
+        self._gate_index: Optional[int] = None  # the step the run is paused before (set in _pause_gate)
+        self._reimage_event = threading.Event()  # reimage() asked: done by the runner thread in _pause_gate
+        self._reimage_settings: Optional[SettingsBlock] = None
 
     # ---- public API (any thread) ----
 
     def set_control_blocker(self, blocker: Optional[Callable[[], Optional[str]]]) -> None:
         """blocker() says why the controls of the run must be refused now, or returns None. While it gives a reason,
-        pause(), resume(), abort_step(), abort_run() and hold_action() raise RunControlRefused, and a run paused at a
-        step boundary stays there even if a resume is requested some other way. Asked on the calling thread and on
-        the runner thread: plain reads only."""
+        pause(), resume(), abort_step(), abort_run(), hold_action() and reimage() raise RunControlRefused, and a run
+        paused at a step boundary stays there even if a resume or a re-image is requested some other way. Asked on
+        the calling thread and on the runner thread: plain reads only."""
         self._control_blocker = blocker
 
     def _control_refusal(self) -> Optional[str]:
@@ -165,7 +171,39 @@ class ProtocolRunner:
             and self._active is None
             and not self._resume_requested.is_set()
             and not self._abort_run_requested.is_set()
+            and not self._reimage_event.is_set()
         )
+
+    def reimageable_step(self) -> Optional[int]:
+        """Index of the imaging step reimage() would image again, or None. A round can be re-imaged only while the
+        run is paused at the boundary right after its imaging step (as a guard pauses it to check the round), and
+        only once that step's last attempt has ended and the step was not skipped."""
+        if not self.paused_between_steps:
+            return None
+        index = self._gate_index
+        if not index:
+            return None
+        step = self._steps[index - 1]
+        if not isinstance(step, ImagingStep):
+            return None
+        with self._lock:
+            record = self._manifest.steps[step.index]
+            if record.skipped or not record.attempts or record.attempts[-1].outcome is None:
+                return None
+        return step.index
+
+    def reimage(self, settings: Optional[SettingsBlock] = None) -> int:
+        """Image the round just imaged again, as a new attempt of its step (folder <round>_<folder>_attempt<n>), while
+        the run is paused right after it. settings None: the protocol's settings; else these (the operator's adjusted
+        ones). The same FOVs either way. The run is paused again afterwards whatever the outcome (abort_step() stops
+        the re-image, abort_run() the run); the attempt and its outcome are in the manifest. Returns the step index."""
+        self._check_control("re-image a round of")
+        index = self.reimageable_step()
+        if index is None:
+            raise RuntimeError("a round can be re-imaged only while the run is paused right after imaging it")
+        self._reimage_settings = settings
+        self._reimage_event.set()
+        return index
 
     @property
     def state(self) -> RunnerState:
@@ -315,7 +353,7 @@ class ProtocolRunner:
             if pending_hold is None:
                 if self._abort_run_requested.is_set():
                     return "stopped"
-                self._pause_gate()
+                self._pause_gate(index)
                 if self._abort_run_requested.is_set():
                     return "stopped"
                 attempt = self._begin_attempt(step)
@@ -443,7 +481,9 @@ class ProtocolRunner:
                     self._resume_requested.clear()
                     pause_deferred = False
 
-    def _run_imaging_step(self, step: ImagingStep, attempt: int) -> _StepResult:
+    def _run_imaging_step(
+        self, step: ImagingStep, attempt: int, settings: Optional[SettingsBlock] = None, reimage: Optional[str] = None
+    ) -> _StepResult:
         resolved = self._resolved.imaging[step.row_index]
         # the output folder is {round}_{folder_name}; the folder_name field is a stable base
         base = imaging_folder(step.round, step.row.folder)
@@ -457,10 +497,12 @@ class ProtocolRunner:
             "step_index": step.index,
             "attempt": attempt,
         }
+        if reimage:
+            info["reimage"] = reimage
         request = ImagingRequest(
             folder=folder,
             run_dir=str(self.run_dir),
-            settings=resolved.settings,
+            settings=settings if settings is not None else resolved.settings,
             coordinates=resolved.coordinates,
             step_index=step.index,
             attempt=attempt,
@@ -508,14 +550,24 @@ class ProtocolRunner:
 
     # ---- pause / hold ----
 
-    def _pause_gate(self) -> None:
+    def _pause_gate(self, index: int) -> None:
         if not self._pause_requested.is_set():
             return
         self._pause_requested.clear()
         self._set_state(RunnerState.PAUSED, status="paused")
+        self._gate_index = index
         self._at_pause_gate = True
         try:
             while True:
+                if self._reimage_event.is_set() and not self._abort_run_requested.is_set():
+                    reason = self._control_refusal()
+                    if not reason:
+                        self._reimage(index)
+                        continue
+                    # Asked some other way, or just before the blocker began: dropped, the run stays as it was.
+                    self._log.warning(f"Protocol run stays paused: a re-image came while {reason}")
+                    self._reimage_settings = None
+                    self._reimage_event.clear()
                 if self._resume_requested.wait(self._poll_s) or self._abort_run_requested.is_set():
                     reason = self._control_refusal()
                     if not reason:
@@ -528,11 +580,35 @@ class ProtocolRunner:
                 self._heartbeat()
         finally:
             self._at_pause_gate = False
+            self._gate_index = None
+            self._reimage_event.clear()
         if self._abort_run_requested.is_set():
             return
         self._resume_requested.clear()
         if not self._abort_run_requested.is_set():
             self._set_state(RunnerState.RUNNING, status="running")
+
+    def _reimage(self, index: int) -> None:
+        """reimage(), on the runner thread, inside the pause gate before step `index`: a new attempt of step index-1."""
+        step = self._steps[index - 1]
+        settings, self._reimage_settings = self._reimage_settings, None
+        kind = "same" if settings is None else "adjusted"
+        try:
+            self._set_state(RunnerState.RUNNING, status="running")
+            attempt = self._begin_attempt(step)
+            with self._lock:
+                self._manifest.steps[step.index].attempts[-1].reimage = kind
+                self._save()
+            self._log.info(f"Re-imaging {step.label} ({kind} settings) as attempt {attempt}")
+            result = self._run_imaging_step(step, attempt, settings=settings, reimage=kind)
+            if not result.ok:
+                self._log.warning(f"Re-image of {step.label} ended {result.outcome}: the run stays paused")
+        finally:
+            self._abort_step_requested.clear()
+            self._pause_requested.clear()
+            self._advance_cursor(index)  # the round's step is done again: the run is still before step `index`
+            self._reimage_event.clear()
+            self._set_state(RunnerState.PAUSED, status="paused")
 
     def _enter_hold(self, hold: Hold) -> Tuple[HoldAction, bool]:
         self._hold_decision = None

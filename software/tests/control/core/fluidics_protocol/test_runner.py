@@ -7,7 +7,8 @@ import pytest
 from control.core.fluidics_protocol import manifest as manifest_io
 from control.core.fluidics_protocol.events import HoldAction, RunnerState
 from control.core.fluidics_protocol.resolve import resolve_protocol
-from control.core.fluidics_protocol.runner import ProtocolRunner
+from control.core.agent_session import REFUSAL_AGENT_DRIVES
+from control.core.fluidics_protocol.runner import ProtocolRunner, RunControlRefused
 from control.models.fluidics_protocol import ProtocolFile, expand_rounds
 from control.models.fluidics_run import TecState
 from tests.control.core.fluidics_protocol.fakes import FakeFluidicsPort, FakeImagingPort, wait_until
@@ -407,3 +408,99 @@ def test_recovery_refuses_a_missing_or_different_protocol_copy(tmp_path):
     (run_dir / "protocol.yaml").unlink()
     with pytest.raises(ValueError, match="missing"):
         ProtocolRunner(same, run_dir, FakeImagingPort(), FakeFluidicsPort(), run_name="liver", manifest=crashed)
+
+
+def _paused_after_imaging(tmp_path, script):
+    imaging = FakeImagingPort(script=["hold"] + list(script))
+    runner, fluidics, imaging, run_dir = _runner(tmp_path, imaging=imaging)
+    runner.start()
+    assert wait_until(lambda: len(imaging.requests) == 1)
+    runner.pause()
+    imaging.handles[0].release()
+    assert wait_until(lambda: runner.paused_between_steps)
+    return runner, fluidics, imaging, run_dir
+
+
+def test_reimage_while_paused_after_imaging_adds_an_attempt_and_stays_paused(tmp_path):
+    runner, fluidics, imaging, run_dir = _paused_after_imaging(tmp_path, ["completed", "completed"])
+    assert runner.reimageable_step() == 2
+
+    assert runner.reimage() == 2
+    assert not runner.paused_between_steps  # asked: on its way, as a resume is
+    assert wait_until(lambda: len(imaging.requests) == 2 and runner.paused_between_steps)
+    assert imaging.requests[1].folder == "R01_image_attempt2" and imaging.requests[1].attempt == 2
+    assert imaging.requests[1].settings.channels == ["A"] and imaging.requests[1].protocol["reimage"] == "same"
+    man = manifest_io.read_manifest(run_dir)
+    assert [a.outcome for a in man.steps[2].attempts] == ["completed", "completed"]
+    assert man.steps[2].attempts[1].reimage == "same" and man.steps[2].attempts[1].folder == "R01_image_attempt2"
+    assert man.cursor.step == 3 and man.cursor.attempt == 0 and man.status == "paused"
+    assert len(fluidics.starts) == 2  # nothing after the round started
+
+    adjusted = imaging.requests[0].settings.model_copy(update={"channels": ["B"]})
+    runner.reimage(settings=adjusted)
+    assert wait_until(lambda: len(imaging.requests) == 3 and runner.paused_between_steps)
+    assert imaging.requests[2].folder == "R01_image_attempt3" and imaging.requests[2].settings.channels == ["B"]
+    assert manifest_io.read_manifest(run_dir).steps[2].attempts[2].reimage == "adjusted"
+
+    runner.resume()
+    assert runner.wait(10) and runner.outcome == "finished" and len(fluidics.starts) == 3
+
+
+def test_reimage_is_refused_unless_paused_right_after_imaging(tmp_path):
+    imaging = FakeImagingPort(script=["hold"])
+    runner, fluidics, imaging, run_dir = _runner(tmp_path, imaging=imaging)
+    runner.start()
+    assert wait_until(lambda: len(imaging.requests) == 1)
+    assert runner.reimageable_step() is None
+    with pytest.raises(RuntimeError):
+        runner.reimage()  # imaging, not paused
+    imaging.handles[0].release()
+    assert runner.wait(10) and runner.outcome == "finished"
+
+    (tmp_path / "b").mkdir()
+    runner2, *_ = _runner(tmp_path / "b")
+    runner2.pause()
+    runner2.start()
+    assert wait_until(lambda: runner2.paused_between_steps)
+    assert runner2.reimageable_step() is None  # paused before the first step: no round imaged yet
+    with pytest.raises(RuntimeError):
+        runner2.reimage()
+    runner2.abort_run()
+    assert runner2.wait(10)
+
+
+def test_aborting_a_reimage_keeps_the_run_paused_and_abort_run_during_it_ends_the_run(tmp_path):
+    runner, fluidics, imaging, run_dir = _paused_after_imaging(tmp_path, ["hold", "hold"])
+    runner.reimage()
+    assert wait_until(lambda: len(imaging.requests) == 2)
+    assert not runner.paused_between_steps and runner.state == RunnerState.RUNNING
+    runner.abort_step()
+    assert wait_until(lambda: runner.paused_between_steps)
+    man = manifest_io.read_manifest(run_dir)
+    assert man.steps[2].attempts[1].outcome == "user_abort" and man.cursor.step == 3
+    assert (run_dir / "R01_image_attempt2" / "aborted.json").exists()
+
+    runner.reimage()
+    assert wait_until(lambda: len(imaging.requests) == 3)
+    runner.abort_run()
+    assert runner.wait(10) and runner.outcome == "stopped" and len(fluidics.starts) == 2
+
+
+def test_reimage_is_refused_while_an_agent_session_holds_the_runs_controls(tmp_path):
+    runner, fluidics, imaging, run_dir = _paused_after_imaging(tmp_path, ["completed"])
+    reason = [REFUSAL_AGENT_DRIVES]
+    runner.set_control_blocker(lambda: reason[0])
+
+    with pytest.raises(RunControlRefused, match=f"protocol run: {REFUSAL_AGENT_DRIVES}"):
+        runner.reimage()
+    # one asked some other way (or just before the session began) is dropped at the pause gate
+    runner._reimage_event.set()
+    assert wait_until(lambda: runner.paused_between_steps)
+    assert not wait_until(lambda: len(imaging.requests) > 1, timeout=0.3)
+    assert runner.state is RunnerState.PAUSED and len(manifest_io.read_manifest(run_dir).steps[2].attempts) == 1
+
+    reason[0] = None  # the session ended: the round can be re-imaged as usual
+    assert runner.reimage() == 2
+    assert wait_until(lambda: len(imaging.requests) == 2 and runner.paused_between_steps)
+    runner.resume()
+    assert runner.wait(10) and runner.outcome == "finished" and len(fluidics.starts) == 3

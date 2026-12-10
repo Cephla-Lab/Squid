@@ -27,6 +27,7 @@ class AttemptRecord(BaseModel):
     folder: Optional[str] = None  # imaging: session folder name inside the run folder
     images: Optional[int] = None
     reagent_used_ul: Dict[str, float] = Field(default_factory=dict)  # port -> uL
+    reimage: Optional[str] = None  # imaging: re-imaged while paused after the round, "same" | "adjusted" settings
 
 
 class StepRecord(BaseModel):
