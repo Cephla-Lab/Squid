@@ -67,6 +67,70 @@ def pytest_collection_modifyitems(config, items):
         items[:] = [item for item in items if item.nodeid.split("::")[0] in keep]
 
 
+class _WidgetQtbotHas:
+    """Stands in for pytest-qt's weak reference to a widget: called, it gives the widget, or None.
+
+    It holds the widget, so the widget is not freed while pytest-qt has it. It answers None once Qt has
+    deleted the widget (its parent went), as the weak reference of a freed widget does: pytest-qt then leaves
+    it alone. Held without that, the Python object would still be there for pytest-qt to close, which raises.
+    """
+
+    def __init__(self, widget):
+        self._widget = widget
+
+    def __call__(self):
+        from qtpy.compat import isalive
+
+        return self._widget if isalive(self._widget) else None
+
+
+def _hold_the_widgets_qtbot_has(item):
+    """Keep the widgets a test gave to qtbot alive until pytest-qt has closed them.
+
+    pytest-qt holds them by weak reference only. Once the test function has returned, a widget in a reference
+    cycle (any pyqtgraph plot) is garbage that only a collection frees. pytest-qt then processes events, after
+    the call and three times in the teardown, and Qt calls Python from inside handlers of that widget's own
+    objects: a scene's item index asks pyqtgraph items for boundingRect() from its timer handler. A collection
+    that runs there deletes the widget under the handler that is running, and the handler returns into freed
+    memory (a segmentation fault in pytest-qt's _process_events, seen in CI).
+
+    Each weak reference in pytest-qt's list is replaced by a _WidgetQtbotHas. pytest-qt deletes its list when
+    it has closed the widgets and processes events twice more, so the item keeps them as well.
+    """
+    registered = getattr(item, "qt_widgets", [])
+    for index, (reference, before_close_func) in enumerate(registered):
+        widget = reference()
+        if widget is not None and not isinstance(reference, _WidgetQtbotHas):
+            registered[index] = (_WidgetQtbotHas(widget), before_close_func)
+    item._squid_widgets_qtbot_has = [reference for reference, _ in registered]
+
+
+# pytest-qt processes events in its own wrappers of these three hooks. trylast puts a wrapper inside pytest-qt's
+# (setup, call): its code after the yield runs first. tryfirst puts it around pytest-qt's (teardown).
+@pytest.hookimpl(wrapper=True, trylast=True)
+def pytest_runtest_setup(item):
+    try:
+        return (yield)
+    finally:
+        _hold_the_widgets_qtbot_has(item)
+
+
+@pytest.hookimpl(wrapper=True, trylast=True)
+def pytest_runtest_call(item):
+    try:
+        return (yield)
+    finally:
+        _hold_the_widgets_qtbot_has(item)
+
+
+@pytest.hookimpl(wrapper=True, tryfirst=True)
+def pytest_runtest_teardown(item):
+    try:
+        return (yield)
+    finally:
+        item._squid_widgets_qtbot_has = None
+
+
 def pytest_sessionfinish(session, exitstatus):
     session.config._squid_exitstatus = int(exitstatus)
     # Nothing reads the watchdog cleanup breadcrumbs after the session.
