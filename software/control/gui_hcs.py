@@ -1612,7 +1612,6 @@ class HighContentScreeningGui(QMainWindow):
         self.setupSingleWindowLayout()
 
         # Add RAM monitor widget to left side of status bar
-        # Status bar is hidden when RAM monitoring is disabled
         # Visibility update is deferred to showEvent since status bar isn't visible until window is shown
         if self.ramMonitorWidget is not None:
             self.statusBar().addWidget(self.ramMonitorWidget)  # Left-aligned
@@ -1623,11 +1622,10 @@ class HighContentScreeningGui(QMainWindow):
             self.statusBar().addWidget(self.backpressureMonitorWidget)  # Left-aligned
 
         # Add warning/error display widget to status bar
-        # Auto-hides when no messages pending. The status bar is hidden with nothing in it: a first warning shows it,
-        # and it goes again when the last one is dismissed.
+        # Auto-hides when no messages pending, and a pending message shows the status bar
         if self.warningErrorWidget is not None:
             self.statusBar().addWidget(self.warningErrorWidget)  # Left-aligned
-            self.warningErrorWidget.messages_changed.connect(self._update_status_bar_visibility)
+            self.warningErrorWidget.signal_messages_changed.connect(self._update_status_bar_visibility)
 
         # A transient message (e.g. "Stage homed") shows the status bar for as long as it is displayed
         # A bound method, not a lambda: under PyQt6 a garbage collection can free a lambda slot while the window's
@@ -3340,7 +3338,8 @@ class HighContentScreeningGui(QMainWindow):
         self._update_status_bar_visibility()
 
     def _update_status_bar_visibility(self):
-        """Show or hide status bar based on whether any monitor widgets should be visible."""
+        """Show the status bar while there is something in it: the RAM monitor, the backpressure monitor, a pending
+        warning or error, or a transient message. With nothing in it, it is hidden."""
         warning_has_messages = self.warningErrorWidget is not None and self.warningErrorWidget.has_messages()
         self.statusBar().setVisible(
             self._ram_monitor_should_show
