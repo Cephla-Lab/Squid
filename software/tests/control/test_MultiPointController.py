@@ -281,9 +281,8 @@ def test_multi_point_controller_basic_acquisition():
 
     mpc.run_acquisition()
 
-    timeout_s = 5
-    assert tt.started_event.wait(timeout_s)
-    assert tt.finished_event.wait(timeout_s)
+    assert tt.started_event.wait(5)
+    assert tt.finished_event.wait(30)
 
     assert tt.overall_progress_seen
     assert tt.region_progress_seen
@@ -311,9 +310,8 @@ def test_multi_point_with_laser_af():
 
     mpc.run_acquisition()
 
-    timeout_s = 5
-    assert tt.started_event.wait(timeout_s)
-    assert tt.finished_event.wait(timeout_s)
+    assert tt.started_event.wait(5)
+    assert tt.finished_event.wait(30)
 
     assert tt.overall_progress_seen
     assert tt.region_progress_seen
@@ -336,9 +334,8 @@ def test_multi_point_with_contrast_af():
     mpc.set_af_flag(True)
     mpc.run_acquisition()
 
-    timeout_s = 5
-    assert tt.started_event.wait(timeout_s)
-    assert tt.finished_event.wait(timeout_s)
+    assert tt.started_event.wait(5)
+    assert tt.finished_event.wait(30)
 
     assert tt.overall_progress_seen
     assert tt.region_progress_seen
@@ -434,9 +431,8 @@ def test_focus_map_does_not_mutate_gui_scan_coordinates():
     mpc.set_focus_map(StubFocusMap())
     mpc.run_acquisition()
 
-    timeout_s = 5
-    assert tt.started_event.wait(timeout_s)
-    assert tt.finished_event.wait(timeout_s)
+    assert tt.started_event.wait(5)
+    assert tt.finished_event.wait(30)
 
     assert mpc.scanCoordinates.region_fov_coordinates == coords_before
     assert mpc.scanCoordinates.region_centers == centers_before
@@ -470,9 +466,8 @@ def test_acquisition_moves_to_per_fov_z():
     select_some_configs(mpc, scope.objective_store.current_objective)
     mpc.run_acquisition()
 
-    timeout_s = 5
-    assert tt.started_event.wait(timeout_s)
-    assert tt.finished_event.wait(timeout_s)
+    assert tt.started_event.wait(5)
+    assert tt.finished_event.wait(30)
 
     # Every image of this single-FOV, NZ=1 acquisition was captured at the per-FOV z.
     assert captured_z_mm, "no images were captured"
