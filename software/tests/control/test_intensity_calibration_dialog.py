@@ -113,7 +113,9 @@ def test_the_run_shows_its_own_readings_and_draws_the_curve_as_it_goes(qtbot, se
 
     def note_reading(self, channel, mw, level):
         on_reading(self, channel, mw, level)
-        if self._running():
+        # Until the dialog lets its worker go, not while the thread runs: the readings come to the GUI thread in a
+        # queue, and on a slow computer the thread ends before the GUI thread has shown the last ones.
+        if self.worker is not None:
             shown_while_running.append(self.label_reading.text())
 
     def note_live_curve(self, name, result):  # its fitted plot then replaces the points drawn during the run
