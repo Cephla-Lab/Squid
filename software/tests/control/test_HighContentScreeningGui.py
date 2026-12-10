@@ -775,6 +775,32 @@ def test_already_homed_leaves_xy_and_restores_z_only_at_the_cached_xy(
     assert not gui.ramMonitorWidget.isVisible()
 
 
+def test_the_status_bar_is_shown_with_nothing_in_it(qtbot, confirm_exit_yes, monkeypatch):
+    """With the RAM monitor off and no message: a warning that is logged later has its place to appear in."""
+    monkeypatch.setattr(control._def, "ENABLE_MEMORY_PROFILING", False)
+    gui = _gui(qtbot)
+    gui.show()
+    qtbot.waitExposed(gui)
+    gui.statusBar().clearMessage()
+
+    assert gui.statusBar().isVisible()
+    assert not gui.ramMonitorWidget.isVisible()
+
+
+def test_a_warning_is_shown_with_the_ram_monitor_off(qtbot, confirm_exit_yes, monkeypatch):
+    monkeypatch.setattr(control._def, "ENABLE_MEMORY_PROFILING", False)
+    gui = _gui(qtbot)
+    gui.show()
+    qtbot.waitExposed(gui)
+    gui.statusBar().clearMessage()
+    gui.warningErrorWidget.clear_all()  # those of the start
+
+    gui.log.warning("a warning logged after the start")
+    qtbot.waitUntil(gui.warningErrorWidget.has_messages, timeout=2000)
+
+    assert gui.warningErrorWidget.isVisible()
+
+
 def _z_lift_system_closed_at_loading(monkeypatch, tmp_path):
     """A Z lift system (V-308 focus, the lift on the Cephla Z) whose last session was closed at the loading position.
     Returns its 1.9 controller, patched in as every Microscope's."""

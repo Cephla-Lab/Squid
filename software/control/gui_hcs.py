@@ -1543,12 +1543,10 @@ class HighContentScreeningGui(QMainWindow):
         # RAM monitor widget (always create, visibility controlled by setting)
         self.ramMonitorWidget = widgets.RAMMonitorWidget()
         self.ramMonitorWidget.setVisible(False)
-        self._ram_monitor_should_show = False
 
         # Backpressure monitor widget (always create, visibility controlled during acquisition)
         self.backpressureMonitorWidget = widgets.BackpressureMonitorWidget()
         self.backpressureMonitorWidget.setVisible(False)
-        self._bp_monitor_should_show = False
 
         # Warning/Error display widget (auto-hides when empty)
         self.warningErrorWidget = widgets.WarningErrorWidget()
@@ -1611,8 +1609,10 @@ class HighContentScreeningGui(QMainWindow):
 
         self.setupSingleWindowLayout()
 
+        # The status bar is always shown, also with nothing in it: a warning or error that is logged has its place
+        # to appear in.
+
         # Add RAM monitor widget to left side of status bar
-        # Status bar is hidden when RAM monitoring is disabled
         # Visibility update is deferred to showEvent since status bar isn't visible until window is shown
         if self.ramMonitorWidget is not None:
             self.statusBar().addWidget(self.ramMonitorWidget)  # Left-aligned
@@ -1626,11 +1626,6 @@ class HighContentScreeningGui(QMainWindow):
         # Auto-hides when no messages pending
         if self.warningErrorWidget is not None:
             self.statusBar().addWidget(self.warningErrorWidget)  # Left-aligned
-
-        # A transient message (e.g. "Stage homed") shows the status bar for as long as it is displayed
-        # A bound method, not a lambda: under PyQt6 a garbage collection can free a lambda slot while the window's
-        # C++ side still lives (a closed window awaiting deletion), and its status-bar timer then calls freed memory.
-        self.statusBar().messageChanged.connect(self._on_status_bar_message_changed)
 
     def _getMainWindowMinimumSize(self):
         """
@@ -3322,30 +3317,13 @@ class HighContentScreeningGui(QMainWindow):
             return
 
         if control._def.ENABLE_MEMORY_PROFILING:
-            self._ram_monitor_should_show = True
             self.ramMonitorWidget.setVisible(True)
             self.ramMonitorWidget.start_monitoring()
             self.log.info("RAM monitor: enabled, showing widget")
         else:
-            self._ram_monitor_should_show = False
             self.ramMonitorWidget.stop_monitoring()
             self.ramMonitorWidget.setVisible(False)
             self.log.debug("RAM monitor: disabled, hiding widget")
-
-        self._update_status_bar_visibility()
-
-    def _on_status_bar_message_changed(self, _message: str) -> None:
-        self._update_status_bar_visibility()
-
-    def _update_status_bar_visibility(self):
-        """Show or hide status bar based on whether any monitor widgets should be visible."""
-        warning_has_messages = self.warningErrorWidget is not None and self.warningErrorWidget.has_messages()
-        self.statusBar().setVisible(
-            self._ram_monitor_should_show
-            or self._bp_monitor_should_show
-            or warning_has_messages
-            or bool(self.statusBar().currentMessage())
-        )
 
     def _connect_ram_monitor_widget(self):
         """Connect RAM monitor widget to memory monitor during acquisition."""
@@ -3401,21 +3379,17 @@ class HighContentScreeningGui(QMainWindow):
             return
 
         self.log.info("Backpressure monitor: connecting widget to backpressure controller")
-        self._bp_monitor_should_show = True
         self.backpressureMonitorWidget.start_monitoring(bp_controller)
         self.backpressureMonitorWidget.setVisible(True)
-        self._update_status_bar_visibility()
 
     def _disconnect_backpressure_monitor_widget(self):
         """Disconnect backpressure monitor widget after acquisition."""
         if self.backpressureMonitorWidget is None:
             return
 
-        self._bp_monitor_should_show = False
         self.backpressureMonitorWidget.stop_monitoring()
         self.backpressureMonitorWidget.setVisible(False)
         self.log.debug("Backpressure monitor: disconnected from acquisition")
-        self._update_status_bar_visibility()
 
     def _connect_warning_handler(self):
         """Connect logging handler to warning/error widget."""
