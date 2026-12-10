@@ -20,7 +20,15 @@ import time
 
 import numpy as np
 
-import control._def
+# Not a pytest run, so tests/conftest.py does not set up the machine config: load the same hardware-free test
+# config before control._def is imported (no machine .ini is copied into software/, on CI or on a rig PC), and keep
+# real devices closed.
+from tests import hardware_safety
+
+hardware_safety.use_test_machine_config()
+hardware_safety.start_device_guard()
+
+import control._def  # noqa: E402
 import squid.abc
 from control._def import FileSavingOption, ZarrChunkMode, ZarrCompression
 from control.core.job_processing import CaptureInfo, JobImage, SaveSettings, SaveZarrJob, ZarrWriterInfo
@@ -139,4 +147,7 @@ def main(out_dir: str) -> None:
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    try:
+        main(sys.argv[1])
+    finally:
+        hardware_safety.remove_test_machine_config()
