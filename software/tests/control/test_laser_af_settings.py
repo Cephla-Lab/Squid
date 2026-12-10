@@ -134,7 +134,7 @@ def test_the_line_profile_detector_is_not_given_the_settings_of_connected_compon
 
 
 def test_initialize_with_connected_components_finds_a_spot_far_from_the_centre_row_of_the_sensor(laser_af, monkeypatch):
-    """The row tolerance is for the detection strip, which Initialize centres on the spot. On the whole sensor the
+    """The row tolerance is for the crop region, which Initialize centres on the spot. On the whole sensor the
     spot is on any row."""
     monkeypatch.setattr(laser_af._config_repo, "save_laser_af_config", lambda *args: None)
     laser_af.laser_af_properties = LaserAFConfig(

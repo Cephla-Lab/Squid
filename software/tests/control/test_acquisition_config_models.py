@@ -839,8 +839,8 @@ class TestLaserAFConfig:
             "filter_sigma": 2.0,
         }
         assert config.spot_detection_arguments() == expected
-        # the line profile finds the row of the spot itself, on the detection strip or off it
-        assert config.spot_detection_arguments(on_strip=False) == expected
+        # the line profile finds the row of the spot itself, on the crop region or off it
+        assert config.spot_detection_arguments(on_crop_region=False) == expected
 
     def test_laser_af_config_gives_the_connected_components_detector_its_own_settings(self):
         config = LaserAFConfig(
@@ -867,12 +867,12 @@ class TestLaserAFConfig:
             "filter_sigma": 3.0,
         }
 
-    def test_laser_af_config_does_not_hold_a_spot_to_the_centre_row_off_the_detection_strip(self):
+    def test_laser_af_config_does_not_hold_a_spot_to_the_centre_row_off_the_crop_region(self):
         """Initialize looks for the spot on the whole sensor, where it can be on any row."""
         config = LaserAFConfig(spot_detector="connected_components", cc_row_tolerance=30.0)
 
-        assert config.spot_detection_arguments(on_strip=False)["params"]["row_tolerance"] is None
-        assert config.spot_detection_arguments(on_strip=True)["params"]["row_tolerance"] == 30.0
+        assert config.spot_detection_arguments(on_crop_region=False)["params"]["row_tolerance"] is None
+        assert config.spot_detection_arguments(on_crop_region=True)["params"]["row_tolerance"] == 30.0
 
     def test_laser_af_config_filters_the_alignment_crops_only_with_connected_components(self):
         """With the line profile the check compares the crops as they are, as it did before there were two

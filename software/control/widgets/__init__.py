@@ -4339,7 +4339,7 @@ class LaserAutofocusSettingWidget(QWidget):
                     frame,
                     mode=entered.spot_detection_mode,
                     debug_plot=True,
-                    **entered.spot_detection_arguments(on_strip=self._is_the_detection_strip(frame)),
+                    **entered.spot_detection_arguments(on_crop_region=self._is_the_crop_region(frame)),
                 )
                 if result is not None:
                     x, y = result
@@ -4356,11 +4356,11 @@ class LaserAutofocusSettingWidget(QWidget):
                 self.spot_detection_error_label = QLabel("Spot detection failed!")
                 self.layout().addWidget(self.spot_detection_error_label)
 
-    def _is_the_detection_strip(self, frame: np.ndarray) -> bool:
-        """Whether a frame of the focus camera is the strip that Initialize centred on the spot.
+    def _is_the_crop_region(self, frame: np.ndarray) -> bool:
+        """Whether a frame of the focus camera is the crop region that Initialize centred on the spot.
 
-        Not before laser AF is initialized: the camera then gives the whole sensor, or the strip of another
-        objective. And not in a view of the whole sensor, which is taller than the strip.
+        Not before laser AF is initialized, and not in a view of the whole sensor, which is taller than the crop
+        region.
         """
         controller = self.laserAutofocusController
         return bool(controller.is_initialized) and frame.shape[0] == controller.laser_af_properties.height

@@ -237,7 +237,7 @@ class LaserAutofocusController(QObject):
         # Find initial spot position
         with self._af_laser_on():
             result = self._get_laser_spot_centroid(
-                remove_background=True, search_region=self.initialize_region(centre), on_strip=False
+                remove_background=True, search_region=self.initialize_region(centre), on_crop_region=False
             )
         if result is None:
             self._log.error("Failed to find laser spot during initialization")
@@ -833,7 +833,7 @@ class LaserAutofocusController(QObject):
         self,
         remove_background: bool = False,
         search_region: Optional[Tuple[int, int, int, int]] = None,
-        on_strip: bool = True,
+        on_crop_region: bool = True,
     ) -> Optional[Tuple[float, float]]:
         """Get the centroid location of the laser spot.
 
@@ -844,7 +844,7 @@ class LaserAutofocusController(QObject):
             remove_background: Remove the background with a top-hat filter before detection
             search_region: (x, y, width, height) of the part of the frame to look for the spot in. The spot is
                 returned where it is on the whole frame.
-            on_strip: The frame is the detection strip, where the spot is near the centre row. False for the search
+            on_crop_region: The frame is the crop region, where the spot is near the centre row. False for the search
                 of Initialize, in a part of the whole sensor, where it can be on any row.
 
         Returns:
@@ -883,7 +883,7 @@ class LaserAutofocusController(QObject):
                 result = utils.find_spot_location(
                     image,
                     mode=self.laser_af_properties.get_spot_detection_mode(),
-                    **self.laser_af_properties.spot_detection_arguments(on_strip=on_strip),
+                    **self.laser_af_properties.spot_detection_arguments(on_crop_region=on_crop_region),
                 )
                 if result is None:
                     self._log.warning(

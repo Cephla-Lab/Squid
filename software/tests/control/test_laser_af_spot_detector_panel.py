@@ -169,14 +169,14 @@ def test_run_spot_detection_uses_the_chosen_detector_with_the_settings_as_entere
     if detector is SpotDetector.CONNECTED_COMPONENTS:
         assert arguments["params"]["max_area"] == 9000
         assert arguments["filter_sigma"] == 1.5
-        # the frame is the detection strip
+        # the frame is the crop region
         assert arguments["params"]["row_tolerance"] == 50.0
     else:
         assert arguments["params"]["y_window"] == 80
         assert arguments["filter_sigma"] == 2.0
 
 
-def test_run_spot_detection_does_not_hold_the_spot_to_the_centre_row_of_a_frame_that_is_not_the_strip(
+def test_run_spot_detection_does_not_hold_the_spot_to_the_centre_row_of_a_frame_that_is_not_the_crop_region(
     make_panel, monkeypatch
 ):
     """Before Initialize the camera gives the whole sensor, and the spot is on any row of it."""
@@ -193,8 +193,8 @@ def test_run_spot_detection_does_not_hold_the_spot_to_the_centre_row_of_a_frame_
 def test_run_spot_detection_does_not_hold_the_spot_to_the_centre_row_before_laser_af_is_initialized(
     make_panel, monkeypatch
 ):
-    """After a change to an objective that has no profile, the camera still gives the strip of the objective before
-    it. It has the height of a strip, and it is not centred on the spot of this objective."""
+    """A frame with the height of the crop region is not taken for it while laser AF is not initialized: no crop
+    region has been centred on the spot of this objective."""
     panel = make_panel(spot_detector=SpotDetector.CONNECTED_COMPONENTS, height=256)
     panel.laserAutofocusController.is_initialized = False
     monkeypatch.setattr(panel, "illuminate_and_get_frame", lambda: np.zeros((256, 1536), dtype=np.uint8))

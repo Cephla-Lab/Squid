@@ -590,7 +590,7 @@ The connected-components detector:
 1. Filters the frame with a Gaussian of `cc_filter_sigma` pixels (0 for no filter).
 2. Takes the connected regions of pixels brighter than `cc_threshold` (of 255).
 3. Accepts a region as a spot if its area is between `cc_min_area` and `cc_max_area` pixels, its centre is within
-   `cc_row_tolerance` rows of the centre row of the detection strip, and the longer side of its bounding box is at most
+   `cc_row_tolerance` rows of the centre row of the crop region, and the longer side of its bounding box is at most
    `cc_max_aspect_ratio` times the shorter. Initialize looks for the spot in a crop around the centre of the whole
    sensor (`initialize_crop_width` by `initialize_crop_height`), and does not check the row there.
 4. Picks among the spots by `spot_detection_mode`, and returns the intensity-weighted centroid of that region.

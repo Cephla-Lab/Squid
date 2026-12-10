@@ -116,7 +116,7 @@ class LaserAFConfig(BaseModel):
     )
     cc_row_tolerance: float = Field(
         default_factory=lambda: float(_def.LASER_AF_CC_ROW_TOLERANCE),
-        description="Maximum distance of a spot from the centre row of the detection strip, in pixels",
+        description="Maximum distance of a spot from the centre row of the crop region, in pixels",
     )
     cc_max_aspect_ratio: float = Field(
         default_factory=lambda: float(_def.LASER_AF_CC_MAX_ASPECT_RATIO),
@@ -168,11 +168,11 @@ class LaserAFConfig(BaseModel):
         """Set the spot detection mode from enum."""
         self.spot_detection_mode = mode
 
-    def spot_detection_arguments(self, on_strip: bool = True) -> dict:
+    def spot_detection_arguments(self, on_crop_region: bool = True) -> dict:
         """The detector, its parameters and its filter, as utils.find_spot_location takes them.
 
         Args:
-            on_strip: The frame is the detection strip, which Initialize centres on the spot. If False, the frame is
+            on_crop_region: The frame is the crop region, which Initialize centres on the spot. If False, the frame is
                 the whole sensor or a crop of it, where the spot can be on any row.
         """
         if self.spot_detector is SpotDetector.CONNECTED_COMPONENTS:
@@ -182,7 +182,7 @@ class LaserAFConfig(BaseModel):
                     "threshold": self.cc_threshold,
                     "min_area": self.cc_min_area,
                     "max_area": self.cc_max_area,
-                    "row_tolerance": self.cc_row_tolerance if on_strip else None,
+                    "row_tolerance": self.cc_row_tolerance if on_crop_region else None,
                     "max_aspect_ratio": self.cc_max_aspect_ratio,
                 },
                 "filter_sigma": self.cc_filter_sigma,
