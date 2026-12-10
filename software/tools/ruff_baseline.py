@@ -4,6 +4,9 @@
     python tools/ruff_baseline.py --prune         drop fixed findings from the baseline
     python tools/ruff_baseline.py --move OLD NEW  code moved from file OLD to file NEW: its findings go with it
     python tools/ruff_baseline.py --rewrite       record today's findings; only for a change of ruff version
+    python tools/ruff_baseline.py --added-since REVISION
+                                                  fail when the baseline lists entries it did not list at that
+                                                  git revision (CI runs it on a pull request, against its base)
 
 The rules are in pyproject.toml ([tool.ruff]). The baseline lists the findings the code already had when
 this check started, per file and without line numbers. Old code may stay as it is, and no file gains a new
@@ -12,6 +15,11 @@ finding - not even a file that has old ones. The baseline only shrinks: fix a fi
 Code that moves to another file (a renamed file, a class into a module of its own) takes its findings along
 with --move. It moves a finding only when OLD lost it and NEW has it, so it cannot add one. --rewrite accepts
 whatever ruff finds today; it is not the command for a rename.
+
+--rewrite and an edit by hand can add entries, and the check alone would then pass. So on a pull request CI
+also compares the baseline with the one on the base branch (--added-since): an added entry fails, unless the
+same pull request changes the ruff rules in pyproject.toml or the pinned ruff version. The rules are what the
+[tool.ruff] table and the tables under it say; a comment, the layout or the order of a list does not count.
 
 Only files git tracks count (a staged new file is tracked), so a scratch file never fails a commit. A file
 that a sparse checkout leaves out cannot be checked, so its baseline findings stay as they are.
@@ -190,6 +198,63 @@ def move_report(moves: List[Tuple[str, str]], old: str, new: str) -> str:
     return "\n".join(lines)
 
 
+def gained(base: Baseline, current: Baseline) -> Baseline:
+    """The entries of `current` that `base` does not list, by file.
+
+    An entry that only changed file is not gained, also when ruff words it differently in its new file.
+    """
+    extra = {file: list((Counter(keys) - Counter(base.get(file, []))).elements()) for file, keys in current.items()}
+    spare = [key for file, keys in base.items() for key in (Counter(keys) - Counter(current.get(file, []))).elements()]
+    from_another_file = Counter(new for _, new in _pairs(spare, [key for keys in extra.values() for key in keys]))
+    result: Baseline = {}
+    for file in sorted(extra):
+        for key in sorted(extra[file]):
+            if from_another_file[key] > 0:
+                from_another_file[key] -= 1
+            else:
+                result.setdefault(file, []).append(key)
+    return result
+
+
+def _by_meaning(value):
+    """A TOML value in a form that compares by what it means to ruff: a list of strings (rule codes, file
+    patterns) is a set of them, in any order."""
+    if isinstance(value, dict):
+        return {key: _by_meaning(item) for key, item in value.items()}
+    if isinstance(value, list) and all(isinstance(item, str) for item in value):
+        return sorted(set(value))
+    if isinstance(value, list):
+        return [_by_meaning(item) for item in value]
+    return value
+
+
+def ruff_settings(pyproject: Optional[str], where: str) -> dict:
+    """The [tool.ruff] table of a pyproject.toml, with every table under it, as _by_meaning gives it. Comments,
+    layout and other tables do not count. No file (None) and a file without that table have no settings: {}.
+
+    `where` names the file in the message when it is not TOML.
+    """
+    if pyproject is None:
+        return {}
+    # Only --added-since reads TOML, so the check that every commit runs needs neither parser.
+    try:
+        import tomllib
+    except ModuleNotFoundError:  # Python 3.10
+        try:
+            import tomli as tomllib
+        except ModuleNotFoundError:
+            # Going on without the rules would let added entries pass.
+            raise SystemExit(
+                "Comparing the ruff rules needs a TOML parser: tomllib (Python 3.11 or newer) or tomli\n"
+                "(pip install tomli)."
+            )
+    try:
+        parsed = tomllib.loads(pyproject)
+    except tomllib.TOMLDecodeError as error:
+        raise SystemExit(f"{where} is not valid TOML ({error}), so its ruff rules cannot be compared.")
+    return _by_meaning(parsed.get("tool", {}).get("ruff", {}))
+
+
 def format_baseline(baseline: Baseline) -> str:
     """One finding per line, sorted, so that two branches that each fix something merge cleanly."""
     ordered = {file: sorted(keys) for file, keys in sorted(baseline.items()) if keys}
@@ -322,6 +387,77 @@ def git_files(root: Path) -> Optional[GitFiles]:
     return None
 
 
+def _git(root: Path, *args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", *args], cwd=root, env=git_environment(root), capture_output=True, encoding="utf-8")
+
+
+def at_revision(root: Path, revision: str, path: str) -> Optional[str]:
+    """A file as it is at a git revision; None when that revision does not have it. Any other failure of
+    git stops the tool: taken for "not there", it would pass a baseline that was never compared.
+
+    `path` starts with "./" when it is counted from `root`; otherwise from the top of the repository.
+    """
+    # ls-tree counts a path from the current folder (root); --full-tree makes it count from the top, as
+    # `git show REV:path` does for a path without "./".
+    from_top = [] if path.startswith("./") else ["--full-tree"]
+    listed = _git(root, "ls-tree", "--name-only", *from_top, revision, "--", path)
+    if listed.returncode != 0:
+        raise SystemExit(f"git could not list {path} at {revision}:\n{listed.stderr.strip()}")
+    if not listed.stdout.strip():
+        return None
+    shown = _git(root, "show", f"{revision}:{path}")
+    if shown.returncode != 0:
+        raise SystemExit(f"git could not read {path} at {revision}:\n{shown.stderr.strip()}")
+    return shown.stdout
+
+
+def rules_changed_since(root: Path, revision: str) -> Optional[str]:
+    """How the rules differ from those at a git revision, which is when a baseline may hold more entries;
+    None when they are the same."""
+    pyproject = root / "pyproject.toml"
+    before = ruff_settings(at_revision(root, revision, "./pyproject.toml"), f"pyproject.toml at {revision}")
+    if before != ruff_settings(pyproject.read_text(encoding="utf-8"), str(pyproject)):
+        return "the ruff rules in pyproject.toml changed"
+    top = _git(root, "rev-parse", "--show-toplevel").stdout.strip()
+    try:
+        this_file = Path(__file__).resolve().relative_to(Path(top).resolve()).as_posix()
+    except ValueError:  # this tool is not in the repository it checks: its pin was not part of that revision
+        return None
+    pinned = re.search(r'^RUFF_VERSION = "([^"]+)"', at_revision(root, revision, this_file) or "", re.M)
+    if pinned and pinned.group(1) != RUFF_VERSION:
+        return f"the pinned ruff changed from {pinned.group(1)} to {RUFF_VERSION}"
+    return None
+
+
+def added_since(root: Path, revision: str) -> int:
+    """Check that the baseline lists nothing it did not list at a git revision. The exit code."""
+    if _git(root, "rev-parse", "--verify", "--quiet", f"{revision}^{{commit}}").returncode != 0:
+        # Not "nothing added": a checkout that fetched one commit has no HEAD^1 to compare with.
+        print(f"git does not know the revision {revision} in {root}, so there is nothing to compare with.")
+        return 1
+    before = at_revision(root, revision, f"./{BASELINE_NAME}")
+    if before is None:
+        print(f"{BASELINE_NAME} is not in {revision}: nothing to compare with.")
+        return 0
+    more = gained(json.loads(before), json.loads((root / BASELINE_NAME).read_text(encoding="utf-8")))
+    count = sum(len(keys) for keys in more.values())
+    if not count:
+        print(f"{BASELINE_NAME} lists nothing that it did not list at {revision}.")
+        return 0
+    entries = "1 entry" if count == 1 else f"{count} entries"
+    allowed = rules_changed_since(root, revision)
+    if allowed:
+        print(f"{BASELINE_NAME} lists {entries} that it did not list at {revision}.")
+        print(f"Allowed, because {allowed} since then. Review the diff of {BASELINE_NAME}.")
+        return 0
+    print(f"{BASELINE_NAME} lists {entries} that it did not list at {revision}:")
+    print("\n".join(f"  {file}: {key}" for file, keys in more.items() for key in keys))
+    print("The baseline is for findings from before this check, and it only shrinks. Fix these in the code")
+    print(f"and take them out of {BASELINE_NAME}. (--rewrite adds whatever ruff finds; it is for a change of")
+    print("the ruff version or of the rules, and such a change in the same pull request allows new entries.)")
+    return 1
+
+
 def this_tool(root: Path) -> str:
     """The command that runs this file on `root` from the current folder."""
     try:
@@ -347,11 +483,18 @@ def main(argv: Optional[List[str]] = None) -> int:
     mode.add_argument(
         "--rewrite", action="store_true", help="record today's findings; only for a change of ruff version"
     )
+    mode.add_argument(
+        "--added-since",
+        metavar="REVISION",
+        help="fail when the baseline lists entries it did not list at this git revision; runs no ruff",
+    )
     args = parser.parse_args(argv)
     if args.move and args.move[0] == args.move[1]:
         parser.error("--move needs two different files")
 
     root = args.root.resolve()
+    if args.added_since:
+        return added_since(root, args.added_since)
     baseline_file = root / BASELINE_NAME
     now = findings(run_ruff(root), root)
     tracked = git_files(root)
