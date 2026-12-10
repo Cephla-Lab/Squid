@@ -94,6 +94,9 @@ class _AFStub:
 
     perform_autofocus = MultiPointWorker.perform_autofocus
     _piezo_settle_s = MultiPointWorker._piezo_settle_s
+    _laser_af_record = MultiPointWorker._laser_af_record  # None: not recorded
+    _laser_af_record_start = MultiPointWorker._laser_af_record_start
+    _laser_af_record_add = MultiPointWorker._laser_af_record_add
 
 
 def test_perform_autofocus_uses_region_offset():

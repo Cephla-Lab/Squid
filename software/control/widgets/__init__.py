@@ -1,5 +1,6 @@
 import configparser
 import gc
+import importlib.util
 import io
 import os
 import json
@@ -104,6 +105,7 @@ import shutil
 from control._def import *
 from control.lighting import LightSourceType
 import control.theme as theme
+from control.widgets.focus_map import FocusMapWidget as FocusMapWidget  # still offered as widgets.FocusMapWidget
 from control.widgets_homing import confirm_nosepiece_lowered
 from PIL import Image, ImageDraw, ImageFont
 
@@ -178,6 +180,12 @@ def check_ram_available_with_error_dialog(
     return True
 
 
+# The largest LED matrix colour factor Preferences accepts. A factor above 1 raises one colour at low
+# intensities (a shipped configuration uses 1.8); the level sent to the controller is capped at full scale.
+# A control limited to 1.0 showed such a factor as 1.0, and any Save then wrote 1.0.
+LED_MATRIX_FACTOR_MAX = 10.0
+
+
 def get_last_used_saving_path() -> str:
     """Get the last used saving path from cache file, or return the default."""
     cache_file = "cache/last_saving_path.txt"
@@ -188,7 +196,7 @@ def get_last_used_saving_path() -> str:
                 return path
     except OSError:
         pass
-    return DEFAULT_SAVING_PATH
+    return control._def.DEFAULT_SAVING_PATH
 
 
 def save_last_used_saving_path(path: str) -> None:
@@ -346,6 +354,14 @@ class NDViewerTab(QWidget):
     """
 
     _PLACEHOLDER_WAITING = "NDViewer: waiting for an acquisition to start..."
+
+    @staticmethod
+    def viewer_importable(module: str = "control.ndviewer_light") -> bool:
+        """Whether the ndviewer_light that this tab imports once it has data to show is really there. A submodule
+        that was never fetched leaves an empty folder, and Python imports an empty folder without error (as a
+        namespace package, which has no file of origin), so trying the import does not tell the two apart."""
+        spec = importlib.util.find_spec(module)
+        return spec is not None and spec.origin is not None
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -1524,7 +1540,7 @@ class PreferencesDialog(QDialog):
         self.flexible_multipoint_checkbox.setChecked(
             self._get_config_bool("GENERAL", "enable_flexible_multipoint", True)
         )
-        layout.addRow("Enable Flexible Multipoint:", self.flexible_multipoint_checkbox)
+        layout.addRow("Enable Flexible Multipoint *:", self.flexible_multipoint_checkbox)
 
         # Z-stack order dropdown (Channel First / Z First) next to Nz in the acquisition tabs. Applies live.
         self.z_stack_order_dropdown_checkbox = QCheckBox()
@@ -1536,6 +1552,11 @@ class PreferencesDialog(QDialog):
             "Off, every acquisition started from the GUI runs Channel First."
         )
         layout.addRow("Z-stack Order Dropdown:", self.z_stack_order_dropdown_checkbox)
+
+        # Legend for restart indicator
+        legend_label = QLabel("* Requires software restart to take effect")
+        theme.set_role(legend_label, "hint")
+        layout.addRow(legend_label)
 
         self.tab_widget.addTab(tab, "Acquisition")
 
@@ -1805,19 +1826,19 @@ class PreferencesDialog(QDialog):
         hw_layout.addRow("Filter Wheel Completion Window *:", self.wheel_window_spinbox)
 
         self.led_r_factor = QDoubleSpinBox()
-        self.led_r_factor.setRange(0.0, 1.0)
+        self.led_r_factor.setRange(0.0, LED_MATRIX_FACTOR_MAX)
         self.led_r_factor.setSingleStep(0.1)
         self.led_r_factor.setValue(self._get_config_float("GENERAL", "led_matrix_r_factor", 1.0))
         hw_layout.addRow("LED Matrix R Factor:", self.led_r_factor)
 
         self.led_g_factor = QDoubleSpinBox()
-        self.led_g_factor.setRange(0.0, 1.0)
+        self.led_g_factor.setRange(0.0, LED_MATRIX_FACTOR_MAX)
         self.led_g_factor.setSingleStep(0.1)
         self.led_g_factor.setValue(self._get_config_float("GENERAL", "led_matrix_g_factor", 1.0))
         hw_layout.addRow("LED Matrix G Factor:", self.led_g_factor)
 
         self.led_b_factor = QDoubleSpinBox()
-        self.led_b_factor.setRange(0.0, 1.0)
+        self.led_b_factor.setRange(0.0, LED_MATRIX_FACTOR_MAX)
         self.led_b_factor.setSingleStep(0.1)
         self.led_b_factor.setValue(self._get_config_float("GENERAL", "led_matrix_b_factor", 1.0))
         hw_layout.addRow("LED Matrix B Factor:", self.led_b_factor)
@@ -1833,6 +1854,22 @@ class PreferencesDialog(QDialog):
             "and changing it makes illumination power calibrations stale."
         )
         hw_layout.addRow("Illumination Intensity Factor:", self.illumination_factor_label)
+
+        self.widefield_limit_spinbox = QDoubleSpinBox()
+        self.widefield_limit_spinbox.setRange(0.01, 100.0)
+        self.widefield_limit_spinbox.setDecimals(2)
+        self.widefield_limit_spinbox.setSuffix(" %")
+        saved_limit = self._get_config_float(
+            "GENERAL", "widefield_max_intensity_percent", control._def.WIDEFIELD_MAX_INTENSITY_PERCENT
+        )
+        self.widefield_limit_spinbox.setValue(saved_limit)
+        self._widefield_limit_at_open = (saved_limit, self.widefield_limit_spinbox.value())
+        self.widefield_limit_spinbox.setToolTip(
+            "Spinning disk microscopes: the highest laser intensity in widefield mode, where the disk no longer\n"
+            "blocks most of the light. Channels set higher run at this limit. 100 % = no limit.\n"
+            "Confocal mode and LED matrix channels are not limited."
+        )
+        hw_layout.addRow("Widefield Laser Limit:", self.widefield_limit_spinbox)
 
         hw_group.content.addLayout(hw_layout)
         layout.addWidget(hw_group)
@@ -1887,7 +1924,7 @@ class PreferencesDialog(QDialog):
 
         self.enable_tracking_checkbox = QCheckBox()
         self.enable_tracking_checkbox.setChecked(self._get_config_bool("GENERAL", "enable_tracking", False))
-        tracking_layout.addRow("Enable Tracking:", self.enable_tracking_checkbox)
+        tracking_layout.addRow("Enable Tracking *:", self.enable_tracking_checkbox)
 
         self.default_tracker_combo = QComboBox()
         self.default_tracker_combo.addItems(["csrt", "kcf", "mil", "tld", "medianflow", "mosse", "daSiamRPN"])
@@ -2103,12 +2140,18 @@ class PreferencesDialog(QDialog):
         self.ndviewer_light_command_edit.setToolTip(
             "Leave empty to find ndviewer_light automatically (the ndviewer-light command on the PATH, "
             "the package in Squid's Python, or Squid's submodule). Otherwise an executable, a command line, "
-            "or a folder containing the ndviewer_light package."
+            "or a folder containing the ndviewer_light package.\n"
+            "The Gallery tab is shown only when ndviewer_light is found or the NDViewer tab is on."
         )
         gallery_layout.addRow("ndviewer_light location:", self.ndviewer_light_command_edit)
 
         gallery_group.content.addLayout(gallery_layout)
         layout.addWidget(gallery_group)
+
+        # Legend for restart indicator
+        legend_label = QLabel("* Requires software restart to take effect")
+        theme.set_role(legend_label, "hint")
+        layout.addWidget(legend_label)
 
         layout.addStretch()
         self.tab_widget.addTab(tab, "Views")
@@ -2368,6 +2411,12 @@ class PreferencesDialog(QDialog):
         row_layout.addStretch()
         return spinbox, physical_label, row
 
+    def _widefield_limit(self) -> float:
+        """The widefield laser limit: the ini's own number, which the box may show rounded, until the box is changed."""
+        saved, shown = self._widefield_limit_at_open
+        value = self.widefield_limit_spinbox.value()
+        return saved if value == shown else value
+
     def _floats_equal(self, a, b, epsilon=1e-4):
         """Compare two floats with epsilon tolerance to avoid precision issues."""
         return abs(a - b) < epsilon
@@ -2507,6 +2556,9 @@ class PreferencesDialog(QDialog):
         self.config.set("GENERAL", "led_matrix_r_factor", str(self.led_r_factor.value()))
         self.config.set("GENERAL", "led_matrix_g_factor", str(self.led_g_factor.value()))
         self.config.set("GENERAL", "led_matrix_b_factor", str(self.led_b_factor.value()))
+        limit = self._widefield_limit()
+        if limit != 100.0 or self.config.has_option("GENERAL", "widefield_max_intensity_percent"):
+            self.config.set("GENERAL", "widefield_max_intensity_percent", f"{limit:.12g}")
 
         # Advanced - Development Settings
         self.config.set(
@@ -2681,6 +2733,7 @@ class PreferencesDialog(QDialog):
         control._def.LED_MATRIX_R_FACTOR = self.led_r_factor.value()
         control._def.LED_MATRIX_G_FACTOR = self.led_g_factor.value()
         control._def.LED_MATRIX_B_FACTOR = self.led_b_factor.value()
+        control._def.WIDEFIELD_MAX_INTENSITY_PERCENT = self._widefield_limit()
 
         # Development settings - simulated disk I/O
         control._def.SIMULATED_DISK_IO_ENABLED = self.simulated_io_checkbox.isChecked()
@@ -2851,7 +2904,8 @@ class PreferencesDialog(QDialog):
         old_val = self._get_config_bool("GENERAL", "enable_flexible_multipoint", True)
         new_val = self.flexible_multipoint_checkbox.isChecked()
         if old_val != new_val:
-            changes.append(("Enable Flexible Multipoint", str(old_val), str(new_val), False))
+            # The tab is made once, when the window is built.
+            changes.append(("Enable Flexible Multipoint *", str(old_val), str(new_val), True))
 
         old_val = self._get_config_bool("GENERAL", "enable_z_stack_order_selection", False)
         new_val = self.z_stack_order_dropdown_checkbox.isChecked()
@@ -2989,6 +3043,13 @@ class PreferencesDialog(QDialog):
         if not self._floats_equal(old_val, new_val):
             changes.append(("LED Matrix B Factor", str(old_val), str(new_val), False))
 
+        old_val = self._get_config_float(
+            "GENERAL", "widefield_max_intensity_percent", control._def.WIDEFIELD_MAX_INTENSITY_PERCENT
+        )
+        new_val = self._widefield_limit()
+        if not self._floats_equal(old_val, new_val):
+            changes.append(("Widefield Laser Limit", f"{old_val:g} %", f"{new_val:g} %", False))
+
         # Advanced - Development Settings
         # Enable/disable requires restart (for warning banner/dialog), but speed/compression
         # take effect on next acquisition since each acquisition starts a fresh subprocess
@@ -3071,7 +3132,8 @@ class PreferencesDialog(QDialog):
         old_val = self._get_config_bool("GENERAL", "enable_tracking", False)
         new_val = self.enable_tracking_checkbox.isChecked()
         if old_val != new_val:
-            changes.append(("Enable Tracking", str(old_val), str(new_val), False))
+            # The tracking tab and controller are made once, when the window is built.
+            changes.append(("Enable Tracking *", str(old_val), str(new_val), True))
 
         old_val = self._get_config_value("TRACKING", "default_tracker", "csrt")
         new_val = self.default_tracker_combo.currentText()
@@ -3755,6 +3817,8 @@ class LaserAutofocusSettingWidget(QWidget):
     signal_newAnalogGain = Signal(float)
     signal_apply_settings = Signal()
     signal_laser_spot_location = Signal(np.ndarray, float, float)
+    # (x, y, width, height) of the area that Initialize will search, while it is being selected; None when it is not
+    signal_initialize_region = Signal(object)
 
     def _recolour_background(self):
         palette = self.palette()
@@ -3778,6 +3842,8 @@ class LaserAutofocusSettingWidget(QWidget):
         self._recolour_background()
 
         self.spinboxes = {}
+        # The point of the sensor that was clicked while the initialize region is selected; None: none yet
+        self._initialize_centre = None
         self.init_ui()
         self.update_calibration_label()
 
@@ -3818,8 +3884,16 @@ class LaserAutofocusSettingWidget(QWidget):
         self.analog_gain_spinbox.setValue(self.laserAutofocusController.laser_af_properties.focus_camera_analog_gain)
         analog_gain_layout.addWidget(self.analog_gain_spinbox)
 
+        # Full-sensor view: see where every reflection falls, with the crop region outlined
+        self.full_sensor_checkbox = QCheckBox("Show full sensor")
+        self.full_sensor_checkbox.setToolTip(
+            "Show the whole focus camera sensor, live, with the laser AF crop outlined.\n"
+            "Measurements and Initialize switch back to the laser AF crop on their own."
+        )
+
         # Add to live group
         live_layout.addWidget(self.btn_live)
+        live_layout.addWidget(self.full_sensor_checkbox)
         live_layout.addLayout(exposure_layout)
         live_layout.addLayout(analog_gain_layout)
         live_group.setLayout(live_layout)
@@ -3830,6 +3904,19 @@ class LaserAutofocusSettingWidget(QWidget):
         non_threshold_layout = QVBoxLayout()
 
         # Add non-threshold property spinboxes
+        # The crop region: the region of the focus camera that Initialize centres on the spot. The steps are the
+        # ones its region is rounded down to. Initialize limits it to the sensor, and shows the size it placed.
+        self._add_spinbox(non_threshold_layout, "Laser AF Crop Width (pixels):", "width", 64, 10000, 0, 8)
+        self.spinboxes["width"].setToolTip(
+            "Width of the region of the focus camera that laser autofocus reads, set by Initialize.\n"
+            "The spot moves along it with z, so a narrower crop follows the spot over a shorter range."
+        )
+        self._add_spinbox(non_threshold_layout, "Laser AF Crop Height (pixels):", "height", 16, 10000, 0, 2)
+        self.spinboxes["height"].setToolTip(
+            "Height of the region of the focus camera that laser autofocus reads, set by Initialize.\n"
+            "Initialize makes it tall enough for the Y Window, which spot detection needs above and below the spot,\n"
+            "and no taller than fits around the spot on the sensor."
+        )
         self._add_spinbox(non_threshold_layout, "Spot Crop Size (pixels):", "spot_crop_size", 1, 500, 0)
         self._add_spinbox(
             non_threshold_layout, "Calibration Distance (μm):", "pixel_to_um_calibration_distance", 0.1, 20.0, 2
@@ -3844,10 +3931,24 @@ class LaserAutofocusSettingWidget(QWidget):
         # Add threshold property spinboxes
         self._add_spinbox(settings_layout, "Laser AF Averaging N:", "laser_af_averaging_n", 1, 100, 0)
         self._add_spinbox(
-            settings_layout, "Displacement Success Window (μm):", "displacement_success_window_um", 0.1, 10.0, 2
+            settings_layout,
+            "Displacement Success Window (pixels):",
+            "displacement_success_window_pixels",
+            1,
+            5000,
+            0,
         )
         self._add_spinbox(settings_layout, "Correlation Threshold:", "correlation_threshold", 0.1, 1.0, 2, 0.1)
         self._add_spinbox(settings_layout, "Laser AF Range (μm):", "laser_af_range", 1, 1000, 1)
+        self.search_for_spot_checkbox = QCheckBox("Search in Z when Spot Not Found")
+        self.search_for_spot_checkbox.setToolTip(
+            "When an autofocus move finds no spot, step z in 10 μm steps to look for it: down to the lower limit "
+            "first, then up to the upper one. Up is toward the sample."
+        )
+        self.search_for_spot_checkbox.setChecked(self.laserAutofocusController.laser_af_properties.search_for_spot)
+        settings_layout.addWidget(self.search_for_spot_checkbox)
+        self._add_spinbox(settings_layout, "Search Range Down (μm):", "search_range_down_um", 0, 1000, 0, 10)
+        self._add_spinbox(settings_layout, "Search Range Up (μm):", "search_range_up_um", 0, 1000, 0, 10)
         self.update_threshold_button = QPushButton("Apply without Re-initialization")
         settings_layout.addWidget(self.update_threshold_button)
         settings_group.setLayout(settings_layout)
@@ -3870,10 +3971,8 @@ class LaserAutofocusSettingWidget(QWidget):
         spot_mode_layout = QHBoxLayout()
         spot_mode_layout.addWidget(QLabel("Spot Detection Mode:"))
         self.spot_mode_combo = QComboBox()
-        _HIDDEN_SPOT_MODES = {SpotDetectionMode.MULTI_SECOND_RIGHT}
         for mode in SpotDetectionMode:
-            if mode not in _HIDDEN_SPOT_MODES:
-                self.spot_mode_combo.addItem(mode.value, mode)
+            self.spot_mode_combo.addItem(mode.value, mode)
         current_index = self.spot_mode_combo.findData(
             self.laserAutofocusController.laser_af_properties.spot_detection_mode
         )
@@ -3890,6 +3989,12 @@ class LaserAutofocusSettingWidget(QWidget):
         # Initialize button
         initialize_group = QFrame()
         initialize_layout = QVBoxLayout()
+        self.select_region_checkbox = QCheckBox("Select initialize region")
+        self.select_region_checkbox.setToolTip(
+            "Show the whole focus camera sensor, with the area that Initialize will look for the spot in.\n"
+            "Click on a spot on the frame to look only around it, in an area of the size of the laser AF crop."
+        )
+        initialize_layout.addWidget(self.select_region_checkbox)
         self.initialize_button = QPushButton("Initialize")
         theme.set_role(self.initialize_button, "action")
         initialize_layout.addWidget(self.initialize_button)
@@ -3903,13 +4008,21 @@ class LaserAutofocusSettingWidget(QWidget):
         characterization_layout.addWidget(self.characterization_checkbox)
         characterization_group.setLayout(characterization_layout)
 
-        # Add to main layout
-        layout.addWidget(live_group)
-        layout.addWidget(non_threshold_group)
-        layout.addWidget(settings_group)
-        layout.addWidget(spot_detection_group)
-        layout.addWidget(initialize_group)
-        layout.addWidget(characterization_group)
+        # Everything that can be changed or started here is in one widget, which an acquisition disables as a whole
+        # (set_acquisition_running). The results are shown below it, and stay readable.
+        self._controls = QWidget()
+        controls_layout = QVBoxLayout(self._controls)
+        controls_layout.setContentsMargins(0, 0, 0, 0)
+        for group in (
+            live_group,
+            non_threshold_group,
+            settings_group,
+            spot_detection_group,
+            initialize_group,
+            characterization_group,
+        ):
+            controls_layout.addWidget(group)
+        layout.addWidget(self._controls)
         self.setLayout(layout)
 
         if not self.stretch:
@@ -3923,6 +4036,14 @@ class LaserAutofocusSettingWidget(QWidget):
         self.run_spot_detection_button.clicked.connect(self.run_spot_detection)
         self.initialize_button.clicked.connect(self.apply_and_initialize)
         self.characterization_checkbox.toggled.connect(self.toggle_characterization_mode)
+        self.full_sensor_checkbox.toggled.connect(self.laserAutofocusController.set_full_sensor_view)
+        self.full_sensor_checkbox.clicked.connect(self._show_the_full_sensor_live)
+        # measurements and initialization put the crop region back on their own; the box follows the controller
+        self.laserAutofocusController.signal_full_sensor_view_changed.connect(self.full_sensor_checkbox.setChecked)
+        self.select_region_checkbox.toggled.connect(self.select_initialize_region)
+        self.laserAutofocusController.signal_full_sensor_view_changed.connect(self._selection_needs_the_full_sensor)
+        for dimension in ("width", "height"):
+            self.spinboxes[dimension].valueChanged.connect(self._show_initialize_region)
 
     def _add_spinbox(
         self,
@@ -3969,10 +4090,61 @@ class LaserAutofocusSettingWidget(QWidget):
                 self.liveController.stop_live()
         finally:
             _sync_live_button(self, "Stop Live", "Start Live", self.run_spot_detection_button)
+            if not pressed:
+                # the full-sensor view is for looking at live frames; everything else runs on the crop region
+                self.full_sensor_checkbox.setChecked(False)
 
     def stop_live(self):
         """Used for stopping live when switching to other tabs"""
         self.toggle_live(False)
+
+    def _show_the_full_sensor_live(self, ticked: bool) -> None:
+        """The box was ticked or unticked by hand. The frame on screen is replaced only by the next one from the
+        camera, so a view of the whole sensor that is asked for with live off starts live. A box that the controller
+        ticks, as after an Initialize that failed, starts nothing."""
+        if ticked and not self.liveController.is_live:
+            self.toggle_live(True)
+
+    def select_initialize_region(self, selecting: bool) -> None:
+        """While selecting, the focus camera streams its whole sensor, live, with the area that Initialize will search
+        drawn on it: the one it searches by itself, until a click on the frame gives it a point to look around
+        (set_initialize_region_centre)."""
+        self._initialize_centre = None
+        if selecting:
+            self.laserAutofocusController.set_full_sensor_view(True)
+            self._show_the_full_sensor_live(True)
+        self._show_initialize_region()
+
+    def set_initialize_region_centre(self, x: float, y: float) -> None:
+        """A click on the frame of the whole sensor, at (x, y)."""
+        if self.select_region_checkbox.isChecked():
+            self._initialize_centre = (x, y)
+            self._show_initialize_region()
+
+    def _show_initialize_region(self) -> None:
+        region = None
+        if self.select_region_checkbox.isChecked():
+            # around a point, it has the size in the boxes, which Initialize applies
+            size = (int(self.spinboxes["width"].value()), int(self.spinboxes["height"].value()))
+            region = self.laserAutofocusController.initialize_region(self._initialize_centre, size)
+        self.signal_initialize_region.emit(region)
+
+    def _selection_needs_the_full_sensor(self, full_sensor: bool) -> None:
+        # on a frame of the crop region, a click is not a point of the sensor
+        if not full_sensor:
+            self.select_region_checkbox.setChecked(False)
+
+    def set_acquisition_running(self, running: bool) -> None:
+        """An acquisition reads these settings and owns the focus camera while it runs: nothing here can be changed
+        until it finishes. When it starts, the live view stops and the camera goes back to the crop region.
+
+        The controls are disabled, not the panel: the main window disables the panel for locks of its own (an
+        objective swap, the loading position), and each lock has to outlast the other.
+        """
+        self._controls.setEnabled(not running)
+        if running:
+            self.select_region_checkbox.setChecked(False)
+            self.stop_live()
 
     def toggle_characterization_mode(self, state):
         self.laserAutofocusController.characterization_mode = state
@@ -3984,6 +4156,12 @@ class LaserAutofocusSettingWidget(QWidget):
         self.signal_newAnalogGain.emit(value)
 
     def update_values(self):
+        """The controller has other settings, as after a change of objective: show them. A selection of the initialize
+        region was made on the ones before, and ends."""
+        self.select_region_checkbox.setChecked(False)
+        self._show_values()
+
+    def _show_values(self):
         """Update all widget values from the controller properties"""
         self.clear_labels()
 
@@ -4006,19 +4184,30 @@ class LaserAutofocusSettingWidget(QWidget):
         if index >= 0:
             self.spot_mode_combo.setCurrentIndex(index)
 
+        self.search_for_spot_checkbox.setChecked(self.laserAutofocusController.laser_af_properties.search_for_spot)
+
         self.update_threshold_button.setEnabled(self.laserAutofocusController.is_initialized)
         self.update_calibration_label()
+
+    def _threshold_settings(self) -> dict:
+        """The settings that are applied without re-initialization."""
+        return {
+            "laser_af_averaging_n": int(self.spinboxes["laser_af_averaging_n"].value()),
+            "displacement_success_window_pixels": self.spinboxes["displacement_success_window_pixels"].value(),
+            "correlation_threshold": self.spinboxes["correlation_threshold"].value(),
+            "laser_af_range": self.spinboxes["laser_af_range"].value(),
+            "search_for_spot": self.search_for_spot_checkbox.isChecked(),
+            "search_range_down_um": self.spinboxes["search_range_down_um"].value(),
+            "search_range_up_um": self.spinboxes["search_range_up_um"].value(),
+        }
 
     def apply_and_initialize(self):
         self.clear_labels()
 
         updates = {
-            "laser_af_averaging_n": int(self.spinboxes["laser_af_averaging_n"].value()),
-            "displacement_success_window_um": self.spinboxes["displacement_success_window_um"].value(),
+            **self._threshold_settings(),
             "spot_crop_size": int(self.spinboxes["spot_crop_size"].value()),
-            "correlation_threshold": self.spinboxes["correlation_threshold"].value(),
             "pixel_to_um_calibration_distance": self.spinboxes["pixel_to_um_calibration_distance"].value(),
-            "laser_af_range": self.spinboxes["laser_af_range"].value(),
             "spot_detection_mode": self.spot_mode_combo.currentData(),
             "y_window": int(self.spinboxes["y_window"].value()),
             "x_window": int(self.spinboxes["x_window"].value()),
@@ -4029,22 +4218,21 @@ class LaserAutofocusSettingWidget(QWidget):
             "filter_sigma": self.spinboxes["filter_sigma"].value(),
             "focus_camera_exposure_time_ms": self.exposure_spinbox.value(),
             "focus_camera_analog_gain": self.analog_gain_spinbox.value(),
+            "width": int(self.spinboxes["width"].value()),
+            "height": int(self.spinboxes["height"].value()),
             "has_reference": False,
         }
         self.laserAutofocusController.set_laser_af_properties(updates)
-        self.laserAutofocusController.initialize_auto()
-        self.signal_apply_settings.emit()
-        self.update_threshold_button.setEnabled(True)
-        self.update_calibration_label()
+        try:
+            self.laserAutofocusController.initialize_auto(self._initialize_centre)
+        finally:
+            # Also when Initialize raises: the panel shows the state that the controller is left in, with the size of
+            # the crop region that Initialize placed, which it fits to the sensor and to spot detection.
+            self._show_values()
+            self.signal_apply_settings.emit()
 
     def update_threshold_settings(self):
-        updates = {
-            "laser_af_averaging_n": int(self.spinboxes["laser_af_averaging_n"].value()),
-            "displacement_success_window_um": self.spinboxes["displacement_success_window_um"].value(),
-            "correlation_threshold": self.spinboxes["correlation_threshold"].value(),
-            "laser_af_range": self.spinboxes["laser_af_range"].value(),
-        }
-        self.laserAutofocusController.update_threshold_properties(updates)
+        self.laserAutofocusController.update_threshold_properties(self._threshold_settings())
 
     def update_calibration_label(self):
         # Show calibration result
@@ -4139,6 +4327,9 @@ class SpinningDiskConfocalWidget(QWidget):
 
         self._log = squid.logging.get_logger(self.__class__.__name__)
         self.xlight = xlight
+        # Asked before the disk moves out, which it does only on True: LiveController.prepare_for_widefield
+        self.prepare_for_widefield: Callable[[], bool] = lambda: True
+        self._acquisition_running = False
 
         self.init_ui()
 
@@ -4262,7 +4453,7 @@ class SpinningDiskConfocalWidget(QWidget):
             self.dropdown_emission_filter.setEnabled(enable)
         if self.dropdown_dichroic:
             self.dropdown_dichroic.setEnabled(enable)
-        self.btn_toggle_widefield.setEnabled(enable)
+        self.btn_toggle_widefield.setEnabled(enable and not self._acquisition_running)
         self.btn_toggle_motor.setEnabled(enable)
         self.slider_illumination_iris.setEnabled(enable)
         self.spinbox_illumination_iris.setEnabled(enable)
@@ -4277,6 +4468,11 @@ class SpinningDiskConfocalWidget(QWidget):
         self.slider_emission_iris.blockSignals(block)
         self.spinbox_emission_iris.blockSignals(block)
 
+    def set_acquisition_running(self, running: bool):
+        """The disk does not move in or out during an acquisition: its laser intensities belong to the mode."""
+        self._acquisition_running = running
+        self.btn_toggle_widefield.setEnabled(not running)
+
     def toggle_disk_position(self):
         self.enable_all_buttons(False)
         target_position = 0 if self.disk_position_state == 1 else 1
@@ -4290,6 +4486,9 @@ class SpinningDiskConfocalWidget(QWidget):
                 # The disk did not move, so stay in the current mode
                 QMetaObject.invokeMethod(self, "enable_all_buttons", Qt.QueuedConnection, Q_ARG(bool, True))
 
+        if target_position == 0 and not self.prepare_for_widefield():
+            self.enable_all_buttons(True)
+            return
         utils.threaded_operation_helper(self.xlight.set_disk_position, on_finished, position=target_position)
 
     @Slot(int)
@@ -4439,6 +4638,9 @@ class DragonflyConfocalWidget(QWidget):
         self._log = squid.logging.get_logger(self.__class__.__name__)
 
         self.dragonfly = dragonfly
+        # Asked before the disk moves out, which it does only on True: LiveController.prepare_for_widefield
+        self.prepare_for_widefield: Callable[[], bool] = lambda: True
+        self._acquisition_running = False
         self.confocal_mode = False  # what we assume until the unit answers the modality query
 
         self.init_ui()
@@ -4553,7 +4755,7 @@ class DragonflyConfocalWidget(QWidget):
 
     def enable_all_buttons(self, enable: bool):
         """Enable or disable all controls"""
-        self.btn_toggle_confocal.setEnabled(enable)
+        self.btn_toggle_confocal.setEnabled(enable and not self._acquisition_running)
         self.btn_disk_motor.setEnabled(enable)
         self.btn_refresh.setEnabled(enable)
         self.dropdown_dichroic.setEnabled(enable)
@@ -4561,12 +4763,19 @@ class DragonflyConfocalWidget(QWidget):
         self.dropdown_port2_emission_filter.setEnabled(enable)
         self.dropdown_field_aperture.setEnabled(enable)
 
+    def set_acquisition_running(self, running: bool):
+        """The disk does not move in or out during an acquisition: its laser intensities belong to the mode."""
+        self._acquisition_running = running
+        self.btn_toggle_confocal.setEnabled(not running)
+
     def toggle_confocal_mode(self):
         """Toggle between confocal and widefield modes"""
         self.enable_all_buttons(False)
         try:
             if self.confocal_mode:
                 # Switch to widefield
+                if not self.prepare_for_widefield():
+                    return
                 self.dragonfly.set_modality("BF")  # or whatever widefield mode string is
                 self.confocal_mode = False
                 self.btn_toggle_confocal.setText("Switch to Confocal")
@@ -10916,672 +11125,6 @@ class WellplateMultiPointWidget(
         return row, col
 
 
-class FocusMapWidget(QFrame):
-    """Widget for managing focus map points and surface fitting"""
-
-    def __init__(
-        self,
-        stage: AbstractStage,
-        navigationViewer,
-        scanCoordinates,
-        focusMap,
-        laserAutofocusController=None,
-        liveController=None,
-    ):
-        super().__init__()
-        self.setFrameStyle(QFrame.Panel | QFrame.Raised)
-        self._allow_updating_focus_points_on_signal = True
-        self._log = squid.logging.get_logger(self.__class__.__name__)
-
-        # Store controllers
-        self.stage = stage
-        self.navigationViewer = navigationViewer
-        self.scanCoordinates = scanCoordinates
-        self.focusMap = focusMap
-        self.laserAutofocusController = laserAutofocusController
-        # Main imaging live controller — suspended around laser-AF offset captures (see
-        # _capture_region_offset). May be None when laser AF is unsupported.
-        self.liveController = liveController
-
-        # Store focus points in widget
-        self.focus_points = []  # list of (region_id, x, y, z) tuples
-        self.enabled = False  # toggled when focus map enabled for next acquisition
-        # Per-region laser-AF offsets (µm from the global laser-AF reference), keyed by
-        # region_id. Captured at each focus point when the combined mode is enabled.
-        self.region_laser_af_offsets = {}
-        self.capture_laser_af_offset_enabled = False
-        # The laser-AF reference (x_reference) the current offsets were measured against.
-        # Used to distinguish a genuine re-reference (which invalidates offsets) from the
-        # benign, unchanged re-emit of signal_reference_changed on every config reload.
-        self._offsets_reference_x = None
-
-        self.setup_ui()
-        self.make_connections()
-        self.setEnabled(False)
-        self.add_margin = True  # margin for focus grid makes it smaller, but will avoid points at the borders
-
-        if self.laserAutofocusController is not None:
-            self.laserAutofocusController.signal_reference_changed.connect(self._on_laser_af_reference_changed)
-
-    def setup_ui(self):
-        """Create and arrange UI components"""
-        self.layout = QVBoxLayout(self)
-
-        # Point combo and Z control
-        controls_layout = QHBoxLayout()
-        controls_layout.addWidget(QLabel("Focus Point:"))
-        self.point_combo = QComboBox()
-        controls_layout.addWidget(self.point_combo, stretch=1)
-        self.update_z_btn = QPushButton("Update Z")
-        controls_layout.addWidget(self.update_z_btn)
-        self.layout.addLayout(controls_layout)
-
-        # Point control buttons - line 1
-        point_controls = QHBoxLayout()
-        self.add_point_btn = QPushButton("Add")
-        self.remove_point_btn = QPushButton("Remove")
-        self.next_point_btn = QPushButton("Next")
-        self.edit_point_btn = QPushButton("Edit")
-        point_controls.addWidget(self.add_point_btn)
-        point_controls.addWidget(self.remove_point_btn)
-        point_controls.addWidget(self.next_point_btn)
-        point_controls.addWidget(self.edit_point_btn)
-        self.layout.addLayout(point_controls)
-
-        # Point control buttons - line 2
-        point_controls_2 = QHBoxLayout()
-        point_controls_2.addWidget(QLabel("Focus Grid:"))
-        self.rows_spin = QSpinBox()
-        self.rows_spin.setKeyboardTracking(False)
-        self.rows_spin.setRange(1, 10)
-        self.rows_spin.setValue(4)
-        point_controls_2.addWidget(self.rows_spin)
-        x_label = QLabel("×")
-        x_label.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
-        point_controls_2.addWidget(x_label)
-        self.cols_spin = QSpinBox()
-        self.cols_spin.setKeyboardTracking(False)
-        self.cols_spin.setRange(1, 10)
-        self.cols_spin.setValue(4)
-        point_controls_2.addWidget(self.cols_spin)
-        self.export_btn = QPushButton("Export")
-        self.export_btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        self.import_btn = QPushButton("Import")
-        self.import_btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        point_controls_2.addWidget(self.export_btn)
-        point_controls_2.addWidget(self.import_btn)
-        self.layout.addLayout(point_controls_2)
-
-        # Surface fitting controls
-        settings_layout = QHBoxLayout()
-        settings_layout.addWidget(QLabel("Fitting Method:"))
-        self.fit_method_combo = QComboBox()
-        self.fit_method_combo.addItems(["spline", "rbf", "constant"])
-        settings_layout.addWidget(self.fit_method_combo)
-        settings_layout.addWidget(QLabel("Smoothing:"))
-        self.smoothing_spin = QDoubleSpinBox()
-        self.smoothing_spin.setKeyboardTracking(False)
-        self.smoothing_spin.setRange(0.01, 1.0)
-        self.smoothing_spin.setValue(0.1)
-        self.smoothing_spin.setSingleStep(0.05)
-        settings_layout.addWidget(self.smoothing_spin)
-        self.by_region_checkbox = QCheckBox("Fit by Region")
-        self.by_region_checkbox.setChecked(False)
-        settings_layout.addWidget(self.by_region_checkbox)
-        self.checkbox_perRegionLaserAFOffset = QCheckBox("Laser AF Offset")
-        self.checkbox_perRegionLaserAFOffset.setChecked(False)
-        self.checkbox_perRegionLaserAFOffset.setEnabled(False)
-        self.checkbox_perRegionLaserAFOffset.setToolTip(
-            "With laser AF and focus map both on: capture each region's offset from the laser AF "
-            "reference at its focus point, and drive laser AF to that per-region target during acquisition."
-        )
-        settings_layout.addWidget(self.checkbox_perRegionLaserAFOffset)
-        self.layout.addLayout(settings_layout)
-
-        # Status label - reserve space even when hidden
-        self.status_label = QLabel()
-        self.status_label.setText(" ")  # Empty text to keep space
-        self.layout.addWidget(self.status_label)
-
-    def make_connections(self):
-        # Auto-navigate when point selection changes
-        self.point_combo.currentIndexChanged.connect(self.goto_selected_point)
-
-        # Update Z for current point
-        self.update_z_btn.clicked.connect(self.update_current_z)
-
-        # Connect grid size changes
-        self.rows_spin.valueChanged.connect(self.regenerate_grid)
-        self.cols_spin.valueChanged.connect(self.regenerate_grid)
-
-        # Connect point control buttons
-        self.add_point_btn.clicked.connect(self.add_current_point)
-        self.remove_point_btn.clicked.connect(self.remove_current_point)
-        self.next_point_btn.clicked.connect(self.goto_next_point)
-        self.edit_point_btn.clicked.connect(self.edit_current_point)
-        self.export_btn.clicked.connect(self.export_focus_points)
-        self.import_btn.clicked.connect(self.import_focus_points)
-
-        # Connect fitting method change
-        self.fit_method_combo.currentTextChanged.connect(self._match_by_region_box)
-        self.fit_method_combo.currentTextChanged.connect(self._update_per_region_offset_enabled)
-        self.by_region_checkbox.toggled.connect(self._update_per_region_offset_enabled)
-        self.checkbox_perRegionLaserAFOffset.toggled.connect(self._on_per_region_offset_toggled)
-
-    def update_point_list(self):
-        """Update point selection combo showing grid coordinates for points"""
-        self.point_combo.blockSignals(True)
-        curr_focus_point = self.point_combo.currentIndex()
-        self.point_combo.clear()
-        for idx, (region_id, x, y, z) in enumerate(self.focus_points):
-            point_text = (
-                f"{region_id}: "
-                + "x:"
-                + str(round(x, 3))
-                + "mm  y:"
-                + str(round(y, 3))
-                + "mm  z:"
-                + str(round(1000 * z, 2))
-                + "μm"
-            )
-            self.point_combo.addItem(point_text)
-        self.point_combo.setCurrentIndex(max(0, min(curr_focus_point, len(self.focus_points) - 1)))
-        self.point_combo.blockSignals(False)
-
-    def edit_current_point(self):
-        """Edit coordinates of current point in a popup dialog"""
-        index = self.point_combo.currentIndex()
-        if 0 <= index < len(self.focus_points):
-            region_id, x, y, z = self.focus_points[index]
-
-            # Create dialog
-            dialog = QDialog(self)
-            dialog.setWindowTitle("Edit Focus Point")
-            layout = QFormLayout()
-
-            # Add coordinate spinboxes with good precision
-            x_spin = QDoubleSpinBox()
-            x_spin.setKeyboardTracking(False)
-            x_spin.setRange(SOFTWARE_POS_LIMIT.X_NEGATIVE, SOFTWARE_POS_LIMIT.X_POSITIVE)
-            x_spin.setDecimals(3)
-            x_spin.setValue(x)
-            x_spin.setSuffix(" mm")
-
-            y_spin = QDoubleSpinBox()
-            y_spin.setKeyboardTracking(False)
-            y_spin.setRange(SOFTWARE_POS_LIMIT.Y_NEGATIVE, SOFTWARE_POS_LIMIT.Y_POSITIVE)
-            y_spin.setDecimals(3)
-            y_spin.setValue(y)
-            y_spin.setSuffix(" mm")
-
-            z_spin = QDoubleSpinBox()
-            z_spin.setKeyboardTracking(False)
-            z_spin.setRange(
-                SOFTWARE_POS_LIMIT.Z_NEGATIVE * 1000, SOFTWARE_POS_LIMIT.Z_POSITIVE * 1000
-            )  # Convert mm limits to μm
-            z_spin.setDecimals(2)
-            z_spin.setValue(z * 1000)  # Convert mm to μm
-            z_spin.setSuffix(" μm")
-
-            layout.addRow("X:", x_spin)
-            layout.addRow("Y:", y_spin)
-            layout.addRow("Z:", z_spin)
-
-            # Add OK/Cancel buttons
-            buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-            buttons.accepted.connect(dialog.accept)
-            buttons.rejected.connect(dialog.reject)
-            layout.addRow(buttons)
-            dialog.setLayout(layout)
-
-            # Show dialog and handle result
-            if dialog.exec_() == QDialog.Accepted:
-                new_x = x_spin.value()
-                new_y = y_spin.value()
-                new_z = z_spin.value() / 1000  # Convert μm back to mm for storage
-                self.focus_points[index] = (region_id, new_x, new_y, new_z)
-                # The point moved but the stage isn't there to re-measure, so any captured
-                # laser-AF offset is now stale — drop it (do NOT blind-capture) so it can't
-                # override the edited z at acquisition. Prompt the user to re-capture.
-                if self.region_laser_af_offsets.pop(region_id, None) is not None:
-                    msg = f"Region {region_id}: edited — laser AF offset cleared; re-capture with Update Z"
-                    self.status_label.setText(msg)
-                    self._log.info(msg)
-                self.update_point_list()
-                self.update_focus_point_display()
-
-    def update_focus_point_display(self):
-        """Update all focus points on navigation viewer"""
-        self.navigationViewer.clear_focus_points()
-        for _, x, y, _ in self.focus_points:
-            self.navigationViewer.register_focus_point(x, y)
-
-    def generate_grid(self, rows=4, cols=4):
-        """Generate focus point grid that spans scan bounds"""
-        if self.enabled:
-            self.point_combo.blockSignals(True)
-            self.focus_points.clear()
-            self._clear_region_offsets()
-            self.navigationViewer.clear_focus_points()
-            self.status_label.setText(" ")
-            current_z = self.stage.get_pos().z_mm
-
-            # Use FocusMap to generate coordinates
-            coordinates = self.focusMap.generate_grid_coordinates(
-                self.scanCoordinates, rows=rows, cols=cols, add_margin=self.add_margin
-            )
-
-            # Add points with current z coordinate
-            for region_id, coords_list in coordinates.items():
-                for coords in coords_list:
-                    self.focus_points.append((region_id, coords[0], coords[1], current_z))
-                    self.navigationViewer.register_focus_point(coords[0], coords[1])
-
-            self.update_point_list()
-            self.point_combo.blockSignals(False)
-
-    def regenerate_grid(self):
-        """Generate focus point grid given updated dims"""
-        self.generate_grid(self.rows_spin.value(), self.cols_spin.value())
-
-    def add_current_point(self):
-        # Check if any scan regions exist
-        if not self.scanCoordinates.has_regions():
-            QMessageBox.warning(self, "No Regions Defined", "Please define scan regions before adding focus points.")
-            return
-
-        pos = self.stage.get_pos()
-        region_id = None
-
-        # If by_region checkbox is checked, ask for region ID
-        if self.by_region_checkbox.isChecked():
-            region_ids = list(self.scanCoordinates.region_centers.keys())
-            if not region_ids:
-                QMessageBox.warning(
-                    self, "No Regions Defined", "Please define scan regions before adding focus points."
-                )
-                return
-
-            region_id, ok = QInputDialog.getItem(
-                self, "Select Region", "Choose a region:", [str(r) for r in region_ids], 0, False
-            )
-            if not ok or not region_id:
-                return
-            region_id = str(region_id)  # Ensure string format
-        else:
-            # Find the closest region to current position
-            closest_region = None
-            min_distance = float("inf")
-            for rid, center in self.scanCoordinates.region_centers.items():
-                dx = center[0] - pos.x_mm
-                dy = center[1] - pos.y_mm
-                distance = dx * dx + dy * dy
-                if distance < min_distance:
-                    min_distance = distance
-                    closest_region = rid
-            region_id = closest_region
-
-        if region_id is not None:
-            self.focus_points.append((region_id, pos.x_mm, pos.y_mm, pos.z_mm))
-            self.update_point_list()
-            self.navigationViewer.register_focus_point(pos.x_mm, pos.y_mm)
-            self._capture_region_offset(region_id)
-        else:
-            QMessageBox.warning(self, "Region Error", "Could not determine a valid region for this focus point.")
-
-    def remove_current_point(self):
-        index = self.point_combo.currentIndex()
-        if 0 <= index < len(self.focus_points):
-            self.focus_points.pop(index)
-            self._sync_offsets_to_focus_points()
-            self.update_point_list()
-            self.update_focus_point_display()
-
-    def goto_next_point(self):
-        if not self.focus_points:
-            return
-        current = self.point_combo.currentIndex()
-        next_index = (current + 1) % len(self.focus_points)
-        # setCurrentIndex emits currentIndexChanged -> goto_selected_point; block it so we move once, not twice.
-        self.point_combo.blockSignals(True)
-        self.point_combo.setCurrentIndex(next_index)
-        self.point_combo.blockSignals(False)
-        self.goto_selected_point()
-
-    def goto_selected_point(self):
-        if self.enabled:
-            index = self.point_combo.currentIndex()
-            if 0 <= index < len(self.focus_points):
-                _, x, y, z = self.focus_points[index]
-                self.stage.move_x_to(x)
-                self.stage.move_y_to(y)
-                self.stage.move_z_to(z)
-
-    def update_current_z(self):
-        index = self.point_combo.currentIndex()
-        if 0 <= index < len(self.focus_points):
-            new_z = self.stage.get_pos().z_mm
-            region_id, x, y, _ = self.focus_points[index]
-            self.focus_points[index] = (region_id, x, y, new_z)
-            self.update_point_list()
-            self._capture_region_offset(region_id)
-
-    def get_region_points_dict(self):
-        points_dict = {}
-        for region_id, x, y, z in self.focus_points:
-            if region_id not in points_dict:
-                points_dict[region_id] = []
-            points_dict[region_id].append((x, y, z))
-        return points_dict
-
-    def _capture_region_offset(self, region_id):
-        """Record the laser-AF displacement at the current z as this region's offset.
-
-        Called after a focus point's z is (re)set (Add / Update Z). The region's previous
-        offset is dropped up-front: the point's z just changed, so any prior offset is stale
-        and only a fresh, valid reading may replace it. On any failure (mode off / no
-        controller / no reference / bad reading) the region is left WITHOUT an offset — it
-        falls back to the reference plane at acquisition — and the reason is both shown on the
-        status line and logged (get_offsets_for_acquisition also warns at run start about
-        regions missing an offset). Warns but still stores when the offset exceeds range.
-        """
-        self.region_laser_af_offsets.pop(region_id, None)
-        if not self.capture_laser_af_offset_enabled or self.laserAutofocusController is None:
-            return
-        if not self.laserAutofocusController.laser_af_properties.has_reference:
-            msg = f"Laser AF reference not set — offset not captured for region {region_id}"
-            self.status_label.setText(msg)
-            self._log.warning(msg)
-            return
-        # Suspend the main camera's live stream during the measurement: laser AF toggles the
-        # AF laser via the microcontroller and waits for completion, while live keeps queuing
-        # triggers on the same serial link; the contention can time out and return NaN. Mirror
-        # LiveControlWidget.capture_current_z_offset. start_live() alone (no signal) resumes the
-        # stream without yanking the user to the Live tab.
-        was_live = self.liveController is not None and self.liveController.is_live
-        try:
-            if was_live:
-                self.liveController.stop_live()
-            offset_um = self.laserAutofocusController.measure_displacement()
-        finally:
-            if was_live:
-                self.liveController.start_live()
-        # measure_displacement() returns float('nan') on a soft failure; guard with isfinite
-        # (matching capture_current_z_offset) so an invalid reading is never stored.
-        if offset_um is None or not math.isfinite(offset_um):
-            msg = f"Laser AF spot not detected — offset not captured for region {region_id}"
-            self.status_label.setText(msg)
-            self._log.warning(msg)
-            return
-        laser_af_range = self.laserAutofocusController.laser_af_properties.laser_af_range
-        if abs(offset_um) > laser_af_range:
-            msg = (
-                f"Warning: region {region_id} offset {offset_um:.1f} µm exceeds laser AF range "
-                f"({laser_af_range:.1f} µm); it may fail AF during acquisition"
-            )
-            self.status_label.setText(msg)
-            self._log.warning(msg)
-        else:
-            self.status_label.setText(f"Region {region_id}: Laser AF offset {offset_um:+.2f} µm")
-            self._log.info(f"Captured laser AF offset for region {region_id}: {offset_um:+.2f} µm")
-        self.region_laser_af_offsets[region_id] = offset_um
-        # Remember which reference these offsets were measured against (see _on_laser_af_reference_changed).
-        self._offsets_reference_x = self.laserAutofocusController.laser_af_properties.x_reference
-
-    def _on_per_region_offset_toggled(self, checked):
-        # Toggling only gates whether NEW captures happen; it deliberately does not clear
-        # already-captured offsets. Those are cleared only when the laser-AF reference
-        # changes or the focus points change. get_offsets_for_acquisition returns {} while
-        # unchecked, so retaining them here is safe and avoids losing data on an incidental
-        # uncheck (e.g. switching focus-map method).
-        self.capture_laser_af_offset_enabled = checked
-
-    def _update_per_region_offset_enabled(self, *args):
-        # The per-region laser-AF offset is only valid for the constant, one-point-per-well
-        # focus map (method="constant" + Fit by Region): a non-constant surface has many
-        # points per region, so a single per-region offset cannot represent it. Enable is
-        # driven ONLY by these two SHARED focus-map controls — deliberately NOT by any
-        # multipoint tab's Reflection AF checkbox, because this one widget is shared across
-        # all tabs and a per-tab toggle would clobber the others ("last toggle wins").
-        # Whether laser AF is actually active is enforced at acquisition by
-        # get_offsets_for_acquisition, using the running tab's own checkbox.
-        # (*args absorbs the value emitted by the combo/checkbox signals.)
-        enabled = self.fit_method_combo.currentText() == "constant" and self.by_region_checkbox.isChecked()
-        self.checkbox_perRegionLaserAFOffset.setEnabled(enabled)
-        if not enabled and self.checkbox_perRegionLaserAFOffset.isChecked():
-            self.checkbox_perRegionLaserAFOffset.setChecked(False)
-
-    def _clear_region_offsets(self):
-        self.region_laser_af_offsets = {}
-        self._offsets_reference_x = None
-
-    def _sync_offsets_to_focus_points(self):
-        """Drop offsets for regions that no longer have any focus point."""
-        live_regions = {rid for rid, _, _, _ in self.focus_points}
-        self.region_laser_af_offsets = {
-            rid: offset for rid, offset in self.region_laser_af_offsets.items() if rid in live_regions
-        }
-
-    def get_offsets_for_acquisition(self, reflection_af_active):
-        """Per-region laser-AF offsets to apply for an acquisition, or {} when the combined
-        mode is inactive (reflection AF off, or the per-region checkbox unchecked).
-
-        Centralizes the reflection-AF/checkbox gating so both multipoint widgets — and any
-        future acquisition entry point — share one source of truth.
-        """
-        if not (reflection_af_active and self.checkbox_perRegionLaserAFOffset.isChecked()):
-            return {}
-        offsets = dict(self.region_laser_af_offsets)
-        # Flag scan regions with no captured offset (they fall back to the reference plane),
-        # so a silently-missing well is visible at run start rather than only diagnosable later.
-        try:
-            scan_regions = set(self.scanCoordinates.region_centers.keys())
-        except AttributeError:
-            scan_regions = set()
-        missing = sorted(str(r) for r in scan_regions if r not in offsets)
-        if missing:
-            msg = (
-                f"Laser AF Offset: {len(missing)} region(s) without a captured offset will use "
-                f"the reference plane: {', '.join(missing)}"
-            )
-            self.status_label.setText(msg)
-            self._log.warning(msg)
-        return offsets
-
-    def _on_laser_af_reference_changed(self, has_reference):
-        # signal_reference_changed is re-emitted on every config reload (objective/profile
-        # switch) with an UNCHANGED reference, so clear only when the reference actually differs
-        # from the one the current offsets were measured against — otherwise a benign reload
-        # would silently wipe valid offsets.
-        if not self.region_laser_af_offsets:
-            return
-        current_x = None
-        if has_reference and self.laserAutofocusController is not None:
-            current_x = self.laserAutofocusController.laser_af_properties.x_reference
-        if current_x == self._offsets_reference_x:
-            return
-        self._clear_region_offsets()
-        msg = "Laser AF reference changed — captured per-region offsets cleared"
-        self.status_label.setText(msg)
-        self._log.info(msg)
-
-    def fit_surface(self):
-        try:
-            method = self.fit_method_combo.currentText()
-            rows = self.rows_spin.value()
-            cols = self.cols_spin.value()
-            by_region = self.by_region_checkbox.isChecked()
-
-            # Validate settings
-            if by_region:
-                scan_regions = set(self.scanCoordinates.region_centers.keys())
-                focus_regions = set(region_id for region_id, _, _, _ in self.focus_points)
-                if focus_regions != scan_regions:
-                    QMessageBox.warning(
-                        self,
-                        "Region Mismatch",
-                        "The focus points region IDs do not match the scan regions. Please uncheck 'By Region' or select the correct regions.",
-                    )
-                    return False
-
-            if method == "constant" and (rows != 1 or cols != 1):
-                QMessageBox.warning(
-                    self,
-                    "Confirm Your Configuration",
-                    "For 'constant' method, grid size should be 1×1.\nUse 'constant' with 'By Region' checked to define a Z value for each region.",
-                )
-                return False
-
-            if method != "constant" and (rows < 2 or cols < 2):
-                QMessageBox.warning(
-                    self,
-                    "Confirm Your Configuration",
-                    "For surface fitting methods ('spline' or 'rbf'), a grid size of at least 2×2 is recommended.\nAlternatively, use 1x1 grid and 'constant' with 'By Region' checked to define a Z value for each region.",
-                )
-                return False
-
-            self.focusMap.set_method(method)
-            self.focusMap.set_fit_by_region(by_region)
-            self.focusMap.smoothing_factor = self.smoothing_spin.value()
-
-            mean_error, std_error = self.focusMap.fit(self.get_region_points_dict())
-
-            self.status_label.setText(f"Surface fit: {mean_error:.3f} mm mean error")
-            return True
-
-        except Exception as e:
-            self.status_label.setText(f"Fitting failed: {str(e)}")
-            return False
-
-    def _match_by_region_box(self):
-        if self.fit_method_combo.currentText() == "constant":
-            self.by_region_checkbox.setChecked(True)
-
-    def _write_focus_points_csv(self, file_path):
-        with open(file_path, "w", newline="") as csvfile:
-            writer = csv.writer(csvfile)
-            writer.writerow(["Region_ID", "X_mm", "Y_mm", "Z_um"])
-            for region_id, x, y, z in self.focus_points:
-                writer.writerow([region_id, x, y, z])
-
-    def _read_focus_points_csv(self, file_path):
-        """Parse a focus-points CSV into a list of (region_id, x, y, z) points.
-
-        Unknown columns are ignored. Raises ValueError if any required column is missing.
-        """
-        points = []
-        with open(file_path, "r", newline="") as csvfile:
-            reader = csv.reader(csvfile)
-            header = next(reader)
-            required_columns = ["Region_ID", "X_mm", "Y_mm", "Z_um"]
-            if not all(col in header for col in required_columns):
-                raise ValueError(f"CSV file must contain columns: {', '.join(required_columns)}")
-            region_idx = header.index("Region_ID")
-            x_idx = header.index("X_mm")
-            y_idx = header.index("Y_mm")
-            z_idx = header.index("Z_um")
-            for row in reader:
-                if len(row) >= 4:
-                    try:
-                        region_id = str(row[region_idx])
-                        x = float(row[x_idx])
-                        y = float(row[y_idx])
-                        z = float(row[z_idx])
-                    except (ValueError, IndexError):
-                        continue
-                    # Reject non-finite coordinates: float('nan')/'inf' parse fine but blow up
-                    # later in FOV pixel mapping (round(nan)/round(inf)).
-                    if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(z)):
-                        continue
-                    points.append((region_id, x, y, z))
-        return points
-
-    def export_focus_points(self):
-        """Export focus points to a CSV file"""
-        if not self.focus_points:
-            QMessageBox.warning(self, "No Focus Points", "There are no focus points to export.")
-            return
-
-        file_path, _ = QFileDialog.getSaveFileName(self, "Export Focus Points", "", "CSV Files (*.csv);;All Files (*)")
-        if not file_path:
-            return
-        if not file_path.lower().endswith(".csv"):
-            file_path += ".csv"
-
-        try:
-            self._write_focus_points_csv(file_path)
-            self.status_label.setText(f"Exported {len(self.focus_points)} points to {file_path}")
-        except Exception as e:
-            QMessageBox.critical(self, "Export Error", f"Failed to export focus points: {str(e)}")
-
-    def import_focus_points(self):
-        """Import focus points from a CSV file"""
-        file_path, _ = QFileDialog.getOpenFileName(self, "Import Focus Points", "", "CSV Files (*.csv);;All Files (*)")
-        if not file_path:
-            return
-
-        # Whole body guarded so a failure anywhere (parse, region-mismatch dialog, state
-        # assignment, display refresh) surfaces a dialog rather than only logging via the Qt
-        # excepthook and leaving the widget silently half-updated.
-        try:
-            imported_points = self._read_focus_points_csv(file_path)
-
-            # If by_region is checked, validate regions
-            if self.by_region_checkbox.isChecked():
-                scan_regions = set(self.scanCoordinates.region_centers.keys())
-                focus_regions = set(region_id for region_id, _, _, _ in imported_points)
-                if not focus_regions == scan_regions:
-                    response = QMessageBox.warning(
-                        self,
-                        "Region Mismatch",
-                        f"The imported focus points have regions: {', '.join(sorted(focus_regions))}\n\n"
-                        f"Current scan has regions: {', '.join(sorted(scan_regions))}\n\n"
-                        "Import anyway (disable 'By Region') or cancel?",
-                        QMessageBox.Ok | QMessageBox.Cancel,
-                        QMessageBox.Cancel,
-                    )
-                    if response == QMessageBox.Cancel:
-                        return
-                    else:
-                        # User chose to continue, uncheck by_region
-                        self.by_region_checkbox.setChecked(False)
-
-            # Replace existing points with the imported ones. Captured laser-AF offsets
-            # belong to the replaced points, so they are dropped (re-capture per region).
-            self.focus_points = imported_points
-            self._clear_region_offsets()
-            self.update_point_list()
-            self.update_focus_point_display()
-            self.status_label.setText(f"Imported {len(imported_points)} focus points")
-        except ValueError as e:
-            QMessageBox.warning(self, "Invalid Format", str(e))
-        except Exception as e:
-            QMessageBox.critical(self, "Import Error", f"Failed to import focus points: {str(e)}")
-
-    def on_regions_updated(self):
-        if not self._allow_updating_focus_points_on_signal:
-            return
-        if self.scanCoordinates.has_regions():
-            self.generate_grid(self.rows_spin.value(), self.cols_spin.value())
-
-    def disable_updating_focus_points_on_signal(self):
-        self._allow_updating_focus_points_on_signal = False
-
-    def enable_updating_focus_points_on_signal(self):
-        self._allow_updating_focus_points_on_signal = True
-
-    def setEnabled(self, enabled):
-        self.enabled = enabled
-        super().setEnabled(enabled)
-        self.navigationViewer.focus_point_overlay_item.setVisible(enabled)
-        self.on_regions_updated()
-
-    def resizeEvent(self, event):
-        """Handle resize events to maintain button sizing"""
-        super().resizeEvent(event)
-        self.update_z_btn.setFixedWidth(self.edit_point_btn.width())
-
-
 class AlignmentWidget(QWidget):
     """
     Self-contained widget for alignment workflow.
@@ -12720,6 +12263,7 @@ class LaserAutofocusControlWidget(QFrame):
         # restore the applied channel offset after). May be None in tests / contexts
         # where the live widget isn't available.
         self.liveControlWidget = liveControlWidget
+        self._acquisition_running = False
         self.add_components()
         self.update_init_state()
         self.setFrameStyle(QFrame.Panel | QFrame.Raised)
@@ -12777,9 +12321,18 @@ class LaserAutofocusControlWidget(QFrame):
         self.laserAutofocusController.signal_displacement_um.connect(self.label_displacement.setNum)
 
     def update_init_state(self):
-        self.btn_set_reference.setEnabled(self.laserAutofocusController.is_initialized)
-        self.btn_measure_displacement.setEnabled(self.laserAutofocusController.laser_af_properties.has_reference)
-        self.btn_move_to_target.setEnabled(self.laserAutofocusController.laser_af_properties.has_reference)
+        usable = not self._acquisition_running
+        has_reference = self.laserAutofocusController.laser_af_properties.has_reference
+        self.btn_set_reference.setEnabled(usable and self.laserAutofocusController.is_initialized)
+        self.btn_measure_displacement.setEnabled(usable and has_reference)
+        self.btn_move_to_target.setEnabled(usable and has_reference)
+        self.entry_target.setEnabled(usable)
+
+    def set_acquisition_running(self, running: bool) -> None:
+        """An acquisition measures and moves z with laser autofocus itself: no reference can be set, and nothing
+        measured or moved from here, until it finishes."""
+        self._acquisition_running = running
+        self.update_init_state()
 
     def move_to_target(self):
         was_live = self.liveController.is_live
@@ -17246,6 +16799,9 @@ class WarningErrorWidget(QWidget):
     RATE_LIMIT_MAX_MESSAGES = 10  # Max messages per window
     POLL_INTERVAL_MS = 100  # How often to poll handler for new messages
 
+    # Emitted on every update of the display, so whenever the messages change. has_messages() is current by then.
+    signal_messages_changed = Signal()
+
     def __init__(self, parent=None):
         super().__init__(parent)
         # List of dicts with keys: id, level, logger_name, message, count, datetime
@@ -17617,6 +17173,7 @@ class WarningErrorWidget(QWidget):
 
     def _update_display(self):
         """Update the main widget display."""
+        self.signal_messages_changed.emit()
         if not self._messages:
             self.setVisible(False)
             return

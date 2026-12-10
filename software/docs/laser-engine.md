@@ -34,6 +34,10 @@ laser_engine_sn = 12345670
 - `laser_engine_sn`: the engine's USB serial number, for every version (an all-digit number is fine).
   `python -m serial.tools.list_ports -v` lists it.
 
+- `laser_engine_line_max` (v2, optional): a lower maximum for a line than the engine firmware's, in amps (DF line 3: volts),
+  e.g. `laser_engine_line_max = {"4": 1.5}`. 100 % is then that current everywhere in Squid, the power calibration included;
+  a calibration made at another maximum no longer applies. It does not limit other programs (the firmware's bring-up GUI).
+
 Legacy v1 keys are still read, so a v1 machine ini keeps working unchanged:
 
 - `use_squid_laser_engine = True` with no `laser_engine` selects v1, and the log says once to use
@@ -66,7 +70,7 @@ idle-off and shutter mode are operator settings kept in the cache (section 4).
   its current ceiling; on DF line 3, of the AOM's 0-5 V input). Old `<wavelength>.csv` and `560_aom.csv` files are
   not used. Recalibrate after replacing or realigning a diode: the engine cannot tell.
 
-At start, Squid connects (one fault reset when anything is latched, since the engine latches at every power-up;
+At start, Squid connects (and sets every line's set-point to 0: the engine remembers the last one; one fault reset when anything is latched, since the engine latches at every power-up;
 the tab says what it cleared), switches the TECs on, arms and brings every fitted line up, one step per status poll, so the GUI never
 waits for the TECs. **Sleep all** or **Disarm** while it runs stops it, and a line put to sleep is not switched on
 again by it. A line that was switched off, or an engine that disarmed (key cycle, host timeout), comes back
@@ -83,6 +87,24 @@ on the next use. Everything that images declares which channels it uses, through
 | `Microscope.acquire_image` (scripts, TCP `acquire_image`) | the current channel | the frame | yes (raises if it does not come up) |
 | TCP `turn_on_illumination` | the current channel (follows `set_channel`) | on → `turn_off_illumination` | no |
 
+The same uses run the engine's two **despecklers** (every variant): both switch on when a use of any engine line starts,
+before the lines are woken, and off 15 min after the last use ends, or when Squid closes. Every use that waits for READY
+also waits 1 s for them after a switch-on; live view and snap do not. A time-lapse that waits less than 15 min between time
+points keeps them running. LED-only imaging does not start them. The engine has no readback of their motion, and a
+despeckler the engine refuses to switch is logged and does not stop imaging.
+
+The **Despecklers** checkbox in the Laser Engine tab turns both on or off by hand. Switched off, they stay off in live view,
+snaps, autofocus and script images, until they are switched on again, Squid restarts, or an **acquisition** (each time point),
+tracking or a power calibration starts: those always switch them on, and the checkbox is locked while one of them images.
+Switched on by hand, they still go off after 15 min without use.
+
+A line is READY only with its TEC on and within **3 °C** of its set-point, and is not enabled before that. Line 3 on 400R /
+400HP also needs its heater within **0.5 °C**. The engine's own TOK signal is not enough: it only checks the TEC module's absolute
+limits, so it reads OK with the TEC off or the heater cold. A use switches on a TEC that is off (a TEC that does not stay on is left off after three tries, until the operator wakes the
+line), and a line that was still
+warming up when live view started comes on once it is at temperature. A line already on that drifts out of its window stays
+on, but reads WARMING UP, and the next time point waits for it.
+
 A new intensity also wakes its line. Squid polls the engine once a second; that poll is also the heartbeat the engine
 needs to stay armed, so the engine disarms itself about 5 s after Squid stops.
 
@@ -92,8 +114,9 @@ needs to stay armed, so the engine disarms itself about 5 s after Squid stops.
   buttons **Arm**, **Disarm**, **Reset faults**, **Wake all**, **Sleep all**.
 - The startup bring-up while it runs or when it did not finish, the last engine event, and the last two notices
   (all recent ones in the tooltip).
+- The **Despecklers** checkbox (section 2).
 - One row per fitted line: line, wavelength(s) from the port map, state, set-point, maximum, and the reason when it
-  is not READY. States: READY; STARTING; WARMING UP (TEC not in window yet); OFF; NOT ARMED; PAUSED (cover open, the
+  is not READY. States: READY; STARTING; WARMING UP (TEC off or not at temperature yet); OFF; NOT ARMED; PAUSED (cover open, the
   engine resumes by itself); SOURCE OFF, NEEDS KEY, NOT CONFIGURED (DF 560); BLOCKED (a TEC left its window: Reset
   faults); FAULT.
 - On DF, the **560 nm laser** box (section 4): laser power, idle-off, the shutter mode and the shutter button.
@@ -198,7 +221,7 @@ Squid's.
 | Start fails with `use_squid_laser_engine = True ... contradicts laser_engine = v2` | Remove `use_squid_laser_engine` (and `squid_laser_engine_sn`). |
 | Log: `use laser_engine = v1 (and laser_engine_sn) instead of use_squid_laser_engine ...` | A v1 machine on the legacy keys. It works; replace the keys when convenient. |
 | `laser engine: no USB device with serial number ...` | Wrong `laser_engine_sn`, or the engine is not powered or not connected. |
-| A line stays WARMING UP | Its TEC is not in its temperature window yet. It becomes READY by itself. |
+| A line stays WARMING UP | Its TEC is not within 3 °C of its set-point yet (the line-3 heater: 0.5 °C), or is off or not answering (the tab gives the reason). On 400R / 400HP, engine firmware from before 2026-11-08 does not report the heater: line 3 stays WARMING UP until it is updated. It becomes READY by itself once the TEC is there. |
 | A line reads BLOCKED | Its TEC left its window while the line was on. Fix the cause, then **Reset faults**. |
 | Every line reads PAUSED | The cover interlock is open. The engine resumes the lines when it closes. |
 | Line 3 (DF) reads NEEDS KEY | Turn the 560 key off, then on. |

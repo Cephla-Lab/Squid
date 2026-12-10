@@ -9,7 +9,7 @@ import yaml
 from datetime import datetime
 from enum import Enum
 from threading import Thread
-from typing import Any, Callable, Optional, Tuple
+from typing import Any, Callable, Dict, Optional, Tuple
 
 import numpy as np
 import pandas as pd
@@ -35,6 +35,7 @@ from control.piezo import PiezoStage
 from squid.abc import CameraFrame, AbstractCamera, AbstractStage
 from squid.stage.reservation import StageMotionHold, StageMotionRefused
 import squid.acquisition_state
+from squid.exceptions import SquidTimeout
 import squid.logging
 from control.acquisition_history_recorder import NullAcquisitionHistoryRecorder
 
@@ -468,6 +469,16 @@ class MultiPointController:
         finally:
             self._per_acq_log_handler = None
 
+    def acquisition_progress(self) -> Optional[Dict[str, int]]:
+        """The running acquisition's progress (MultiPointWorker.progress), or None when none is running."""
+        worker = self.multiPointWorker  # read once: the end of a run sets it to None from another thread
+        if worker is None or not self.acquisition_in_progress():
+            return None
+        progress = worker.progress()
+        # A new run may have started between the reads above. Its worker is another one, and these counts
+        # are then those of the run before it.
+        return progress if self.multiPointWorker is worker else None
+
     def acquisition_in_progress(self):
         if self.thread and self.thread.is_alive() and self.multiPointWorker:
             return True
@@ -842,7 +853,7 @@ class MultiPointController:
             raise
 
         thread_started = False
-        start_raised = False  # the start ended in an exception: a move of its may have left the stage moving
+        stage_may_be_moving = False  # the start ended in an exception or a stage timeout: a move may still run
         hardware_prepared = False
         own_history_entry_id: Optional[str] = None  # the history entry this call records as started, once it does
         expected_image_count = 0
@@ -1011,6 +1022,12 @@ class MultiPointController:
                 except ValueError:
                     self._log.exception("Invalid coordinates for autofocus plane, aborting.")
                     return False
+                except SquidTimeout:
+                    # The stage did not report stopped, or its position stayed unreadable after a move (Prior). A
+                    # failed start, as above, rather than an exception for the callers; the move may still be running.
+                    self._log.exception("The stage timed out while making the autofocus plane, aborting.")
+                    stage_may_be_moving = True
+                    return False
 
             def finish_fn():
                 try:
@@ -1139,13 +1156,13 @@ class MultiPointController:
             self.thread.start()
             thread_started = True
         except BaseException:
-            start_raised = True
+            stage_may_be_moving = True
             raise
         finally:
             if starting_here:
                 self._starting = False
             if not thread_started:
-                self._release_stage_after_run(after_failed_move=start_raised)
+                self._release_stage_after_run(after_failed_move=stage_may_be_moving)
                 # Acquisition never launched a worker — close out the breadcrumb so the
                 # watchdog doesn't later misread the lingering "running" state as a hang.
                 self._run_state_writer.end("error", None)
@@ -1365,6 +1382,16 @@ class MultiPointController:
                 "Laser Autofocus Not Ready - Please set the laser autofocus reference position before starting acquisition with laser AF enabled."
             )
             return False
+        if self.do_autofocus and not self.do_reflection_af:
+            # The name is free text in Preferences. Looked up only at the first autofocus, a wrong one would end
+            # the run there with an error.
+            name = control._def.MULTIPOINT_AUTOFOCUS_CHANNEL
+            if self.liveController.get_channel_by_name(self.objectiveStore.current_objective, name) is None:
+                self._log.error(
+                    f"Contrast autofocus is on, but its channel '{name}' is not a channel of this objective - "
+                    "set Autofocus Channel in Preferences, or turn contrast autofocus off."
+                )
+                return False
         if self.piezo_z_range_um is not None:
             if not self.use_piezo:
                 self._log.error(

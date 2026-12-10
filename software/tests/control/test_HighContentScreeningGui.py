@@ -3,6 +3,7 @@ import threading
 import time
 import unittest.mock
 
+import numpy as np
 import pytest
 
 import control._def
@@ -10,7 +11,7 @@ import control._def
 import control.gui_hcs
 import control.utils
 import control.widgets
-from qtpy.QtCore import QCoreApplication, QEvent
+from qtpy.QtCore import QCoreApplication, QEvent, QPointF, QRectF, QSizeF
 from qtpy.QtGui import QCloseEvent
 from qtpy.QtWidgets import QMessageBox
 
@@ -215,6 +216,60 @@ def test_live_and_snap_are_locked_while_an_acquisition_runs(qtbot, confirm_exit_
     win.multipointController.acquisition_finished.emit()
     assert live_widget.btn_live.isEnabled()
     assert live_widget.btn_snap.isEnabled()
+
+
+def test_the_laser_af_panels_are_locked_while_an_acquisition_runs(qtbot, confirm_exit_yes):
+    """From preparing, like Live and Snap: the run reads the laser autofocus settings and owns the focus camera."""
+    scope = control.microscope.Microscope.build_from_global_config(True)
+    win = control.gui_hcs.HighContentScreeningGui(microscope=scope, is_simulation=True)
+    qtbot.add_widget(win)
+    run = win.multipointController
+
+    def usable():
+        return (
+            win.laserAutofocusSettingWidget.full_sensor_checkbox.isEnabled(),
+            win.laserAutofocusSettingWidget.initialize_button.isEnabled(),
+            win.laserAutofocusControlWidget.entry_target.isEnabled(),
+        )
+
+    assert usable() == (True, True, True)
+    for announced in (run.acquisition_preparing, run.signal_acquisition_start):
+        announced.emit()
+        assert usable() == (False, False, False)
+
+        run.acquisition_finished.emit()  # every failed start sends it too
+        assert usable() == (True, True, True)
+
+
+def test_the_initialize_region_of_laser_af_is_selected_on_the_focus_display(qtbot, confirm_exit_yes):
+    """Select initialize region draws the area that Initialize will search on the frame of the whole sensor: the
+    initialize crop, until a click on the frame gives a point to look around."""
+    scope = control.microscope.Microscope.build_from_global_config(True)
+    win = control.gui_hcs.HighContentScreeningGui(microscope=scope, is_simulation=True)
+    qtbot.add_widget(win)
+    panel, display = win.laserAutofocusSettingWidget, win.imageDisplayWindow_focus
+    settings = win.laserAutofocusController.laser_af_properties
+    sensor_width, sensor_height = win.laserAutofocusController.camera.get_resolution()
+    panel.spinboxes["width"].setValue(1024)
+    panel.spinboxes["height"].setValue(224)
+    try:
+        panel.select_region_checkbox.setChecked(True)
+        display.display_image(np.zeros((sensor_height, sensor_width), dtype=np.uint8))  # it comes with the frame
+        assert display.selected_region_item.isVisible()
+        assert display.selected_region_item.rect().size() == QSizeF(
+            settings.initialize_crop_width, settings.initialize_crop_height
+        )
+        assert display.selected_region_item.rect().center() == QPointF(sensor_width / 2, sensor_height / 2)
+
+        display.signal_point_selected.emit(700.0, 300.0)  # a click on the frame, while points are selected
+        assert display._selecting_points
+        assert display.selected_region_item.rect() == QRectF(188, 188, 1024, 224)
+
+        panel.select_region_checkbox.setChecked(False)
+        assert not display.selected_region_item.isVisible()
+        assert not display._selecting_points
+    finally:
+        panel.stop_live()
 
 
 def test_a_run_on_another_thread_waits_for_live_and_snap_to_lock_before_preparing(qtbot, confirm_exit_yes, monkeypatch):
@@ -775,6 +830,26 @@ def test_already_homed_leaves_xy_and_restores_z_only_at_the_cached_xy(
     assert not gui.ramMonitorWidget.isVisible()
 
 
+def test_the_status_bar_is_shown_while_there_is_a_warning(qtbot, confirm_exit_yes, monkeypatch):
+    """With the RAM monitor off the status bar is hidden with nothing in it. A warning that is logged shows it, and
+    it is hidden again when the warnings are cleared."""
+    monkeypatch.setattr(control._def, "ENABLE_MEMORY_PROFILING", False)
+    gui = _gui(qtbot)
+    gui.show()
+    qtbot.waitExposed(gui)
+    gui.statusBar().clearMessage()
+    gui.warningErrorWidget.clear_all()
+    assert not gui.statusBar().isVisible()
+
+    gui.log.warning("a warning logged after the start")
+    qtbot.waitUntil(gui.warningErrorWidget.has_messages, timeout=2000)
+    assert gui.statusBar().isVisible()
+    assert gui.warningErrorWidget.isVisible()
+
+    gui.warningErrorWidget.clear_all()
+    assert not gui.statusBar().isVisible()
+
+
 def _z_lift_system_closed_at_loading(monkeypatch, tmp_path):
     """A Z lift system (V-308 focus, the lift on the Cephla Z) whose last session was closed at the loading position.
     Returns its 1.9 controller, patched in as every Microscope's."""
@@ -1173,6 +1248,7 @@ def test_gallery_is_wired_to_the_history_viewer_and_launcher(qtbot, confirm_exit
     gallery = win.acquisitionGalleryWidget
     assert gallery._store is win.historyStore
     assert win.imageDisplayTabs.tabText(win.imageDisplayTabs.indexOf(gallery)) == "Gallery"
+    assert win.imageDisplayTabs.isTabVisible(win.imageDisplayTabs.indexOf(gallery))  # there is a viewer to start
     assert win._acquisition_saving_root() == win.multipointController.base_path
 
     gallery.reload()
@@ -1283,6 +1359,81 @@ def test_gallery_is_wired_to_the_history_viewer_and_launcher(qtbot, confirm_exit
     assert win._load_acquisition_settings_from_folder(str(flexible)) is False
     assert [title for title, _text in warnings] == ["Acquisition Running"]
     assert len(loaded) == 1
+
+
+def test_gallery_tab_is_shown_only_with_a_viewer(qtbot, confirm_exit_yes, monkeypatch):
+    """Without the NDViewer tab or an ndviewer_light to start, the Gallery tab is hidden and the first-launch import
+    is not offered; both come once the Preferences make a viewer available, and the tab goes again with it.
+
+    "Enable NDViewer" is on here, without the submodule the tab needs: the empty folder of one that was never
+    fetched imports without error, so the tab used to be made and failed when used. Now it is not made."""
+    import control.widgets_gallery
+    from control.ndviewer_launcher import LauncherResolution
+
+    none = LauncherResolution(None, "none", "ndviewer_light is not installed")
+    found = LauncherResolution(["ndviewer-light"], "preference", "the location set in Preferences")
+    resolutions = [none]
+    monkeypatch.setattr(control.gui_hcs, "resolve_ndviewer_light", lambda preference="": resolutions[-1])
+    monkeypatch.setattr(control._def, "ENABLE_NDVIEWER", True)
+    monkeypatch.setattr(control.widgets.NDViewerTab, "viewer_importable", staticmethod(lambda: False))
+    offers, withdrawn = [], []
+    monkeypatch.setattr(
+        control.widgets_gallery.AcquisitionGalleryWidget, "offer_initial_import", lambda self: offers.append(self)
+    )
+    monkeypatch.setattr(
+        control.widgets_gallery.AcquisitionGalleryWidget, "withdraw_initial_import", lambda self: withdrawn.append(self)
+    )
+
+    win = _gui(qtbot)
+    tabs, gallery = win.imageDisplayTabs, win.acquisitionGalleryWidget
+    index = tabs.indexOf(gallery)
+
+    assert win.ndviewerTab is None and tabs.tabText(index) == "Gallery"
+    assert not tabs.isTabVisible(index)
+    qtbot.wait(100)  # the offer is made from a zero-delay timer
+    assert offers == []
+    assert win.multipointController.history_recorder is win.historyRecorder  # runs are recorded all the same
+
+    # A viewer set in Preferences: the tab comes up without a restart, and the import is offered now.
+    resolutions.append(found)
+    win._refresh_viewers()
+    assert tabs.isTabVisible(index)
+    qtbot.waitUntil(lambda: offers == [gallery], timeout=2000)
+
+    # Applying the Preferences again changes nothing.
+    win._refresh_viewers()
+    qtbot.wait(100)
+    assert tabs.isTabVisible(index) and offers == [gallery]
+
+    # The viewer goes away while Squid runs. Showing the tab only looks for it again: the tab stays ...
+    resolutions.append(none)
+    tabs.setCurrentIndex(index)
+    gallery.signal_shown.emit()
+    assert tabs.isTabVisible(index) and tabs.currentWidget() is gallery
+    # ... and goes when the Preferences are applied; an offer whose folder check is still running is withdrawn.
+    withdrawn.clear()
+    win._refresh_viewers()
+    assert not tabs.isTabVisible(index) and tabs.currentWidget() is not gallery
+    assert withdrawn == [gallery]
+    qtbot.wait(100)
+    assert offers == [gallery]
+
+
+def test_ndviewer_tab_alone_is_viewer_enough_for_the_gallery_tab(qtbot, confirm_exit_yes, monkeypatch):
+    """With the NDViewer tab there, the Gallery tab is shown though no ndviewer_light can be started in a window."""
+    from control.ndviewer_launcher import LauncherResolution
+
+    none = LauncherResolution(None, "none", "ndviewer_light is not installed")
+    monkeypatch.setattr(control.gui_hcs, "resolve_ndviewer_light", lambda preference="": none)
+    monkeypatch.setattr(control._def, "ENABLE_NDVIEWER", True)
+    # CI does not fetch the submodule; making the tab imports nothing from it.
+    monkeypatch.setattr(control.widgets.NDViewerTab, "viewer_importable", staticmethod(lambda: True))
+
+    win = _gui(qtbot)
+    tabs = win.imageDisplayTabs
+
+    assert win.ndviewerTab is not None
+    assert tabs.isTabVisible(tabs.indexOf(win.acquisitionGalleryWidget))
 
 
 def _preview_timing_gui(qtbot, monkeypatch, tmp_path):
