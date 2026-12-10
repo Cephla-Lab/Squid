@@ -1,11 +1,12 @@
 import control.RCM_API as RCM_API
+import squid.hardware_guard
 import json
 
 
 class NL5:
 
     def __init__(self):
-
+        squid.hardware_guard.check_real_hardware_allowed("NL5")
         self.rcm = RCM_API.RCM_API()
         self.rcm.initialize_device(simulated=False)
         self.load_settings()

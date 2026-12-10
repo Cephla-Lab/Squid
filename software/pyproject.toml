@@ -46,6 +46,9 @@ ignore = ["F405"]
 "tests/**" = ["F811"]
 
 [tool.pytest.ini_options]
+# Only tests/: tools/ and scripts/ hold scripts for real hardware (tools/test_filter_wheel_w2.py resets the
+# microcontroller), which a bare `pytest` in software/ would otherwise collect and run.
+testpaths = ["tests"]
 # The two submodules carry their own test suites (and the fluidics one patches time.sleep in its
 # conftest); never collect them from software/. The rest is pytest's default list.
 norecursedirs = ["fluidics_v2", "ndviewer_light", "*.egg", ".*", "_darcs", "build", "CVS", "dist", "node_modules", "venv", "{arch}"]
