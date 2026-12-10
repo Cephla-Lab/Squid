@@ -725,7 +725,7 @@ class HighContentScreeningGui(QMainWindow):
                 accept_new_frame_fn=lambda: self.liveController_focus_camera.is_live
             )
             self.imageDisplayWindow_focus = core.ImageDisplayWindow(
-                liveController=self.liveController, show_LUT=False, autoLevels=False
+                liveController=self.liveController, show_LUT=False, autoLevels=False, refit_on_new_frame_size=True
             )
             self.displacementMeasurementController = core_displacement_measurement.DisplacementMeasurementController()
             self.laserAutofocusController = LaserAutofocusController(
@@ -1218,7 +1218,10 @@ class HighContentScreeningGui(QMainWindow):
                 self.liveController,
                 liveControlWidget=self.liveControlWidget,
             )
-            self.imageDisplayWindow_focus = core.ImageDisplayWindow(liveController=self.liveController)
+            # the focus camera switches between its crop region and its whole sensor
+            self.imageDisplayWindow_focus = core.ImageDisplayWindow(
+                liveController=self.liveController, refit_on_new_frame_size=True
+            )
 
         self.imageDisplayWindow = self._create_live_image_display()
         if self.live_only_mode:
@@ -1878,6 +1881,42 @@ class HighContentScreeningGui(QMainWindow):
             )
             self.laserAutofocusController.signal_cross_correlation.connect(
                 self.laserAutofocusSettingWidget.show_cross_correlation_result
+            )
+
+            # A run reads the laser autofocus settings and owns the focus camera and z: both panels are locked from
+            # preparing until it finishes, like Live and Snap above.
+            def lock_laser_af_panels(running: bool):
+                self.laserAutofocusSettingWidget.set_acquisition_running(running)
+                self.laserAutofocusControlWidget.set_acquisition_running(running)
+
+            self.multipointController.acquisition_preparing.connect(lambda: lock_laser_af_panels(True))
+            self.multipointController.signal_acquisition_start.connect(lambda: lock_laser_af_panels(True))
+            self.multipointController.acquisition_finished.connect(lambda: lock_laser_af_panels(False))
+
+            def slot_full_sensor_view(enabled: bool):
+                # while the focus camera streams its whole sensor, outline where the crop region sits
+                settings = self.laserAutofocusController.laser_af_properties
+                if enabled and self.laserAutofocusController.is_initialized:
+                    self.imageDisplayWindow_focus.show_region_outline(
+                        settings.x_offset, settings.y_offset, settings.width, settings.height
+                    )
+                else:
+                    self.imageDisplayWindow_focus.hide_region_outline()
+
+            self.laserAutofocusController.signal_full_sensor_view_changed.connect(slot_full_sensor_view)
+
+            def slot_initialize_region(region):
+                # While the area that Initialize will search is being selected, it is drawn on the frame of the whole
+                # sensor, and a click on the frame moves it. None: it is not being selected.
+                self.imageDisplayWindow_focus.set_point_selection(region is not None)
+                if region is None:
+                    self.imageDisplayWindow_focus.hide_selected_region()
+                else:
+                    self.imageDisplayWindow_focus.show_selected_region(*region)
+
+            self.laserAutofocusSettingWidget.signal_initialize_region.connect(slot_initialize_region)
+            self.imageDisplayWindow_focus.signal_point_selected.connect(
+                self.laserAutofocusSettingWidget.set_initialize_region_centre
             )
 
             self.streamHandler_focus_camera.signal_new_frame_received.connect(
