@@ -4,6 +4,9 @@ States: IDLE -> RUNNING <-> (PAUSE_REQUESTED ->) PAUSED; RUNNING/PAUSED -> HELD 
 RUNNING -> ENDED(finished | stopped | failed). Failure of any kind parks the run in HELD with four
 actions (resume from sequence k / restart step / skip / end run). The runner blocks only on Events, is the
 only writer of run_manifest.json, and never opens a dialog - the GUI adapts its events (phase 2).
+
+A control blocker (set_control_blocker) can refuse the run's controls for a while: the GUI refuses them while an
+agent session gives the microscope to an agent, so the run stays exactly where it is.
 """
 
 import os
@@ -11,7 +14,7 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import Callable, Optional, Tuple
 
 import squid.logging
 from control.core.fluidics_protocol import manifest as manifest_io
@@ -67,6 +70,10 @@ class _StepResult:
     message: Optional[str] = None
     resume_position: Optional[int] = None
     can_accept: bool = False
+
+
+class RunControlRefused(RuntimeError):
+    """A control of the run (resume, pause, abort, a hold action) is refused at this moment. The text says why."""
 
 
 class ProtocolRunner:
@@ -127,8 +134,38 @@ class ProtocolRunner:
         self._current_attempt = 0
         self._active = None  # the ticket/handle being driven, aborted if the runner itself crashes
         self._tec_before: Optional[TecState] = None
+        self._control_blocker: Optional[Callable[[], Optional[str]]] = None
+        self._at_pause_gate = False  # the runner thread waits in _pause_gate, between two steps
 
     # ---- public API (any thread) ----
+
+    def set_control_blocker(self, blocker: Optional[Callable[[], Optional[str]]]) -> None:
+        """blocker() says why the controls of the run must be refused now, or returns None. While it gives a reason,
+        pause(), resume(), abort_step(), abort_run() and hold_action() raise RunControlRefused, and a run paused at a
+        step boundary stays there even if a resume is requested some other way. Asked on the calling thread and on
+        the runner thread: plain reads only."""
+        self._control_blocker = blocker
+
+    def _control_refusal(self) -> Optional[str]:
+        blocker = self._control_blocker
+        return blocker() if blocker is not None else None
+
+    def _check_control(self, what: str) -> None:
+        reason = self._control_refusal()
+        if reason:
+            raise RunControlRefused(f"cannot {what} the protocol run: {reason}")
+
+    @property
+    def paused_between_steps(self) -> bool:
+        """True while the run is paused at a step boundary (_pause_gate) with nothing of its own in progress (no
+        fluidics sequence, no imaging step) and no resume or end requested: it starts nothing until resume()."""
+        return (
+            self._at_pause_gate
+            and self._state is RunnerState.PAUSED
+            and self._active is None
+            and not self._resume_requested.is_set()
+            and not self._abort_run_requested.is_set()
+        )
 
     @property
     def state(self) -> RunnerState:
@@ -179,23 +216,28 @@ class ProtocolRunner:
         self._thread.start()
 
     def pause(self) -> None:
+        self._check_control("pause")
         self._resume_requested.clear()
         self._pause_requested.set()
 
     def resume(self) -> None:
+        self._check_control("resume")
         self._pause_requested.clear()
         self._resume_requested.set()
 
     def abort_step(self) -> None:
+        self._check_control("abort a step of")
         self._abort_step_requested.set()
 
     def abort_run(self) -> None:
+        self._check_control("abort")
         self._abort_run_requested.set()
         self._resume_requested.set()  # wake a paused run
         self._hold_decision = (HoldAction.END, False)
         self._hold_event.set()
 
     def hold_action(self, action: HoldAction, restore_tec: bool = False) -> None:
+        self._check_control(f"take the hold action '{action.value}' on")
         if self._state != RunnerState.HELD:
             raise RuntimeError(f"No hold to act on (state {self._state.value})")
         self._hold_decision = (action, restore_tec)
@@ -471,10 +513,23 @@ class ProtocolRunner:
             return
         self._pause_requested.clear()
         self._set_state(RunnerState.PAUSED, status="paused")
-        while not self._resume_requested.wait(self._poll_s):
-            self._heartbeat()
-            if self._abort_run_requested.is_set():
-                return
+        self._at_pause_gate = True
+        try:
+            while True:
+                if self._resume_requested.wait(self._poll_s) or self._abort_run_requested.is_set():
+                    reason = self._control_refusal()
+                    if not reason:
+                        break
+                    # A request that did not go through resume() / abort_run(), or that came just before the
+                    # blocker began: dropped, so the run stays exactly as it was.
+                    self._log.warning(f"Protocol run stays paused: a resume or abort came while {reason}")
+                    self._resume_requested.clear()
+                    self._abort_run_requested.clear()
+                self._heartbeat()
+        finally:
+            self._at_pause_gate = False
+        if self._abort_run_requested.is_set():
+            return
         self._resume_requested.clear()
         if not self._abort_run_requested.is_set():
             self._set_state(RunnerState.RUNNING, status="running")

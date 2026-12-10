@@ -2310,6 +2310,8 @@ class HighContentScreeningGui(QMainWindow):
             self.fluidicsDisplayTab.protocol_tab,
             imaging_port=self.qtImagingPort,
             busy_check=fluidics_busy_check,
+            # The run's controls (buttons, python_exec) are refused while the agent drives or a stop is in progress.
+            run_control_blocker=self.microscope.agent_session.control_refusal,
         )
         # Acquisition history: a protocol run is one Gallery entry, its imaging rounds nested under it.
         self.fluidicsProtocolWidget.signal_run_started.connect(self._on_protocol_run_started)
@@ -2331,7 +2333,14 @@ class HighContentScreeningGui(QMainWindow):
         )
         if reply == QMessageBox.No:
             return False
-        if not widget.end_run_for_exit(15):
+        from control.core.fluidics_protocol.runner import RunControlRefused
+
+        try:
+            ended = widget.end_run_for_exit(15)
+        except RunControlRefused as refusal:
+            QMessageBox.warning(self, "Fluidics protocol", f"{refusal}. Not {action}ing yet: try again in a moment.")
+            return False
+        if not ended:
             # Tearing hardware out from under a still-unwinding run is worse than staying open:
             # an abort on real hardware can legitimately take longer than the wait.
             QMessageBox.warning(
@@ -2864,10 +2873,14 @@ class HighContentScreeningGui(QMainWindow):
         # the next one itself, and the input shield does not stop a start that the program makes.
         if self.workflowRunner is not None and self.workflowRunner.is_running():
             return "a workflow is running"
-        # The same for a fluidics protocol between two imaging rounds (also while it waits or is held), and for
-        # tracking between two frames: each one moves the stage or starts an acquisition by itself.
-        if self.fluidicsProtocolWidget is not None and self.fluidicsProtocolWidget.is_run_active():
-            return "a fluidics protocol is running"
+        # The same for a fluidics protocol run that runs, is held, or is paused part way through a fluidics step,
+        # and for tracking between two frames: each one moves the stage or starts an acquisition by itself. A run
+        # paused at a step boundary starts nothing by itself, and its controls are refused while the agent drives
+        # (AgentSession.control_refusal): the agent can get the control then.
+        if self.fluidicsProtocolWidget is not None:
+            reason = self.fluidicsProtocolWidget.agent_session_refusal()
+            if reason:
+                return reason
         if self.trackingController is not None and self.trackingController.is_active():
             return "tracking is running"
         if (
