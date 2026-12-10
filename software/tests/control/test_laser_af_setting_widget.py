@@ -295,7 +295,7 @@ def test_a_click_does_nothing_unless_the_region_is_being_selected(rig):
 def test_initialize_searches_the_area_that_was_selected(selecting):
     widget, controller, _ = selecting()
     controller.get_new_frame = lambda: roi_frame(controller.camera, SPOT_IN_A_CORNER)
-    widget.set_initialize_region_centre(350.0, 880.0)
+    widget.set_initialize_region_centre(350.0, 890.0)
 
     widget.initialize_button.click()
 
@@ -306,7 +306,7 @@ def test_initialize_searches_the_area_that_was_selected(selecting):
 def test_the_selection_ends_when_initialize_has_placed_the_crop_region(selecting):
     widget, controller, areas = selecting()
     controller.get_new_frame = lambda: roi_frame(controller.camera, SPOT_IN_A_CORNER)
-    widget.set_initialize_region_centre(350.0, 880.0)
+    widget.set_initialize_region_centre(350.0, 890.0)
 
     widget.initialize_button.click()
 

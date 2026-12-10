@@ -191,18 +191,18 @@ def test_around_a_point_the_area_has_the_size_of_the_crop_region_of_the_settings
         (430.0, 540, False),
         (1460.0, 540, True),
         (1490.0, 540, False),
-        # spot detection refuses a spot less than its y window from the top or the bottom of its frame: it is given
-        # the area between that many empty rows, so a spot near the top or the bottom of the area is found. One
-        # outside is not seen, unless it is so close that it reaches into the area.
-        (960.0, 432, True),
-        (960.0, 400, False),
-        (960.0, 648, True),
-        (960.0, 680, False),
+        # and its y window, 96 rows, above and below it: of the 224 rows of the area, rows 524 to 556
+        (960.0, 528, True),
+        (960.0, 516, False),
+        (960.0, 552, True),
+        (960.0, 564, False),
     ],
 )
-def test_initialize_finds_a_spot_anywhere_in_the_area_around_the_point_and_none_outside(
+def test_around_a_point_initialize_finds_a_spot_that_has_its_windows_in_the_area(
     laser_af, initialize_on, spot_x, spot_y, found
 ):
+    """Spot detection is given the area, and refuses a spot closer than its y window to the top or the bottom of the
+    frame it is given."""
     sensor = spots_image([(spot_x, 1.0, 5.0)], shape=(1080, 1920), y_px=spot_y)
 
     succeeded, _ = initialize_on(sensor, centre=(960, 540))
@@ -210,9 +210,9 @@ def test_initialize_finds_a_spot_anywhere_in_the_area_around_the_point_and_none_
     assert succeeded is found
 
 
-@pytest.mark.parametrize("spot_y, found", [(150, True), (100, False), (930, True), (980, False)])
-def test_initialize_finds_a_spot_near_the_top_and_the_bottom_of_the_initialize_crop(initialize_on, spot_y, found):
-    """Rows 140 to 939 of the 1920 x 1080 sensor, for the stock 1200 x 800."""
+@pytest.mark.parametrize("spot_y, found", [(250, True), (200, False), (830, True), (880, False)])
+def test_initialize_finds_a_spot_that_has_its_y_window_in_the_initialize_crop(initialize_on, spot_y, found):
+    """Rows 140 to 939 of the 1920 x 1080 sensor, for the stock 1200 x 800: a spot on rows 236 to 844."""
     sensor = spots_image([(960.0, 1.0, 5.0)], shape=(1080, 1920), y_px=spot_y)
 
     succeeded, _ = initialize_on(sensor, initialize_crop=(1200, 800))
@@ -257,7 +257,7 @@ def test_initialize_looks_around_the_point_it_is_given(laser_af, initialize_on):
     """Far from the centre of the sensor, where it looks by itself."""
     sensor = spots_image([(300.0, 1.0, 5.0)], shape=(1080, 1920), y_px=900)
 
-    succeeded, _ = initialize_on(sensor, centre=(350, 880))
+    succeeded, _ = initialize_on(sensor, centre=(350, 890))
 
     assert succeeded
     # centred on the spot, not on the point
@@ -276,7 +276,7 @@ def test_initialize_finds_the_spot_in_an_area_that_was_moved_onto_the_sensor(las
     did not fit."""
     sensor = spots_image([(604.0, 1.0, 5.0)], shape=(1080, 1920), y_px=401)
 
-    succeeded, _ = initialize_on(sensor, centre=(100, 380))
+    succeeded, _ = initialize_on(sensor, centre=(100, 400))
 
     assert succeeded
     assert laser_af.camera.get_region_of_interest() == (88, 288, 1024, 224)

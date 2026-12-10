@@ -865,14 +865,6 @@ class LaserAutofocusController(QObject):
                     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (50, 50))  # TODO: tmp hard coded value
                     image = cv2.morphologyEx(image, cv2.MORPH_TOPHAT, kernel)
 
-                if search_region is not None:
-                    # Spot detection takes the brightest row of its frame, and refuses one that is closer than its y
-                    # window to the top or the bottom. It is given the region between that many empty rows: a spot
-                    # anywhere in the region is found, and a brighter one outside it is not seen.
-                    y_window = self.laser_af_properties.y_window
-                    image = np.pad(image, ((y_window, y_window), (0, 0)))
-                    top -= y_window
-
                 # calculate centroid
                 spot_detection_params = {
                     "y_window": self.laser_af_properties.y_window,
