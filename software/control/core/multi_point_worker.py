@@ -248,6 +248,9 @@ class MultiPointWorker:
         # The uploaded MCU program when this acquisition is hardware-sequenced, else None.
         # Decided once, in _prepare_sequenced_acquisition().
         self._sequenced_program: Optional[SequencerProgram] = None
+        # A cancelled hardware sequence the controller never reported over (ControllerDidNotStop): until its word
+        # comes, the piezo and the stage are the controller's (hardware_sequence_unresolved).
+        self._sequence_unresolved = False
         # Hands validated bursts to the save jobs while the worker moves on (see burst_dispatcher.py).
         self._burst_dispatcher: Optional[BurstDispatcher] = None
         # This is only touched via the image callback path.  Don't touch it outside of there!
@@ -1214,10 +1217,11 @@ class MultiPointWorker:
             # The microcontroller runs the whole z x channel block and returns the piezo to the
             # stack bottom, where prepare_z_stack() put it.
             self._acquire_sequenced_stack(region_id, current_path, fov)
-            if self.NZ > 1 and self.z_stacking_config == "FROM CENTER":
+            if self.NZ > 1 and self.z_stacking_config == "FROM CENTER" and not self.hardware_sequence_unresolved():
                 # Climb back to the centre the stack was anchored at, as the software stack does.
                 # The next FOV's From Center move starts from the cached piezo position: left at
-                # the bottom, every FOV would start half a stack below the previous one.
+                # the bottom, every FOV would start half a stack below the previous one. Not under a
+                # controller that may still be running the stack: the piezo is its until its word comes.
                 self.move_z_back_after_stack(0)
             self._timepoint_fov_count += 1
             return
@@ -1539,27 +1543,48 @@ class MultiPointWorker:
         longest_step_s = max(self._step_time_us(program, channel) for channel in program.channels) / 1e6
         return longest_step_s + program.wait_timeout_us / 1e6 + 5.0
 
-    def _stop_overdue_sequence(self) -> bool:
-        """The host gave up waiting, but the controller may still be running the burst: cancel it and wait
-        for the controller to report the run over before anything else touches the camera or the controller.
+    def _stop_unresolved_sequence(self, why: str) -> bool:
+        """The host has no word that the run is over (`why`: it gave up waiting, or the link failed under the
+        pending SEQ_RUN), but the controller may still be running the burst: cancel it and wait for the
+        controller to report the run over before anything else touches the camera or the controller.
 
-        Restarting the camera under a run that keeps firing would leave its frames pairing with nothing,
-        and the retry's SEQ_RUN would be refused while the controller is busy. Only the controller's own
-        word counts (reported_idle_since_last_command); is_busy() is the host's flag, which a link failure
-        clears without stopping anything. Returns whether that word came.
+        Restarting the camera under a run that keeps firing would leave its frames pairing with nothing (or
+        with the retry's captures), and the retry's SEQ_RUN would be refused while the controller is busy.
+        Only the controller's own word counts (reported_idle_since_last_command); is_busy() is the host's
+        flag, which a link failure clears without stopping anything. Returns whether that word came; until
+        it does, the hardware is the controller's (hardware_sequence_unresolved).
         """
-        self._log.warning("The hardware sequence overran the host's deadline: cancelling it.")
+        self._log.warning(f"{why}: cancelling the hardware sequence.")
         self.microcontroller.seq_cancel()
         deadline = time.time() + self._overdue_cancel_wait_s()
         while time.time() < deadline:
             if self.microcontroller.reported_idle_since_last_command():
                 return True
             self._sleep(0.005)
+        self._sequence_unresolved = True
         self._log.error(
-            "The controller did not report the cancelled sequence over; the camera is left alone and the burst "
-            "is not retried while the run may still be firing."
+            "The controller did not report the cancelled sequence over; the camera is left alone, the burst is "
+            "not retried, and nothing moves the piezo or the stage while the run may still be firing."
         )
         return False
+
+    def hardware_sequence_unresolved(self) -> bool:
+        """True while a cancelled hardware sequence the controller never reported over (ControllerDidNotStop)
+        may still be running: nothing of this run moves the piezo or the stage, or sets the microscope mode,
+        until the controller has said the run is over - the controller refuses those commands under a run,
+        and the piezo is where the run has it. Its word can still come late (a COMPLETED for the cancel, or
+        for a heartbeat sent since); from then on the hardware is restored as usual. The completion
+        (MultiPointController) asks this too.
+        """
+        if not self._sequence_unresolved:
+            return False
+        if self.microcontroller.reported_idle_since_last_command():
+            self._log.warning(
+                "The controller reported the cancelled hardware sequence over after all; the hardware is restored as usual."
+            )
+            self._sequence_unresolved = False
+            return False
+        return True
 
     def _wait_for_sequence(self, timeout_s: float) -> None:
         """Wait for the pending SEQ_RUN. A user abort cancels the run (the controller finishes
@@ -1605,9 +1630,19 @@ class MultiPointWorker:
             except CommandAborted as e:
                 run_error = e
                 self.microcontroller.acknowledge_aborted_command()  # consumed here: the burst is given up below
+                # Only an abort that carries the sequencer status is the firmware's own word that the run is
+                # over (it failed or refused the run). Without one the host gave up on the link - no
+                # acknowledgement, or the checksum retries ran out - and the run may still be firing.
+                if e.seq_status is None and not self._stop_unresolved_sequence(
+                    "The link to the controller failed under the hardware sequence"
+                ):
+                    raise ControllerDidNotStop(
+                        f"the link to the controller failed under the hardware sequence ({e}) and the controller "
+                        "did not report it over after the cancel"
+                    )
             except TimeoutError as e:
                 run_error = e
-                if not self._stop_overdue_sequence():
+                if not self._stop_unresolved_sequence("The hardware sequence overran the host's deadline"):
                     raise ControllerDidNotStop(
                         f"the hardware sequence overran the host's deadline ({e}) and the controller did not "
                         "report it over after the cancel"
