@@ -1425,6 +1425,15 @@ class MultiPointWorker:
             return []
         return [config.analog_gain for config in self.selected_configurations]
 
+    def _stack_axis(self) -> Optional[StackAxisType]:
+        """What the controller would step this acquisition's z-stack along: the piezo when the stack uses it,
+        else the Z stepper when the stage's Z is one of the controller's, else nothing (None)."""
+        if self.use_piezo:
+            return StackAxisType.PIEZO
+        if self.stage.controller_z_axis() is not None:
+            return StackAxisType.STEPPER
+        return None
+
     def _prepare_sequenced_acquisition(self) -> None:
         """Decide ONCE per acquisition whether it is hardware-sequenced, and upload the program.
 
@@ -1441,10 +1450,11 @@ class MultiPointWorker:
         bursts = burst_plans(self.z_stack_order, len(plans))
         width, height = self.camera.get_resolution()
         frames_per_burst = self.NZ * max((len(plan.channel_indices) for plan in bursts), default=0)
+        z_axis = self.stage.get_config().Z_AXIS
         reason = ineligibility_reason(
             firmware_supports_sequencer=self.microcontroller.supports_hardware_sequencer(),
             trigger_is_hardware=self.liveController.trigger_mode == TriggerMode.HARDWARE,
-            use_piezo=bool(self.use_piezo),
+            stack_axis=self._stack_axis(),
             global_reset_active=control._def.use_level_trigger_global_reset(),
             intensity_is_mcu_dac=self.microscope.illumination_controller.intensity_is_mcu_dac,
             shutter_is_mcu_ttl=self.microscope.illumination_controller.shutter_is_mcu_ttl,
@@ -1460,6 +1470,11 @@ class MultiPointWorker:
             piezo_range_um=self.piezo.range_um if self.piezo is not None else None,
             emission_filter_unit=self.liveController.emission_filter_unit(),
             nl5_configured=self.microscope.addons.nl5 is not None,
+            z_stacking_config=self.z_stacking_config,
+            z_axis_uses_encoder=z_axis.USE_ENCODER,
+            z_reports_counter=self.microcontroller.z_reports_motor_counter(),
+            dz_usteps=z_axis.convert_real_units_to_ustep(self.deltaZ),
+            ustep_um=abs(z_axis.convert_to_real_units(1)) * 1000,
         )
         if (
             reason is None

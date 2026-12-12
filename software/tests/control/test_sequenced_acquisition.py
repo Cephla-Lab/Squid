@@ -318,7 +318,7 @@ def test_build_program_refuses_a_flat_stack_for_more_than_one_layer():
 
 
 def test_a_flat_run_without_a_piezo_is_eligible():
-    assert ineligibility_reason(**eligible_kwargs(use_piezo=False, nz=1)) is None
+    assert ineligibility_reason(**eligible_kwargs(stack_axis=None, nz=1)) is None
 
 
 # --- eligibility: decided once per acquisition, and it always says WHY ---------------------------
@@ -328,7 +328,7 @@ def eligible_kwargs(**overrides):
     kwargs = dict(
         firmware_supports_sequencer=True,
         trigger_is_hardware=True,
-        use_piezo=True,
+        stack_axis=StackAxisType.PIEZO,
         global_reset_active=True,
         intensity_is_mcu_dac=True,
         shutter_is_mcu_ttl=True,
@@ -349,15 +349,73 @@ def eligible_kwargs(**overrides):
     return kwargs
 
 
+def stepper_kwargs(**overrides):
+    """A 1.5 um stack on the Z stepper that passes every check: 16 microsteps of 0.09375 um, upward, FROM BOTTOM."""
+    kwargs = dict(
+        stack_axis=StackAxisType.STEPPER,
+        piezo_range_um=None,
+        dz_um=1.5,
+        dz_usteps=16,
+        ustep_um=0.09375,
+        z_stacking_config="FROM BOTTOM",
+        z_axis_uses_encoder=False,
+        z_reports_counter=True,
+    )
+    kwargs.update(overrides)
+    return kwargs
+
+
 def test_a_plain_fluorescence_piezo_stack_is_eligible():
     assert ineligibility_reason(**eligible_kwargs()) is None
+
+
+def test_a_from_top_piezo_stack_stays_eligible():
+    """The direction rule is the stepper's (backlash); the piezo steps either way."""
+    assert ineligibility_reason(**eligible_kwargs(z_stacking_config="FROM TOP", dz_um=-1.0)) is None
+
+
+def test_a_stepper_stack_is_not_sequenced_yet():
+    """A stepper stack that passes every other check: the worker cannot run one yet."""
+    reason = ineligibility_reason(**eligible_kwargs(**stepper_kwargs()))
+    assert reason == "stepper z-stacks are not sequenced yet"
+
+
+@pytest.mark.parametrize("z_stack_order", ["CHANNEL FIRST", "Z FIRST"])
+def test_a_single_plane_on_a_stepper_system_is_a_flat_run(z_stack_order):
+    """One plane moves nothing, so none of the stepper's reasons apply to it."""
+    kwargs = stepper_kwargs(nz=1, z_axis_uses_encoder=True, z_reports_counter=False, z_stack_order=z_stack_order)
+    assert ineligibility_reason(**eligible_kwargs(**kwargs)) is None
+
+
+def test_the_first_stepper_reason_is_the_one_named():
+    """The reasons come in one order, so the log names the same one every time."""
+    kwargs = stepper_kwargs(
+        z_axis_uses_encoder=True, z_reports_counter=False, z_stacking_config="FROM TOP", dz_usteps=0
+    )
+    assert "configured to report encoder position" in ineligibility_reason(**eligible_kwargs(**kwargs))
+    kwargs = stepper_kwargs(z_reports_counter=False, z_stacking_config="FROM TOP", dz_usteps=0)
+    assert "is reporting the Z encoder as position" in ineligibility_reason(**eligible_kwargs(**kwargs))
+    kwargs = stepper_kwargs(z_stacking_config="FROM TOP", dz_um=-1.5, dz_usteps=0)
+    assert "FROM TOP stepper stack" in ineligibility_reason(**eligible_kwargs(**kwargs))
 
 
 @pytest.mark.parametrize(
     "overrides, fragment",
     [
         (dict(trigger_is_hardware=False), "hardware trigger"),
-        (dict(use_piezo=False), "piezo"),
+        # e.g. a PI focus stage or a Prior stage: the controller has no axis to step the stack along
+        (dict(stack_axis=None), "not driven by the controller"),
+        (stepper_kwargs(z_axis_uses_encoder=True), "configured to report encoder position"),
+        (stepper_kwargs(z_reports_counter=False), "is reporting the Z encoder as position"),
+        (stepper_kwargs(z_stacking_config="FROM TOP", dz_um=-1.5, dz_usteps=-16), "FROM TOP stepper stack"),
+        # A downward step, on either motor sign: the direction rule is about physical travel, not the usteps' sign.
+        (stepper_kwargs(dz_um=-1.5, dz_usteps=-16), "the z step is negative (-1.5000 um)"),
+        (stepper_kwargs(dz_um=-1.5, dz_usteps=16), "the z step is negative (-1.5000 um)"),
+        (stepper_kwargs(dz_um=0.04, dz_usteps=0), "below one microstep of the Z stepper (0.0938 um)"),
+        (
+            stepper_kwargs(channels=[plan(), plan(name="Fluorescence 638 nm Ex", source_code=13, z_offset_um=1.5)]),
+            "z offset",
+        ),
         (dict(global_reset_active=False), "global reset"),
         (dict(intensity_is_mcu_dac=False), "light source"),
         # e.g. an LDI with ldi_shutter_mode = PC: the controller's TTL pulses would gate nothing

@@ -13,7 +13,7 @@ import time
 import pytest
 
 import control.sequencer_program as sp
-from control._def import CMD_EXECUTION_STATUS, CMD_SET, ENC_FLAG, SEQ_FLAG_STATUS
+from control._def import AXIS, CMD_EXECUTION_STATUS, CMD_SET, ENC_FLAG, ENCODER_REPORTING, SEQ_FLAG_STATUS
 from control.microcontroller import (
     AbstractCephlaMicroSerial,
     CommandAborted,
@@ -542,3 +542,34 @@ class TestSequencerFailureReporting:
             mcu.seq_upload(golden_program())
 
         assert "BAD_STACK_AXIS" in str(exc.value) and "predates" not in str(exc.value)
+
+
+def test_z_reports_the_motor_counter_until_encoder_as_position_is_requested_for_z(mcu_and_serial):
+    """A sequenced stepper stack reads its start from the status packet's Z field, which must be the motor
+    counter. The firmware can refuse a request to turn the reporting off, so only RESET and INITIALIZE, which
+    always restore the shipping packet, make the answer True again."""
+    mcu, _serial = mcu_and_serial
+
+    def request(axis, mode):
+        mcu.set_encoder_reporting(axis, mode)
+        mcu.wait_till_operation_is_completed()
+
+    assert mcu.z_reports_motor_counter()
+    request(AXIS.X, ENCODER_REPORTING.ENC_AS_POSITION)  # another axis's field
+    assert mcu.z_reports_motor_counter()
+    request(AXIS.Z, ENCODER_REPORTING.ENC_IN_THETA)  # Z's encoder in the theta field: the Z field is untouched
+    assert mcu.z_reports_motor_counter()
+
+    request(AXIS.Z, ENCODER_REPORTING.ENC_AS_POSITION)
+    assert not mcu.z_reports_motor_counter()
+    request(AXIS.Z, ENCODER_REPORTING.OFF)
+    assert not mcu.z_reports_motor_counter()
+    request(AXIS.X, ENCODER_REPORTING.ENC_AS_POSITION)
+    assert not mcu.z_reports_motor_counter()
+
+    mcu.reset()  # answered with command id 0, so there is nothing to wait for (as at start-up)
+    assert mcu.z_reports_motor_counter()
+    request(AXIS.Z, ENCODER_REPORTING.ENC_AS_POSITION)
+    assert not mcu.z_reports_motor_counter()
+    mcu.initialize_drivers()
+    assert mcu.z_reports_motor_counter()

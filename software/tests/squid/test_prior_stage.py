@@ -147,6 +147,12 @@ def make_stage(fake, **kwargs):
     return stage, fake["fake"]
 
 
+def test_a_prior_stage_names_no_controller_z_axis(fake):
+    """Its Z is the Prior controller's, not the Squid controller's stepper: nothing for the sequencer to step."""
+    stage, _ = make_stage(fake)
+    assert stage.controller_z_axis() is None
+
+
 def test_close_stops_the_position_polling_thread(fake):
     """Each stage starts a daemon that polls the position every 250 ms for the life of the process. Left running
     by every test that built a stage, forty of them slowed the rest of the CI shard and tripped tests that count

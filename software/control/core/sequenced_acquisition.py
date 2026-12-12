@@ -304,7 +304,7 @@ def ineligibility_reason(
     *,
     firmware_supports_sequencer: bool,
     trigger_is_hardware: bool,
-    use_piezo: bool,
+    stack_axis: Optional[StackAxisType],
     global_reset_active: bool,
     intensity_is_mcu_dac: bool,
     shutter_is_mcu_ttl: bool,
@@ -320,8 +320,17 @@ def ineligibility_reason(
     piezo_range_um: Optional[float] = None,
     emission_filter_unit: Optional[EmissionFilterUnit],
     nl5_configured: bool,
+    z_stacking_config: str = "FROM BOTTOM",
+    z_axis_uses_encoder: bool = False,
+    z_reports_counter: bool = True,
+    dz_usteps: int = 0,
+    ustep_um: float = 0.0,
 ) -> Optional[str]:
     """Why this acquisition cannot be hardware-sequenced, or None when it can.
+
+    stack_axis is what the controller would step a z-stack along: PIEZO, STEPPER (the Z motor), or None when
+    Z is not driven by the controller. A single plane needs no axis. dz_um is the resolved step (negative
+    for a stack that steps downward); the last five arguments describe a STEPPER axis and are read for one only.
 
     Decided once per acquisition. An ineligible acquisition runs software-sequenced exactly as
     it does today, and the reason is logged. Two things are NOT ineligibilities but errors, because
@@ -342,10 +351,37 @@ def ineligibility_reason(
         )
     if not trigger_is_hardware:
         return "the camera is not in hardware trigger mode"
-    if nz > 1 and not use_piezo:
-        # A single plane needs no z axis at all (a flat program); a stack needs the piezo.
-        return "the z-stack does not use the piezo (stepper z-stacks are not sequenced yet)"
-    if nz > 1 and dz_um and piezo_range_um and piezo_step_lsb(dz_um, piezo_range_um, False) == 0:
+    # A single plane needs no z axis at all (a flat program); a stack needs one the controller drives.
+    if nz > 1 and stack_axis is None:
+        return "the z-stack axis is not driven by the controller (PI focus stage / Prior stage)"
+    stepper_stack = nz > 1 and stack_axis is StackAxisType.STEPPER
+    if stepper_stack:
+        # The burst's start is the Z field of the status packet, and its targets are motor microsteps.
+        if z_axis_uses_encoder:
+            return (
+                "the Z axis is configured to report encoder position; a sequenced stepper stack needs the motor counter"
+            )
+        if not z_reports_counter:
+            return (
+                "the controller is reporting the Z encoder as position; a sequenced stepper stack needs the motor "
+                "counter"
+            )
+        # The host takes out the backlash by approaching the first plane from below; every step of the burst
+        # then has to go up, because the controller cannot compensate a reversal.
+        if z_stacking_config == "FROM TOP":
+            return "a FROM TOP stepper stack steps downward; the sequencer cannot backlash-compensate it"
+        if dz_um < 0:
+            return (
+                f"the z step is negative ({dz_um:.4f} um): a stepper stack that steps downward cannot be "
+                "backlash-compensated by the sequencer"
+            )
+        if dz_usteps == 0:
+            return (
+                f"the z step of {dz_um:.4f} um is below one microstep of the Z stepper ({ustep_um:.4f} um): the "
+                "controller would image every layer at the same z"
+            )
+    piezo_stack = nz > 1 and stack_axis is StackAxisType.PIEZO
+    if piezo_stack and dz_um and piezo_range_um and piezo_step_lsb(dz_um, piezo_range_um, False) == 0:
         # The program carries the step in DAC counts, truncated toward zero (piezo_step_lsb): a step below one
         # count would image every layer at the same z while the metadata says otherwise.
         return (
@@ -416,6 +452,8 @@ def ineligibility_reason(
             f"to the save jobs, one waiting behind it, and the one being acquired), but the acquisition's image "
             f"budget is {byte_budget / 1e6:.0f} MB"
         )
+    if stepper_stack:
+        return "stepper z-stacks are not sequenced yet"
     return None
 
 

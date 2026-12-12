@@ -829,6 +829,9 @@ class Microcontroller:
         self.encoder_pos = 0  # ENC_POS of the reported axis, microsteps
         self.encoder_deviation = 0  # int16 ENC_POS - XACTUAL of that axis, microsteps, clipped
         self.encoder_flags = 0  # raw status byte 19 while reporting, else 0
+        # False from the moment ENC_AS_POSITION is requested for Z: the status packet's Z field is then the
+        # encoder's count, not the motor's (z_reports_motor_counter()).
+        self._z_reports_motor_counter = True
         # Focus wheel ticks since SET_FOCUS_WHEEL_MODE TO_HOST (wrapping int32); None while the packet carries none.
         self.focus_wheel_count = None
         self.button_and_switch_state = 0
@@ -1043,6 +1046,7 @@ class Microcontroller:
         cmd[1] = CMD_SET.RESET
         self.log.debug("reset the microcontroller")
         self.send_command(cmd)
+        self._z_reports_motor_counter = True  # RESET restores the shipping packet
         # On the microcontroller side, reset forces the command Id back to 0
         # so any responses will look like they are for command id 0.  Force that
         # here.
@@ -1053,6 +1057,7 @@ class Microcontroller:
         cmd = bytearray(self.tx_buffer_length)
         cmd[1] = CMD_SET.INITIALIZE
         self.send_command(cmd)
+        self._z_reports_motor_counter = True  # INITIALIZE restores the shipping packet
         self.log.debug("initialize the drivers")
 
     def init_filter_wheel(self, axis=AXIS.W):
@@ -1396,6 +1401,17 @@ class Microcontroller:
         cmd[2] = int(axis)
         cmd[3] = int(mode)
         self.send_command(cmd)
+        if int(axis) == AXIS.Z and mode == ENCODER_REPORTING.ENC_AS_POSITION:
+            self._z_reports_motor_counter = False
+
+    def z_reports_motor_counter(self) -> bool:
+        """Whether the status packet's Z field is the Z motor's step counter (the shipping packet).
+
+        False once ENC_AS_POSITION was requested for Z. A later request for OFF or for another axis does not
+        make it True again: the firmware can refuse such a request, and this must not say "counter" while the
+        field still carries the encoder. RESET and INITIALIZE always restore the shipping packet.
+        """
+        return self._z_reports_motor_counter
 
     def set_focus_wheel_mode(self, mode: int, save_as_power_up: bool = False):
         """Route the control panel's focus wheel (firmware >= FOCUS_WHEEL_TO_HOST_MIN_FIRMWARE; callers gate on it).

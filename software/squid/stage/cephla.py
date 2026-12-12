@@ -31,6 +31,9 @@ class CephlaStage(AbstractStage):
         self._configure_axis(_def.AXIS.Y, stage_config.Y_AXIS)
         self._configure_axis(_def.AXIS.Z, stage_config.Z_AXIS)
 
+    def controller_z_axis(self) -> Optional[int]:
+        return _def.AXIS.Z
+
     def _configure_axis(self, microcontroller_axis_number: int, axis_config: AxisConfig):
         if axis_config.USE_ENCODER:
             # TODO(imo): The original navigationController had a "flip_direction" on configure_encoder, but it was unused in the implementation?
