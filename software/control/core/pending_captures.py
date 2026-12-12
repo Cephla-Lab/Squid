@@ -80,13 +80,20 @@ class PendingCaptures(Generic[T]):
             if self._next_frame_id is not None and frame_id != self._next_frame_id and self._first_gap is None:
                 self._first_gap = (self._next_frame_id, frame_id)
             self._next_frame_id = frame_id + 1
-            return self._queue.popleft(), self._deliver
+            capture, deliver = self._queue.popleft(), self._deliver
+            if not self._queue:
+                # The batch is over. A burst's sink holds every frame it collected, so it is let go of
+                # here rather than when the next batch is queued - which, after the last burst of an
+                # acquisition, is never.
+                self._deliver = None
+            return capture, deliver
 
     def drop_remaining(self) -> List[T]:
         """Forget the captures whose frames will never come (cancel, failed run)."""
         with self._lock:
             remaining = list(self._queue)
             self._queue.clear()
+            self._deliver = None  # as in take(): the batch is over, and its sink holds its frames
             return remaining
 
     @property

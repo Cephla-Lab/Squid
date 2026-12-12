@@ -10,7 +10,9 @@ refused at the moment of pairing - unless the batch was queued for no particular
 the camera, as an ordinary capture's is.
 """
 
+import gc
 import threading
+import weakref
 
 import pytest
 
@@ -105,6 +107,41 @@ def test_drop_remaining_returns_what_never_arrived():
     _take(pending, frame_id=1)
     assert pending.drop_remaining() == ["b", "c"]
     assert pending.empty
+
+
+class _Sink:
+    """Where a batch's frames go. A burst's sink holds every frame it collected, so who still holds the sink
+    decides whether a whole burst can be freed."""
+
+    def __call__(self, frame, capture):
+        pass
+
+
+def test_a_batch_whose_frames_all_arrived_lets_go_of_its_sink():
+    # Once the last capture is paired the batch is over. Kept until the next batch is queued, the sink of the
+    # last burst of an acquisition - and its frames - would stay alive for as long as the worker does.
+    pending = PendingCaptures()
+    sink = _Sink()
+    released = weakref.ref(sink)
+    _expect(pending, ["a", "b"], deliver=sink)
+    pending.take(1, stream_generation=1)
+    pairing = pending.take(2, stream_generation=1)
+    assert pairing[1] is sink  # the pairing itself still says where its frame goes
+    del sink, pairing
+    gc.collect()
+    assert released() is None
+
+
+def test_a_batch_that_was_given_up_lets_go_of_its_sink():
+    pending = PendingCaptures()
+    sink = _Sink()
+    released = weakref.ref(sink)
+    _expect(pending, ["a", "b"], deliver=sink)
+    pending.take(1, stream_generation=1)
+    pending.drop_remaining()
+    del sink
+    gc.collect()
+    assert released() is None
 
 
 def test_an_empty_batch_is_rejected():

@@ -252,6 +252,8 @@ class QtMultiPointController(MultiPointController, QObject):
     # Laser engine gate signals — emitted around per-timepoint blocking waits.
     signal_laser_engine_waiting = Signal(list)  # list[str] of channel keys being waited on
     signal_laser_engine_ready = Signal()
+    # The run is over; the GUI thread gives freed memory back once it has shown the run's last frames.
+    _memory_release_due = Signal()
 
     def __init__(
         self,
@@ -292,6 +294,7 @@ class QtMultiPointController(MultiPointController, QObject):
             alignment_widget=alignment_widget,
         )
         QObject.__init__(self)
+        self._memory_release_due.connect(self._release_freed_memory)
 
         self._napari_inited_for_this_acquisition = False
         # Cache of region_id → (well_row, well_col) so the per-tile parse_well_id
@@ -306,6 +309,17 @@ class QtMultiPointController(MultiPointController, QObject):
         self._ndviewer_region_idx_offset: list = []  # [0, 5, ...] region_idx -> flat FOV offset
         self._ndviewer_mode: NDViewerMode = NDViewerMode.INACTIVE  # Current viewer mode
         self._ndviewer_region_index_map: dict = {}  # {region_name: region_idx} for 6D mode
+
+    def _release_memory_after_run(self) -> None:
+        """Acquisition thread. The run's last frames are still queued for the GUI thread - each one held by its
+        queued image_to_display / napari_layers_update / mosaic_tile_update - so a release here would come too
+        early for them: after a run that saves nothing, where nothing throttles the hand-over, that is most of
+        a burst. Emitted after the worker returned, this is queued behind those frames and behind the
+        acquisition_finished slots."""
+        self._memory_release_due.emit()
+
+    def _release_freed_memory(self) -> None:
+        control.utils.release_freed_memory()
 
     def _signal_acquisition_preparing_fn(self):
         # Live and Snap must be locked before the run touches live or the camera. A run on another thread (the TCP

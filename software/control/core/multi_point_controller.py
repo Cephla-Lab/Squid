@@ -375,6 +375,9 @@ class MultiPointController:
         from control.core.backpressure import create_backpressure_values
 
         self._log.info("Pre-warming job runner subprocess...")
+        # The fork shares this process's pages with the child, which then keeps the old copy of every page
+        # this process rewrites: memory freed here but kept by the allocator would end up held twice.
+        utils.release_freed_memory()
         # Create shared backpressure values for cross-process tracking
         self._prewarmed_bp_values = create_backpressure_values()
 
@@ -403,6 +406,20 @@ class MultiPointController:
                 runner.shutdown(timeout_s=timeout_s)
             except Exception as e:
                 self._log.error(f"Error shutting down pre-warmed runner {context}: {e}")
+
+    def _job_runner_for_acquisition(
+        self, acquisition_params: AcquisitionParameters
+    ) -> Tuple[Optional["JobRunner"], Optional["BackpressureValues"]]:
+        """The pre-warmed job runner for the acquisition about to start, or none if it saves nothing.
+
+        An acquisition that saves nothing runs no save jobs. Handed the spare, its worker would neither
+        use it nor shut it down (only runners that got a job class are), while a new spare was forked
+        behind it: one more subprocess left behind per such acquisition, each owning a copy of whatever
+        this process held when it was forked. The spare is left for the next acquisition instead.
+        """
+        if acquisition_params.skip_saving:  # the worker decides from the same parameters
+            return None, None
+        return self.get_prewarmed_job_runner()
 
     def get_prewarmed_job_runner(self) -> Tuple[Optional["JobRunner"], Optional["BackpressureValues"]]:
         """Get the pre-warmed job runner and its shared backpressure values.
@@ -1105,8 +1122,8 @@ class MultiPointController:
                 self._log.exception("Failed to record the acquisition start in the acquisition history")
 
             # Get pre-warmed job runner and its shared backpressure values
-            # (starts a new one warming for next acquisition)
-            prewarmed_runner, prewarmed_bp_values = self.get_prewarmed_job_runner()
+            # (starts a new one warming for next acquisition) - unless nothing will be saved
+            prewarmed_runner, prewarmed_bp_values = self._job_runner_for_acquisition(acquisition_params)
 
             # Worker creation can fail - ensure runner is cleaned up on error
             try:
@@ -1288,6 +1305,14 @@ class MultiPointController:
             if self._stage_motion_hold is hold:
                 self._log.error("The acquisition ended without reporting its end")
                 self._release_stage_after_run(after_failed_move=True)
+            self._release_memory_after_run()
+
+    def _release_memory_after_run(self) -> None:
+        """Acquisition thread, once the worker has returned. What the run freed goes back to the OS: a
+        hardware-sequenced burst is hundreds of frames, and the allocator would keep the process as large as
+        the run's peak. A front end that is still showing the run's last frames releases once it has let go
+        of them instead (QtMultiPointController)."""
+        utils.release_freed_memory()
 
     def _hold_stage_for_run(self) -> Optional[str]:
         """Take the stage-motion reservation for this run, then ask the start blocker. Returns why the run must not
