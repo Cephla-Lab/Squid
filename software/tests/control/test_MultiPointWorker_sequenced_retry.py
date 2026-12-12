@@ -273,7 +273,7 @@ def test_a_link_fault_during_the_burst_cancels_the_run_before_the_camera_is_rest
 
     w.camera.start_streaming = restart
 
-    frames, reason = w._run_sequenced_burst(_captures(3), 1000)
+    frames, reason = w._run_sequenced_burst(_captures(3), 1000, None)
 
     assert frames is None
     assert events == ["cancel", "camera restart"]
@@ -293,7 +293,7 @@ def test_a_link_fault_the_controller_never_resolves_is_handed_to_the_user():
     w.camera.start_streaming = lambda: events.append("camera restart")
 
     with pytest.raises(ControllerDidNotStop, match="did not report it over"):
-        w._run_sequenced_burst(_captures(3), 1000)
+        w._run_sequenced_burst(_captures(3), 1000, None)
 
     assert events == ["cancel"]
     assert w._ready_for_next_trigger.is_set()
@@ -311,7 +311,7 @@ def test_an_error_the_firmware_reported_is_its_own_word_and_needs_no_cancel():
     w._wait_for_sequence = failed_run
     w.microcontroller.seq_status = status
 
-    frames, reason = w._run_sequenced_burst(_captures(3), 1000)
+    frames, reason = w._run_sequenced_burst(_captures(3), 1000, None)
 
     assert frames is None and "READY_LINE_STUCK" in reason
     w.microcontroller.seq_cancel.assert_not_called()
@@ -332,7 +332,7 @@ def test_the_controllers_late_word_gives_the_hardware_back():
     w.microcontroller.reported_idle_since_last_command.return_value = False
 
     with pytest.raises(ControllerDidNotStop):
-        w._run_sequenced_burst(_captures(3), 1000)
+        w._run_sequenced_burst(_captures(3), 1000, None)
     assert w.hardware_sequence_unresolved()
 
     w.microcontroller.reported_idle_since_last_command.return_value = True
@@ -346,7 +346,7 @@ def test_a_burst_that_ends_cleanly_leaves_the_hardware_the_workers():
     w.microcontroller.seq_status = SequencerStatus(SeqState.DONE, SeqError.NONE, 0, 3)
     w.microcontroller.seq_run.side_effect = lambda *_: [w.camera.emit(100 + z, f"z{z}") for z in range(3)]
 
-    frames, reason = w._run_sequenced_burst(_captures(3), 1000)
+    frames, reason = w._run_sequenced_burst(_captures(3), 1000, None)
 
     assert reason is None
     assert not w.hardware_sequence_unresolved()
