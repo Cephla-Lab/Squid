@@ -21,6 +21,7 @@ import squid.config
 import squid.filter_wheel_controller.utils
 import squid.stage.cephla
 import tests.control.test_stubs as ts
+from control.core.laser_auto_focus_controller import LaserAutofocusController
 from control.core.multi_point_utils import MultiPointControllerFunctions
 from control.piezo import PiezoStage
 from control.sequencer_program import SeqError, SeqState, StackAxisType
@@ -1055,6 +1056,28 @@ def test_z_encoder_reporting_falls_back_with_the_counter_reason(sequencing_setup
     tracker, status, _ = run_acquisition(FLUORESCENCE, sequenced=True, monkeypatch=monkeypatch, **STEPPER)
 
     assert len(reasons) == 1 and reasons[0].startswith("the controller is reporting the Z encoder as position")
+    _software_fallback(tracker, status)
+
+
+def test_a_stepper_stack_under_a_laser_autofocus_on_the_piezo_falls_back(sequencing_setup, monkeypatch):
+    """A scope with a piezo whose stack steps the motor: its laser autofocus would correct on the piezo."""
+    reasons = _record_eligibility(monkeypatch)
+    monkeypatch.setattr(LaserAutofocusController, "move_to_target", lambda self, target_um: True)
+
+    def laser_autofocus_on_a_piezo(mpc):
+        laser_af = mpc.laserAutoFocusController
+        laser_af.piezo = object()  # only asked about: the autofocus move itself is replaced above
+        laser_af.laser_af_properties = laser_af.laser_af_properties.model_copy(update={"has_reference": True})
+        mpc.set_reflection_af_flag(True)
+
+    tracker, status, _ = run_acquisition(
+        FLUORESCENCE, sequenced=True, monkeypatch=monkeypatch, on_controller=laser_autofocus_on_a_piezo, **STEPPER
+    )
+
+    assert reasons == [
+        "laser autofocus corrects focus with the piezo while the stack steps the Z stepper: "
+        "the stage would not follow the focus"
+    ]
     _software_fallback(tracker, status)
 
 

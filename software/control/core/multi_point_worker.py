@@ -98,7 +98,7 @@ class SummarizeResult(NamedTuple):
 
 
 # How far CephlaStage goes past a lower Z target before it comes back up to it (its backlash compensation).
-_Z_BACKLASH_OVERSHOOT_MM = 0.005
+_Z_BACKLASH_OVERSHOOT_MM = 0.005  # CephlaStage's overshoot on a downward blocking Z move (a test keeps them equal)
 
 
 def _z_steps_below_center(nz: int) -> int:
@@ -2013,14 +2013,31 @@ class MultiPointWorker:
         """The stage on the bottom of the stepper stack to run next, with the raw Z counter there.
 
         The bottom held from the burst before is reused, with no move, while Z has no new reference and the
-        counter still reads it. Otherwise where Z is now is the reference: the stack is prepared from it (From
-        Center: the compensated move half a stack down) and the counter is read after that move has completed,
-        which is exact - a completed move ends on its target."""
+        counter still reads it. With none held, where Z is now is the reference: the stack is prepared from it
+        (From Center: the compensated move half a stack down) and the counter is read after that move has
+        completed, which is exact - a completed move ends on its target.
+
+        A bottom is held but the counter reads something else: Z was moved from outside while the stage rested
+        there (the focus wheel, which the controller locks only during a move or a sequence). That is the user
+        moving the focus, so the reference moves by as much - where Z is now is NOT a focus, it is the old
+        bottom shifted. The stage goes to the shifted reference and the stack is prepared from it as any other,
+        so it comes to the new bottom the compensated way whichever way the wheel was turned."""
         self.wait_till_operation_is_completed()
         held = self._stepper_stack
-        if held is not None and self.microcontroller.get_pos()[2] == held.stack_start:
+        counter = self.microcontroller.get_pos()[2]
+        if held is not None and counter == held.stack_start:
             return held
-        z_ref_mm = self.stage.get_pos().z_mm
+        if held is None:
+            z_ref_mm = self.stage.get_pos().z_mm
+        else:
+            moved_mm = self.stage.get_config().Z_AXIS.convert_to_real_units(counter - held.stack_start)
+            z_ref_mm = held.z_ref_mm + moved_mm
+            self._log.info(
+                f"Z was moved by {moved_mm * 1000:+.2f} um from outside the acquisition while the stage rested on "
+                f"the stack bottom; the stack reference moves with it, to {z_ref_mm:.4f} mm."
+            )
+            self._stepper_stack = None  # none is held while the stage is on its way
+            self.stage.move_z_to(z_ref_mm)
         self.prepare_z_stack()
         self.wait_till_operation_is_completed()
         stack = StepperStack(z_ref_mm=z_ref_mm, stack_start=self.microcontroller.get_pos()[2])
@@ -2044,11 +2061,11 @@ class MultiPointWorker:
         again; anything else (the move raised or timed out, the counter is off) raises StackReturnFailed: the
         next planes would not be where the metadata says. No move when the counter already reads the bottom
         (a run the controller refused, an autofocus that moved nothing): nothing reversed the screw."""
-        self.wait_till_operation_is_completed()
-        if self.microcontroller.get_pos()[2] == stack.stack_start:
-            return
         z_axis = self.stage.get_config().Z_AXIS
         try:
+            self.wait_till_operation_is_completed()
+            if self.microcontroller.get_pos()[2] == stack.stack_start:
+                return
             self.stage.move_z_to(z_axis.convert_to_real_units(stack.stack_start))
             self.wait_till_operation_is_completed()
         except Exception as e:

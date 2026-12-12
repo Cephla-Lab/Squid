@@ -20,6 +20,7 @@ from control.core.sequenced_acquisition import (
     ChannelPlan,
     ControllerDidNotStop,
     StackPlan,
+    StackReturnFailed,
     StepperStack,
     burst_plans,
 )
@@ -64,12 +65,15 @@ class _Controller:
     def __init__(self, z: int):
         self.z = z
         self.seq_upload = MagicMock()
+        self.next_wait_raises = None
 
     def get_pos(self):
         return (0, 0, self.z, 0)
 
     def wait_till_operation_is_completed(self, *args, **kwargs):
-        pass
+        if self.next_wait_raises is not None:
+            error, self.next_wait_raises = self.next_wait_raises, None
+            raise error
 
 
 class _Stage:
@@ -311,6 +315,37 @@ def test_an_explicit_z_move_onto_the_counter_the_stage_rests_at_is_still_a_new_r
     assert w.runs[1]["stack_start"] == BOTTOM - HALF_STACK_USTEPS
 
 
+@pytest.mark.parametrize("config, bottom", [("FROM CENTER", BOTTOM), ("FROM BOTTOM", START)])
+@pytest.mark.parametrize("nudge", [5, -5])
+def test_z_moved_from_outside_while_resting_on_the_bottom_shifts_the_stack_by_that_much(config, bottom, nudge):
+    """The focus wheel between two FOVs (the controller locks it only during a move or a sequence): the user
+    moved the focus, so the next stack is the one before, shifted - not a new stack centred on the bottom."""
+    w = _worker(z_stacking_config=config)
+    w.acquire_at_position("A1", "/tmp", 0)
+    assert w.microcontroller.z == bottom
+
+    w.microcontroller.z += nudge
+    w.acquire_at_position("A1", "/tmp", 1)
+
+    assert w.runs[1]["stack_start"] == w.runs[1]["z_when_started"] == bottom + nudge
+    assert w._stepper_stack.z_ref_mm == pytest.approx(_mm(START + nudge))
+    w._climb_to_stack_reference()
+    assert w.microcontroller.z == START + nudge
+
+
+def test_after_z_moved_from_outside_the_stage_comes_to_the_new_bottom_from_above_the_way_every_stack_does():
+    w = _worker()
+    w.acquire_at_position("A1", "/tmp", 0)
+    moves = len(w.stage.calls)
+
+    w.microcontroller.z -= 5  # downward: the screw was reversed
+    w.acquire_at_position("A1", "/tmp", 1)
+
+    to_the_reference, preparation = w.stage.calls[moves : w.runs[1]["z_moves_before"]]
+    assert to_the_reference == ("move_z_to", pytest.approx(_mm(START - 5)))
+    assert preparation == ("move_z", pytest.approx(-_mm(HALF_STACK_USTEPS)))  # the compensated move down
+
+
 def test_a_successful_autofocus_that_moves_nothing_still_takes_a_new_reference():
     """The stage rests on the bottom, and the autofocus ended on that very counter: it is still a new focus,
     so the stack is prepared again from it (a reused bottom would image half a stack too high)."""
@@ -482,6 +517,18 @@ def test_a_return_that_raises_stops_the_acquisition():
     assert "Z did not reach its target" in _assert_stopped_after_the_first_burst(w)
 
 
+def test_a_controller_that_does_not_answer_before_the_return_stops_the_acquisition_with_the_message():
+    w = _worker([A, B], z_stack_order="Z FIRST")
+    w.acquire_at_position("A1", "/tmp", 0)
+    w._ask_user_to_intervene.assert_not_called()
+    stack = w._stepper_stack
+    w.microcontroller.z = stack.stack_start + DZ_USTEPS
+    w.microcontroller.next_wait_raises = TimeoutError("no answer from the controller")
+
+    with pytest.raises(StackReturnFailed, match="no answer from the controller"):
+        w._return_to_stepper_stack_bottom(stack)
+
+
 def test_a_return_that_lands_one_ustep_off_stops_the_acquisition():
     w = _worker([A, B], z_stack_order="Z FIRST")
     w.stage.next_move_to_lands_off = 1
@@ -571,6 +618,26 @@ def test_a_from_bottom_stack_needs_no_climb():
     w._climb_to_stack_reference()
 
     assert len(w.stage.calls) == moves  # the reference is the bottom
+
+
+def test_only_a_stepper_plan_says_its_sequence_steps_the_stage():
+    """What keeps the stage reserved after a sequence the controller did not stop (the acquisition's end)."""
+    w = _worker()
+    assert w.hardware_sequence_steps_the_stage() is True
+
+    w._stack_plan = StackPlan.for_acquisition(
+        nz=NZ, stack_axis=StackAxisType.PIEZO, piezo_range_um=300.0, piezo_flip=False
+    )
+    assert w.hardware_sequence_steps_the_stage() is False
+    w._stack_plan = None  # a software-sequenced acquisition
+    assert w.hardware_sequence_steps_the_stage() is False
+
+
+def test_the_floor_warning_uses_the_stages_own_overshoot():
+    from control.core import multi_point_worker
+    from squid.stage.cephla import CephlaStage
+
+    assert multi_point_worker._Z_BACKLASH_OVERSHOOT_MM == CephlaStage._BACKLASH_COMPENSATION_DISTANCE_MM
 
 
 # --- metadata -----------------------------------------------------------------------------------------
