@@ -18,14 +18,15 @@ import contextlib
 import dataclasses
 import threading
 from types import SimpleNamespace
-from unittest.mock import MagicMock, call
+from unittest.mock import MagicMock
 
 import pytest
 
 from control.core.multi_point_utils import CaptureInfo
 from control.core.multi_point_worker import MultiPointWorker
 from control.core.pending_captures import PendingCaptures
-from control.core.sequenced_acquisition import ControllerDidNotStop, StackPlan
+from control.core.sequenced_acquisition import ControllerDidNotStop
+from control.microcontroller import CommandAborted
 from control.sequencer_program import SeqError, SeqState, SequencerStatus
 
 
@@ -82,6 +83,7 @@ def _bare_worker():
     w._wait_for_sequence = lambda timeout: None
     w._sleep = lambda seconds: None
     w.abort_requested_fn = lambda: False
+    w._sequence_unresolved = False
     w.microcontroller = MagicMock()
     w.camera = FakeCamera(w._image_callback)
     return w
@@ -125,11 +127,11 @@ def test_a_frame_still_in_flight_from_a_failed_burst_is_not_paired_with_the_retr
 
     w.microcontroller.seq_run.side_effect = run
 
-    frames, reason = w._run_sequenced_burst(_captures(3), 1000)
+    frames, reason = w._run_sequenced_burst(_captures(3), 1000, None)
     assert frames is None and "2 of 3" in reason
     assert camera.stream_restarts == 1, "the camera is resynchronized before the burst can be retried"
 
-    frames, reason = w._run_sequenced_burst(_captures(3), 1000)
+    frames, reason = w._run_sequenced_burst(_captures(3), 1000, None)
     assert reason is None
     assert [(frame.frame, info.z_index) for frame, info in frames] == [
         ("attempt2-z0", 0),
@@ -145,7 +147,7 @@ def test_a_burst_the_controller_refused_also_resynchronizes_the_camera():
     w = _bare_worker()
     w.microcontroller.seq_status = SequencerStatus(SeqState.FAILED, SeqError.INTERLOCK_OPEN, 0, 0)
 
-    frames, reason = w._run_sequenced_burst(_captures(3), 1000)
+    frames, reason = w._run_sequenced_burst(_captures(3), 1000, None)
 
     assert frames is None and "interlock" in reason
     assert w.camera.stream_restarts == 1
@@ -189,7 +191,7 @@ def test_a_burst_is_not_started_after_an_abort_was_requested():
     comes before it. Cancelling after sending would still let the controller fire the first exposure."""
     w = _bare_worker()
     w.abort_requested_fn = lambda: True
-    frames, reason = w._run_sequenced_burst(_captures(3), 1000)
+    frames, reason = w._run_sequenced_burst(_captures(3), 1000, None)
     assert frames is None and "aborted" in reason
     w.microcontroller.seq_run.assert_not_called()
     assert w.camera.stream_restarts == 0
@@ -217,7 +219,7 @@ def test_an_overrun_sequence_is_cancelled_before_the_camera_is_restarted():
         start_streaming()
 
     w.camera.start_streaming = restart
-    frames, reason = w._run_sequenced_burst(_captures(3), 1000)
+    frames, reason = w._run_sequenced_burst(_captures(3), 1000, None)
     assert frames is None
     assert events == ["cancel", "camera restart"]
 
@@ -240,94 +242,112 @@ def test_an_overrun_the_controller_never_reports_over_is_not_retried():
     w.camera.start_streaming = lambda: events.append("camera restart")
 
     with pytest.raises(ControllerDidNotStop, match="did not report it over"):
-        w._run_sequenced_burst(_captures(3), 1000)
+        w._run_sequenced_burst(_captures(3), 1000, None)
 
     assert events == ["cancel"]
     assert w._ready_for_next_trigger.is_set()  # the worker is left consistent for whoever runs next
 
 
-def _stack_worker():
-    """A worker ready for _acquire_sequenced_stack with the burst itself mocked."""
+def _link_fault(timeout):
+    """What wait_till_operation_is_completed() raises when the host gave up on the link: no word from the firmware."""
+    raise CommandAborted(command_id=7, reason="Command timed out without an ack after 0.5 [s], and 6 retries")
+
+
+def test_a_link_fault_during_the_burst_cancels_the_run_before_the_camera_is_restarted():
+    """The host gave up on the link (no acknowledgement, or the checksum retries ran out): that abort carries no
+    word from the firmware, so nothing says the run is over, and a run still firing under a restarted camera would
+    pair its late frames into the retry. The run is cancelled and waited out, as an overrun is, before the stream
+    restart; the burst is given up either way."""
     w = _bare_worker()
-    w._applied_config = None
-    w.selected_configurations = [MagicMock()]
-    w.z_piezo_um = 20.0
-    w.deltaZ = 0.001  # mm
-    w.NZ, w.Nt, w.time_point = 3, 1, 0
-    w.do_reflection_af = w.do_autofocus = False
-    w.piezo = MagicMock()
-    w.piezo.range_um = 300
-    w.use_piezo = True
-    w._stack_plan = StackPlan.for_acquisition(nz=w.NZ, piezo_range_um=300, piezo_flip=False)
-    w.stage = MagicMock()
-    w._ask_user_to_intervene = MagicMock()
-    w.handle_acquisition_abort = MagicMock()
-    return w
+    events = []
+    w._wait_for_sequence = _link_fault
+    w._overdue_cancel_wait_s = lambda: 1.0
+    w.microcontroller.seq_cancel.side_effect = lambda: events.append("cancel")
+    w.microcontroller.reported_idle_since_last_command.side_effect = [False, True]
+    w.microcontroller.seq_status = SequencerStatus(SeqState.DONE, SeqError.CANCELED, 0, 1)
+    start_streaming = w.camera.start_streaming
+
+    def restart():
+        events.append("camera restart")
+        start_streaming()
+
+    w.camera.start_streaming = restart
+
+    frames, reason = w._run_sequenced_burst(_captures(3), 1000, None)
+
+    assert frames is None
+    assert events == ["cancel", "camera restart"]
+    w.microcontroller.acknowledge_aborted_command.assert_called_once()  # before the cancel is sent
 
 
-def test_a_controller_that_did_not_stop_goes_straight_to_the_user():
-    """No retry and no piezo move: the controller may still own both."""
-    w = _stack_worker()
-    w._run_sequenced_burst = MagicMock(side_effect=ControllerDidNotStop("the controller did not report it over"))
-
-    w._acquire_sequenced_stack("A1", "/tmp", 0)
-
-    w._ask_user_to_intervene.assert_called_once()
-    assert "did not report it over" in w._ask_user_to_intervene.call_args.args[0]
-    assert w._run_sequenced_burst.call_count == 1
-    w.piezo.move_to.assert_not_called()
-
-
-def test_an_abort_after_a_failed_burst_still_puts_the_piezo_back():
-    """A failed burst leaves the piezo at the last plane the controller commanded. An abort that lands on that
-    failure must not skip the move back: the next acquisition starts from where the cache says."""
-    w = _stack_worker()
-    w._run_sequenced_burst = MagicMock(return_value=(None, "the controller reported an error"))
-    w.abort_requested_fn = lambda: w._run_sequenced_burst.call_count >= 1  # the abort lands on the failed burst
-
-    w._acquire_sequenced_stack("A1", "/tmp", 0)
-
-    assert w.piezo.move_to.call_args_list == [call(20.0)]
-    w.handle_acquisition_abort.assert_called_once()
-    w._ask_user_to_intervene.assert_not_called()
-
-
-def test_a_failed_flat_burst_on_a_piezo_system_leaves_the_piezo_alone():
-    """A flat program never drives the piezo, so a failed burst has nothing to put back: no move, and the host's
-    piezo record stays what laser AF left. The controller is told a stack start of 0, which it ignores."""
-    w = _stack_worker()
-    w.NZ = 1
-    w._stack_plan = StackPlan.for_acquisition(nz=1, piezo_range_um=300, piezo_flip=False)
-    w._run_sequenced_burst = MagicMock(return_value=(None, "the controller reported an error"))
-
-    w._acquire_sequenced_stack("A1", "/tmp", 0)
-
-    w.piezo.move_to.assert_not_called()
-    assert w.z_piezo_um == 20.0
-    assert {c.args[1] for c in w._run_sequenced_burst.call_args_list} == {0}
-    w._ask_user_to_intervene.assert_called_once()
-
-
-def test_a_failed_burst_puts_the_piezo_back_at_the_stack_start():
-    """The engine's fail() leaves the piezo at the last plane it commanded (only Done and a cancel return
-    to the start) while the worker's cache says the stack start; every failed attempt moves it back there,
-    so the retry and the next acquisition start where the cache says."""
+def test_a_link_fault_the_controller_never_resolves_is_handed_to_the_user():
+    """No word after the cancel either (the link is dead, or the controller is wedged): no camera restart, no retry."""
     w = _bare_worker()
-    w._applied_config = None
-    w.selected_configurations = [MagicMock()]
-    w.z_piezo_um = 20.0
-    w.deltaZ = 0.001  # mm
-    w.NZ, w.Nt, w.time_point = 3, 1, 0
-    w.do_reflection_af = w.do_autofocus = False
-    w.piezo = MagicMock()
-    w.piezo.range_um = 300
-    w.use_piezo = True
-    w._stack_plan = StackPlan.for_acquisition(nz=w.NZ, piezo_range_um=300, piezo_flip=False)
-    w.stage = MagicMock()
-    w._run_sequenced_burst = MagicMock(return_value=(None, "the controller reported an error"))
-    w._ask_user_to_intervene = MagicMock()
+    events = []
+    w._wait_for_sequence = _link_fault
+    w._overdue_cancel_wait_s = lambda: 0.0
+    w.microcontroller.seq_cancel.side_effect = lambda: events.append("cancel")
+    w.microcontroller.reported_idle_since_last_command.return_value = False
+    w.microcontroller.is_busy.return_value = False  # the read loop's abort cleared the host's flag; not evidence
+    w.microcontroller.seq_status = SequencerStatus(SeqState.EXPOSING, SeqError.NONE, 0, 1)  # still firing
+    w.camera.start_streaming = lambda: events.append("camera restart")
 
-    w._acquire_sequenced_stack("A1", "/tmp", 0)
+    with pytest.raises(ControllerDidNotStop, match="did not report it over"):
+        w._run_sequenced_burst(_captures(3), 1000, None)
 
-    assert w.piezo.move_to.call_args_list == [call(20.0)] * 3
-    w._ask_user_to_intervene.assert_called_once()
+    assert events == ["cancel"]
+    assert w._ready_for_next_trigger.is_set()
+
+
+def test_an_error_the_firmware_reported_is_its_own_word_and_needs_no_cancel():
+    """The third kind of CommandAborted: the firmware itself failed the run (CMD_EXECUTION_ERROR with the sequencer
+    status). The engine is terminal, so the camera is resynchronized straight away."""
+    w = _bare_worker()
+    status = SequencerStatus(SeqState.FAILED, SeqError.READY_LINE_STUCK, 0, 2)
+
+    def failed_run(timeout):
+        raise CommandAborted(command_id=7, reason="firmware reported CMD_EXECUTION_ERROR", seq_status=status)
+
+    w._wait_for_sequence = failed_run
+    w.microcontroller.seq_status = status
+
+    frames, reason = w._run_sequenced_burst(_captures(3), 1000, None)
+
+    assert frames is None and "READY_LINE_STUCK" in reason
+    w.microcontroller.seq_cancel.assert_not_called()
+    assert w.camera.stream_restarts == 1
+
+
+def _overrun(timeout):
+    raise TimeoutError("the hardware sequence did not finish")
+
+
+def test_the_controllers_late_word_gives_the_hardware_back():
+    """After ControllerDidNotStop the worker treats the piezo and the stage as the controller's. The controller's
+    word can still come later (a COMPLETED for the cancel, or for a heartbeat since); once it has, the hardware is
+    the worker's again, and the word is not asked for twice."""
+    w = _bare_worker()
+    w._wait_for_sequence = _overrun
+    w._overdue_cancel_wait_s = lambda: 0.0
+    w.microcontroller.reported_idle_since_last_command.return_value = False
+
+    with pytest.raises(ControllerDidNotStop):
+        w._run_sequenced_burst(_captures(3), 1000, None)
+    assert w.hardware_sequence_unresolved()
+
+    w.microcontroller.reported_idle_since_last_command.return_value = True
+    assert not w.hardware_sequence_unresolved()
+    w.microcontroller.reported_idle_since_last_command.return_value = False
+    assert not w.hardware_sequence_unresolved()
+
+
+def test_a_burst_that_ends_cleanly_leaves_the_hardware_the_workers():
+    w = _bare_worker()
+    w.microcontroller.seq_status = SequencerStatus(SeqState.DONE, SeqError.NONE, 0, 3)
+    w.microcontroller.seq_run.side_effect = lambda *_: [w.camera.emit(100 + z, f"z{z}") for z in range(3)]
+
+    frames, reason = w._run_sequenced_burst(_captures(3), 1000, None)
+
+    assert reason is None
+    assert not w.hardware_sequence_unresolved()
+    w.microcontroller.reported_idle_since_last_command.assert_not_called()

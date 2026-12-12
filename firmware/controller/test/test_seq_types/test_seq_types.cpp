@@ -111,6 +111,21 @@ void test_intensity_dac_on_the_piezo_stack_dac_rejected(void) {
     TEST_ASSERT_EQUAL_UINT8((uint8_t)SeqError::None, (uint8_t)validate(l, ch, cams, 1, 8, 8).error);
 }
 
+// A flat program has no stack DAC (twin of test_intensity_dac_on_the_piezo_stack_dac_rejected): the axis id
+// is ignored, so a channel's intensity DAC may carry the same number.
+void test_none_axis_accepts_an_intensity_dac_equal_to_the_ignored_axis_id(void) {
+    SeqLoop l = good_loop();
+    l.stack_axis_type = (uint8_t)StackAxisType::None;
+    l.stack_axis_id = 7;
+    l.dz = 0;
+    l.n_layers = 1;
+    l.return_to_start = 0;
+    SeqChannel ch[2] = {good_channel(), good_channel()};
+    ch[1].intensity_dac = 7;
+    SeqCameraConfig cams[1] = {cam_level()};
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)SeqError::None, (uint8_t)validate(l, ch, cams, 1, 8, 8).error);
+}
+
 void test_channel_count_bounds(void) {
     SeqLoop l = good_loop();
     l.n_channels = 0;
@@ -252,5 +267,6 @@ int main(int, char**) {
     RUN_TEST(test_none_axis_rejects_a_dz);
     RUN_TEST(test_none_axis_rejects_return_to_start);
     RUN_TEST(test_none_axis_rejects_a_channel_z_offset);
+    RUN_TEST(test_none_axis_accepts_an_intensity_dac_equal_to_the_ignored_axis_id);
     return UNITY_END();
 }

@@ -46,13 +46,13 @@ from control.sequencer_program import (
 #   cam0    @72 : Level, ready_line=0, ready_active_high=1, readout_overlap_safe=1,
 #                 strobe_delay=300, readout=25_000, min_trigger_period=0
 GOLDEN_HEX = (
-    "02010000404b4c00"
+    "03010000404b4c00"
     "0107780000000a0000204e0000010200"
     "ff0000000001ff00e8031027000001000000000000000000"
     "ff0000000002ff01e903204e000001000000000064000000"
     "010001012c010000a861000000000000"
 )
-GOLDEN_CRC16 = 0xB921  # pinned by the firmware's test_golden_program_bytes_match_the_host_mirror too
+GOLDEN_CRC16 = 0xEB4E  # pinned by the firmware's test_golden_program_bytes_match_the_host_mirror too
 
 FIRMWARE_SRC = Path(sp.__file__).resolve().parents[2] / "firmware" / "controller" / "src"
 
@@ -98,13 +98,13 @@ def golden_program() -> SequencerProgram:
 # The flat golden: the same two channels and camera as GOLDEN_HEX, but a loop with no stack axis.
 # Loop @8: None (2), axis id NONE_ID, dz 0, n_layers 1, ChannelsInner, z_settle 0, return 0, n_channels 2, pad.
 FLAT_HEX = (
-    "02010000404b4c00"
+    "03010000404b4c00"
     "02ff0000000001000000000000000200"
     "ff0000000001ff00e8031027000001000000000000000000"
     "ff0000000002ff01e903204e000001000000000064000000"
     "010001012c010000a861000000000000"
 )
-FLAT_CRC16 = 0xCE65  # crc16_ccitt_false(bytes.fromhex(FLAT_HEX)); pinned by the firmware's test_flat_program_bytes_match_the_host_mirror too
+FLAT_CRC16 = 0x9C0A  # crc16_ccitt_false(bytes.fromhex(FLAT_HEX)); pinned by the firmware's test_flat_program_bytes_match_the_host_mirror too
 
 
 def flat_program() -> SequencerProgram:
@@ -267,7 +267,7 @@ class TestWords:
         words = golden_program().words()
         assert len(words) == 22
         assert [i for i, _ in words] == list(range(22))
-        assert words[0] == (0, bytes.fromhex("02010000"))
+        assert words[0] == (0, bytes.fromhex("03010000"))  # wire v3
         assert words[1] == (1, bytes.fromhex("404b4c00"))
         assert words[17] == (17, bytes.fromhex("64000000"))  # ch1's illum_lead_us = 100, reserved = 0
         assert words[-1] == (21, bytes.fromhex("00000000"))
@@ -512,6 +512,13 @@ class TestFlatGolden:
             flat_program().replace(channels=(offset_and_long.replace(z_offset=0), second), cameras=(camera,)).validate()
         assert (exc.value.error, exc.value.detail) == (SeqError.BAD_DURATION, 0)
 
+    def test_accepts_an_intensity_dac_equal_to_the_ignored_axis_id(self):
+        # A flat program has no stack DAC (twin of the piezo clash rule): the axis id is ignored, so a channel's
+        # intensity DAC may carry the same number.
+        loop = flat_program().loop.replace(stack_axis_id=0)
+        channel = SeqChannelSpec(exposure_us=100, intensity_dac=0, intensity=1000)
+        flat_program().replace(loop=loop, channels=(channel,)).validate()
+
     def test_check_stack_range_is_a_no_op_for_a_flat_program(self):
         flat_program().check_stack_range(10**9)
         flat_program().check_stack_range(-7)
@@ -695,6 +702,14 @@ class TestStackRange:
     def test_reports_the_offending_channel(self):
         with pytest.raises(ProgramValidationError) as exc:
             self.piezo(dz=0, n_layers=1, z_offsets=(0, 0, -5)).check_stack_range(1)
+        assert exc.value.detail == 2
+
+    def test_a_selected_channel_is_the_only_one_range_checked(self):
+        # SEQ_RUN with a channel selector visits that channel's planes only (SeqEngine::stack_range_ok).
+        program = self.piezo(dz=0, n_layers=1, z_offsets=(0, 0, -5))
+        program.check_stack_range(1, channel=0)  # channel 2 would leave the range, but it does not run
+        with pytest.raises(ProgramValidationError) as exc:
+            program.check_stack_range(1, channel=2)
         assert exc.value.detail == 2
 
     def test_a_stepper_stack_has_the_full_int32_range(self):

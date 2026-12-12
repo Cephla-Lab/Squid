@@ -1258,7 +1258,16 @@ class MultiPointController:
         except Exception:
             self._log.exception("Restoring after the acquisition failed in _restore_software_state_after_acquisition")
         try:
-            self._restore_hardware_after_acquisition()
+            if worker.hardware_sequence_unresolved():
+                # ControllerDidNotStop: the controller may still be running the burst, and would refuse (or run under
+                # the sequence) every command of the restoration; the user was told to look at the controller first.
+                # The stage, which the sequencer never moves, is given back as usual.
+                self._log.error(
+                    "The controller never reported the cancelled hardware sequence over: the microscope mode, live and "
+                    "the stage's start position are left as they are."
+                )
+            else:
+                self._restore_hardware_after_acquisition()
             hardware_restored = True
         except Exception:
             self._log.exception("Restoring after the acquisition failed in _restore_hardware_after_acquisition")

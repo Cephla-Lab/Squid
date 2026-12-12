@@ -4,7 +4,7 @@ import os
 import queue
 import threading
 import time
-from typing import Callable, Dict, List, NamedTuple, Optional, Tuple, Type
+from typing import Callable, Dict, List, NamedTuple, Optional, Sequence, Tuple, Type
 from datetime import datetime
 
 import imageio as iio
@@ -39,6 +39,8 @@ import control.core.job_processing
 from control.core.pending_captures import PendingCaptures
 from control.core.burst_dispatcher import BurstDispatcher
 from control.core.sequenced_acquisition import (
+    BurstPlan,
+    burst_plans,
     BurstOutcome,
     ChannelPlan,
     ControllerDidNotStop,
@@ -245,10 +247,22 @@ class MultiPointWorker:
         # collects, so nothing is saved until the whole burst is validated).
         # Invariant: _ready_for_next_trigger set => empty.
         self._pending_captures: PendingCaptures[CaptureInfo] = PendingCaptures()
-        # The uploaded MCU program when this acquisition is hardware-sequenced, else None.
-        # Decided once, in _prepare_sequenced_acquisition().
+        # The bursts one FOV's stack is split into when this acquisition is hardware-sequenced (empty
+        # otherwise): CHANNEL FIRST is one burst of every channel, Z FIRST one burst per channel, each a
+        # SEQ_RUN that selects its channel of the one uploaded program. Decided once, in
+        # _prepare_sequenced_acquisition().
+        self._sequenced_bursts: List[BurstPlan] = []
+        self._stack_plan: Optional[StackPlan] = None  # how a burst drives z: the piezo, or nothing (flat)
+        # What the program is built from (_burst_program): the resolved channels and the stack.
+        self._burst_channel_plans: List[ChannelPlan] = []
+        self._program_kwargs: dict = {}
+        # The program the controller holds now (it holds one; a burst whose program differs uploads first).
         self._sequenced_program: Optional[SequencerProgram] = None
-        self._stack_plan: Optional[StackPlan] = None  # how the burst drives z: the piezo, or nothing (flat)
+        # The channels the camera and the emission filter were last set up for (_set_up_for_burst).
+        self._burst_configs: Optional[tuple] = None
+        # A cancelled hardware sequence the controller never reported over (ControllerDidNotStop): until its word
+        # comes, the piezo and the stage are the controller's (hardware_sequence_unresolved).
+        self._sequence_unresolved = False
         # Hands validated bursts to the save jobs while the worker moves on (see burst_dispatcher.py).
         self._burst_dispatcher: Optional[BurstDispatcher] = None
         # This is only touched via the image callback path.  Don't touch it outside of there!
@@ -1211,14 +1225,15 @@ class MultiPointWorker:
         if self.NZ > 1:
             self.prepare_z_stack()
 
-        if self._sequenced_program is not None:
-            # The microcontroller runs the whole z x channel block and returns the piezo to the
-            # stack bottom, where prepare_z_stack() put it.
-            self._acquire_sequenced_stack(region_id, current_path, fov)
-            if self.NZ > 1 and self.z_stacking_config == "FROM CENTER":
+        if self._sequenced_bursts:
+            # The microcontroller runs the stack, one burst per plan, and returns the piezo after each
+            # to the stack bottom, where prepare_z_stack() put it.
+            self._acquire_sequenced_stack(region_id, current_path, fov, af_succeeded)
+            if self.NZ > 1 and self.z_stacking_config == "FROM CENTER" and not self.hardware_sequence_unresolved():
                 # Climb back to the centre the stack was anchored at, as the software stack does.
                 # The next FOV's From Center move starts from the cached piezo position: left at
-                # the bottom, every FOV would start half a stack below the previous one.
+                # the bottom, every FOV would start half a stack below the previous one. Not under a
+                # controller that may still be running the stack: the piezo is its until its word comes.
                 self.move_z_back_after_stack(0)
             self._timepoint_fov_count += 1
             return
@@ -1417,12 +1432,15 @@ class MultiPointWorker:
         Asking for the feature on firmware that cannot do it raises (it would answer the
         sequencer commands with success and do nothing).
         """
+        self._sequenced_bursts = []
         self._sequenced_program = None
         if not control._def.USE_HARDWARE_SEQUENCED_ACQUISITION:
             return
 
         plans = self._channel_plans()
+        bursts = burst_plans(self.z_stack_order, len(plans))
         width, height = self.camera.get_resolution()
+        frames_per_burst = self.NZ * max((len(plan.channel_indices) for plan in bursts), default=0)
         reason = ineligibility_reason(
             firmware_supports_sequencer=self.microcontroller.supports_hardware_sequencer(),
             trigger_is_hardware=self.liveController.trigger_mode == TriggerMode.HARDWARE,
@@ -1432,7 +1450,7 @@ class MultiPointWorker:
             shutter_is_mcu_ttl=self.microscope.illumination_controller.shutter_is_mcu_ttl,
             channels=plans,
             camera_gains=self._camera_gains_that_matter(),
-            burst_bytes=self.NZ * len(plans) * width * height * 2,
+            burst_bytes=frames_per_burst * width * height * 2,
             byte_budget=int(control._def.ACQUISITION_MAX_PENDING_MB * 1024 * 1024),
             use_ready_line=control._def.SEQUENCER_USE_CAMERA_READY_LINE,
             camera_drives_ready_line=control._def.CAMERA_TRIGGER_READY_OUTPUT,
@@ -1455,54 +1473,80 @@ class MultiPointWorker:
             )
             return
 
-        self._set_up_for_bursts()
-
+        bursts = burst_plans(self.z_stack_order, len(plans))
+        self._burst_channel_plans = plans
         self._stack_plan = StackPlan.for_acquisition(
             nz=self.NZ,
             piezo_range_um=self.piezo.range_um if self.use_piezo else None,
             piezo_flip=control._def.OBJECTIVE_PIEZO_FLIP_DIR,
         )
-        camera_spec = camera_record(
-            use_ready_line=control._def.SEQUENCER_USE_CAMERA_READY_LINE,
-            strobe_delay_ms=self.camera.get_strobe_time(),
-            readout_ms=control._def.SEQUENCER_CAMERA_READOUT_MS,
-        )
-        program = build_program(
-            plans,
+        self._program_kwargs = dict(
             n_layers=self.NZ,
             dz_um=self.deltaZ * 1000,
             stack=self._stack_plan,
             z_settle_ms=control._def.MULTIPOINT_PIEZO_DELAY_MS,
             intensity_factor=control._def.ILLUMINATION_INTENSITY_FACTOR,
-            camera=camera_spec,
             wait_timeout_s=control._def.SEQUENCER_WAIT_TIMEOUT_S,
             illum_lead_us=control._def.SEQUENCER_ILLUMINATION_LEAD_US,
         )
-        self.wait_till_operation_is_completed()
-        self.microcontroller.seq_upload(program)
-        self._sequenced_program = program
+        self._sequenced_bursts = bursts
+        # The program is uploaded now, after the camera is set up for the first burst (the program carries
+        # the camera's strobe delay for that exposure), so firmware that refuses it fails the acquisition
+        # here, before any FOV. A later burst uploads again only when its program differs from the one held.
+        self._set_up_for_burst([self.selected_configurations[index] for index in bursts[0].channel_indices])
+        self._ensure_uploaded(self._burst_program())
         self._burst_dispatcher = BurstDispatcher(self._dispatch_burst, on_error=lambda e: self._abort_due_to_error())
         self._burst_dispatcher.start()
         stack_text = "flat (no stack axis)" if self._stack_plan.axis is StackAxisType.NONE else f"{self.NZ} layers"
         self._log.info(
-            f"Hardware-sequenced acquisition: {stack_text} x {len(plans)} channels per position "
-            f"({len(program.pack())} byte program uploaded)."
+            f"Hardware-sequenced acquisition: {stack_text} x {len(plans)} channels per position in "
+            f"{len(bursts)} burst(s) ({self.z_stack_order}; {len(self._sequenced_program.pack())} byte program "
+            "uploaded)."
         )
 
-    def _set_up_for_bursts(self) -> None:
+    def _burst_program(self) -> SequencerProgram:
+        """The program for the next burst, with the camera's strobe delay AS IT IS NOW.
+
+        One program holds every channel (a Z FIRST burst selects its channel in SEQ_RUN), so what can
+        change between bursts is the camera record only.
+
+        The camera has just been set up for the burst's exposure, and a camera's trigger latency can depend
+        on the exposure (the ToupCam's does, in global reset). One strobe snapshot per acquisition, taken
+        before any exposure was set, would hand every burst a stale delay: the illumination would start
+        before the sensor integrates, and nothing would notice.
+        """
+        camera_spec = camera_record(
+            use_ready_line=control._def.SEQUENCER_USE_CAMERA_READY_LINE,
+            strobe_delay_ms=self.camera.get_strobe_time(),
+            readout_ms=control._def.SEQUENCER_CAMERA_READOUT_MS,
+        )
+        return build_program(self._burst_channel_plans, camera=camera_spec, **self._program_kwargs)
+
+    def _ensure_uploaded(self, program: SequencerProgram) -> None:
+        """The controller holds one program: upload this one unless it equals the one held (programs are
+        values, so a burst whose strobe delay is unchanged uploads nothing)."""
+        if self._sequenced_program != program:
+            self.wait_till_operation_is_completed()
+            self.microcontroller.seq_upload(program)
+            self._sequenced_program = program
+
+    def _ensure_set_up_for_burst(self, configs: Sequence[AcquisitionChannel]) -> None:
+        """Again after a channel was selected at this position (contrast autofocus: its own exposure,
+        gain and filter), and whenever the burst's channels differ from the last setup (Z FIRST)."""
+        if self._applied_config is not None or self._burst_configs != tuple(configs):
+            self._set_up_for_burst(configs)
+
+    def _set_up_for_burst(self, configs: Sequence[AcquisitionChannel]) -> None:
         """What a burst runs with and cannot change between its frames: the camera's exposure and
-        gain, and the emission filter.
+        gain, and the emission filter - for the channels of this burst.
 
         No camera register write is possible inside a burst: the pulse width sets each channel's
         exposure (LEVEL trigger), so the camera gets the longest one and its timeouts cover every
-        frame; the gain is the same for all channels (an eligibility condition). Nothing moves the
-        emission filter inside a burst either, so the one position the channels share (another
-        eligibility condition) is set here, where the software path sets it per channel.
-
-        Runs once per acquisition, and again before a burst whenever a channel was selected since:
-        contrast autofocus selects its own channel per FOV, with its own exposure, gain and filter.
+        frame; the gain is the same for all of a burst's channels (an eligibility condition). Nothing
+        moves the emission filter inside a burst either, so the one position the burst's channels
+        share (another eligibility condition) is set here, where the software path sets it per channel.
+        A Z FIRST burst has one channel: this is that channel's own exposure, gain and filter.
         """
-        configs = self.selected_configurations
         self.camera.set_exposure_time(max(config.exposure_time for config in configs))
         try:
             self.camera.set_analog_gain(configs[0].analog_gain)
@@ -1511,20 +1555,22 @@ class MultiPointWorker:
         self.liveController.apply_emission_filter(
             next((config for config in configs if config.filter_position), configs[0])
         )
+        self._burst_configs = tuple(configs)
         self._applied_config = None
 
-    def _sequenced_burst_timeout_s(self) -> float:
-        """Upper bound for one burst: what every step takes on its own (illumination lead, strobe delay,
-        exposure, readout) and every layer's settle, plus every wait at its worst case, the return move
-        and a margin.
+    def _sequenced_burst_timeout_s(self, channel: Optional[int]) -> float:
+        """Upper bound for one burst - of every channel, or of `channel` alone: what every step takes on
+        its own (illumination lead, strobe delay, exposure, readout) and every layer's settle, plus every
+        wait at its worst case, the return move and a margin.
 
         The waits are the only part the controller cannot predict (a camera-ready line, a move that
         reports done late); the rest is what the program itself takes, and no wait timeout covers it.
         """
         program = self._sequenced_program
+        channels = program.channels if channel is None else [program.channels[channel]]
         layers = program.loop.n_layers
-        steps = layers * len(program.channels)
-        steps_s = sum(self._step_time_us(program, channel) for channel in program.channels) * layers / 1e6
+        steps = layers * len(channels)
+        steps_s = sum(self._step_time_us(program, spec) for spec in channels) * layers / 1e6
         settle_s = layers * program.loop.z_settle_us / 1e6
         return steps_s + settle_s + (steps + 1) * (program.wait_timeout_us / 1e6) + 5.0
 
@@ -1545,27 +1591,48 @@ class MultiPointWorker:
         longest_step_s = max(self._step_time_us(program, channel) for channel in program.channels) / 1e6
         return longest_step_s + program.wait_timeout_us / 1e6 + 5.0
 
-    def _stop_overdue_sequence(self) -> bool:
-        """The host gave up waiting, but the controller may still be running the burst: cancel it and wait
-        for the controller to report the run over before anything else touches the camera or the controller.
+    def _stop_unresolved_sequence(self, why: str) -> bool:
+        """The host has no word that the run is over (`why`: it gave up waiting, or the link failed under the
+        pending SEQ_RUN), but the controller may still be running the burst: cancel it and wait for the
+        controller to report the run over before anything else touches the camera or the controller.
 
-        Restarting the camera under a run that keeps firing would leave its frames pairing with nothing,
-        and the retry's SEQ_RUN would be refused while the controller is busy. Only the controller's own
-        word counts (reported_idle_since_last_command); is_busy() is the host's flag, which a link failure
-        clears without stopping anything. Returns whether that word came.
+        Restarting the camera under a run that keeps firing would leave its frames pairing with nothing (or
+        with the retry's captures), and the retry's SEQ_RUN would be refused while the controller is busy.
+        Only the controller's own word counts (reported_idle_since_last_command); is_busy() is the host's
+        flag, which a link failure clears without stopping anything. Returns whether that word came; until
+        it does, the hardware is the controller's (hardware_sequence_unresolved).
         """
-        self._log.warning("The hardware sequence overran the host's deadline: cancelling it.")
+        self._log.warning(f"{why}: cancelling the hardware sequence.")
         self.microcontroller.seq_cancel()
         deadline = time.time() + self._overdue_cancel_wait_s()
         while time.time() < deadline:
             if self.microcontroller.reported_idle_since_last_command():
                 return True
             self._sleep(0.005)
+        self._sequence_unresolved = True
         self._log.error(
-            "The controller did not report the cancelled sequence over; the camera is left alone and the burst "
-            "is not retried while the run may still be firing."
+            "The controller did not report the cancelled sequence over; the camera is left alone, the burst is "
+            "not retried, and nothing moves the piezo or the stage while the run may still be firing."
         )
         return False
+
+    def hardware_sequence_unresolved(self) -> bool:
+        """True while a cancelled hardware sequence the controller never reported over (ControllerDidNotStop)
+        may still be running: nothing of this run moves the piezo or the stage, or sets the microscope mode,
+        until the controller has said the run is over - the controller refuses those commands under a run,
+        and the piezo is where the run has it. Its word can still come late (a COMPLETED for the cancel, or
+        for a heartbeat sent since); from then on the hardware is restored as usual. The completion
+        (MultiPointController) asks this too.
+        """
+        if not self._sequence_unresolved:
+            return False
+        if self.microcontroller.reported_idle_since_last_command():
+            self._log.warning(
+                "The controller reported the cancelled hardware sequence over after all; the hardware is restored as usual."
+            )
+            self._sequence_unresolved = False
+            return False
+        return True
 
     def _wait_for_sequence(self, timeout_s: float) -> None:
         """Wait for the pending SEQ_RUN. A user abort cancels the run (the controller finishes
@@ -1584,10 +1651,11 @@ class MultiPointWorker:
         self.microcontroller.wait_till_operation_is_completed()
 
     def _run_sequenced_burst(
-        self, captures: List[CaptureInfo], stack_start: int
+        self, captures: List[CaptureInfo], stack_start: int, channel: Optional[int]
     ) -> Tuple[Optional[List[Tuple[CameraFrame, CaptureInfo]]], Optional[str]]:
-        """Run one burst. Returns (frames, None) only if the burst is provably complete and in
-        order; otherwise (None, why), and NOTHING of it has reached a save job."""
+        """Run one burst - the whole program, or `channel` of it alone (SEQ_RUN's channel selector).
+        Returns (frames, None) only if the burst is provably complete and in order; otherwise
+        (None, why), and NOTHING of it has reached a save job."""
         if self.abort_requested_fn():
             # The software path checks before every capture; a burst is one SEQ_RUN, so before the burst.
             # Cancelling after sending would still let the controller fire the first exposure.
@@ -1606,14 +1674,24 @@ class MultiPointWorker:
             self._ready_for_next_trigger.clear()
             self._pending_captures.expect(captures, stream_generation=self.camera.stream_generation(), deliver=collect)
             try:
-                self.microcontroller.seq_run(stack_start)
-                self._wait_for_sequence(self._sequenced_burst_timeout_s())
+                self.microcontroller.seq_run(stack_start, channel)
+                self._wait_for_sequence(self._sequenced_burst_timeout_s(channel))
             except CommandAborted as e:
                 run_error = e
                 self.microcontroller.acknowledge_aborted_command()  # consumed here: the burst is given up below
+                # Only an abort that carries the sequencer status is the firmware's own word that the run is
+                # over (it failed or refused the run). Without one the host gave up on the link - no
+                # acknowledgement, or the checksum retries ran out - and the run may still be firing.
+                if e.seq_status is None and not self._stop_unresolved_sequence(
+                    "The link to the controller failed under the hardware sequence"
+                ):
+                    raise ControllerDidNotStop(
+                        f"the link to the controller failed under the hardware sequence ({e}) and the controller "
+                        "did not report it over after the cancel"
+                    )
             except TimeoutError as e:
                 run_error = e
-                if not self._stop_overdue_sequence():
+                if not self._stop_unresolved_sequence("The hardware sequence overran the host's deadline"):
                     raise ControllerDidNotStop(
                         f"the hardware sequence overran the host's deadline ({e}) and the controller did not "
                         "report it over after the cancel"
@@ -1698,84 +1776,108 @@ class MultiPointWorker:
         self.callbacks.signal_user_intervention_needed(message)
         self._abort_due_to_error()
 
-    def _acquire_sequenced_stack(self, region_id, current_path, fov) -> None:
-        if self._applied_config is not None:  # a channel was selected at this position (contrast autofocus)
-            self._set_up_for_bursts()
+    def _acquire_sequenced_stack(self, region_id, current_path, fov, af_succeeded: bool) -> None:
+        """One FOV's stack as hardware-sequenced bursts: one (CHANNEL FIRST) or one per channel (Z FIRST).
+
+        Between Z FIRST bursts the host does what the software Z FIRST loop does between channels:
+        that channel's exposure, gain and emission filter, and laser AF per stack when asked for. The
+        controller returns the piezo to the stack start after every burst, so each burst starts there
+        (or where the per-stack AF left it). A flat program (one plane) drives no axis: the piezo, when
+        there is one, stays where the host left it. The per-z bookkeeping (coordinates rows, AF counter)
+        is written after the first burst only, as the software loop does in its first channel's pass.
+        """
         configs = self.selected_configurations
-        start_um = self.z_piezo_um if self.use_piezo else None  # the software path's idiom; None: no piezo
         dz_um = self.deltaZ * 1000
-        stack_start = self._stack_plan.start_dac(start_um)  # 0 for a flat program: the controller ignores it
         acquire_pos = self.stage.get_pos()
         if (self.do_reflection_af or self.do_autofocus) and self.Nt > 1:
             self._last_time_point_z_pos[(region_id, fov)] = acquire_pos.z_mm
 
-        def captures() -> List[CaptureInfo]:
-            return [
-                CaptureInfo(
-                    position=acquire_pos,
-                    z_index=z_level,
-                    capture_time=time.time(),
-                    z_piezo_um=None if start_um is None else start_um + z_level * dz_um,
-                    configuration=config,
-                    save_directory=current_path,
-                    file_id=f"{region_id}_{fov:0{FILE_ID_PADDING}}_{z_level:0{FILE_ID_PADDING}}",
-                    region_id=region_id,
-                    fov=fov,
-                    configuration_idx=config_idx,
-                    time_point=self.time_point,
-                )
-                for z_level in range(self.NZ)
-                for config_idx, config in enumerate(configs)
-            ]
-
-        frames = None
-        attempt = 0
-        while frames is None:
-            attempt += 1
-            self._log.info(f"Hardware sequence: region {region_id} fov {fov}, attempt {attempt}.")
-            try:
-                frames, reason = self._run_sequenced_burst(captures(), stack_start)
-            except ControllerDidNotStop as e:
-                # The controller may still be running the program: the camera is its, and so is the piezo
-                # when the program drives it.
-                self._ask_user_to_intervene(
-                    intervention_message(region_id=region_id, fov=fov, attempts=attempt, last_reason=str(e))
-                )
-                return
-            if frames is not None:
-                break
-            # A failed run leaves the piezo where the controller stopped it (the engine's fail() does not
-            # return to the start; Done and a cancel do) while the cache still says the stack start. Put it
-            # back before anything else, an abort included: the next acquisition starts where the cache says.
-            # A flat program never drove it, so there is nothing to put back.
-            if self._stack_plan.drives_piezo:
-                self.piezo.move_to(start_um)
+        for burst_index, plan in enumerate(self._sequenced_bursts):
             if self.abort_requested_fn():
-                break
-            # O1 (Hongquan, 2026-09-20): retry, retry again, then ask the user to intervene.
-            if outcome_after_failed_burst(attempt) == BurstOutcome.ASK_USER:
-                self._ask_user_to_intervene(
-                    intervention_message(region_id=region_id, fov=fov, attempts=attempt, last_reason=reason)
-                )
+                self.handle_acquisition_abort(current_path)
                 return
-            self._log.warning(f"Retrying region {region_id} fov {fov} (hardware-sequenced), attempt {attempt + 1}.")
+            burst_configs = [configs[index] for index in plan.channel_indices]
+            # A burst of one channel of a multi-channel program selects it in SEQ_RUN; a burst of the
+            # whole program (CHANNEL FIRST, or a single-channel acquisition) runs it as is.
+            channel = plan.channel_indices[0] if len(plan.channel_indices) == 1 and len(configs) > 1 else None
+            if burst_index > 0 and self.laser_af_per_stack and self.do_reflection_af:
+                af_succeeded = self._re_anchor_before_stack(burst_configs[0], region_id, fov, af_succeeded)
+            start_um = self.z_piezo_um if self.use_piezo else None  # the software path's idiom; None: no piezo
+            stack_start = self._stack_plan.start_dac(start_um)  # 0 for a flat program: the controller ignores it
+            self._ensure_set_up_for_burst(burst_configs)
+            self._ensure_uploaded(self._burst_program())
 
-        if frames is None:  # user abort during the burst
-            self.handle_acquisition_abort(current_path)
-            return
+            def captures() -> List[CaptureInfo]:
+                return [
+                    CaptureInfo(
+                        position=acquire_pos,
+                        z_index=z_level,
+                        capture_time=time.time(),
+                        z_piezo_um=None if start_um is None else start_um + z_level * dz_um,
+                        configuration=configs[config_idx],
+                        save_directory=current_path,
+                        file_id=f"{region_id}_{fov:0{FILE_ID_PADDING}}_{z_level:0{FILE_ID_PADDING}}",
+                        region_id=region_id,
+                        fov=fov,
+                        configuration_idx=config_idx,
+                        time_point=self.time_point,
+                    )
+                    for z_level in range(self.NZ)
+                    for config_idx in plan.channel_indices
+                ]
 
-        # The burst is validated: only now do its frames reach the save / display pipeline - on the
-        # dispatcher's thread, so the stage move, autofocus and the next burst do not wait for the
-        # save queue (it blocks: the pending-jobs cap is smaller than a burst).
-        self._burst_dispatcher.submit((frames, fov * self.NZ * len(configs)))
+            which = f"region {region_id} fov {fov} burst {burst_index + 1}/{len(self._sequenced_bursts)}"
+            frames = None
+            attempt = 0
+            while frames is None:
+                attempt += 1
+                self._log.info(f"Hardware sequence: {which}, attempt {attempt}.")
+                try:
+                    frames, reason = self._run_sequenced_burst(captures(), stack_start, channel)
+                except ControllerDidNotStop as e:
+                    # The controller may still be running the program: the camera is its, and so is the piezo
+                    # when the program drives it.
+                    self._ask_user_to_intervene(
+                        intervention_message(region_id=region_id, fov=fov, attempts=attempt, last_reason=str(e))
+                    )
+                    return
+                if frames is not None:
+                    break
+                # A failed run leaves the piezo where the controller stopped it (the engine's fail() does not
+                # return to the start; Done and a cancel do) while the cache still says the stack start. Put it
+                # back before anything else, an abort included: the next acquisition starts where the cache says.
+                # A flat program never drove it, so there is nothing to put back.
+                if self._stack_plan.drives_piezo:
+                    self.piezo.move_to(start_um)
+                if self.abort_requested_fn():
+                    break
+                # O1 (Hongquan, 2026-09-20): retry, retry again, then ask the user to intervene.
+                if outcome_after_failed_burst(attempt) == BurstOutcome.ASK_USER:
+                    self._ask_user_to_intervene(
+                        intervention_message(region_id=region_id, fov=fov, attempts=attempt, last_reason=reason)
+                    )
+                    return
+                self._log.warning(f"Retrying {which} (hardware-sequenced), attempt {attempt + 1}.")
 
-        for z_level in range(self.NZ):
+            if frames is None:  # user abort during the burst
+                self.handle_acquisition_abort(current_path)
+                return
+
+            # The burst is validated: only now do its frames reach the save / display pipeline - on the
+            # dispatcher's thread, so the stage move, autofocus and the next burst do not wait for the
+            # save queue (it blocks: the pending-jobs cap is smaller than a burst).
+            self._burst_dispatcher.submit((frames, fov * self.NZ * len(configs) + plan.channel_indices[0] * self.NZ))
+
+            if burst_index == 0:
+                for z_level in range(self.NZ):
+                    if self._stack_plan.drives_piezo:
+                        self.z_piezo_um = (
+                            start_um + z_level * dz_um
+                        )  # the coordinates table records the piezo z per level
+                    self.update_coordinates_dataframe(region_id, z_level, acquire_pos, fov)
+                    self.af_fov_count = self.af_fov_count + 1
             if self._stack_plan.drives_piezo:
-                self.z_piezo_um = start_um + z_level * dz_um  # the coordinates table records the piezo z per level
-            self.update_coordinates_dataframe(region_id, z_level, acquire_pos, fov)
-            self.af_fov_count = self.af_fov_count + 1
-        if self._stack_plan.drives_piezo:
-            self.z_piezo_um = start_um  # the controller returned the piezo to the start of the stack
+                self.z_piezo_um = start_um  # the controller returned the piezo to the start of the burst
         self.callbacks.signal_current_fov(acquire_pos.x_mm, acquire_pos.y_mm)
 
         if self.abort_requested_fn():
