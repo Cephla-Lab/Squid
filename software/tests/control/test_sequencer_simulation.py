@@ -248,6 +248,24 @@ class TestRun:
         mcu.wait_till_operation_is_completed(RUN_TIMEOUT_S)
         assert not mcu.is_busy()
 
+    def test_a_flat_program_runs_its_channels_once_from_any_stack_start(self, mcu):
+        recorder = TriggerRecorder()
+        sequencer_of(mcu).on_hardware_trigger = recorder
+        flat = stack_program(n_channels=2, n_layers=1)
+        flat = flat.replace(
+            loop=flat.loop.replace(
+                stack_axis_type=sp.StackAxisType.NONE, stack_axis_id=sp.NONE_ID, dz=0, return_to_start=False
+            )
+        )
+
+        mcu.seq_upload(flat)
+        mcu.seq_run(70000)  # outside any piezo range: ignored for a flat program, not refused
+        mcu.wait_till_operation_is_completed(RUN_TIMEOUT_S)
+
+        assert recorder.count == 2 and recorder.camera_ids == [0, 0]
+        assert mcu.seq_status.frames_fired == 2
+        assert mcu.seq_status.state == sp.SeqState.DONE and mcu.seq_status.error == sp.SeqError.NONE
+
 
 class TestRunRejections:
     def test_run_without_a_committed_program(self, mcu):
