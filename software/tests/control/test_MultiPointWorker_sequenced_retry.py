@@ -26,6 +26,7 @@ from control.core.multi_point_utils import CaptureInfo
 from control.core.multi_point_worker import MultiPointWorker
 from control.core.pending_captures import PendingCaptures
 from control.core.sequenced_acquisition import ControllerDidNotStop
+from control.microcontroller import CommandAborted
 from control.sequencer_program import SeqError, SeqState, SequencerStatus
 
 
@@ -82,6 +83,7 @@ def _bare_worker():
     w._wait_for_sequence = lambda timeout: None
     w._sleep = lambda seconds: None
     w.abort_requested_fn = lambda: False
+    w._sequence_unresolved = False
     w.microcontroller = MagicMock()
     w.camera = FakeCamera(w._image_callback)
     return w
@@ -244,3 +246,108 @@ def test_an_overrun_the_controller_never_reports_over_is_not_retried():
 
     assert events == ["cancel"]
     assert w._ready_for_next_trigger.is_set()  # the worker is left consistent for whoever runs next
+
+
+def _link_fault(timeout):
+    """What wait_till_operation_is_completed() raises when the host gave up on the link: no word from the firmware."""
+    raise CommandAborted(command_id=7, reason="Command timed out without an ack after 0.5 [s], and 6 retries")
+
+
+def test_a_link_fault_during_the_burst_cancels_the_run_before_the_camera_is_restarted():
+    """The host gave up on the link (no acknowledgement, or the checksum retries ran out): that abort carries no
+    word from the firmware, so nothing says the run is over, and a run still firing under a restarted camera would
+    pair its late frames into the retry. The run is cancelled and waited out, as an overrun is, before the stream
+    restart; the burst is given up either way."""
+    w = _bare_worker()
+    events = []
+    w._wait_for_sequence = _link_fault
+    w._overdue_cancel_wait_s = lambda: 1.0
+    w.microcontroller.seq_cancel.side_effect = lambda: events.append("cancel")
+    w.microcontroller.reported_idle_since_last_command.side_effect = [False, True]
+    w.microcontroller.seq_status = SequencerStatus(SeqState.DONE, SeqError.CANCELED, 0, 1)
+    start_streaming = w.camera.start_streaming
+
+    def restart():
+        events.append("camera restart")
+        start_streaming()
+
+    w.camera.start_streaming = restart
+
+    frames, reason = w._run_sequenced_burst(_captures(3), 1000, None)
+
+    assert frames is None
+    assert events == ["cancel", "camera restart"]
+    w.microcontroller.acknowledge_aborted_command.assert_called_once()  # before the cancel is sent
+
+
+def test_a_link_fault_the_controller_never_resolves_is_handed_to_the_user():
+    """No word after the cancel either (the link is dead, or the controller is wedged): no camera restart, no retry."""
+    w = _bare_worker()
+    events = []
+    w._wait_for_sequence = _link_fault
+    w._overdue_cancel_wait_s = lambda: 0.0
+    w.microcontroller.seq_cancel.side_effect = lambda: events.append("cancel")
+    w.microcontroller.reported_idle_since_last_command.return_value = False
+    w.microcontroller.is_busy.return_value = False  # the read loop's abort cleared the host's flag; not evidence
+    w.microcontroller.seq_status = SequencerStatus(SeqState.EXPOSING, SeqError.NONE, 0, 1)  # still firing
+    w.camera.start_streaming = lambda: events.append("camera restart")
+
+    with pytest.raises(ControllerDidNotStop, match="did not report it over"):
+        w._run_sequenced_burst(_captures(3), 1000, None)
+
+    assert events == ["cancel"]
+    assert w._ready_for_next_trigger.is_set()
+
+
+def test_an_error_the_firmware_reported_is_its_own_word_and_needs_no_cancel():
+    """The third kind of CommandAborted: the firmware itself failed the run (CMD_EXECUTION_ERROR with the sequencer
+    status). The engine is terminal, so the camera is resynchronized straight away."""
+    w = _bare_worker()
+    status = SequencerStatus(SeqState.FAILED, SeqError.READY_LINE_STUCK, 0, 2)
+
+    def failed_run(timeout):
+        raise CommandAborted(command_id=7, reason="firmware reported CMD_EXECUTION_ERROR", seq_status=status)
+
+    w._wait_for_sequence = failed_run
+    w.microcontroller.seq_status = status
+
+    frames, reason = w._run_sequenced_burst(_captures(3), 1000, None)
+
+    assert frames is None and "READY_LINE_STUCK" in reason
+    w.microcontroller.seq_cancel.assert_not_called()
+    assert w.camera.stream_restarts == 1
+
+
+def _overrun(timeout):
+    raise TimeoutError("the hardware sequence did not finish")
+
+
+def test_the_controllers_late_word_gives_the_hardware_back():
+    """After ControllerDidNotStop the worker treats the piezo and the stage as the controller's. The controller's
+    word can still come later (a COMPLETED for the cancel, or for a heartbeat since); once it has, the hardware is
+    the worker's again, and the word is not asked for twice."""
+    w = _bare_worker()
+    w._wait_for_sequence = _overrun
+    w._overdue_cancel_wait_s = lambda: 0.0
+    w.microcontroller.reported_idle_since_last_command.return_value = False
+
+    with pytest.raises(ControllerDidNotStop):
+        w._run_sequenced_burst(_captures(3), 1000, None)
+    assert w.hardware_sequence_unresolved()
+
+    w.microcontroller.reported_idle_since_last_command.return_value = True
+    assert not w.hardware_sequence_unresolved()
+    w.microcontroller.reported_idle_since_last_command.return_value = False
+    assert not w.hardware_sequence_unresolved()
+
+
+def test_a_burst_that_ends_cleanly_leaves_the_hardware_the_workers():
+    w = _bare_worker()
+    w.microcontroller.seq_status = SequencerStatus(SeqState.DONE, SeqError.NONE, 0, 3)
+    w.microcontroller.seq_run.side_effect = lambda *_: [w.camera.emit(100 + z, f"z{z}") for z in range(3)]
+
+    frames, reason = w._run_sequenced_burst(_captures(3), 1000, None)
+
+    assert reason is None
+    assert not w.hardware_sequence_unresolved()
+    w.microcontroller.reported_idle_since_last_command.assert_not_called()
