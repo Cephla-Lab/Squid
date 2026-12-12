@@ -34,6 +34,16 @@ from control.firmware_sim_serial import (
     FirmwareProtocolError,
 )
 from control.microcontroller import Microcontroller
+import control.sequencer_program as sp
+import control.sequencer_sim as seq_sim
+from tests.control.test_sequencer_simulation import (
+    RUN_TIMEOUT_S,
+    BlockingTrigger,
+    _wait_until,
+    move_z_to,
+    stepper_program,
+    z_of,
+)
 
 
 class TestFirmwareConstants:
@@ -748,3 +758,59 @@ class TestFirmwareSimSerialStartupState:
             CMD_SET.QUERY_STARTUP_STATE,
             CMD_SET.RESET,
         ]
+
+
+class TestFirmwareSimSerialStepperSequence:
+    """The control panel's focus wheel and the status field while a sequence steps the Z stepper.
+
+    The firmware locks the panel out for the length of a run (panel_locked_out(): the wheel's travel is
+    dropped, not saved up), and the sequencer owns status bytes 14-17 while it runs."""
+
+    @pytest.fixture
+    def held_run(self, monkeypatch):
+        """A two-channel stepper stack from Z = 1000, held inside the trigger of its second frame: the
+        run is in flight and Z is still on the first plane."""
+        monkeypatch.setattr(seq_sim, "SPEED_UP_FACTOR", 500.0)
+        sim = FirmwareSimSerial(strict=True, firmware_version=(2, 0))
+        mcu = Microcontroller(sim, reset_and_initialize=False)
+        trigger = BlockingTrigger(hold_at=2)
+        sim.sequencer.on_hardware_trigger = trigger
+        move_z_to(mcu, 1000)
+        mcu.seq_upload(stepper_program(n_channels=2, n_layers=3, dz=16))
+        mcu.seq_run(1000)
+        _wait_until(lambda: trigger.count >= 2, "the second frame's trigger")
+        yield sim, mcu, trigger
+        trigger.gate.set()
+        mcu.close()
+
+    def test_the_focus_wheel_moves_nothing_during_a_sequence_or_after_it(self, held_run):
+        sim, mcu, trigger = held_run
+        sim.turn_focus_wheel(7)  # not a multiple of the 16-ustep plane spacing
+        assert z_of(mcu) == 1000  # read at once: the nudge moved nothing
+
+        trigger.gate.set()
+        mcu.wait_till_operation_is_completed(RUN_TIMEOUT_S)
+        assert z_of(mcu) == 1032  # the last plane: nothing was saved up and released when the run ended
+
+        sim.turn_focus_wheel(7)
+        assert z_of(mcu) == 1039  # the wheel is live again, from where the run left Z
+
+    def test_the_focus_wheel_counts_nothing_for_the_host_during_a_sequence(self, held_run):
+        sim, mcu, trigger = held_run
+        with sim._update_lock:
+            sim.focus_wheel_mode = sim.fw.get("FOCUS_WHEEL_TO_HOST", 1)
+        sim.turn_focus_wheel(7)
+        assert sim.focus_wheel_count == 0
+
+        trigger.gate.set()
+        mcu.wait_till_operation_is_completed(RUN_TIMEOUT_S)
+        sim.turn_focus_wheel(7)
+        assert sim.focus_wheel_count == 7
+
+    def test_the_status_field_is_the_sequencers_during_a_stepper_run(self, held_run):
+        sim, mcu, trigger = held_run
+        with sim._update_lock:
+            packet = sim._build_response(0, 0)
+        assert packet[19] & (1 << SEQ_FLAG_STATUS)  # bytes 14-17 are the sequencer's, on a stepper stack too
+        assert struct.unpack(">i", packet[10:14])[0] == 1000  # and the Z field is still Z's counter
+        assert sp.SequencerStatus.from_response_bytes(*packet[14:18]).state == sp.SeqState.EXPOSING

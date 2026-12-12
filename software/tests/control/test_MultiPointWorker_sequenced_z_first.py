@@ -19,6 +19,7 @@ from control.core.sequenced_acquisition import (
     piezo_um_to_dac,
 )
 from control.piezo import PiezoStage
+from control.sequencer_program import StackAxisType
 
 NZ = 3
 DZ_UM = 1.5
@@ -44,6 +45,7 @@ def _channel(name, exposure_ms, filter_position=None):
 def _worker(channels, z_stack_order, *, failing=(), laser_af_per_stack=False, nz=NZ):
     """failing: burst keys (channel name, attempt number) whose run fails with an injected reason."""
     w = MultiPointWorker.__new__(MultiPointWorker)
+    w._stepper_stack = None  # no stepper-sequenced stack is held
     w.selected_configurations = channels
     w.z_stack_order = z_stack_order
     w.NZ = nz
@@ -74,7 +76,9 @@ def _worker(channels, z_stack_order, *, failing=(), laser_af_per_stack=False, nz
         for i, ch in enumerate(channels)
     ]
     w._burst_channel_plans = plans
-    w._stack_plan = StackPlan.for_acquisition(nz=nz, piezo_range_um=PIEZO_RANGE_UM, piezo_flip=False)
+    w._stack_plan = StackPlan.for_acquisition(
+        nz=nz, stack_axis=StackAxisType.PIEZO, piezo_range_um=PIEZO_RANGE_UM, piezo_flip=False
+    )
     w._program_kwargs = dict(
         n_layers=nz,
         dz_um=DZ_UM,

@@ -17,7 +17,7 @@ import squid.logging
 import control._def
 import control.sequencer_program as sequencer_program
 from control.sequencer_program import SequencerProgram, SequencerStatus
-from control.sequencer_sim import SimulatedSequencer
+from control.sequencer_sim import SimStepperAxes, SimulatedSequencer
 from control.startup_homing import (
     CONFIG_SIGNATURE_FORMAT,
     config_signature,
@@ -349,7 +349,28 @@ class SimSerial(AbstractCephlaMicroSerial):
         # Hardware sequencer (firmware 2.0). Point sequencer.on_hardware_trigger at a
         # simulated camera to get real frames out of a simulated sequenced acquisition.
         self._last_cmd_id = 0
-        self.sequencer = SimulatedSequencer(emit_status_packet=self._emit_status_packet)
+        # Z's soft limits (SET_LIM), in usteps: what a stepper stack is checked against. The whole int32 range
+        # until the host sets them (a simplification: the firmware starts with +/-20 mm compiled in).
+        self.z_neg_limit = -(2**31)
+        self.z_pos_limit = 2**31 - 1
+        self.sequencer = SimulatedSequencer(
+            emit_status_packet=self._emit_status_packet,
+            steppers=SimStepperAxes(
+                limits=lambda: (self.z_neg_limit, self.z_pos_limit),
+                host_busy=lambda: self.hold_in_progress,
+                move_to=self._sequencer_move_z,
+            ),
+        )
+
+    def _sequencer_move_z(self, target: int, still_current: Callable[[], bool]) -> bool:
+        """A running sequence steps Z (called from the sequencer's run thread, no lock held). The counter is
+        written only if that run is still the current one, checked under this simulator's lock: a run the
+        host aborted must not move Z after the host's next command. Returns whether Z was moved."""
+        with self._update_lock:
+            if not still_current():
+                return False
+            self.z = target
+            return True
 
     @staticmethod
     def unpack_position(pos_bytes):
@@ -388,6 +409,12 @@ class SimSerial(AbstractCephlaMicroSerial):
             self.y = self.unpack_position(position_bytes)
         elif command_byte == CMD_SET.MOVETO_Z:
             self.z = self.unpack_position(position_bytes)
+        elif command_byte == CMD_SET.SET_LIM:
+            limit = struct.unpack(">i", bytes(write_bytes[3:7]))[0]
+            if write_bytes[2] == LIMIT_CODE.Z_POSITIVE:
+                self.z_pos_limit = limit
+            elif write_bytes[2] == LIMIT_CODE.Z_NEGATIVE:
+                self.z_neg_limit = limit
         elif command_byte == CMD_SET.HOME_OR_ZERO:
             axis = write_bytes[2]
             # NOTE: write_bytes[3] might indicate that we only want to "ZERO", but
@@ -802,6 +829,9 @@ class Microcontroller:
         self.encoder_pos = 0  # ENC_POS of the reported axis, microsteps
         self.encoder_deviation = 0  # int16 ENC_POS - XACTUAL of that axis, microsteps, clipped
         self.encoder_flags = 0  # raw status byte 19 while reporting, else 0
+        # False from the moment ENC_AS_POSITION is requested for Z: the status packet's Z field is then the
+        # encoder's count, not the motor's (z_reports_motor_counter()).
+        self._z_reports_motor_counter = True
         # Focus wheel ticks since SET_FOCUS_WHEEL_MODE TO_HOST (wrapping int32); None while the packet carries none.
         self.focus_wheel_count = None
         self.button_and_switch_state = 0
@@ -1016,6 +1046,7 @@ class Microcontroller:
         cmd[1] = CMD_SET.RESET
         self.log.debug("reset the microcontroller")
         self.send_command(cmd)
+        self._z_reports_motor_counter = True  # RESET restores the shipping packet
         # On the microcontroller side, reset forces the command Id back to 0
         # so any responses will look like they are for command id 0.  Force that
         # here.
@@ -1026,6 +1057,7 @@ class Microcontroller:
         cmd = bytearray(self.tx_buffer_length)
         cmd[1] = CMD_SET.INITIALIZE
         self.send_command(cmd)
+        self._z_reports_motor_counter = True  # INITIALIZE restores the shipping packet
         self.log.debug("initialize the drivers")
 
     def init_filter_wheel(self, axis=AXIS.W):
@@ -1369,6 +1401,26 @@ class Microcontroller:
         cmd[2] = int(axis)
         cmd[3] = int(mode)
         self.send_command(cmd)
+        if int(axis) == AXIS.Z and mode == ENCODER_REPORTING.ENC_AS_POSITION:
+            self._z_reports_motor_counter = False
+
+    def z_reports_motor_counter(self) -> bool:
+        """Whether the status packet's Z field is the Z motor's step counter (the shipping packet).
+
+        False once ENC_AS_POSITION was requested for Z. A later request for OFF or for another axis does not
+        make it True again: the firmware can refuse such a request, and this must not say "counter" while the
+        field still carries the encoder. RESET and INITIALIZE always restore the shipping packet.
+
+        False also while the controller's own packets say it reports Z's encoder: a session that connected
+        without initializing the controller (--skip-init) inherits the reporting of the session before and
+        has requested nothing itself. The packet names the axis, not the mode, so Z's encoder in the theta
+        field (which leaves the Z field alone) counts as well; that errs on the safe side.
+        """
+        flags = self.encoder_flags
+        controller_reports_z_encoder = (
+            bool(flags & (1 << ENC_FLAG.REPORTING)) and (flags >> ENC_FLAG.AXIS_SHIFT) & 0x07 == AXIS.Z
+        )
+        return self._z_reports_motor_counter and not controller_reports_z_encoder
 
     def set_focus_wheel_mode(self, mode: int, save_as_power_up: bool = False):
         """Route the control panel's focus wheel (firmware >= FOCUS_WHEEL_TO_HOST_MIN_FIRMWARE; callers gate on it).

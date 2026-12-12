@@ -20,6 +20,8 @@ from typing import List, Optional, Sequence, Tuple
 
 import numpy as np
 
+from squid.config import AxisConfig
+
 from control.sequencer_program import (
     MAX_CHANNELS,
     MAX_FRAMES,
@@ -75,6 +77,15 @@ def intervention_message(*, region_id, fov, attempts: int, last_reason: str) -> 
         f"{attempts} times in a row. Last reason: {last_reason}. Nothing from the failed bursts was saved. "
         "Check the camera connection and its trigger / ready cables, the controller, and free disk space, "
         "then restart the acquisition."
+    )
+
+
+def stack_return_message(*, region_id, fov, why: str) -> str:
+    """What the user is told when the Z stage did not come back to a stepper stack's bottom: where Z is, is
+    not known, so nothing more is acquired and the worker sends Z no further move."""
+    return (
+        f"Hardware-sequenced acquisition stopped at region {region_id}, FOV {fov}: the Z stage did not return to "
+        f"the stack bottom ({why}). Nothing more was acquired. Check the Z stage, then restart the acquisition."
     )
 
 
@@ -141,27 +152,43 @@ def piezo_step_lsb(delta_um: float, range_um: float, flip: bool) -> int:
 
 @dataclasses.dataclass(frozen=True)
 class StackPlan:
-    """How one burst drives its z axis: the piezo through the program (PIEZO), or nothing at all (NONE).
+    """How one burst drives its z axis: the piezo through the program (PIEZO), the Z stepper through the
+    program (STEPPER), or nothing at all (NONE).
 
     Decided once per acquisition; the worker's burst path asks it instead of touching the piezo, so a
     single plane runs as a flat burst on a system with or without a piezo.
     """
 
-    axis: StackAxisType  # StackAxisType.NONE or StackAxisType.PIEZO
+    axis: StackAxisType
     piezo_range_um: Optional[float]  # None: no piezo on the system
     piezo_flip: bool
+    z_axis: Optional[AxisConfig] = None  # STEPPER: the stage's Z axis (microsteps <-> mm)
+    stepper_axis_id: Optional[int] = None  # STEPPER: the controller axis the stack steps along (AXIS.Z)
 
     def __post_init__(self) -> None:
-        if self.axis not in (StackAxisType.PIEZO, StackAxisType.NONE):
-            # Every conversion below is the piezo's; an axis they do not know must not fall through to them.
-            raise ValueError(f"a stack plan has no conversions for the {self.axis.name} stack axis")
         if self.axis is StackAxisType.PIEZO and self.piezo_range_um is None:
             raise ValueError("a piezo stack plan needs the piezo range")
+        if self.axis is StackAxisType.STEPPER and (self.z_axis is None or self.stepper_axis_id is None):
+            raise ValueError("a stepper stack plan needs the Z axis's configuration and its controller axis id")
 
     @classmethod
-    def for_acquisition(cls, *, nz: int, piezo_range_um: Optional[float], piezo_flip: bool) -> "StackPlan":
-        """NONE when nz == 1 (with or without a piezo); PIEZO otherwise, which needs the piezo range."""
-        return cls(StackAxisType.NONE if nz == 1 else StackAxisType.PIEZO, piezo_range_um, piezo_flip)
+    def for_acquisition(
+        cls,
+        *,
+        nz: int,
+        stack_axis: Optional[StackAxisType],
+        piezo_range_um: Optional[float],
+        piezo_flip: bool,
+        z_axis: Optional[AxisConfig] = None,
+        stepper_axis_id: Optional[int] = None,
+    ) -> "StackPlan":
+        """NONE when nz == 1, whatever the system has; otherwise the axis the controller steps the stack
+        along (ineligibility_reason()'s stack_axis): PIEZO needs the piezo range, STEPPER its Z axis."""
+        if nz == 1:
+            return cls(StackAxisType.NONE, piezo_range_um, piezo_flip)
+        if stack_axis is None:
+            raise ValueError("a z-stack whose axis is not driven by the controller has no stack plan")
+        return cls(stack_axis, piezo_range_um, piezo_flip, z_axis, stepper_axis_id)
 
     @property
     def drives_piezo(self) -> bool:
@@ -169,10 +196,19 @@ class StackPlan:
         burst puts the piezo back. A flat program never touches it, with or without a piezo on the system."""
         return self.axis is StackAxisType.PIEZO
 
+    @property
+    def drives_stepper(self) -> bool:
+        """True when the program steps the Z motor: the worker prepares the stack bottom before the burst and
+        brings the stage back to it afterwards (the program does not return a stepper)."""
+        return self.axis is StackAxisType.STEPPER
+
     def start_dac(self, start_um: Optional[float]) -> int:
-        """SEQ_RUN's stack start: 0 for NONE (the firmware ignores it), the piezo DAC code for PIEZO."""
+        """SEQ_RUN's stack start: 0 for NONE (the firmware ignores it), the piezo DAC code for PIEZO. A
+        stepper stack starts at the Z counter the worker reads, which is not a position to convert."""
         if self.axis is StackAxisType.NONE:
             return 0
+        if self.axis is StackAxisType.STEPPER:
+            raise ValueError("a stepper stack starts at the Z counter the worker reads, not at a DAC code")
         if start_um is None:
             raise ValueError("a piezo stack needs its start position")
         return piezo_um_to_dac(start_um, self.piezo_range_um, self.piezo_flip)
@@ -186,18 +222,49 @@ class StackPlan:
         return round(z_settle_ms * 1000)
 
     def dz_lsb(self, dz_um: float) -> int:
-        """The program's layer step: 0 for NONE, DAC counts for PIEZO."""
+        """The program's layer step: 0 for NONE, DAC counts for PIEZO, microsteps for STEPPER (rounded to the
+        nearest one, with the axis's movement sign)."""
         if self.axis is StackAxisType.NONE:
             return 0
+        if self.axis is StackAxisType.STEPPER:
+            return self.z_axis.convert_real_units_to_ustep(dz_um / 1000)
         return piezo_step_lsb(dz_um, self.piezo_range_um, self.piezo_flip)
 
     def z_offset_lsb(self, z_offset_um: float) -> int:
-        """A channel's z offset in the program: DAC counts for PIEZO; NONE has no axis to offset along."""
+        """A channel's z offset in the program: DAC counts for PIEZO; NONE has no axis to offset along, and a
+        STEPPER would step down and up again inside every layer, which the controller cannot backlash-compensate."""
         if self.axis is StackAxisType.NONE:
             if z_offset_um != 0:
                 raise ValueError(f"a channel z offset ({z_offset_um} um) needs a stack axis; a flat program has none")
             return 0
+        if self.axis is StackAxisType.STEPPER:
+            if z_offset_um != 0:
+                raise ValueError(f"a channel z offset ({z_offset_um} um) is not sequenced on a stepper stack")
+            return 0
         return piezo_step_lsb(z_offset_um, self.piezo_range_um, self.piezo_flip)
+
+    def stepper_step_um(self, dz_um: float) -> float:
+        """The spacing a STEPPER stack really has: the requested step, quantized to whole microsteps."""
+        return abs(self.z_axis.convert_to_real_units(self.dz_lsb(dz_um))) * 1000
+
+    def stepper_plane_z_mm(self, stack_start: int, layer: int, dz_um: float) -> float:
+        """Where the controller puts a layer of a STEPPER stack that starts at the Z counter stack_start: its
+        own target (SeqEngine::stack_target_for), in mm."""
+        return self.z_axis.convert_to_real_units(stack_start + layer * self.dz_lsb(dz_um))
+
+
+@dataclasses.dataclass(frozen=True)
+class StepperStack:
+    """A stepper stack the stage is prepared for: the reference it was prepared from, and the raw Z counter
+    at its bottom (SEQ_RUN's stack start, and where the stage rests between bursts)."""
+
+    z_ref_mm: float
+    stack_start: int
+
+
+class StackReturnFailed(RuntimeError):
+    """The Z stage did not come back to the stack bottom after a burst: the next burst's planes would be
+    somewhere else, so the acquisition stops."""
 
 
 def camera_record(*, use_ready_line: bool, strobe_delay_ms: float, readout_ms: float) -> SeqCameraSpec:
@@ -256,7 +323,7 @@ def build_program(
     illum_lead_us: int = 0,
 ) -> SequencerProgram:
     """The MCU program for one position: z outer, channels inner (the worker's nesting), where the
-    z axis is what `stack` says: the piezo for a z-stack, nothing for a single plane.
+    z axis is what `stack` says: the piezo or the Z stepper for a z-stack, nothing for a single plane.
 
     illum_lead_us: every channel's light goes on this long before its exposure starts (the source's
     rise time; SEQUENCER_ILLUMINATION_LEAD_US).
@@ -285,11 +352,15 @@ def build_program(
     program = SequencerProgram(
         loop=SeqLoopSpec(
             stack_axis_type=stack.axis,
-            stack_axis_id=PIEZO_DAC_ID if stack.axis is StackAxisType.PIEZO else NONE_ID,
+            stack_axis_id={StackAxisType.PIEZO: PIEZO_DAC_ID, StackAxisType.STEPPER: stack.stepper_axis_id}.get(
+                stack.axis, NONE_ID
+            ),
             dz=stack.dz_lsb(dz_um),
             n_layers=n_layers,
             order=Order.CHANNELS_INNER,
             z_settle_us=stack.settle_us(z_settle_ms),
+            # A piezo comes back inside the program. A stepper's way back is a reversal, which only the host
+            # can backlash-compensate (CephlaStage's overshoot), so its program ends on the top plane.
             return_to_start=stack.axis is StackAxisType.PIEZO,
         ),
         channels=channel_specs,
@@ -304,7 +375,7 @@ def ineligibility_reason(
     *,
     firmware_supports_sequencer: bool,
     trigger_is_hardware: bool,
-    use_piezo: bool,
+    stack_axis: Optional[StackAxisType],
     global_reset_active: bool,
     intensity_is_mcu_dac: bool,
     shutter_is_mcu_ttl: bool,
@@ -320,8 +391,19 @@ def ineligibility_reason(
     piezo_range_um: Optional[float] = None,
     emission_filter_unit: Optional[EmissionFilterUnit],
     nl5_configured: bool,
+    z_stacking_config: str = "FROM BOTTOM",
+    z_axis_uses_encoder: bool = False,
+    z_reports_counter: bool = True,
+    dz_usteps: int = 0,
+    ustep_um: float = 0.0,
+    laser_af_moves_piezo: bool = False,
 ) -> Optional[str]:
     """Why this acquisition cannot be hardware-sequenced, or None when it can.
+
+    stack_axis is what the controller would step a z-stack along: PIEZO, STEPPER (the Z motor), or None when
+    Z is not driven by the controller. A single plane needs no axis. dz_um is the resolved step (negative
+    for a stack that steps downward); the last six arguments describe a STEPPER axis and are read for one only
+    (laser_af_moves_piezo: this acquisition runs a laser autofocus that corrects with the piezo, not with Z).
 
     Decided once per acquisition. An ineligible acquisition runs software-sequenced exactly as
     it does today, and the reason is logged. Two things are NOT ineligibilities but errors, because
@@ -342,10 +424,45 @@ def ineligibility_reason(
         )
     if not trigger_is_hardware:
         return "the camera is not in hardware trigger mode"
-    if nz > 1 and not use_piezo:
-        # A single plane needs no z axis at all (a flat program); a stack needs the piezo.
-        return "the z-stack does not use the piezo (stepper z-stacks are not sequenced yet)"
-    if nz > 1 and dz_um and piezo_range_um and piezo_step_lsb(dz_um, piezo_range_um, False) == 0:
+    # A single plane needs no z axis at all (a flat program); a stack needs one the controller drives.
+    if nz > 1 and stack_axis is None:
+        return "the z-stack axis is not driven by the controller (PI focus stage / Prior stage)"
+    stepper_stack = nz > 1 and stack_axis is StackAxisType.STEPPER
+    if stepper_stack:
+        # The burst's start is the Z field of the status packet, and its targets are motor microsteps.
+        if z_axis_uses_encoder:
+            return (
+                "the Z axis is configured to report encoder position; a sequenced stepper stack needs the motor counter"
+            )
+        if not z_reports_counter:
+            return (
+                "the controller is reporting the Z encoder as position; a sequenced stepper stack needs the motor "
+                "counter"
+            )
+        # The host takes out the backlash by approaching the first plane from below; every step of the burst
+        # then has to go up, because the controller cannot compensate a reversal.
+        if z_stacking_config == "FROM TOP":
+            return "a FROM TOP stepper stack steps downward; the sequencer cannot backlash-compensate it"
+        if dz_um < 0:
+            return (
+                f"the z step is negative ({dz_um:.4f} um): a stepper stack that steps downward cannot be "
+                "backlash-compensated by the sequencer"
+            )
+        if dz_usteps == 0:
+            return (
+                f"the z step of {dz_um:.4f} um is below one microstep of the Z stepper ({ustep_um:.4f} um): the "
+                "controller would image every layer at the same z"
+            )
+        # Between FOVs the stage rests on the stack bottom and takes its next reference from where an autofocus
+        # leaves Z. One that moves the piezo leaves the stage on the bottom: every From Center FOV would start
+        # half a stack below the one before, with the piezo climbing to make up for it.
+        if laser_af_moves_piezo:
+            return (
+                "laser autofocus corrects focus with the piezo while the stack steps the Z stepper: the stage would "
+                "not follow the focus"
+            )
+    piezo_stack = nz > 1 and stack_axis is StackAxisType.PIEZO
+    if piezo_stack and dz_um and piezo_range_um and piezo_step_lsb(dz_um, piezo_range_um, False) == 0:
         # The program carries the step in DAC counts, truncated toward zero (piezo_step_lsb): a step below one
         # count would image every layer at the same z while the metadata says otherwise.
         return (

@@ -1882,11 +1882,12 @@ class PreferencesDialog(QDialog):
             )
         )
         self.hardware_sequenced_acquisition_checkbox.setToolTip(
-            "Let the controller run each multichannel piezo z-stack from one uploaded program\n"
+            "Let the controller run each multichannel z-stack from one uploaded program\n"
             "instead of the software commanding every z move, illumination switch and trigger.\n"
             "Needs controller firmware 1.7+, hardware trigger, LEVEL trigger + global reset, a\n"
-            "piezo z-stack and laser channels on the controller's TTL ports. An acquisition that\n"
-            "does not qualify runs as before, and the log says why."
+            "z-stack on the piezo or on the controller's own Z stepper, and laser channels on\n"
+            "the controller's TTL ports. An acquisition that does not qualify runs as before,\n"
+            "and the log says why."
         )
         hw_layout.addRow("Hardware-Sequenced Acquisition *:", self.hardware_sequenced_acquisition_checkbox)
 

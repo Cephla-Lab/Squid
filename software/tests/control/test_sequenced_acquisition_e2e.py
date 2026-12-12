@@ -2,9 +2,12 @@
 software-sequenced one does - same count, same order, same z / channel / file ids - through the
 real MultiPointWorker, the simulated controller's sequencer and the simulated camera."""
 
+import json
 import os
 import threading
+import xml.etree.ElementTree as ET
 
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -16,7 +19,9 @@ import control.microscope
 import control.sequencer_sim
 import squid.config
 import squid.filter_wheel_controller.utils
+import squid.stage.cephla
 import tests.control.test_stubs as ts
+from control.core.laser_auto_focus_controller import LaserAutofocusController
 from control.core.multi_point_utils import MultiPointControllerFunctions
 from control.piezo import PiezoStage
 from control.sequencer_program import SeqError, SeqState, StackAxisType
@@ -32,6 +37,7 @@ class Tracker:
         self.finished = threading.Event()
         self.images = []  # (z_index, channel name, file_id, z_piezo_um), in arrival order
         self.full = []  # (time_point, region, fov, z_index, channel name), in arrival order
+        self.infos = []  # every CaptureInfo, in arrival order
         self.interventions = []  # messages asking the user to step in
         self.root = None  # the experiment folder, once the run has finished
 
@@ -50,6 +56,7 @@ class Tracker:
     def _image(self, frame, info):
         self.images.append((info.z_index, info.configuration.name, info.file_id, info.z_piezo_um))
         self.full.append((info.time_point, info.region_id, info.fov, info.z_index, info.configuration.name))
+        self.infos.append(info)
 
 
 @pytest.fixture
@@ -106,8 +113,14 @@ def run_acquisition(
     contrast_af=False,
     on_controller=None,
     piezo: bool = True,
+    stepper: bool = False,
+    dz_um: float = DZ_UM,
 ):
-    """Run one acquisition in simulation; returns (tracker, sequencer status, piezo position or None without a piezo)."""
+    """Run one acquisition in simulation; returns (tracker, sequencer status, piezo position or None without a piezo).
+
+    stepper=True: a system without a piezo, whose stack runs on the simulated controller's Z stepper (a bare
+    CephlaStage); the third value is then the raw Z counter at the end of the run."""
+    piezo = piezo and not stepper
     monkeypatch.setattr(control._def, "USE_HARDWARE_SEQUENCED_ACQUISITION", sequenced)
     scope = control.microscope.Microscope.build_from_global_config(True)
     try:
@@ -148,8 +161,11 @@ def run_acquisition(
         if on_controller is not None:
             on_controller(mpc)
         mpc.set_use_piezo(piezo)
+        if stepper:
+            # The simulated Z starts on its lower limit; a From Center stack reaches below its start.
+            mpc.stage.move_z_to(mpc.stage.get_config().Z_AXIS.MIN_POSITION + 1.0)
         mpc.set_NZ(nz)
-        mpc.set_deltaZ(DZ_UM)
+        mpc.set_deltaZ(dz_um)
         mpc.set_Nt(nt)
         if z_stacking_config is not None:
             mpc.z_stacking_config = z_stacking_config
@@ -159,6 +175,9 @@ def run_acquisition(
         assert tracker.finished.wait(300), "acquisition did not finish"
         tracker.files = saved_files(mpc)
         tracker.root = os.path.join(mpc.base_path, mpc.experiment_ID)
+        tracker.z_axis = mpc.stage.get_config().Z_AXIS
+        if stepper:
+            return tracker, mcu.seq_status, mcu.get_pos()[2]
         return tracker, mcu.seq_status, scope.addons.piezo_stage.position if piezo else None
     finally:
         scope.close()
@@ -731,3 +750,423 @@ def test_a_single_plane_z_first_acquisition_runs_one_burst_per_channel_of_one_fl
     assert {start for start, _ in runs} == {0}  # a flat program: no stack start
     assert status.state == SeqState.DONE and status.frames_fired == 1  # the last burst: one channel, one plane
     assert piezo_um == pytest.approx(20.0)  # the piezo's home: untouched by a flat run
+
+
+# --- z-stacks on the controller's Z stepper (a system without a piezo) ----------------------------------
+
+STEPPER = dict(stepper=True, binning=(4, 4))
+IMAGE_SUFFIXES = (".tiff", ".tif", ".bmp")
+
+
+def _record_stepper_runs(monkeypatch):
+    """(the Z counter when SEQ_RUN is sent, its stack start, its channel) for every burst; the run still happens."""
+    runs = []
+    seq_run = control.microcontroller.Microcontroller.seq_run
+
+    def record_then_run(self, stack_start, channel=None):
+        runs.append((self.get_pos()[2], stack_start, channel))
+        return seq_run(self, stack_start, channel)
+
+    monkeypatch.setattr(control.microcontroller.Microcontroller, "seq_run", record_then_run)
+    return runs
+
+
+def _record_z_moves(monkeypatch):
+    """Every Z move the host sends to the stage, in order: ("move_z", rel_mm) / ("move_z_to", abs_mm)."""
+    moves = []
+    for name in ("move_z", "move_z_to"):
+        real = getattr(squid.stage.cephla.CephlaStage, name)
+
+        def recorded(self, mm, blocking=True, _name=name, _real=real):
+            moves.append((_name, mm))
+            return _real(self, mm, blocking)
+
+        monkeypatch.setattr(squid.stage.cephla.CephlaStage, name, recorded)
+    return moves
+
+
+def _record_eligibility(monkeypatch):
+    """Every answer of the eligibility check (None: the acquisition is hardware-sequenced)."""
+    reasons = []
+    real = multi_point_worker.ineligibility_reason
+
+    def recorded(**kwargs):
+        reasons.append(real(**kwargs))
+        return reasons[-1]
+
+    monkeypatch.setattr(multi_point_worker, "ineligibility_reason", recorded)
+    return reasons
+
+
+def _usteps(tracker, um: float) -> int:
+    return tracker.z_axis.convert_real_units_to_ustep(um / 1000)
+
+
+@pytest.mark.parametrize("config", ["FROM BOTTOM", "FROM CENTER"])
+def test_a_stepper_stack_delivers_the_same_image_set_as_the_software_run(sequencing_setup, monkeypatch, config):
+    # The stepper's own settle, told apart from the piezo's delay (20 ms by default, as this one).
+    monkeypatch.setattr(control._def, "SCAN_STABILIZATION_TIME_MS_Z", 35)
+    monkeypatch.setattr(control._def, "MULTIPOINT_PIEZO_DELAY_MS", 20)
+    kwargs = dict(monkeypatch=monkeypatch, z_stacking_config=config, n_regions=2, **STEPPER)
+    software, software_status, software_z = run_acquisition(FLUORESCENCE, sequenced=False, **kwargs)
+    uploaded = _capture_uploads(monkeypatch)
+    sequenced, status, sequenced_z = run_acquisition(FLUORESCENCE, sequenced=True, **kwargs)
+
+    # It was the controller that stepped Z ...
+    assert software_status is None
+    assert status.state == SeqState.DONE and status.error == SeqError.NONE
+    assert status.frames_fired == NZ * len(FLUORESCENCE)
+    [program] = uploaded
+    loop = program.loop
+    assert (loop.stack_axis_type, loop.stack_axis_id) == (StackAxisType.STEPPER, control._def.AXIS.Z)
+    assert (loop.dz, loop.return_to_start) == (_usteps(sequenced, DZ_UM), False)
+    assert loop.z_settle_us == 35_000
+    # ... and it delivered what the software run delivers: the same images, in the same order, each plane at the
+    # same stage Z, in the same files.
+    assert sequenced.full == software.full
+    assert [info.file_id for info in sequenced.infos] == [info.file_id for info in software.infos]
+    assert [info.position.z_mm for info in sequenced.infos] == pytest.approx(
+        [info.position.z_mm for info in software.infos], abs=1e-9
+    )
+    assert all(info.z_piezo_um is None for info in sequenced.infos)
+    assert sequenced.files == software.files
+    assert sequenced_z == software_z  # and the run ends where the software run ends
+
+
+def test_between_fovs_the_stage_rests_on_the_stack_bottom_and_goes_up_to_the_reference_at_the_end(
+    sequencing_setup, monkeypatch
+):
+    runs = _record_stepper_runs(monkeypatch)
+    moves = _record_z_moves(monkeypatch)
+
+    tracker, status, _ = run_acquisition(
+        FLUORESCENCE, sequenced=True, monkeypatch=monkeypatch, z_stacking_config="FROM CENTER", n_regions=3, **STEPPER
+    )
+
+    assert len(runs) == 3 and len(tracker.images) == 3 * NZ * len(FLUORESCENCE)
+    assert all(counter == stack_start for counter, stack_start, _ in runs)  # each burst starts where the stage rests
+    assert len({stack_start for _, stack_start, _ in runs}) == 1  # to the microstep: the same bottom for every FOV
+    assert [name for name, _ in moves].count("move_z") == 1  # one preparation for the three FOVs
+    # The end: the return after the last burst, then up to the reference (half a stack: one step for NZ = 3),
+    # then the controller's move to the start position, as after every acquisition.
+    assert [name for name, _ in moves[-3:]] == ["move_z_to"] * 3
+    bottom_mm, reference_mm, start_mm = (mm for _, mm in moves[-3:])
+    assert reference_mm == pytest.approx(bottom_mm + DZ_UM / 1000)
+    assert start_mm == pytest.approx(reference_mm)
+
+
+def test_three_regions_and_two_time_points_do_not_drift(sequencing_setup, monkeypatch):
+    runs = _record_stepper_runs(monkeypatch)
+
+    tracker, status, _ = run_acquisition(
+        FLUORESCENCE,
+        sequenced=True,
+        monkeypatch=monkeypatch,
+        z_stacking_config="FROM CENTER",
+        n_regions=3,
+        nt=2,
+        **STEPPER,
+    )
+
+    assert len(runs) == 6 and len(tracker.images) == 6 * NZ * len(FLUORESCENCE)
+    assert all(counter == stack_start for counter, stack_start, _ in runs)
+    assert len({stack_start for _, stack_start, _ in runs}) == 1  # every stack of both time points on one bottom
+
+
+def test_with_autofocus_between_fovs_the_stack_is_prepared_again(sequencing_setup, monkeypatch):
+    """Something moved Z since the return: the reference is the new focus, and the preparation runs from it."""
+    from control.core.auto_focus_controller import AutoFocusController
+
+    monkeypatch.setattr(control._def.Acquisition, "NUMBER_OF_FOVS_PER_AF", 1)
+    focus_mm = []
+
+    def autofocus(self, focus_map_override=False):
+        # A contrast autofocus that finds the focus 3 um higher at every FOV (the real one scans Z to find it).
+        focus_mm.append(self.stage.get_pos().z_mm if not focus_mm else focus_mm[-1] + 0.003)
+        self.stage.move_z_to(focus_mm[-1])
+
+    monkeypatch.setattr(AutoFocusController, "autofocus", autofocus)
+    runs = _record_stepper_runs(monkeypatch)
+    moves = _record_z_moves(monkeypatch)
+
+    tracker, status, _ = run_acquisition(
+        FLUORESCENCE,
+        sequenced=True,
+        monkeypatch=monkeypatch,
+        z_stacking_config="FROM CENTER",
+        n_regions=3,
+        contrast_af=True,
+        **STEPPER,
+    )
+
+    assert len(focus_mm) == 3 and len(runs) == 3
+    starts = [stack_start for _, stack_start, _ in runs]
+    assert [b - a for a, b in zip(starts, starts[1:])] == [_usteps(tracker, 3.0)] * 2  # the stack follows the focus
+    assert all(counter == stack_start for counter, stack_start, _ in runs)
+    assert [name for name, _ in moves].count("move_z") == 3  # prepared again at every FOV
+
+
+def test_a_failed_stepper_burst_is_back_on_the_bottom_before_the_retry(sequencing_setup, monkeypatch):
+    real = multi_point_worker.burst_failure_reason
+    calls = []
+
+    def fail_once(*args, **kwargs):
+        calls.append(1)
+        return "injected: a frame was dropped inside the burst" if len(calls) == 1 else real(*args, **kwargs)
+
+    monkeypatch.setattr(multi_point_worker, "burst_failure_reason", fail_once)
+    runs = _record_stepper_runs(monkeypatch)
+
+    tracker, status, _ = run_acquisition(FLUORESCENCE, sequenced=True, monkeypatch=monkeypatch, **STEPPER)
+
+    # The discarded burst left Z on its top plane; the retry starts on the bottom again, to the microstep.
+    assert len(runs) == 2
+    (_, first_start, _), (counter_at_retry, retry_start, _) = runs
+    assert counter_at_retry == retry_start == first_start
+    assert [(z, name) for z, name, _, _ in tracker.images] == [(z, name) for z in range(NZ) for name in FLUORESCENCE]
+    assert tracker.interventions == []
+
+
+def test_a_user_abort_during_a_stepper_burst_ends_where_the_software_run_ends(sequencing_setup, monkeypatch):
+    kwargs = dict(monkeypatch=monkeypatch, z_stacking_config="FROM CENTER", n_regions=2, **STEPPER)
+    _, _, software_z = run_acquisition(FLUORESCENCE, sequenced=False, **kwargs)
+    wait = multi_point_worker.MultiPointWorker._wait_for_sequence
+
+    def abort_then_wait(worker, timeout_s):
+        worker.request_abort_fn()  # the user presses Abort while the controller runs the first burst
+        return wait(worker, timeout_s)
+
+    monkeypatch.setattr(multi_point_worker.MultiPointWorker, "_wait_for_sequence", abort_then_wait)
+    runs = _record_stepper_runs(monkeypatch)
+    moves = _record_z_moves(monkeypatch)
+
+    tracker, status, final_z = run_acquisition(FLUORESCENCE, sequenced=True, **kwargs)
+
+    assert len(runs) == 1 and tracker.interventions == []  # it did abort, and as a user abort
+    # Up to the reference from the bottom, then the controller's move to the start position: Z is not left parked
+    # half a stack low.
+    assert [name for name, _ in moves[-2:]] == ["move_z_to"] * 2
+    assert moves[-2][1] == pytest.approx(moves[-1][1])
+    assert final_z == software_z
+
+
+def test_z_first_on_a_stepper_runs_one_burst_per_channel_from_the_bottom(
+    sequencing_setup, simulated_emission_wheel, monkeypatch
+):
+    scopes = []
+    wheel_moves = []  # (the positions asked for, the Z counter then)
+    move = squid.filter_wheel_controller.utils.SimulatedFilterWheelController.set_filter_wheel_position
+
+    def record_move(self, positions):
+        wheel_moves.append((dict(positions), scopes[0].low_level_drivers.microcontroller.get_pos()[2]))
+        return move(self, positions)
+
+    monkeypatch.setattr(
+        squid.filter_wheel_controller.utils.SimulatedFilterWheelController, "set_filter_wheel_position", record_move
+    )
+    kwargs = dict(
+        monkeypatch=monkeypatch,
+        z_stack_order="Z FIRST",
+        filter_positions=[2, 3],
+        on_controller=lambda mpc: scopes.append(mpc.microscope),
+        **STEPPER,
+    )
+    software, _, _ = run_acquisition(FLUORESCENCE, sequenced=False, **kwargs)
+    del wheel_moves[:]
+    runs = _record_stepper_runs(monkeypatch)
+
+    sequenced, status, _ = run_acquisition(FLUORESCENCE, sequenced=True, **kwargs)
+
+    assert [(z, name) for z, name, _, _ in sequenced.images] == [(z, name) for name in FLUORESCENCE for z in range(NZ)]
+    assert sequenced.full == software.full
+    assert [channel for _, _, channel in runs] == [0, 1]
+    (_, bottom, _), _ = runs
+    assert [(counter, stack_start) for counter, stack_start, _ in runs] == [(bottom, bottom)] * 2
+    # The second channel's filter is moved with the stage back on the bottom (the first one's before the stack).
+    assert ({1: 3}, bottom) in wheel_moves
+    assert status.frames_fired == NZ
+
+
+def test_a_stepper_stack_past_the_limit_is_refused_at_run_and_nothing_is_saved(sequencing_setup, monkeypatch):
+    uploaded = _capture_uploads(monkeypatch)
+    seq_run = control.microcontroller.Microcontroller.seq_run
+
+    def narrow_the_limit_then_run(self, stack_start, channel=None):
+        # Z's travel ends one microstep short of the top plane.
+        dz = uploaded[-1].loop.dz
+        top = stack_start + (NZ - 1) * dz
+        if dz > 0:
+            self._serial.z_pos_limit = top - 1
+        else:
+            self._serial.z_neg_limit = top + 1
+        return seq_run(self, stack_start, channel)
+
+    monkeypatch.setattr(control.microcontroller.Microcontroller, "seq_run", narrow_the_limit_then_run)
+    moves = _record_z_moves(monkeypatch)
+
+    tracker, status, _ = run_acquisition(FLUORESCENCE, sequenced=True, monkeypatch=monkeypatch, **STEPPER)
+
+    assert status.error == SeqError.STACK_OUT_OF_RANGE and status.frames_fired == 0
+    assert len(tracker.interventions) == 1 and "STACK_OUT_OF_RANGE" in tracker.interventions[0]
+    assert tracker.images == []
+    assert [name for name in tracker.files if name.endswith(IMAGE_SUFFIXES)] == []
+    assert [name for name, _ in moves].count("move_z") == 0  # From Bottom, and nothing ever left the bottom
+
+
+def _software_fallback(tracker, status):
+    assert status.frames_fired == 0  # the controller's sequencer never ran
+    assert [(z, name) for z, name, _, _ in tracker.images] == [(z, name) for z in range(NZ) for name in FLUORESCENCE]
+
+
+def test_a_stage_whose_z_is_not_the_controllers_falls_back_with_the_axis_reason(sequencing_setup, monkeypatch):
+    """What a CombinedStage (PI focus stage) and a PriorStage answer (tests/squid): no controller Z axis."""
+    monkeypatch.setattr(squid.stage.cephla.CephlaStage, "controller_z_axis", lambda self: None)
+    reasons = _record_eligibility(monkeypatch)
+
+    tracker, status, _ = run_acquisition(FLUORESCENCE, sequenced=True, monkeypatch=monkeypatch, **STEPPER)
+
+    assert reasons == ["the z-stack axis is not driven by the controller (PI focus stage / Prior stage)"]
+    _software_fallback(tracker, status)
+
+
+def test_a_z_axis_configured_for_encoder_position_falls_back_with_the_counter_reason(sequencing_setup, monkeypatch):
+    def use_encoder(mpc):
+        # USE_ENCODER_Z, with an encoder step equal to a microstep so the simulated axis still moves as before.
+        z_axis = mpc.stage.get_config().Z_AXIS
+        monkeypatch.setattr(
+            z_axis, "ENCODER_STEP_SIZE", z_axis.SCREW_PITCH / (z_axis.MICROSTEPS_PER_STEP * z_axis.FULL_STEPS_PER_REV)
+        )
+        monkeypatch.setattr(z_axis, "ENCODER_SIGN", squid.config.DirectionSign.DIRECTION_SIGN_POSITIVE)
+        monkeypatch.setattr(z_axis, "USE_ENCODER", True)
+
+    reasons = _record_eligibility(monkeypatch)
+
+    tracker, status, _ = run_acquisition(
+        FLUORESCENCE, sequenced=True, monkeypatch=monkeypatch, on_controller=use_encoder, **STEPPER
+    )
+
+    assert len(reasons) == 1 and reasons[0].startswith("the Z axis is configured to report encoder position")
+    _software_fallback(tracker, status)
+
+
+def test_z_encoder_reporting_falls_back_with_the_counter_reason(sequencing_setup, monkeypatch):
+    monkeypatch.setattr(control.microcontroller.Microcontroller, "z_reports_motor_counter", lambda self: False)
+    reasons = _record_eligibility(monkeypatch)
+
+    tracker, status, _ = run_acquisition(FLUORESCENCE, sequenced=True, monkeypatch=monkeypatch, **STEPPER)
+
+    assert len(reasons) == 1 and reasons[0].startswith("the controller is reporting the Z encoder as position")
+    _software_fallback(tracker, status)
+
+
+def test_a_stepper_stack_under_a_laser_autofocus_on_the_piezo_falls_back(sequencing_setup, monkeypatch):
+    """A scope with a piezo whose stack steps the motor: its laser autofocus would correct on the piezo."""
+    reasons = _record_eligibility(monkeypatch)
+    monkeypatch.setattr(LaserAutofocusController, "move_to_target", lambda self, target_um: True)
+
+    def laser_autofocus_on_a_piezo(mpc):
+        laser_af = mpc.laserAutoFocusController
+        laser_af.piezo = object()  # only asked about: the autofocus move itself is replaced above
+        laser_af.laser_af_properties = laser_af.laser_af_properties.model_copy(update={"has_reference": True})
+        mpc.set_reflection_af_flag(True)
+
+    tracker, status, _ = run_acquisition(
+        FLUORESCENCE, sequenced=True, monkeypatch=monkeypatch, on_controller=laser_autofocus_on_a_piezo, **STEPPER
+    )
+
+    assert reasons == [
+        "laser autofocus corrects focus with the piezo while the stack steps the Z stepper: "
+        "the stage would not follow the focus"
+    ]
+    _software_fallback(tracker, status)
+
+
+def test_a_from_top_stepper_stack_falls_back(sequencing_setup, monkeypatch):
+    reasons = _record_eligibility(monkeypatch)
+
+    tracker, status, _ = run_acquisition(
+        FLUORESCENCE, sequenced=True, monkeypatch=monkeypatch, z_stacking_config="FROM TOP", **STEPPER
+    )
+
+    assert reasons == ["a FROM TOP stepper stack steps downward; the sequencer cannot backlash-compensate it"]
+    _software_fallback(tracker, status)
+
+
+def test_a_negative_step_stepper_stack_falls_back(sequencing_setup, monkeypatch):
+    reasons = _record_eligibility(monkeypatch)
+
+    tracker, status, _ = run_acquisition(FLUORESCENCE, sequenced=True, monkeypatch=monkeypatch, dz_um=-DZ_UM, **STEPPER)
+
+    assert len(reasons) == 1 and reasons[0].startswith("the z step is negative (-1.5000 um)")
+    _software_fallback(tracker, status)
+
+
+# Metadata, with a step that does not divide into microsteps: 1.4 um is 14.93 microsteps of this Z axis
+# (0.3 mm screw, 200 full steps, 16 microsteps: 0.09375 um), so the controller steps 15 = 1.40625 um.
+REQUESTED_UM = 1.4
+QUANTIZED_UM = 1.40625
+
+
+def test_stepper_planes_and_the_coordinates_table_step_by_the_quantized_dz(sequencing_setup, monkeypatch):
+    tracker, status, _ = run_acquisition(
+        FLUORESCENCE, sequenced=True, monkeypatch=monkeypatch, dz_um=REQUESTED_UM, **STEPPER
+    )
+
+    assert status.frames_fired == NZ * len(FLUORESCENCE)  # it was sequenced
+    z_um = [info.position.z_mm * 1000 for info in tracker.infos if info.configuration.name == FLUORESCENCE[0]]
+    assert np.diff(z_um) == pytest.approx([QUANTIZED_UM] * (NZ - 1))
+    assert all(info.z_piezo_um is None for info in tracker.infos)
+    table = coordinates_table(tracker)
+    assert np.diff(table["z (um)"]) == pytest.approx([QUANTIZED_UM] * (NZ - 1))
+    assert "z_piezo (um)" not in table.columns
+
+
+def test_the_ome_z_spacing_is_the_quantized_step_and_the_parameters_keep_the_request(sequencing_setup, monkeypatch):
+    import tifffile
+
+    monkeypatch.setattr(control._def, "FILE_SAVING_OPTION", control._def.FileSavingOption.OME_TIFF)
+
+    def new_experiment_with_the_requested_step(mpc):
+        # As the GUI does: the step is set before the experiment starts (the stub starts one when it is built).
+        mpc.set_deltaZ(REQUESTED_UM)
+        mpc.start_new_experiment("stepper z spacing")
+
+    tracker, status, _ = run_acquisition(
+        FLUORESCENCE,
+        sequenced=True,
+        monkeypatch=monkeypatch,
+        dz_um=REQUESTED_UM,
+        on_controller=new_experiment_with_the_requested_step,
+        **STEPPER,
+    )
+
+    assert status.frames_fired == NZ * len(FLUORESCENCE)
+    ome_files = [name for name in tracker.files if name.endswith(".ome.tiff")]
+    assert ome_files
+    for name in ome_files:
+        with tifffile.TiffFile(os.path.join(tracker.root, name)) as tif:
+            pixels = ET.fromstring(tif.ome_metadata).find(
+                "ome:Image/ome:Pixels", {"ome": "http://www.openmicroscopy.org/Schemas/OME/2016-06"}
+            )
+        assert float(pixels.get("PhysicalSizeZ")) == pytest.approx(QUANTIZED_UM)
+    with open(os.path.join(tracker.root, "acquisition parameters.json")) as f:
+        assert json.load(f)["dz(um)"] == pytest.approx(REQUESTED_UM)
+
+
+def test_the_zarr_z_scale_is_the_quantized_step(sequencing_setup, monkeypatch):
+    monkeypatch.setattr(control._def, "FILE_SAVING_OPTION", control._def.FileSavingOption.ZARR_V3)
+
+    tracker, status, _ = run_acquisition(
+        FLUORESCENCE, sequenced=True, monkeypatch=monkeypatch, dz_um=REQUESTED_UM, **STEPPER
+    )
+
+    assert status.frames_fired == NZ * len(FLUORESCENCE)
+    z_scales = []
+    for name in tracker.files:
+        if os.path.basename(name) != "zarr.json":
+            continue
+        with open(os.path.join(tracker.root, name)) as f:
+            ome = json.load(f).get("attributes", {}).get("ome", {})
+        for multiscale in ome.get("multiscales", []):
+            z_scales.append(multiscale["datasets"][0]["coordinateTransformations"][0]["scale"][2])  # t, c, z, y, x
+    assert z_scales and z_scales == pytest.approx([QUANTIZED_UM] * len(z_scales))

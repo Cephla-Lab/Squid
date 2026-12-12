@@ -389,6 +389,15 @@ class AbstractStage(metaclass=abc.ABCMeta):
     def get_config(self) -> StageConfig:
         return self._config
 
+    def controller_z_axis(self) -> Optional[int]:
+        """The Squid controller's stepper axis that move_z() drives, as a protocol axis id (AXIS.Z), or None
+        when Z is something else (a PI focus stage, a Prior stage).
+
+        The hardware sequencer steps a z-stack on a controller axis, so only a stage that names one can have
+        its stacks sequenced. None here: a new stage is not sequenced until it says what its Z is.
+        """
+        return None
+
     def wait_for_idle(self, timeout_s):
         start_time = time.time()
         while time.time() < start_time + timeout_s:

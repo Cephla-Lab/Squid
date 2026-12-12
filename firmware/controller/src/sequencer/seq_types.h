@@ -83,7 +83,7 @@ enum class SeqError : uint8_t {
                      // under that name - it is not a timeout, WaitTimeout is); the wire value is unchanged.
     Canceled,         // 10
     // Values are wire format (status byte, seq_wire.h) — append only, never renumber.
-    StackOutOfRange,  // 11  a stack target leaves the axis range (piezo: 0..65535)
+    StackOutOfRange,  // 11  a stack target leaves the axis range (piezo: 0..65535; stepper: its limits)
     InterlockOpen,    // 12
     HostAbort,        // 13  TURN_OFF_ALL_PORTS / serial watchdog
     BadDuration,      // 14  a duration exceeds kMaxDurationUs

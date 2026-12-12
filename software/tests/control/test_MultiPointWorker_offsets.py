@@ -20,6 +20,7 @@ class _Stub:
         self.use_piezo = use_piezo
         self.do_reflection_af = do_reflection_af
         self.apply_channel_offset = apply_channel_offset
+        self._stepper_stack = None  # no stepper-sequenced stack is held
         self.stage = MagicMock()
         # _move_z_for_offset logs the actual stage z after each move; give get_pos a numeric
         # z_mm so the log f-string formats cleanly under the mock.

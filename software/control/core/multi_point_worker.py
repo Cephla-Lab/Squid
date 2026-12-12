@@ -45,12 +45,15 @@ from control.core.sequenced_acquisition import (
     ChannelPlan,
     ControllerDidNotStop,
     StackPlan,
+    StackReturnFailed,
+    StepperStack,
     build_program,
     burst_failure_reason,
     camera_record,
     ineligibility_reason,
     intervention_message,
     outcome_after_failed_burst,
+    stack_return_message,
 )
 from control.sequencer_program import SequencerProgram, StackAxisType
 from control.core.job_processing import ZarrWriteResult
@@ -92,6 +95,10 @@ class SummarizeResult(NamedTuple):
 
     none_failed: bool  # True if no jobs failed (or no results to process)
     had_results: bool  # True if any results were pulled from queue
+
+
+# How far CephlaStage goes past a lower Z target before it comes back up to it (its backlash compensation).
+_Z_BACKLASH_OVERSHOOT_MM = 0.005  # CephlaStage's overshoot on a downward blocking Z move (a test keeps them equal)
 
 
 def _z_steps_below_center(nz: int) -> int:
@@ -252,7 +259,13 @@ class MultiPointWorker:
         # SEQ_RUN that selects its channel of the one uploaded program. Decided once, in
         # _prepare_sequenced_acquisition().
         self._sequenced_bursts: List[BurstPlan] = []
-        self._stack_plan: Optional[StackPlan] = None  # how a burst drives z: the piezo, or nothing (flat)
+        self._stack_plan: Optional[StackPlan] = None  # how a burst drives z: the piezo, the Z stepper, or nothing
+        # A stepper stack only. The stack bottom the stage rests on between bursts and FOVs, with the reference
+        # it was prepared from. None when there is none yet, or when something put Z on a new focus since (an
+        # explicit move, an autofocus that succeeded): the next stepper burst then reads the reference where Z
+        # is and prepares from it.
+        self._stepper_stack: Optional[StepperStack] = None
+        self._stepper_floor_warned = False  # said once per acquisition (_ensure_at_stepper_stack_bottom)
         # What the program is built from (_burst_program): the resolved channels and the stack.
         self._burst_channel_plans: List[ChannelPlan] = []
         self._program_kwargs: dict = {}
@@ -376,6 +389,8 @@ class MultiPointWorker:
             else:
                 mode_str = "per-FOV 5D (OME-NGFF compliant)"
             self._log.info(f"ZARR_V3 output: {mode_str}, base path: {self.experiment_path}")
+
+        self._zarr_writer_info = zarr_writer_info  # kept: a stepper-sequenced run corrects its z spacing
 
         # Use pre-warmed job runner if available, otherwise create new ones.
         # IMPORTANT: Only use pre-warmed runner if BOTH runner AND backpressure values
@@ -613,6 +628,10 @@ class MultiPointWorker:
                             break
                         self._run_state_beat()
                         self._sleep(sleep_time)
+
+            # A stepper-sequenced run rests on the last stack's bottom: up to its reference, once, now that the
+            # run is over (also after an abort), so Z is not left parked below the focus.
+            self._climb_to_stack_reference()
 
             elapsed_time = time.perf_counter_ns() - start_time
             self._log.info("Time taken for acquisition: " + str(elapsed_time / 10**9))
@@ -969,6 +988,7 @@ class MultiPointWorker:
     def move_to_z_level(self, z_mm):
         self._log.debug("moving z")
         self.stage.move_z_to(z_mm)
+        self._stepper_stack = None  # Z has a new reference
         self._sleep(squid.stage.utils.z_stabilization_time_s())
 
     def _summarize_runner_outputs(self, drain_all: bool = False) -> SummarizeResult:
@@ -1210,6 +1230,15 @@ class MultiPointWorker:
                     return
 
     def acquire_at_position(self, region_id, current_path, fov):
+        try:
+            self._acquire_at_position(region_id, current_path, fov)
+        except StackReturnFailed as e:
+            # A stepper-sequenced run whose stage did not come back to the stack bottom (after a burst, or after
+            # a failed autofocus). Where Z is, is not known: the worker holds no bottom and sends Z nothing more.
+            self._stepper_stack = None
+            self._ask_user_to_intervene(stack_return_message(region_id=region_id, fov=fov, why=str(e)))
+
+    def _acquire_at_position(self, region_id, current_path, fov):
         self._applied_config = None
         af_succeeded = self.perform_autofocus(region_id, fov)
         if not af_succeeded:
@@ -1222,14 +1251,22 @@ class MultiPointWorker:
             # From Center move below and every stack step start from the cached value.
             self.z_piezo_um = self.piezo.position
 
-        if self.NZ > 1:
+        # A stepper-sequenced stack prepares itself (_ensure_at_stepper_stack_bottom): the reference is read
+        # before the move down, and no move is made when the stage still rests on the bottom of the FOV before.
+        stepper_sequenced = bool(self._sequenced_bursts) and self._stack_plan.drives_stepper
+        if self.NZ > 1 and not stepper_sequenced:
             self.prepare_z_stack()
 
         if self._sequenced_bursts:
             # The microcontroller runs the stack, one burst per plan, and returns the piezo after each
             # to the stack bottom, where prepare_z_stack() put it.
             self._acquire_sequenced_stack(region_id, current_path, fov, af_succeeded)
-            if self.NZ > 1 and self.z_stacking_config == "FROM CENTER" and not self.hardware_sequence_unresolved():
+            if (
+                self.NZ > 1
+                and self.z_stacking_config == "FROM CENTER"
+                and not stepper_sequenced  # the stage stays on the bottom; up to the reference once, at the end
+                and not self.hardware_sequence_unresolved()
+            ):
                 # Climb back to the centre the stack was anchored at, as the software stack does.
                 # The next FOV's From Center move starts from the cached piezo position: left at
                 # the bottom, every FOV would start half a stack below the previous one. Not under a
@@ -1425,6 +1462,15 @@ class MultiPointWorker:
             return []
         return [config.analog_gain for config in self.selected_configurations]
 
+    def _stack_axis(self) -> Optional[StackAxisType]:
+        """What the controller would step this acquisition's z-stack along: the piezo when the stack uses it,
+        else the Z stepper when the stage's Z is one of the controller's, else nothing (None)."""
+        if self.use_piezo:
+            return StackAxisType.PIEZO
+        if self.stage.controller_z_axis() is not None:
+            return StackAxisType.STEPPER
+        return None
+
     def _prepare_sequenced_acquisition(self) -> None:
         """Decide ONCE per acquisition whether it is hardware-sequenced, and upload the program.
 
@@ -1441,10 +1487,11 @@ class MultiPointWorker:
         bursts = burst_plans(self.z_stack_order, len(plans))
         width, height = self.camera.get_resolution()
         frames_per_burst = self.NZ * max((len(plan.channel_indices) for plan in bursts), default=0)
+        z_axis = self.stage.get_config().Z_AXIS
         reason = ineligibility_reason(
             firmware_supports_sequencer=self.microcontroller.supports_hardware_sequencer(),
             trigger_is_hardware=self.liveController.trigger_mode == TriggerMode.HARDWARE,
-            use_piezo=bool(self.use_piezo),
+            stack_axis=self._stack_axis(),
             global_reset_active=control._def.use_level_trigger_global_reset(),
             intensity_is_mcu_dac=self.microscope.illumination_controller.intensity_is_mcu_dac,
             shutter_is_mcu_ttl=self.microscope.illumination_controller.shutter_is_mcu_ttl,
@@ -1460,6 +1507,12 @@ class MultiPointWorker:
             piezo_range_um=self.piezo.range_um if self.piezo is not None else None,
             emission_filter_unit=self.liveController.emission_filter_unit(),
             nl5_configured=self.microscope.addons.nl5 is not None,
+            z_stacking_config=self.z_stacking_config,
+            z_axis_uses_encoder=z_axis.USE_ENCODER,
+            z_reports_counter=self.microcontroller.z_reports_motor_counter(),
+            dz_usteps=z_axis.convert_real_units_to_ustep(self.deltaZ),
+            ustep_um=abs(z_axis.convert_to_real_units(1)) * 1000,
+            laser_af_moves_piezo=bool(self.do_reflection_af) and self.laser_auto_focus_controller.piezo is not None,
         )
         if (
             reason is None
@@ -1477,19 +1530,29 @@ class MultiPointWorker:
         self._burst_channel_plans = plans
         self._stack_plan = StackPlan.for_acquisition(
             nz=self.NZ,
+            stack_axis=self._stack_axis(),
             piezo_range_um=self.piezo.range_um if self.use_piezo else None,
             piezo_flip=control._def.OBJECTIVE_PIEZO_FLIP_DIR,
+            z_axis=z_axis,
+            stepper_axis_id=self.stage.controller_z_axis(),
         )
         self._program_kwargs = dict(
             n_layers=self.NZ,
             dz_um=self.deltaZ * 1000,
             stack=self._stack_plan,
-            z_settle_ms=control._def.MULTIPOINT_PIEZO_DELAY_MS,
+            # What the host waits after its own Z step: the stepper's stabilization time, or the piezo's delay.
+            z_settle_ms=(
+                control._def.SCAN_STABILIZATION_TIME_MS_Z
+                if self._stack_plan.drives_stepper
+                else control._def.MULTIPOINT_PIEZO_DELAY_MS
+            ),
             intensity_factor=control._def.ILLUMINATION_INTENSITY_FACTOR,
             wait_timeout_s=control._def.SEQUENCER_WAIT_TIMEOUT_S,
             illum_lead_us=control._def.SEQUENCER_ILLUMINATION_LEAD_US,
         )
         self._sequenced_bursts = bursts
+        if self._stack_plan.drives_stepper:
+            self._record_stepper_z_spacing(self._stack_plan.stepper_step_um(self.deltaZ * 1000))
         # The program is uploaded now, after the camera is set up for the first burst (the program carries
         # the camera's strobe delay for that exposure), so firmware that refuses it fails the acquisition
         # here, before any FOV. A later burst uploads again only when its program differs from the one held.
@@ -1503,6 +1566,23 @@ class MultiPointWorker:
             f"{len(bursts)} burst(s) ({self.z_stack_order}; {len(self._sequenced_program.pack())} byte program "
             "uploaded)."
         )
+
+    def _record_stepper_z_spacing(self, step_um: float) -> None:
+        """The z spacing the saved files carry (OME PhysicalSizeZ, the Zarr z scale) is the step the controller
+        really takes: the requested one rounded to whole microsteps, as the per-plane positions are. The job
+        runners were given the requested spacing when they were created, before it was known that this run is
+        stepper-sequenced; they get the corrected info here, before the first frame is dispatched. (The requested
+        step stays in "acquisition parameters.json".)"""
+        self._physical_size_z_um = step_um
+        self.acquisition_info = dataclasses.replace(self.acquisition_info, physical_size_z_um=step_um)
+        if self._zarr_writer_info is not None:
+            self._zarr_writer_info = dataclasses.replace(self._zarr_writer_info, z_step_um=step_um)
+        for _, job_runner in self._job_runners:
+            if job_runner is None:  # multiprocessing off: no runner holds the info
+                continue
+            job_runner.set_acquisition_info(self.acquisition_info)
+            if self._zarr_writer_info is not None:
+                job_runner.set_zarr_writer_info(self._zarr_writer_info)
 
     def _burst_program(self) -> SequencerProgram:
         """The program for the next burst, with the camera's strobe delay AS IT IS NOW.
@@ -1633,6 +1713,12 @@ class MultiPointWorker:
             self._sequence_unresolved = False
             return False
         return True
+
+    def hardware_sequence_steps_the_stage(self) -> bool:
+        """True when this acquisition's bursts step the Z stepper. An unresolved sequence
+        (hardware_sequence_unresolved) may then still be moving the stage, so the completion gives the stage to
+        its next owner only once it reports stopped. A piezo or flat sequence never moves the stage."""
+        return self._stack_plan is not None and self._stack_plan.drives_stepper
 
     def _wait_for_sequence(self, timeout_s: float) -> None:
         """Wait for the pending SEQ_RUN. A user abort cancels the run (the controller finishes
@@ -1785,11 +1871,19 @@ class MultiPointWorker:
         (or where the per-stack AF left it). A flat program (one plane) drives no axis: the piezo, when
         there is one, stays where the host left it. The per-z bookkeeping (coordinates rows, AF counter)
         is written after the first burst only, as the software loop does in its first channel's pass.
+
+        A stack on the Z stepper differs in who brings Z back. Its program ends on the top plane (the way down
+        reverses the screw, and the controller cannot take out the backlash), so the worker makes the compensated
+        return to the stack bottom after every burst, good or failed, and the stage rests there: the next burst
+        starts from the bottom with no move, unless something gave Z a new reference meanwhile
+        (_ensure_at_stepper_stack_bottom). A return that fails raises StackReturnFailed, which stops the
+        acquisition (acquire_at_position). Every plane is recorded at the controller's own target for it.
         """
         configs = self.selected_configurations
         dz_um = self.deltaZ * 1000
+        stepper = self._stack_plan.drives_stepper
         acquire_pos = self.stage.get_pos()
-        if (self.do_reflection_af or self.do_autofocus) and self.Nt > 1:
+        if not stepper and (self.do_reflection_af or self.do_autofocus) and self.Nt > 1:
             self._last_time_point_z_pos[(region_id, fov)] = acquire_pos.z_mm
 
         for burst_index, plan in enumerate(self._sequenced_bursts):
@@ -1801,16 +1895,39 @@ class MultiPointWorker:
             # whole program (CHANNEL FIRST, or a single-channel acquisition) runs it as is.
             channel = plan.channel_indices[0] if len(plan.channel_indices) == 1 and len(configs) > 1 else None
             if burst_index > 0 and self.laser_af_per_stack and self.do_reflection_af:
-                af_succeeded = self._re_anchor_before_stack(burst_configs[0], region_id, fov, af_succeeded)
-            start_um = self.z_piezo_um if self.use_piezo else None  # the software path's idiom; None: no piezo
-            stack_start = self._stack_plan.start_dac(start_um)  # 0 for a flat program: the controller ignores it
+                if stepper:
+                    # Prepared below, from the new anchor (or it stays on its bottom after a failed one).
+                    af_succeeded = self._re_anchor_before_stack(
+                        burst_configs[0], region_id, fov, af_succeeded, prepare_stack=False
+                    )
+                else:
+                    af_succeeded = self._re_anchor_before_stack(burst_configs[0], region_id, fov, af_succeeded)
+            stack: Optional[StepperStack] = None
+            if stepper:
+                stack = self._ensure_at_stepper_stack_bottom()
+                stack_start = stack.stack_start  # the raw Z counter on the bottom: the controller steps from it
+                start_um = None
+                if burst_index == 0 and (self.do_reflection_af or self.do_autofocus) and self.Nt > 1:
+                    # The focus the stack was prepared from, not the bottom the stage rests on.
+                    self._last_time_point_z_pos[(region_id, fov)] = stack.z_ref_mm
+            else:
+                start_um = self.z_piezo_um if self.use_piezo else None  # the software path's idiom; None: no piezo
+                stack_start = self._stack_plan.start_dac(start_um)  # 0 for a flat program: the controller ignores it
             self._ensure_set_up_for_burst(burst_configs)
             self._ensure_uploaded(self._burst_program())
+
+            def plane_position(z_level: int) -> squid.abc.Pos:
+                """Where the stage is for a plane: it does not move in a piezo or flat burst; a stepper burst puts
+                it on the controller's target for the layer (whole microsteps from the bottom)."""
+                if stack is None:
+                    return acquire_pos
+                z_mm = self._stack_plan.stepper_plane_z_mm(stack_start, z_level, dz_um)
+                return acquire_pos.model_copy(update={"z_mm": z_mm})
 
             def captures() -> List[CaptureInfo]:
                 return [
                     CaptureInfo(
-                        position=acquire_pos,
+                        position=plane_position(z_level),
                         z_index=z_level,
                         capture_time=time.time(),
                         z_piezo_um=None if start_um is None else start_um + z_level * dz_um,
@@ -1836,7 +1953,8 @@ class MultiPointWorker:
                     frames, reason = self._run_sequenced_burst(captures(), stack_start, channel)
                 except ControllerDidNotStop as e:
                     # The controller may still be running the program: the camera is its, and so is the piezo
-                    # when the program drives it.
+                    # or the Z stepper when the program drives it (no return to the bottom, and no bottom held).
+                    self._stepper_stack = None
                     self._ask_user_to_intervene(
                         intervention_message(region_id=region_id, fov=fov, attempts=attempt, last_reason=str(e))
                     )
@@ -1849,6 +1967,10 @@ class MultiPointWorker:
                 # A flat program never drove it, so there is nothing to put back.
                 if self._stack_plan.drives_piezo:
                     self.piezo.move_to(start_um)
+                # A stepper is where the run ended (a failed run stops it, a cancelled one finishes its step):
+                # back to the bottom, compensated, before the retry decision and on an abort alike.
+                if stack is not None:
+                    self._return_to_stepper_stack_bottom(stack)
                 if self.abort_requested_fn():
                     break
                 # O1 (Hongquan, 2026-09-20): retry, retry again, then ask the user to intervene.
@@ -1874,14 +1996,98 @@ class MultiPointWorker:
                         self.z_piezo_um = (
                             start_um + z_level * dz_um
                         )  # the coordinates table records the piezo z per level
-                    self.update_coordinates_dataframe(region_id, z_level, acquire_pos, fov)
+                    self.update_coordinates_dataframe(region_id, z_level, plane_position(z_level), fov)
                     self.af_fov_count = self.af_fov_count + 1
             if self._stack_plan.drives_piezo:
                 self.z_piezo_um = start_um  # the controller returned the piezo to the start of the burst
+            if stack is not None:
+                # The program ended on the top plane. After the frames were handed over: a return that fails
+                # stops the acquisition, and what was imaged before it is good data.
+                self._return_to_stepper_stack_bottom(stack)
         self.callbacks.signal_current_fov(acquire_pos.x_mm, acquire_pos.y_mm)
 
         if self.abort_requested_fn():
             self.handle_acquisition_abort(current_path)
+
+    def _ensure_at_stepper_stack_bottom(self) -> StepperStack:
+        """The stage on the bottom of the stepper stack to run next, with the raw Z counter there.
+
+        The bottom held from the burst before is reused, with no move, while Z has no new reference and the
+        counter still reads it. With none held, where Z is now is the reference: the stack is prepared from it
+        (From Center: the compensated move half a stack down) and the counter is read after that move has
+        completed, which is exact - a completed move ends on its target.
+
+        A bottom is held but the counter reads something else: Z was moved from outside while the stage rested
+        there (the focus wheel, which the controller locks only during a move or a sequence). That is the user
+        moving the focus, so the reference moves by as much - where Z is now is NOT a focus, it is the old
+        bottom shifted. The stage goes to the shifted reference and the stack is prepared from it as any other,
+        so it comes to the new bottom the compensated way whichever way the wheel was turned."""
+        self.wait_till_operation_is_completed()
+        held = self._stepper_stack
+        counter = self.microcontroller.get_pos()[2]
+        if held is not None and counter == held.stack_start:
+            return held
+        if held is None:
+            z_ref_mm = self.stage.get_pos().z_mm
+        else:
+            moved_mm = self.stage.get_config().Z_AXIS.convert_to_real_units(counter - held.stack_start)
+            z_ref_mm = held.z_ref_mm + moved_mm
+            self._log.info(
+                f"Z was moved by {moved_mm * 1000:+.2f} um from outside the acquisition while the stage rested on "
+                f"the stack bottom; the stack reference moves with it, to {z_ref_mm:.4f} mm."
+            )
+            self._stepper_stack = None  # none is held while the stage is on its way
+            self.stage.move_z_to(z_ref_mm)
+        self.prepare_z_stack()
+        self.wait_till_operation_is_completed()
+        stack = StepperStack(z_ref_mm=z_ref_mm, stack_start=self.microcontroller.get_pos()[2])
+        self._stepper_stack = stack
+        z_axis = self.stage.get_config().Z_AXIS
+        bottom_mm = z_axis.convert_to_real_units(stack.stack_start)
+        if not self._stepper_floor_warned and bottom_mm - z_axis.MIN_POSITION < _Z_BACKLASH_OVERSHOOT_MM:
+            self._stepper_floor_warned = True
+            self._log.warning(
+                f"The stack bottom ({bottom_mm:.4f} mm) is within {_Z_BACKLASH_OVERSHOOT_MM * 1000:.0f} um of the Z "
+                f"axis's lower limit ({z_axis.MIN_POSITION:.4f} mm): the stage cannot overshoot below it, so the "
+                "return to the bottom after each burst is not fully backlash-compensated."
+            )
+        return stack
+
+    def _return_to_stepper_stack_bottom(self, stack: StepperStack) -> None:
+        """Bring the stage back onto the stack bottom, wherever a burst or a failed autofocus left it.
+
+        An absolute, blocking move: going down, the stage overshoots and comes back up, so it rests on the flank
+        every host move rests on and the next burst steps from there. The counter must then read the bottom
+        again; anything else (the move raised or timed out, the counter is off) raises StackReturnFailed: the
+        next planes would not be where the metadata says. No move when the counter already reads the bottom
+        (a run the controller refused, an autofocus that moved nothing): nothing reversed the screw."""
+        z_axis = self.stage.get_config().Z_AXIS
+        try:
+            self.wait_till_operation_is_completed()
+            if self.microcontroller.get_pos()[2] == stack.stack_start:
+                return
+            self.stage.move_z_to(z_axis.convert_to_real_units(stack.stack_start))
+            self.wait_till_operation_is_completed()
+        except Exception as e:
+            raise StackReturnFailed(f"the move back failed: {e}") from e
+        counter = self.microcontroller.get_pos()[2]
+        if counter != stack.stack_start:
+            raise StackReturnFailed(f"the Z counter reads {counter}, the stack bottom is {stack.stack_start}")
+
+    def _climb_to_stack_reference(self) -> None:
+        """At the end of a stepper-sequenced run: from the bottom the stage rests on, up to the reference that
+        stack was prepared from (an upward move: nothing to compensate). Only from the bottom: when the worker
+        holds none (Z has a new reference, a return failed, the controller did not stop) or Z is somewhere
+        else, nothing moves."""
+        stack, self._stepper_stack = self._stepper_stack, None
+        if stack is None:
+            return
+        self.wait_till_operation_is_completed()
+        if self.microcontroller.get_pos()[2] != stack.stack_start:
+            return
+        if self.stage.get_config().Z_AXIS.convert_real_units_to_ustep(stack.z_ref_mm) == stack.stack_start:
+            return  # From Bottom: the reference is the bottom
+        self.stage.move_z_to(stack.z_ref_mm)
 
     def _select_config(self, config: AcquisitionChannel):
         self.callbacks.signal_current_configuration(config)
@@ -1920,6 +2126,7 @@ class MultiPointWorker:
                 ) or self.autofocusController.use_focus_map:
                     self.autofocusController.autofocus()
                     self.autofocusController.wait_till_autofocus_has_completed()
+                    self._stepper_stack = None  # Z has a new reference
         else:
             self._log.info("laser reflection af")
             if not self._laser_af_anchor(region_id, fov, restore_on_failure=False):
@@ -1977,6 +2184,12 @@ class MultiPointWorker:
                 self._sleep(squid.stage.utils.z_stabilization_time_s())
             if self.use_piezo:
                 self.z_piezo_um = self.piezo.position
+        if af_succeeded:
+            self._stepper_stack = None  # Z has a new reference
+        elif self._stepper_stack is not None:
+            # A failed autofocus gives no new focus. The stepper stack held from before stands: back onto its
+            # bottom from wherever the attempt left Z (taking that as a reference would shift the stack).
+            self._return_to_stepper_stack_bottom(self._stepper_stack)
         return af_succeeded
 
     def _save_laser_af_diagnostic(self, region_id, fov, channel_name=None) -> None:
@@ -1994,13 +2207,17 @@ class MultiPointWorker:
         except Exception as e:
             self._log.warning(f"Could not save the laser AF focus-camera image for region '{region_id}': {e}")
 
-    def _re_anchor_before_stack(self, config, region_id, fov, af_succeeded: bool) -> bool:
+    def _re_anchor_before_stack(
+        self, config, region_id, fov, af_succeeded: bool, *, prepare_stack: bool = True
+    ) -> bool:
         """Z First "AF per stack": laser AF before this later channel's stack, at the stack start (the
         bottom for From Center: on an inverted microscope the reflection comes off the coverslip there).
 
         Returns the af_succeeded to use for this channel: True after a successful re-AF (a verified anchor,
         even if the FOV's per-FOV AF had failed), else the FOV's current value (the previous anchor stands and
         the channel offset is still applied from it).
+
+        prepare_stack=False: the caller prepares the stack itself from the new anchor (a stepper-sequenced stack).
         """
         if self._laser_af_anchor(region_id, fov, restore_on_failure=True, channel_name=config.name):
             # The AF consumed the previous channel's offset: Z is at the anchored plane again.
@@ -2008,7 +2225,8 @@ class MultiPointWorker:
             self._laser_af_per_stack_successes += 1
             self._log.info(f"laser AF before '{config.name}' stack: anchored")
             # Exactly as per FOV: From Center moves down half a stack, and the stack settles before its first frame.
-            self.prepare_z_stack()
+            if prepare_stack:
+                self.prepare_z_stack()
             return True
         self._laser_af_per_stack_failures += 1
         self._log.error(f"laser AF before '{config.name}' stack failed; keeping the previous anchor")

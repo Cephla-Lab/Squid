@@ -306,6 +306,48 @@ def test_an_acquisition_whose_sequence_the_controller_never_reported_over_restor
     assert _until_released(scope)
 
 
+def test_an_unresolved_stepper_sequence_keeps_the_stage_held_until_it_stops(scope):
+    """The same end, of a run whose bursts step the Z stepper: the controller may still be stepping Z, so the stage is
+    not the next owner's before it reports stopped (as after a move that failed with its command sent)."""
+    from control.core.multi_point_controller import MultiPointWorker
+
+    mpc, finished = _acquisition(scope)
+    stopped = threading.Event()
+    with patch.object(scope, "_stage_reports_stopped", side_effect=stopped.is_set):
+        with (
+            patch.object(MultiPointWorker, "hardware_sequence_unresolved", return_value=True),
+            patch.object(MultiPointWorker, "hardware_sequence_steps_the_stage", return_value=True),
+            patch.object(mpc, "_restore_hardware_after_acquisition") as restore,
+        ):
+            assert mpc.run_acquisition() is True
+            _wait_until_done(mpc, finished)
+
+        restore.assert_not_called()
+        assert scope.stage_motion.holder == UNSETTLED
+        with pytest.raises(StageMotionRefused, match=UNSETTLED):
+            scope.stage_motion.take(LOADING_MOVE)
+
+        stopped.set()
+        assert _until_released(scope)
+
+
+def test_an_unresolved_piezo_sequence_gives_the_stage_back_as_before(scope):
+    """A piezo or flat sequence never moves the stage: it is given back at once, whatever the stage reports."""
+    from control.core.multi_point_controller import MultiPointWorker
+
+    mpc, finished = _acquisition(scope)
+    with patch.object(scope, "_stage_reports_stopped", return_value=False):
+        with (
+            patch.object(MultiPointWorker, "hardware_sequence_unresolved", return_value=True),
+            patch.object(MultiPointWorker, "hardware_sequence_steps_the_stage", return_value=False),
+            patch.object(mpc, "_restore_hardware_after_acquisition"),
+        ):
+            assert mpc.run_acquisition() is True
+            _wait_until_done(mpc, finished)
+
+        assert scope.stage_motion.holder is None
+
+
 @pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
 def test_an_acquisition_whose_teardown_raises_gives_the_stage_back_once_it_reports_stopped(scope):
     """The worker's teardown raised (a job runner's output queue broke while it drained the results): the run never

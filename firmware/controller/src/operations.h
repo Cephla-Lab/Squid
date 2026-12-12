@@ -29,6 +29,9 @@ void check_joystick();
 void joystick_x_apply();     // apply the joystick's deltas to the axis if it may drive it (at rest: offset velocity or a stop)
 void joystick_y_apply();
 void do_focus_control();
+// The focus control takes Z's target as its own: for whoever moved Z without going through
+// focusPosition (the wheel's routing switching back to Z, a hardware sequence that stepped Z).
+void focus_adopt_z_target();
 
 void check_position();
 void check_limits();

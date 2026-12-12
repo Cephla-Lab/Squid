@@ -111,6 +111,23 @@ void test_intensity_dac_on_the_piezo_stack_dac_rejected(void) {
     TEST_ASSERT_EQUAL_UINT8((uint8_t)SeqError::None, (uint8_t)validate(l, ch, cams, 1, 8, 8).error);
 }
 
+// A stepper stack axis and a filter wheel are both motor axes, and PREP commands the stack move and
+// then the filter move: on one axis the filter target would replace the layer's position.
+void test_a_filter_wheel_on_the_stepper_stack_axis_is_refused(void) {
+    SeqLoop l = good_loop();
+    l.stack_axis_type = (uint8_t)StackAxisType::Stepper;
+    l.stack_axis_id = 2;
+    SeqChannel ch[2] = {good_channel(), good_channel()};
+    ch[1].filter_wheel = 2;
+    SeqCameraConfig cams[1] = {cam_level()};
+    ValidationResult r = validate(l, ch, cams, 1, 8, 8);
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)SeqError::BadChannel, (uint8_t)r.error);
+    TEST_ASSERT_EQUAL_UINT8(1, r.detail);
+    // A piezo stack is on a DAC, not on a motor axis: the same id is a different thing there.
+    l.stack_axis_type = (uint8_t)StackAxisType::Piezo;
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)SeqError::None, (uint8_t)validate(l, ch, cams, 1, 8, 8).error);
+}
+
 // A flat program has no stack DAC (twin of test_intensity_dac_on_the_piezo_stack_dac_rejected): the axis id
 // is ignored, so a channel's intensity DAC may carry the same number.
 void test_none_axis_accepts_an_intensity_dac_equal_to_the_ignored_axis_id(void) {
@@ -256,6 +273,7 @@ int main(int, char**) {
     RUN_TEST(test_camera_mask_beyond_configured_cameras_rejected);
     RUN_TEST(test_stepper_axis_out_of_range_rejected);
     RUN_TEST(test_intensity_dac_on_the_piezo_stack_dac_rejected);
+    RUN_TEST(test_a_filter_wheel_on_the_stepper_stack_axis_is_refused);
     RUN_TEST(test_channel_count_bounds);
     RUN_TEST(test_exposure_deadline_sum_is_bounded);
     RUN_TEST(test_ttl_channel_cameras_must_share_a_strobe_delay);
