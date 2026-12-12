@@ -355,7 +355,7 @@ def test_a_cancel_that_cannot_be_sent_still_leaves_the_hardware_the_controllers(
     w.camera.start_streaming = lambda: events.append("camera restart")
 
     with pytest.raises(ControllerDidNotStop, match="did not report it over"):
-        w._run_sequenced_burst(_captures(3), 1000)
+        w._run_sequenced_burst(_captures(3), 1000, None)
 
     assert events == []
     assert w.hardware_sequence_unresolved()
