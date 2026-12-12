@@ -1410,8 +1410,17 @@ class Microcontroller:
         False once ENC_AS_POSITION was requested for Z. A later request for OFF or for another axis does not
         make it True again: the firmware can refuse such a request, and this must not say "counter" while the
         field still carries the encoder. RESET and INITIALIZE always restore the shipping packet.
+
+        False also while the controller's own packets say it reports Z's encoder: a session that connected
+        without initializing the controller (--skip-init) inherits the reporting of the session before and
+        has requested nothing itself. The packet names the axis, not the mode, so Z's encoder in the theta
+        field (which leaves the Z field alone) counts as well; that errs on the safe side.
         """
-        return self._z_reports_motor_counter
+        flags = self.encoder_flags
+        controller_reports_z_encoder = (
+            bool(flags & (1 << ENC_FLAG.REPORTING)) and (flags >> ENC_FLAG.AXIS_SHIFT) & 0x07 == AXIS.Z
+        )
+        return self._z_reports_motor_counter and not controller_reports_z_encoder
 
     def set_focus_wheel_mode(self, mode: int, save_as_power_up: bool = False):
         """Route the control panel's focus wheel (firmware >= FOCUS_WHEEL_TO_HOST_MIN_FIRMWARE; callers gate on it).
