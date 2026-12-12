@@ -19,6 +19,7 @@ from control.core.sequenced_acquisition import (
     piezo_um_to_dac,
 )
 from control.piezo import PiezoStage
+from control.sequencer_program import StackAxisType
 
 NZ = 3
 DZ_UM = 1.5
@@ -74,7 +75,9 @@ def _worker(channels, z_stack_order, *, failing=(), laser_af_per_stack=False, nz
         for i, ch in enumerate(channels)
     ]
     w._burst_channel_plans = plans
-    w._stack_plan = StackPlan.for_acquisition(nz=nz, piezo_range_um=PIEZO_RANGE_UM, piezo_flip=False)
+    w._stack_plan = StackPlan.for_acquisition(
+        nz=nz, stack_axis=StackAxisType.PIEZO, piezo_range_um=PIEZO_RANGE_UM, piezo_flip=False
+    )
     w._program_kwargs = dict(
         n_layers=nz,
         dz_um=DZ_UM,

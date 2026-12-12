@@ -1492,8 +1492,11 @@ class MultiPointWorker:
         self._burst_channel_plans = plans
         self._stack_plan = StackPlan.for_acquisition(
             nz=self.NZ,
+            stack_axis=self._stack_axis(),
             piezo_range_um=self.piezo.range_um if self.use_piezo else None,
             piezo_flip=control._def.OBJECTIVE_PIEZO_FLIP_DIR,
+            z_axis=z_axis,
+            stepper_axis_id=self.stage.controller_z_axis(),
         )
         self._program_kwargs = dict(
             n_layers=self.NZ,

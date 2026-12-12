@@ -25,6 +25,7 @@ from control.core.sequenced_acquisition import (
     piezo_step_lsb,
     piezo_um_to_dac,
 )
+from control._def import AXIS
 from control.sequencer_program import (
     NONE_ID,
     Order,
@@ -36,6 +37,7 @@ from control.sequencer_program import (
     StackAxisType,
     TriggerMode,
 )
+from squid.config import AxisConfig, DirectionSign
 
 CAMERA = SeqCameraSpec(
     trigger_mode=TriggerMode.LEVEL,
@@ -112,7 +114,9 @@ def test_the_piezo_step_is_truncated_so_a_full_range_stack_stays_inside_the_dac(
             [plan(source_code=11)],
             n_layers=n_layers,
             dz_um=dz_um,
-            stack=StackPlan.for_acquisition(nz=n_layers, piezo_range_um=300, piezo_flip=False),
+            stack=StackPlan.for_acquisition(
+                nz=n_layers, stack_axis=StackAxisType.PIEZO, piezo_range_um=300, piezo_flip=False
+            ),
             z_settle_ms=20,
             intensity_factor=1.0,
             camera=CAMERA,
@@ -136,7 +140,7 @@ def test_build_program_resolves_each_channel_to_ttl_port_dac_and_intensity():
         channels,
         n_layers=10,
         dz_um=1.5,
-        stack=StackPlan.for_acquisition(nz=10, piezo_range_um=300, piezo_flip=False),
+        stack=StackPlan.for_acquisition(nz=10, stack_axis=StackAxisType.PIEZO, piezo_range_um=300, piezo_flip=False),
         z_settle_ms=20,
         intensity_factor=0.6,
         camera=CAMERA,
@@ -167,7 +171,7 @@ def test_build_program_carries_per_channel_z_offsets_in_piezo_lsb():
         [plan(), plan(name="Fluorescence 638 nm Ex", source_code=13, z_offset_um=2.0)],
         n_layers=3,
         dz_um=1.0,
-        stack=StackPlan.for_acquisition(nz=3, piezo_range_um=300, piezo_flip=True),
+        stack=StackPlan.for_acquisition(nz=3, stack_axis=StackAxisType.PIEZO, piezo_range_um=300, piezo_flip=True),
         z_settle_ms=20,
         intensity_factor=1.0,
         camera=CAMERA,
@@ -183,7 +187,7 @@ def test_build_program_applies_the_illumination_lead_to_every_channel():
     kwargs = dict(
         n_layers=3,
         dz_um=1.5,
-        stack=StackPlan.for_acquisition(nz=3, piezo_range_um=300, piezo_flip=False),
+        stack=StackPlan.for_acquisition(nz=3, stack_axis=StackAxisType.PIEZO, piezo_range_um=300, piezo_flip=False),
         z_settle_ms=20,
         intensity_factor=0.6,
         camera=CAMERA,
@@ -201,7 +205,7 @@ def test_build_program_rejects_a_source_the_mcu_cannot_strobe():
             [plan(name="BF LED matrix full", source_code=0)],
             n_layers=1,
             dz_um=0,
-            stack=StackPlan.for_acquisition(nz=1, piezo_range_um=300, piezo_flip=False),
+            stack=StackPlan.for_acquisition(nz=1, stack_axis=StackAxisType.PIEZO, piezo_range_um=300, piezo_flip=False),
             z_settle_ms=20,
             intensity_factor=1.0,
             camera=CAMERA,
@@ -213,18 +217,33 @@ def test_build_program_rejects_a_source_the_mcu_cannot_strobe():
 
 
 def test_stack_plan_is_flat_for_a_single_plane_with_or_without_a_piezo():
-    assert StackPlan.for_acquisition(nz=1, piezo_range_um=None, piezo_flip=False).axis == StackAxisType.NONE
-    assert StackPlan.for_acquisition(nz=1, piezo_range_um=300, piezo_flip=False).axis == StackAxisType.NONE
-    assert StackPlan.for_acquisition(nz=3, piezo_range_um=300, piezo_flip=False).axis == StackAxisType.PIEZO
+    assert (
+        StackPlan.for_acquisition(nz=1, stack_axis=StackAxisType.PIEZO, piezo_range_um=None, piezo_flip=False).axis
+        == StackAxisType.NONE
+    )
+    assert (
+        StackPlan.for_acquisition(nz=1, stack_axis=StackAxisType.PIEZO, piezo_range_um=300, piezo_flip=False).axis
+        == StackAxisType.NONE
+    )
+    assert (
+        StackPlan.for_acquisition(nz=3, stack_axis=StackAxisType.PIEZO, piezo_range_um=300, piezo_flip=False).axis
+        == StackAxisType.PIEZO
+    )
     with pytest.raises(ValueError, match="piezo"):
-        StackPlan.for_acquisition(nz=3, piezo_range_um=None, piezo_flip=False)
+        StackPlan.for_acquisition(nz=3, stack_axis=StackAxisType.PIEZO, piezo_range_um=None, piezo_flip=False)
 
 
 def test_only_a_piezo_stack_drives_the_piezo():
     """The burst path asks the plan, not the piezo's presence: a flat program on a piezo system leaves it alone."""
-    assert not StackPlan.for_acquisition(nz=1, piezo_range_um=None, piezo_flip=False).drives_piezo
-    assert not StackPlan.for_acquisition(nz=1, piezo_range_um=300, piezo_flip=False).drives_piezo
-    assert StackPlan.for_acquisition(nz=3, piezo_range_um=300, piezo_flip=False).drives_piezo
+    assert not StackPlan.for_acquisition(
+        nz=1, stack_axis=StackAxisType.PIEZO, piezo_range_um=None, piezo_flip=False
+    ).drives_piezo
+    assert not StackPlan.for_acquisition(
+        nz=1, stack_axis=StackAxisType.PIEZO, piezo_range_um=300, piezo_flip=False
+    ).drives_piezo
+    assert StackPlan.for_acquisition(
+        nz=3, stack_axis=StackAxisType.PIEZO, piezo_range_um=300, piezo_flip=False
+    ).drives_piezo
 
 
 def test_a_hand_built_piezo_plan_needs_the_piezo_range():
@@ -233,10 +252,118 @@ def test_a_hand_built_piezo_plan_needs_the_piezo_range():
     assert StackPlan(StackAxisType.NONE, None, False).piezo_range_um is None  # a flat plan without a piezo is fine
 
 
-def test_a_plan_for_an_axis_without_conversions_is_refused():
-    """Every conversion of the plan is the piezo's; a stepper stack axis must not fall through to them."""
-    with pytest.raises(ValueError, match="STEPPER"):
+def z_axis(sign=1):
+    """A Z stepper axis with 0.09375 um microsteps: 0.3 mm pitch, 200 full steps, 16 microsteps, no encoder."""
+    return AxisConfig(
+        MOVEMENT_SIGN=DirectionSign(sign),
+        USE_ENCODER=False,
+        ENCODER_SIGN=DirectionSign.DIRECTION_SIGN_POSITIVE,
+        ENCODER_STEP_SIZE=0.0001,
+        FULL_STEPS_PER_REV=200,
+        SCREW_PITCH=0.3,
+        MICROSTEPS_PER_STEP=16,
+        MAX_SPEED=3.8,
+        MAX_ACCELERATION=100,
+        MIN_POSITION=0.05,
+        MAX_POSITION=6.0,
+        PID=None,
+    )
+
+
+def stepper_plan(sign=1, nz=5):
+    return StackPlan.for_acquisition(
+        nz=nz,
+        stack_axis=StackAxisType.STEPPER,
+        piezo_range_um=None,
+        piezo_flip=False,
+        z_axis=z_axis(sign),
+        stepper_axis_id=AXIS.Z,
+    )
+
+
+def stepper_program(dz_um=1.5, n_layers=5, sign=1, channels=None):
+    return build_program(
+        channels or [plan()],
+        n_layers=n_layers,
+        dz_um=dz_um,
+        stack=stepper_plan(sign, nz=n_layers),
+        z_settle_ms=20,
+        intensity_factor=1.0,
+        camera=CAMERA,
+        wait_timeout_s=5.0,
+    )
+
+
+def test_a_stepper_program_steps_z_in_microsteps_and_leaves_the_return_to_the_host():
+    loop = stepper_program(dz_um=1.5).loop
+    assert (loop.stack_axis_type, loop.stack_axis_id, loop.dz, loop.n_layers) == (StackAxisType.STEPPER, AXIS.Z, 16, 5)
+    # The settle is the program's (after every in-position); the way back is the host's, because going down
+    # reverses the screw and the controller cannot take out the backlash.
+    assert (loop.z_settle_us, loop.return_to_start) == (20_000, False)
+
+
+def test_the_stepper_step_follows_the_movement_sign():
+    """Up in the sample is down in the counter on a stage with a negative movement sign."""
+    assert stepper_program(dz_um=1.5, sign=-1).loop.dz == -16
+
+
+def test_a_step_that_does_not_divide_into_microsteps_is_quantized():
+    stack = stepper_plan()
+    assert stack.dz_lsb(1.4) == 15  # 14.93 microsteps
+    assert stack.stepper_step_um(1.4) == pytest.approx(1.40625)
+    assert stepper_plan(sign=-1).stepper_step_um(1.4) == pytest.approx(1.40625)  # a spacing, whatever the sign
+
+
+def test_plane_positions_come_from_the_quantized_targets():
+    """What the controller steps to, not start + layer x the requested step: that drifts by the rounding."""
+    stack = stepper_plan()
+    assert stack.stepper_plane_z_mm(10667, 2, 1.4) == pytest.approx(z_axis().convert_to_real_units(10697))
+    assert stack.stepper_plane_z_mm(10667, 0, 1.4) == pytest.approx(z_axis().convert_to_real_units(10667))
+    assert stepper_plan(sign=-1).stepper_plane_z_mm(-10667, 2, 1.4) == pytest.approx(
+        z_axis(-1).convert_to_real_units(-10697)
+    )
+
+
+def test_a_stepper_plan_refuses_a_channel_z_offset():
+    """The offset would be a step down and up again inside every layer; such acquisitions are ineligible."""
+    assert stepper_plan().z_offset_lsb(0) == 0
+    with pytest.raises(ValueError, match="z offset"):
+        stepper_plan().z_offset_lsb(1.5)
+    with pytest.raises(ValueError, match="z offset"):
+        stepper_program(channels=[plan(), plan(name="Fluorescence 638 nm Ex", source_code=13, z_offset_um=1.5)])
+
+
+def test_a_stepper_plan_needs_its_axis():
+    with pytest.raises(ValueError, match="Z axis"):
         StackPlan(StackAxisType.STEPPER, None, False)
+    with pytest.raises(ValueError, match="Z axis"):
+        StackPlan(StackAxisType.STEPPER, None, False, z_axis=z_axis())
+    with pytest.raises(ValueError, match="Z axis"):
+        StackPlan(StackAxisType.STEPPER, None, False, stepper_axis_id=AXIS.Z)
+
+
+def test_only_a_stepper_stack_drives_the_stepper():
+    assert stepper_plan().drives_stepper and not stepper_plan().drives_piezo
+    assert not stepper_plan(nz=1).drives_stepper  # one plane on a stepper system is a flat program
+    assert stepper_plan(nz=1).axis == StackAxisType.NONE
+    assert not StackPlan.for_acquisition(
+        nz=3, stack_axis=StackAxisType.PIEZO, piezo_range_um=300, piezo_flip=False
+    ).drives_stepper
+
+
+def test_a_stepper_stack_starts_at_the_counter_not_at_a_dac_code():
+    """SEQ_RUN's start for a stepper is the Z counter the worker reads; the plan has no position to convert."""
+    with pytest.raises(ValueError, match="counter"):
+        stepper_plan().start_dac(20.0)
+
+
+def test_a_stack_needs_an_axis_the_controller_drives():
+    with pytest.raises(ValueError, match="not driven by the controller"):
+        StackPlan.for_acquisition(nz=3, stack_axis=None, piezo_range_um=None, piezo_flip=False)
+    # One plane needs none.
+    assert StackPlan.for_acquisition(nz=1, stack_axis=None, piezo_range_um=None, piezo_flip=False).axis == (
+        StackAxisType.NONE
+    )
 
 
 def test_the_laser_af_region_offset_a_flat_burst_follows_is_settled_by_the_controller(monkeypatch):
@@ -263,9 +390,9 @@ def test_the_laser_af_region_offset_a_flat_burst_follows_is_settled_by_the_contr
 
 
 def test_flat_stack_start_is_zero_and_a_piezo_start_converts():
-    flat = StackPlan.for_acquisition(nz=1, piezo_range_um=None, piezo_flip=False)
+    flat = StackPlan.for_acquisition(nz=1, stack_axis=StackAxisType.PIEZO, piezo_range_um=None, piezo_flip=False)
     assert flat.start_dac(None) == 0 and flat.start_dac(12.0) == 0
-    stack = StackPlan.for_acquisition(nz=3, piezo_range_um=300, piezo_flip=False)
+    stack = StackPlan.for_acquisition(nz=3, stack_axis=StackAxisType.PIEZO, piezo_range_um=300, piezo_flip=False)
     assert stack.start_dac(150.0) == piezo_um_to_dac(150.0, 300, flip=False)
     with pytest.raises(ValueError):
         stack.start_dac(None)
@@ -284,7 +411,9 @@ def test_build_program_emits_a_flat_none_loop_for_a_single_plane(piezo_range_um,
         [plan(source_code=11), plan(source_code=12)],
         n_layers=1,
         dz_um=0,
-        stack=StackPlan.for_acquisition(nz=1, piezo_range_um=piezo_range_um, piezo_flip=False),
+        stack=StackPlan.for_acquisition(
+            nz=1, stack_axis=StackAxisType.PIEZO, piezo_range_um=piezo_range_um, piezo_flip=False
+        ),
         z_settle_ms=20,
         intensity_factor=1.0,
         camera=CAMERA,
@@ -309,7 +438,7 @@ def test_build_program_refuses_a_flat_stack_for_more_than_one_layer():
             [plan()],
             n_layers=3,
             dz_um=1.0,
-            stack=StackPlan.for_acquisition(nz=1, piezo_range_um=300, piezo_flip=False),
+            stack=StackPlan.for_acquisition(nz=1, stack_axis=StackAxisType.PIEZO, piezo_range_um=300, piezo_flip=False),
             z_settle_ms=20,
             intensity_factor=1.0,
             camera=CAMERA,
