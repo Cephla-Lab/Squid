@@ -1555,7 +1555,13 @@ class MultiPointWorker:
         it does, the hardware is the controller's (hardware_sequence_unresolved).
         """
         self._log.warning(f"{why}: cancelling the hardware sequence.")
-        self.microcontroller.seq_cancel()
+        try:
+            self.microcontroller.seq_cancel()
+        except Exception as e:
+            # The cancel itself could not go out (a link fault is why this runs: the serial write raises when the
+            # device is gone). That is no word that the run is over either; the wait below still listens for the
+            # run's own completion, and without it the hardware stays the controller's, as after an unanswered cancel.
+            self._log.error(f"The cancel of the hardware sequence could not be sent: {e!r}")
         deadline = time.time() + self._overdue_cancel_wait_s()
         while time.time() < deadline:
             if self.microcontroller.reported_idle_since_last_command():

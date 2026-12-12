@@ -341,6 +341,27 @@ def test_the_controllers_late_word_gives_the_hardware_back():
     assert not w.hardware_sequence_unresolved()
 
 
+def test_a_cancel_that_cannot_be_sent_still_leaves_the_hardware_the_controllers():
+    """The link is down when the cancel goes out (the serial write raises): that is no word that the run is over
+    either. The burst ends in ControllerDidNotStop like a cancel that got no answer, the camera is not restarted,
+    and the hardware stays the controller's until its word comes."""
+    w = _bare_worker()
+    events = []
+    w._wait_for_sequence = _link_fault
+    w._overdue_cancel_wait_s = lambda: 0.0
+    w.microcontroller.seq_cancel.side_effect = OSError("write failed: the device is gone")
+    w.microcontroller.reported_idle_since_last_command.return_value = False
+    w.microcontroller.seq_status = SequencerStatus(SeqState.EXPOSING, SeqError.NONE, 0, 1)
+    w.camera.start_streaming = lambda: events.append("camera restart")
+
+    with pytest.raises(ControllerDidNotStop, match="did not report it over"):
+        w._run_sequenced_burst(_captures(3), 1000)
+
+    assert events == []
+    assert w.hardware_sequence_unresolved()
+    assert w._ready_for_next_trigger.is_set()
+
+
 def test_a_burst_that_ends_cleanly_leaves_the_hardware_the_workers():
     w = _bare_worker()
     w.microcontroller.seq_status = SequencerStatus(SeqState.DONE, SeqError.NONE, 0, 3)
