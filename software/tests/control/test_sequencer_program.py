@@ -13,6 +13,7 @@ import pytest
 
 import control.sequencer_program as sp
 from control.sequencer_program import (
+    NONE_ID,
     Order,
     ProgramValidationError,
     SeqCameraSpec,
@@ -91,6 +92,33 @@ def golden_program() -> SequencerProgram:
             ),
         ),
         wait_timeout_us=5000000,
+    )
+
+
+# The flat golden: the same two channels and camera as GOLDEN_HEX, but a loop with no stack axis.
+# Loop @8: None (2), axis id NONE_ID, dz 0, n_layers 1, ChannelsInner, z_settle 0, return 0, n_channels 2, pad.
+FLAT_HEX = (
+    "03010000404b4c00"
+    "02ff0000000001000000000000000200"
+    "ff0000000001ff00e8031027000001000000000000000000"
+    "ff0000000002ff01e903204e000001000000000064000000"
+    "010001012c010000a861000000000000"
+)
+FLAT_CRC16 = 0x9C0A  # crc16_ccitt_false(bytes.fromhex(FLAT_HEX)); pinned by the firmware's test_flat_program_bytes_match_the_host_mirror too
+
+
+def flat_program() -> SequencerProgram:
+    """The SequencerProgram that must pack() to FLAT_HEX: golden_program() with a flat (NONE) loop."""
+    return golden_program().replace(
+        loop=SeqLoopSpec(
+            stack_axis_type=StackAxisType.NONE,
+            stack_axis_id=NONE_ID,
+            dz=0,
+            n_layers=1,
+            order=Order.CHANNELS_INNER,
+            z_settle_us=0,
+            return_to_start=False,
+        )
     )
 
 
@@ -451,6 +479,67 @@ class TestValidate:
     def test_pack_validates_first(self):
         with pytest.raises(ProgramValidationError):
             minimal_program(channels=()).pack()
+
+
+class TestFlatGolden:
+    """StackAxisType.NONE: a flat program, no stack axis (the host twin of the firmware's None rules)."""
+
+    def test_flat_golden_bytes(self):
+        assert flat_program().pack().hex() == FLAT_HEX
+        assert flat_program().crc16() == FLAT_CRC16
+
+    def test_flat_golden_roundtrip(self):
+        assert unpack(flat_program().pack()) == flat_program()
+
+    def test_accepts_a_flat_none_axis_program(self):
+        flat_program().validate()
+
+    def test_none_axis_ignores_the_stack_axis_id(self):
+        flat_program().replace(loop=flat_program().loop.replace(stack_axis_id=200)).validate()
+
+    @pytest.mark.parametrize(
+        "loop_override, error",
+        [
+            (dict(n_layers=2), SeqError.BAD_STACK_AXIS),
+            (dict(dz=1), SeqError.BAD_STACK_AXIS),
+            (dict(return_to_start=True), SeqError.BAD_STACK_AXIS),
+        ],
+    )
+    def test_none_axis_rejects_layers_dz_and_return(self, loop_override, error):
+        with pytest.raises(ProgramValidationError) as exc:
+            flat_program().replace(loop=flat_program().loop.replace(**loop_override)).validate()
+        assert exc.value.error == error
+
+    def test_none_axis_rejects_a_channel_z_offset(self):
+        program = flat_program()
+        program = program.replace(channels=(program.channels[0], program.channels[1].replace(z_offset=5)))
+        with pytest.raises(ProgramValidationError) as exc:
+            program.validate()
+        assert (exc.value.error, exc.value.detail) == (SeqError.BAD_CHANNEL, 1)
+
+    def test_a_channel_z_offset_is_named_before_an_over_bound_deadline_as_the_firmware_names_it(self):
+        # seq::validate() checks a channel's own fields (filter wheel, intensity DAC, the flat z offset) before the
+        # deadline sum of its exposure; the host names the same first fault, so the two refusals agree.
+        camera = flat_program().cameras[0].replace(strobe_delay_us=sp.MAX_DURATION_US // 2, readout_time_us=2)
+        first, second = flat_program().channels
+        offset_and_long = first.replace(exposure_us=sp.MAX_DURATION_US // 2, z_offset=1)
+        with pytest.raises(ProgramValidationError) as exc:
+            flat_program().replace(channels=(offset_and_long, second), cameras=(camera,)).validate()
+        assert (exc.value.error, exc.value.detail) == (SeqError.BAD_CHANNEL, 0)
+        with pytest.raises(ProgramValidationError) as exc:  # the offset gone, the deadline is the fault
+            flat_program().replace(channels=(offset_and_long.replace(z_offset=0), second), cameras=(camera,)).validate()
+        assert (exc.value.error, exc.value.detail) == (SeqError.BAD_DURATION, 0)
+
+    def test_accepts_an_intensity_dac_equal_to_the_ignored_axis_id(self):
+        # A flat program has no stack DAC (twin of the piezo clash rule): the axis id is ignored, so a channel's
+        # intensity DAC may carry the same number.
+        loop = flat_program().loop.replace(stack_axis_id=0)
+        channel = SeqChannelSpec(exposure_us=100, intensity_dac=0, intensity=1000)
+        flat_program().replace(loop=loop, channels=(channel,)).validate()
+
+    def test_check_stack_range_is_a_no_op_for_a_flat_program(self):
+        flat_program().check_stack_range(10**9)
+        flat_program().check_stack_range(-7)
 
 
 class TestUnpack:

@@ -1993,13 +1993,27 @@ class Microcontroller:
         Blocking: every staged command is acked before the next goes out, because only one
         command may be pending at a time.  Raises ProgramValidationError before touching the
         wire if the program is one the firmware would reject, SequencerNotSupportedError on
-        firmware without the sequencer, and CommandAborted (carrying the SeqError) if the
-        firmware refuses the commit.
+        firmware without the sequencer, and CommandAborted (carrying the SeqError, plus the
+        remedy when the program itself cannot explain the refusal: sequencer_program.refusal_hint)
+        if the firmware refuses the commit.
         """
         staged = program.pack()  # validates first, before even the probe goes out
         self._require_hardware_sequencer("seq_upload")
         words = sequencer_program.split_words(staged)
         self.log.debug(f"[MCU] seq_upload: {len(staged)} bytes in {len(words)} words")
+
+        def wait_for_staging_ack() -> None:
+            try:
+                self.wait_till_operation_is_completed(Microcontroller.SEQ_STAGING_TIMEOUT_S)
+            except CommandAborted as e:
+                hint = sequencer_program.refusal_hint(program, e.seq_status)
+                if hint is None:
+                    raise
+                hinted = CommandAborted(
+                    e.command_id, f"{e}; {hint}", recoverable=e.recoverable, seq_status=e.seq_status
+                )
+                self.last_command_aborted_error = hinted  # later waits tell the same story until acknowledged
+                raise hinted from e
 
         for index, data in words:
             cmd = bytearray(self.tx_buffer_length)
@@ -2007,7 +2021,7 @@ class Microcontroller:
             cmd[2] = index
             cmd[3:7] = data
             self.send_command(cmd)
-            self.wait_till_operation_is_completed(Microcontroller.SEQ_STAGING_TIMEOUT_S)
+            wait_for_staging_ack()
 
         length = len(staged)
         crc = sequencer_program.crc16_ccitt_false(staged)
@@ -2018,13 +2032,14 @@ class Microcontroller:
         cmd[4] = (crc >> 8) & 0xFF
         cmd[5] = crc & 0xFF
         self.send_command(cmd)
-        self.wait_till_operation_is_completed(Microcontroller.SEQ_STAGING_TIMEOUT_S)
+        wait_for_staging_ack()
         self.log.debug(f"[MCU] seq_upload committed: length={length} crc=0x{crc:04X}")
 
     def seq_run(self, stack_start: int, channel: Optional[int] = None) -> None:
         """Start the committed program from this stack-axis position (usteps, or DAC LSB):
         every channel of it, or `channel` alone (a Z FIRST stack is one such run per channel).
 
+        A flat (StackAxisType.NONE) program has no stack axis and ignores it; the worker sends 0.
         Non-blocking, like every other command here: SEQ_RUN stays IN_PROGRESS until the
         engine is terminal, so the caller waits with
         wait_till_operation_is_completed(timeout) sized for the whole burst.

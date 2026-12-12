@@ -14,6 +14,10 @@ ValidationResult validate(const SeqLoop& loop, const SeqChannel* channels,
         if (loop.stack_axis_id >= n_axes) return err(SeqError::BadStackAxis);
     } else if (loop.stack_axis_type == (uint8_t)StackAxisType::Piezo) {
         if (loop.stack_axis_id >= n_dacs) return err(SeqError::BadStackAxis);
+    } else if (loop.stack_axis_type == (uint8_t)StackAxisType::None) {
+        // A flat program: nothing moves, so there is exactly one layer, no step and no return move.
+        // Older firmware (no None) answers BadStackAxis here as well, so a flat program fails loud there.
+        if (loop.n_layers != 1 || loop.dz != 0 || loop.return_to_start) return err(SeqError::BadStackAxis);
     } else {
         return err(SeqError::BadStackAxis);
     }
@@ -43,6 +47,9 @@ ValidationResult validate(const SeqLoop& loop, const SeqChannel* channels,
             c.filter_wheel == loop.stack_axis_id)
             return err(SeqError::BadChannel, i);
         if (c.intensity_dac != kNone && c.intensity_dac >= n_dacs)
+            return err(SeqError::BadChannel, i);
+        // No stack axis, nothing to offset along: a per-channel z offset would be silently ignored.
+        if (loop.stack_axis_type == (uint8_t)StackAxisType::None && c.z_offset != 0)
             return err(SeqError::BadChannel, i);
         // A piezo stack lives on a DAC too, and PREP writes the stack target before the intensity
         // pre-arm (seq_engine.cpp begin_prep): on the same DAC the intensity would replace the

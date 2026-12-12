@@ -44,15 +44,15 @@ from control.core.sequenced_acquisition import (
     BurstOutcome,
     ChannelPlan,
     ControllerDidNotStop,
+    StackPlan,
     build_program,
     burst_failure_reason,
     camera_record,
     ineligibility_reason,
     intervention_message,
     outcome_after_failed_burst,
-    piezo_um_to_dac,
 )
-from control.sequencer_program import SequencerProgram
+from control.sequencer_program import SequencerProgram, StackAxisType
 from control.core.job_processing import ZarrWriteResult
 from control.core.job_processing import (
     CaptureInfo,
@@ -252,6 +252,7 @@ class MultiPointWorker:
         # SEQ_RUN that selects its channel of the one uploaded program. Decided once, in
         # _prepare_sequenced_acquisition().
         self._sequenced_bursts: List[BurstPlan] = []
+        self._stack_plan: Optional[StackPlan] = None  # how a burst drives z: the piezo, or nothing (flat)
         # What the program is built from (_burst_program): the resolved channels and the stack.
         self._burst_channel_plans: List[ChannelPlan] = []
         self._program_kwargs: dict = {}
@@ -1474,11 +1475,15 @@ class MultiPointWorker:
 
         bursts = burst_plans(self.z_stack_order, len(plans))
         self._burst_channel_plans = plans
+        self._stack_plan = StackPlan.for_acquisition(
+            nz=self.NZ,
+            piezo_range_um=self.piezo.range_um if self.use_piezo else None,
+            piezo_flip=control._def.OBJECTIVE_PIEZO_FLIP_DIR,
+        )
         self._program_kwargs = dict(
             n_layers=self.NZ,
             dz_um=self.deltaZ * 1000,
-            piezo_range_um=self.piezo.range_um,
-            piezo_flip=control._def.OBJECTIVE_PIEZO_FLIP_DIR,
+            stack=self._stack_plan,
             z_settle_ms=control._def.MULTIPOINT_PIEZO_DELAY_MS,
             intensity_factor=control._def.ILLUMINATION_INTENSITY_FACTOR,
             wait_timeout_s=control._def.SEQUENCER_WAIT_TIMEOUT_S,
@@ -1492,8 +1497,9 @@ class MultiPointWorker:
         self._ensure_uploaded(self._burst_program())
         self._burst_dispatcher = BurstDispatcher(self._dispatch_burst, on_error=lambda e: self._abort_due_to_error())
         self._burst_dispatcher.start()
+        stack_text = "flat (no stack axis)" if self._stack_plan.axis is StackAxisType.NONE else f"{self.NZ} layers"
         self._log.info(
-            f"Hardware-sequenced acquisition: {self.NZ} layers x {len(plans)} channels per position in "
+            f"Hardware-sequenced acquisition: {stack_text} x {len(plans)} channels per position in "
             f"{len(bursts)} burst(s) ({self.z_stack_order}; {len(self._sequenced_program.pack())} byte program "
             "uploaded)."
         )
@@ -1776,8 +1782,9 @@ class MultiPointWorker:
         Between Z FIRST bursts the host does what the software Z FIRST loop does between channels:
         that channel's exposure, gain and emission filter, and laser AF per stack when asked for. The
         controller returns the piezo to the stack start after every burst, so each burst starts there
-        (or where the per-stack AF left it). The per-z bookkeeping (coordinates rows, AF counter) is
-        written after the first burst only, as the software loop does in its first channel's pass.
+        (or where the per-stack AF left it). A flat program (one plane) drives no axis: the piezo, when
+        there is one, stays where the host left it. The per-z bookkeeping (coordinates rows, AF counter)
+        is written after the first burst only, as the software loop does in its first channel's pass.
         """
         configs = self.selected_configurations
         dz_um = self.deltaZ * 1000
@@ -1795,8 +1802,8 @@ class MultiPointWorker:
             channel = plan.channel_indices[0] if len(plan.channel_indices) == 1 and len(configs) > 1 else None
             if burst_index > 0 and self.laser_af_per_stack and self.do_reflection_af:
                 af_succeeded = self._re_anchor_before_stack(burst_configs[0], region_id, fov, af_succeeded)
-            start_um = self.z_piezo_um
-            stack_start = piezo_um_to_dac(start_um, self.piezo.range_um, control._def.OBJECTIVE_PIEZO_FLIP_DIR)
+            start_um = self.z_piezo_um if self.use_piezo else None  # the software path's idiom; None: no piezo
+            stack_start = self._stack_plan.start_dac(start_um)  # 0 for a flat program: the controller ignores it
             self._ensure_set_up_for_burst(burst_configs)
             self._ensure_uploaded(self._burst_program())
 
@@ -1806,7 +1813,7 @@ class MultiPointWorker:
                         position=acquire_pos,
                         z_index=z_level,
                         capture_time=time.time(),
-                        z_piezo_um=start_um + z_level * dz_um,
+                        z_piezo_um=None if start_um is None else start_um + z_level * dz_um,
                         configuration=configs[config_idx],
                         save_directory=current_path,
                         file_id=f"{region_id}_{fov:0{FILE_ID_PADDING}}_{z_level:0{FILE_ID_PADDING}}",
@@ -1828,7 +1835,8 @@ class MultiPointWorker:
                 try:
                     frames, reason = self._run_sequenced_burst(captures(), stack_start, channel)
                 except ControllerDidNotStop as e:
-                    # The controller may still be running the stack: the piezo is its, and so is the camera.
+                    # The controller may still be running the program: the camera is its, and so is the piezo
+                    # when the program drives it.
                     self._ask_user_to_intervene(
                         intervention_message(region_id=region_id, fov=fov, attempts=attempt, last_reason=str(e))
                     )
@@ -1838,7 +1846,9 @@ class MultiPointWorker:
                 # A failed run leaves the piezo where the controller stopped it (the engine's fail() does not
                 # return to the start; Done and a cancel do) while the cache still says the stack start. Put it
                 # back before anything else, an abort included: the next acquisition starts where the cache says.
-                self.piezo.move_to(start_um)
+                # A flat program never drove it, so there is nothing to put back.
+                if self._stack_plan.drives_piezo:
+                    self.piezo.move_to(start_um)
                 if self.abort_requested_fn():
                     break
                 # O1 (Hongquan, 2026-09-20): retry, retry again, then ask the user to intervene.
@@ -1860,10 +1870,14 @@ class MultiPointWorker:
 
             if burst_index == 0:
                 for z_level in range(self.NZ):
-                    self.z_piezo_um = start_um + z_level * dz_um  # the coordinates table records the piezo z per level
+                    if self._stack_plan.drives_piezo:
+                        self.z_piezo_um = (
+                            start_um + z_level * dz_um
+                        )  # the coordinates table records the piezo z per level
                     self.update_coordinates_dataframe(region_id, z_level, acquire_pos, fov)
                     self.af_fov_count = self.af_fov_count + 1
-            self.z_piezo_um = start_um  # the controller returned the piezo to the start of the burst
+            if self._stack_plan.drives_piezo:
+                self.z_piezo_um = start_um  # the controller returned the piezo to the start of the burst
         self.callbacks.signal_current_fov(acquire_pos.x_mm, acquire_pos.y_mm)
 
         if self.abort_requested_fn():

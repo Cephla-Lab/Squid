@@ -11,7 +11,13 @@ from unittest.mock import MagicMock
 import squid.abc
 from control.core.multi_point_worker import MultiPointWorker
 from control.core.pending_captures import PendingCaptures
-from control.core.sequenced_acquisition import ChannelPlan, ControllerDidNotStop, burst_plans, piezo_um_to_dac
+from control.core.sequenced_acquisition import (
+    ChannelPlan,
+    ControllerDidNotStop,
+    StackPlan,
+    burst_plans,
+    piezo_um_to_dac,
+)
 from control.piezo import PiezoStage
 
 NZ = 3
@@ -35,18 +41,19 @@ def _channel(name, exposure_ms, filter_position=None):
     return ch
 
 
-def _worker(channels, z_stack_order, *, failing=(), laser_af_per_stack=False):
+def _worker(channels, z_stack_order, *, failing=(), laser_af_per_stack=False, nz=NZ):
     """failing: burst keys (channel name, attempt number) whose run fails with an injected reason."""
     w = MultiPointWorker.__new__(MultiPointWorker)
     w.selected_configurations = channels
     w.z_stack_order = z_stack_order
-    w.NZ = NZ
+    w.NZ = nz
     w.deltaZ = DZ_UM / 1000
     w.Nt = 1
     w.time_point = 0
     w.do_reflection_af = laser_af_per_stack
     w.do_autofocus = False
     w.laser_af_per_stack = laser_af_per_stack
+    w.use_piezo = True
     w.piezo = PiezoStage(MagicMock(), {"OBJECTIVE_PIEZO_RANGE_UM": PIEZO_RANGE_UM})
     w.piezo.move_to(START_UM)
     w.z_piezo_um = START_UM
@@ -67,11 +74,11 @@ def _worker(channels, z_stack_order, *, failing=(), laser_af_per_stack=False):
         for i, ch in enumerate(channels)
     ]
     w._burst_channel_plans = plans
+    w._stack_plan = StackPlan.for_acquisition(nz=nz, piezo_range_um=PIEZO_RANGE_UM, piezo_flip=False)
     w._program_kwargs = dict(
-        n_layers=NZ,
+        n_layers=nz,
         dz_um=DZ_UM,
-        piezo_range_um=PIEZO_RANGE_UM,
-        piezo_flip=False,
+        stack=w._stack_plan,
         z_settle_ms=20,
         intensity_factor=1.0,
         wait_timeout_s=5.0,
@@ -236,6 +243,39 @@ def test_a_controller_that_did_not_stop_goes_straight_to_the_user():
     w._ask_user_to_intervene.assert_called_once()
     assert "did not report it over" in w._ask_user_to_intervene.call_args.args[0]
     assert w.piezo._mc.set_piezo_um.call_count == moves_before
+
+
+def test_a_failed_flat_burst_on_a_piezo_system_leaves_the_piezo_alone():
+    """A flat program (one plane) never drives the piezo, so a failed burst has nothing to put back: no move,
+    and the host's piezo record stays what laser AF left. The controller is told a stack start of 0, which it
+    ignores."""
+    w = _worker([A, B], "CHANNEL FIRST", failing={("A", 1), ("A", 2), ("A", 3)}, nz=1)
+    moves_before = w.piezo._mc.set_piezo_um.call_count
+
+    w._acquire_sequenced_stack("A1", "/tmp", 0, af_succeeded=True)
+
+    assert w.piezo._mc.set_piezo_um.call_count == moves_before
+    assert w.z_piezo_um == START_UM
+    assert [run["stack_start"] for run in w.runs] == [0, 0, 0]
+    w._ask_user_to_intervene.assert_called_once()
+
+
+def test_a_single_plane_z_first_acquisition_runs_one_burst_per_channel_of_one_flat_program():
+    """At one plane the Z FIRST model holds: one burst per channel, each selecting its channel of the ONE flat
+    program the controller holds (the emission filter and laser AF per stack happen between bursts, as for a
+    stack), with no stack start and the piezo's record untouched."""
+    w = _worker([A, B], "Z FIRST", nz=1)
+
+    w._acquire_sequenced_stack("A1", "/tmp", 0, af_succeeded=True)
+
+    assert [run["channel"] for run in w.runs] == [0, 1]
+    assert [run["program_channels"] for run in w.runs] == [2, 2]
+    assert [run["uploads"] for run in w.runs] == [1, 1]  # one upload, held across the bursts
+    assert [run["stack_start"] for run in w.runs] == [0, 0]
+    assert [run["captures"] for run in w.runs] == [[(0, "A", 0, START_UM)], [(0, "B", 1, START_UM)]]
+    assert [run["exposure_ms"] for run in w.runs] == [A.exposure_time, B.exposure_time]
+    assert w.z_piezo_um == START_UM
+    assert w.update_coordinates_dataframe.call_count == 1  # one plane, written after the first burst only
 
 
 def _from_center_worker_whose_controller_never_reports_the_cancel_over():
