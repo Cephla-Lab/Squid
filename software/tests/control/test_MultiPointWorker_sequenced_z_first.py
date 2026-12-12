@@ -5,10 +5,12 @@ around the bursts is tested on its own: which bursts run, in what order, what th
 and what the camera and the emission filter were set to when each one ran.
 """
 
+import threading
 from unittest.mock import MagicMock
 
 import squid.abc
 from control.core.multi_point_worker import MultiPointWorker
+from control.core.pending_captures import PendingCaptures
 from control.core.sequenced_acquisition import ChannelPlan, ControllerDidNotStop, burst_plans, piezo_um_to_dac
 from control.piezo import PiezoStage
 
@@ -222,6 +224,61 @@ def test_a_controller_that_did_not_stop_goes_straight_to_the_user():
     w._ask_user_to_intervene.assert_called_once()
     assert "did not report it over" in w._ask_user_to_intervene.call_args.args[0]
     assert w.piezo._mc.set_piezo_um.call_count == moves_before
+
+
+def _from_center_worker_whose_controller_never_reports_the_cancel_over():
+    """The fixture's worker on acquire_at_position's way in (From Center, piezo), with the real _run_sequenced_burst
+    and a controller that answers neither the run's wait nor the cancel: the burst ends in ControllerDidNotStop the
+    way _stop_unresolved_sequence leaves it, the run latched unresolved."""
+    w = _worker([A, B], "CHANNEL FIRST")
+    w._run_sequenced_burst = MultiPointWorker._run_sequenced_burst.__get__(w)
+    w._ready_for_next_trigger = threading.Event()
+    w._ready_for_next_trigger.set()
+    w._image_callback_idle = threading.Event()
+    w._image_callback_idle.set()
+    w._pending_captures = PendingCaptures()
+    w._sequence_unresolved = False
+    w._frame_wait_timeout_s = lambda: 0.001
+    w._sequenced_burst_timeout_s = lambda *_: 1.0
+    w._overdue_cancel_wait_s = lambda: 0.0  # the cancel wait never asks: the word is first asked for at the climb
+    w._sleep = lambda seconds: None
+
+    def overrun(timeout):
+        raise TimeoutError("the hardware sequence did not finish")
+
+    w._wait_for_sequence = overrun
+    w.microcontroller.reported_idle_since_last_command.return_value = False
+    w.use_piezo = True
+    w.z_stacking_config = "FROM CENTER"
+    w._timepoint_fov_count = 0
+    w.perform_autofocus = MagicMock(return_value=True)
+    w.prepare_z_stack = MagicMock()
+    w.move_z_back_after_stack = MagicMock()
+    return w
+
+
+def test_after_a_controller_that_did_not_stop_the_from_center_climb_is_left_alone():
+    """The From Center climb back to the centre is a piezo move under a controller that may still be running the
+    stack. It waits for the controller's word like every other hardware step after ControllerDidNotStop; without
+    the word the piezo is left where the controller has it."""
+    w = _from_center_worker_whose_controller_never_reports_the_cancel_over()
+
+    w.acquire_at_position("A1", "/tmp", 0)
+
+    w._ask_user_to_intervene.assert_called_once()
+    w.move_z_back_after_stack.assert_not_called()
+    assert w.hardware_sequence_unresolved()
+
+
+def test_after_the_controllers_late_word_the_from_center_climb_goes_ahead():
+    w = _from_center_worker_whose_controller_never_reports_the_cancel_over()
+    w.microcontroller.reported_idle_since_last_command.return_value = True  # has come when the climb is due
+
+    w.acquire_at_position("A1", "/tmp", 0)
+
+    w._ask_user_to_intervene.assert_called_once()  # the run still stops: the burst was given up without a retry
+    w.move_z_back_after_stack.assert_called_once_with(0)
+    assert not w.hardware_sequence_unresolved()
 
 
 def test_an_abort_after_a_failed_burst_still_puts_the_piezo_back():

@@ -127,6 +127,7 @@ class MultiPointWorker:
         # Slack notification tracking counters
         self._timepoint_image_count = 0
         self._timepoint_fov_count = 0
+        self._timepoint_number = 0  # no time point started yet
         self._timepoint_start_time = 0.0
         self._acquisition_error_count = 0
         self._laser_af_successes = 0
@@ -158,6 +159,9 @@ class MultiPointWorker:
         self.dt = acquisition_parameters.deltat
 
         self.do_autofocus = acquisition_parameters.do_autofocus
+        # The contrast autofocus channel, taken when the run starts. Preferences can change the setting while
+        # a run is in progress; that change is for the next run, not for this one.
+        self._autofocus_channel_name = control._def.MULTIPOINT_AUTOFOCUS_CHANNEL
         self.do_reflection_af = acquisition_parameters.do_reflection_autofocus
         self.use_piezo = acquisition_parameters.use_piezo
         self.apply_channel_offset = acquisition_parameters.apply_channel_offset
@@ -254,6 +258,9 @@ class MultiPointWorker:
         self._sequenced_program: Optional[SequencerProgram] = None
         # The channels the camera and the emission filter were last set up for (_set_up_for_burst).
         self._burst_configs: Optional[tuple] = None
+        # A cancelled hardware sequence the controller never reported over (ControllerDidNotStop): until its word
+        # comes, the piezo and the stage are the controller's (hardware_sequence_unresolved).
+        self._sequence_unresolved = False
         # Hands validated bursts to the save jobs while the worker moves on (see burst_dispatcher.py).
         self._burst_dispatcher: Optional[BurstDispatcher] = None
         # This is only touched via the image callback path.  Don't touch it outside of there!
@@ -501,6 +508,19 @@ class MultiPointWorker:
         self._abort_cause = "error"
         self.request_abort_fn()
 
+    def progress(self) -> Dict[str, int]:
+        """Where the run is, for a caller on another thread (the control server). Plain counts, read without
+        a lock; each is written by this worker's thread only."""
+        return {
+            # The time point last started, counted from 1; 0 before the first one starts. Between two time
+            # points this is the one just finished, with all its FOVs done.
+            "current_timepoint": self._timepoint_number,
+            "total_timepoints": self.Nt,
+            "fovs_done": self._timepoint_fov_count,  # finished in that time point
+            "total_fovs": sum(len(fovs) for fovs in self.scan_region_fov_coords_mm.values()),  # per time point
+            "images_acquired": self.image_count,  # in the whole run
+        }
+
     def _run_state_beat(self) -> None:
         self._run_state.beat(
             {
@@ -657,7 +677,7 @@ class MultiPointWorker:
         configs = list(self.selected_configurations)
         if self.do_autofocus and not self.do_reflection_af:
             config_af = self.liveController.get_channel_by_name(
-                self.objectiveStore.current_objective, MULTIPOINT_AUTOFOCUS_CHANNEL
+                self.objectiveStore.current_objective, self._autofocus_channel_name
             )
             if config_af is not None:
                 configs.append(config_af)
@@ -809,6 +829,9 @@ class MultiPointWorker:
             self._timepoint_start_time = start
             self._timepoint_image_count = 0
             self._timepoint_fov_count = 0
+            # Counted from 1. Set together with the counts above: self.time_point moves on to the next time
+            # point while the worker still waits for it, and the counts are then still those of this one.
+            self._timepoint_number = self.time_point + 1
             self._laser_af_successes = 0
             self._laser_af_failures = 0
             self._laser_af_per_stack_successes = 0
@@ -1204,10 +1227,11 @@ class MultiPointWorker:
             # The microcontroller runs the stack, one burst per plan, and returns the piezo after each
             # to the stack bottom, where prepare_z_stack() put it.
             self._acquire_sequenced_stack(region_id, current_path, fov, af_succeeded)
-            if self.NZ > 1 and self.z_stacking_config == "FROM CENTER":
+            if self.NZ > 1 and self.z_stacking_config == "FROM CENTER" and not self.hardware_sequence_unresolved():
                 # Climb back to the centre the stack was anchored at, as the software stack does.
                 # The next FOV's From Center move starts from the cached piezo position: left at
-                # the bottom, every FOV would start half a stack below the previous one.
+                # the bottom, every FOV would start half a stack below the previous one. Not under a
+                # controller that may still be running the stack: the piezo is its until its word comes.
                 self.move_z_back_after_stack(0)
             self._timepoint_fov_count += 1
             return
@@ -1221,8 +1245,10 @@ class MultiPointWorker:
             # Undo only the steps actually taken: an abort leaves the loop before the last plane.
             self.move_z_back_after_stack(z_steps_taken)
 
-        # Increment FOV counter for Slack notification stats
-        self._timepoint_fov_count += 1
+        # A finished FOV, for progress and the Slack notification stats. A FOV during which the run was
+        # aborted is not finished: the stack loops leave before its last plane.
+        if not self.abort_requested_fn():
+            self._timepoint_fov_count += 1
 
     def _acquire_channel_first(self, region_id, current_path, fov, af_succeeded) -> int:
         """At each z level, acquire every selected channel before stepping to the next z level.
@@ -1556,27 +1582,48 @@ class MultiPointWorker:
         longest_step_s = max(self._step_time_us(program, channel) for channel in program.channels) / 1e6
         return longest_step_s + program.wait_timeout_us / 1e6 + 5.0
 
-    def _stop_overdue_sequence(self) -> bool:
-        """The host gave up waiting, but the controller may still be running the burst: cancel it and wait
-        for the controller to report the run over before anything else touches the camera or the controller.
+    def _stop_unresolved_sequence(self, why: str) -> bool:
+        """The host has no word that the run is over (`why`: it gave up waiting, or the link failed under the
+        pending SEQ_RUN), but the controller may still be running the burst: cancel it and wait for the
+        controller to report the run over before anything else touches the camera or the controller.
 
-        Restarting the camera under a run that keeps firing would leave its frames pairing with nothing,
-        and the retry's SEQ_RUN would be refused while the controller is busy. Only the controller's own
-        word counts (reported_idle_since_last_command); is_busy() is the host's flag, which a link failure
-        clears without stopping anything. Returns whether that word came.
+        Restarting the camera under a run that keeps firing would leave its frames pairing with nothing (or
+        with the retry's captures), and the retry's SEQ_RUN would be refused while the controller is busy.
+        Only the controller's own word counts (reported_idle_since_last_command); is_busy() is the host's
+        flag, which a link failure clears without stopping anything. Returns whether that word came; until
+        it does, the hardware is the controller's (hardware_sequence_unresolved).
         """
-        self._log.warning("The hardware sequence overran the host's deadline: cancelling it.")
+        self._log.warning(f"{why}: cancelling the hardware sequence.")
         self.microcontroller.seq_cancel()
         deadline = time.time() + self._overdue_cancel_wait_s()
         while time.time() < deadline:
             if self.microcontroller.reported_idle_since_last_command():
                 return True
             self._sleep(0.005)
+        self._sequence_unresolved = True
         self._log.error(
-            "The controller did not report the cancelled sequence over; the camera is left alone and the burst "
-            "is not retried while the run may still be firing."
+            "The controller did not report the cancelled sequence over; the camera is left alone, the burst is "
+            "not retried, and nothing moves the piezo or the stage while the run may still be firing."
         )
         return False
+
+    def hardware_sequence_unresolved(self) -> bool:
+        """True while a cancelled hardware sequence the controller never reported over (ControllerDidNotStop)
+        may still be running: nothing of this run moves the piezo or the stage, or sets the microscope mode,
+        until the controller has said the run is over - the controller refuses those commands under a run,
+        and the piezo is where the run has it. Its word can still come late (a COMPLETED for the cancel, or
+        for a heartbeat sent since); from then on the hardware is restored as usual. The completion
+        (MultiPointController) asks this too.
+        """
+        if not self._sequence_unresolved:
+            return False
+        if self.microcontroller.reported_idle_since_last_command():
+            self._log.warning(
+                "The controller reported the cancelled hardware sequence over after all; the hardware is restored as usual."
+            )
+            self._sequence_unresolved = False
+            return False
+        return True
 
     def _wait_for_sequence(self, timeout_s: float) -> None:
         """Wait for the pending SEQ_RUN. A user abort cancels the run (the controller finishes
@@ -1622,9 +1669,19 @@ class MultiPointWorker:
             except CommandAborted as e:
                 run_error = e
                 self.microcontroller.acknowledge_aborted_command()  # consumed here: the burst is given up below
+                # Only an abort that carries the sequencer status is the firmware's own word that the run is
+                # over (it failed or refused the run). Without one the host gave up on the link - no
+                # acknowledgement, or the checksum retries ran out - and the run may still be firing.
+                if e.seq_status is None and not self._stop_unresolved_sequence(
+                    "The link to the controller failed under the hardware sequence"
+                ):
+                    raise ControllerDidNotStop(
+                        f"the link to the controller failed under the hardware sequence ({e}) and the controller "
+                        "did not report it over after the cancel"
+                    )
             except TimeoutError as e:
                 run_error = e
-                if not self._stop_overdue_sequence():
+                if not self._stop_unresolved_sequence("The hardware sequence overran the host's deadline"):
                     raise ControllerDidNotStop(
                         f"the hardware sequence overran the host's deadline ({e}) and the controller did not "
                         "report it over after the cancel"
@@ -1832,7 +1889,7 @@ class MultiPointWorker:
                 and (self.do_autofocus)
                 and (self.af_fov_count % Acquisition.NUMBER_OF_FOVS_PER_AF == 0)
             ):
-                configuration_name_AF = MULTIPOINT_AUTOFOCUS_CHANNEL
+                configuration_name_AF = self._autofocus_channel_name
                 config_AF = self.liveController.get_channel_by_name(
                     self.objectiveStore.current_objective, configuration_name_AF
                 )
@@ -2372,6 +2429,9 @@ class MultiPointWorker:
             # If monochrome, reconstruct RGB image
             self._log.debug("constructing RGB image")
             self.construct_rgb_image(images, current_capture_info)
+        # One image of the run. This path reads its frames itself, so _image_callback never counts them.
+        self._timepoint_image_count += 1
+        self.image_count += 1
 
     @staticmethod
     def handle_rgb_generation(current_round_images, capture_info: CaptureInfo):

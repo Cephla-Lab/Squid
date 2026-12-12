@@ -1,8 +1,19 @@
 repos:
   - repo: https://github.com/psf/black
-    rev: 24.10.0
+    rev: 25.12.0
     hooks:
       - id: black
         language_version: python3
         args: ["--config", "software/pyproject.toml"]
         files: ^software/
+  - repo: local
+    hooks:
+      - id: ruff-baseline
+        name: ruff (nothing new beyond software/ruff_baseline.json)
+        entry: python software/tools/ruff_baseline.py
+        language: python
+        additional_dependencies: ["ruff==0.15.20"]
+        pass_filenames: false
+        # Every commit, not only those that pre-commit sees files for: a commit that only deletes files
+        # would skip a hook chosen by `files:`, and a deleted file leaves fixed findings in the baseline.
+        always_run: true
