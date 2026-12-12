@@ -13,6 +13,7 @@ from squid.abc import CameraAcquisitionMode, AbstractCamera, LightSourceHold
 from control.rcm_scan_trigger import ConfocalScanFailedError
 
 from control._def import *
+import control._def  # for settings that change while the program runs: read them as control._def.NAME
 from control.core.config.utils import apply_confocal_override
 from control.core.sequenced_acquisition import EmissionFilterUnit
 from control.models import merge_channel_configs
@@ -394,9 +395,9 @@ class LiveController(QObject):
                 else:
                     micro.set_illumination_led_matrix(
                         illumination_source,
-                        r=(intensity / 100) * LED_MATRIX_R_FACTOR,
-                        g=(intensity / 100) * LED_MATRIX_G_FACTOR,
-                        b=(intensity / 100) * LED_MATRIX_B_FACTOR,
+                        r=(intensity / 100) * control._def.LED_MATRIX_R_FACTOR,
+                        g=(intensity / 100) * control._def.LED_MATRIX_G_FACTOR,
+                        b=(intensity / 100) * control._def.LED_MATRIX_B_FACTOR,
                     )
         else:
             # Laser/fluorescence illumination
