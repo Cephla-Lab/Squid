@@ -1249,6 +1249,13 @@ class MultiPointWorker:
             # From Center move below and every stack step start from the cached value.
             self.z_piezo_um = self.piezo.position
 
+        if (self.do_reflection_af or self.do_autofocus) and self.Nt > 1:
+            # Where the stage comes back to for this FOV at the next time point, and where that time point's
+            # autofocus starts from: the FOV's focus. Read before the stack is prepared - a From Center stage
+            # stack goes half a stack down from here, and a FOV whose autofocus is skipped or fails at the next
+            # time point is imaged from this z as it is.
+            self._last_time_point_z_pos[(region_id, fov)] = self.stage.get_pos().z_mm
+
         if self.NZ > 1:
             self.prepare_z_stack()
 
@@ -1367,9 +1374,6 @@ class MultiPointWorker:
             acquire_pos = self.stage.get_pos()
         metadata = {"x": acquire_pos.x_mm, "y": acquire_pos.y_mm, "z": acquire_pos.z_mm}
         self._log.info(f"Acquiring image: ID={file_ID}, Metadata={metadata}")
-
-        if z_level == 0 and (self.do_reflection_af or self.do_autofocus) and self.Nt > 1:
-            self._last_time_point_z_pos[(region_id, fov)] = acquire_pos.z_mm
 
         # laser af characterization mode
         if self.laser_auto_focus_controller and self.laser_auto_focus_controller.characterization_mode:
