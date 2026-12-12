@@ -503,10 +503,25 @@ def test_a_from_top_piezo_stack_stays_eligible():
     assert ineligibility_reason(**eligible_kwargs(z_stacking_config="FROM TOP", dz_um=-1.0)) is None
 
 
-def test_a_stepper_stack_is_not_sequenced_yet():
-    """A stepper stack that passes every other check: the worker cannot run one yet."""
-    reason = ineligibility_reason(**eligible_kwargs(**stepper_kwargs()))
-    assert reason == "stepper z-stacks are not sequenced yet"
+@pytest.mark.parametrize("z_stack_order", ["CHANNEL FIRST", "Z FIRST"])
+@pytest.mark.parametrize("z_stacking_config", ["FROM BOTTOM", "FROM CENTER"])
+def test_a_plain_stepper_stack_is_eligible(z_stack_order, z_stacking_config):
+    kwargs = stepper_kwargs(z_stack_order=z_stack_order, z_stacking_config=z_stacking_config)
+    assert ineligibility_reason(**eligible_kwargs(**kwargs)) is None
+
+
+def test_a_stepper_stack_under_a_laser_autofocus_that_corrects_with_the_piezo_is_not_sequenced():
+    """The stage rests on the stack bottom between FOVs and takes its next reference from where the autofocus
+    left Z. An autofocus that moves the piezo leaves the stage on the bottom: every From Center FOV would start
+    half a stack lower than the one before, with the piezo climbing to make up for it."""
+    reason = ineligibility_reason(**eligible_kwargs(**stepper_kwargs(laser_af_moves_piezo=True)))
+    assert reason == (
+        "laser autofocus corrects focus with the piezo while the stack steps the Z stepper: the stage would not "
+        "follow the focus"
+    )
+    # The piezo's own stacks, and a single plane, are not concerned.
+    assert ineligibility_reason(**eligible_kwargs(laser_af_moves_piezo=True)) is None
+    assert ineligibility_reason(**eligible_kwargs(**stepper_kwargs(nz=1, laser_af_moves_piezo=True))) is None
 
 
 @pytest.mark.parametrize("z_stack_order", ["CHANNEL FIRST", "Z FIRST"])

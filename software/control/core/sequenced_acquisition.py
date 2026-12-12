@@ -80,6 +80,15 @@ def intervention_message(*, region_id, fov, attempts: int, last_reason: str) -> 
     )
 
 
+def stack_return_message(*, region_id, fov, why: str) -> str:
+    """What the user is told when the Z stage did not come back to a stepper stack's bottom: where Z is, is
+    not known, so nothing more is acquired and the worker sends Z no further move."""
+    return (
+        f"Hardware-sequenced acquisition stopped at region {region_id}, FOV {fov}: the Z stage did not return to "
+        f"the stack bottom ({why}). Nothing more was acquired. Check the Z stage, then restart the acquisition."
+    )
+
+
 @dataclasses.dataclass(frozen=True)
 class EmissionFilterUnit:
     """The emission filter unit a channel switch moves in the software path
@@ -387,12 +396,14 @@ def ineligibility_reason(
     z_reports_counter: bool = True,
     dz_usteps: int = 0,
     ustep_um: float = 0.0,
+    laser_af_moves_piezo: bool = False,
 ) -> Optional[str]:
     """Why this acquisition cannot be hardware-sequenced, or None when it can.
 
     stack_axis is what the controller would step a z-stack along: PIEZO, STEPPER (the Z motor), or None when
     Z is not driven by the controller. A single plane needs no axis. dz_um is the resolved step (negative
-    for a stack that steps downward); the last five arguments describe a STEPPER axis and are read for one only.
+    for a stack that steps downward); the last six arguments describe a STEPPER axis and are read for one only
+    (laser_af_moves_piezo: this acquisition runs a laser autofocus that corrects with the piezo, not with Z).
 
     Decided once per acquisition. An ineligible acquisition runs software-sequenced exactly as
     it does today, and the reason is logged. Two things are NOT ineligibilities but errors, because
@@ -441,6 +452,14 @@ def ineligibility_reason(
             return (
                 f"the z step of {dz_um:.4f} um is below one microstep of the Z stepper ({ustep_um:.4f} um): the "
                 "controller would image every layer at the same z"
+            )
+        # Between FOVs the stage rests on the stack bottom and takes its next reference from where an autofocus
+        # leaves Z. One that moves the piezo leaves the stage on the bottom: every From Center FOV would start
+        # half a stack below the one before, with the piezo climbing to make up for it.
+        if laser_af_moves_piezo:
+            return (
+                "laser autofocus corrects focus with the piezo while the stack steps the Z stepper: the stage would "
+                "not follow the focus"
             )
     piezo_stack = nz > 1 and stack_axis is StackAxisType.PIEZO
     if piezo_stack and dz_um and piezo_range_um and piezo_step_lsb(dz_um, piezo_range_um, False) == 0:
@@ -514,8 +533,6 @@ def ineligibility_reason(
             f"to the save jobs, one waiting behind it, and the one being acquired), but the acquisition's image "
             f"budget is {byte_budget / 1e6:.0f} MB"
         )
-    if stepper_stack:
-        return "stepper z-stacks are not sequenced yet"
     return None
 
 

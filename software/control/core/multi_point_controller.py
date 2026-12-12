@@ -1257,11 +1257,14 @@ class MultiPointController:
             self._restore_software_state_after_acquisition()
         except Exception:
             self._log.exception("Restoring after the acquisition failed in _restore_software_state_after_acquisition")
+        stage_may_be_moving = False
         try:
             if worker.hardware_sequence_unresolved():
                 # ControllerDidNotStop: the controller may still be running the burst, and would refuse (or run under
                 # the sequence) every command of the restoration; the user was told to look at the controller first.
-                # The stage, which the sequencer never moves, is given back as usual.
+                # A piezo or flat sequence never moves the stage, which is given back as usual; one that steps the Z
+                # stepper may still be moving it.
+                stage_may_be_moving = worker.hardware_sequence_steps_the_stage()
                 self._log.error(
                     "The controller never reported the cancelled hardware sequence over: the microscope mode, live and "
                     "the stage's start position are left as they are."
@@ -1273,8 +1276,9 @@ class MultiPointController:
             self._log.exception("Restoring after the acquisition failed in _restore_hardware_after_acquisition")
             hardware_restored = False
         # The stage is done with (the move back to the start position included): the next owner may take it. A move
-        # back that raised may have left it moving: then not before the stage reports it stopped.
-        self._release_stage_after_run(after_failed_move=not hardware_restored)
+        # back that raised may have left it moving, and so may a stepper sequence the controller never reported over:
+        # then not before the stage reports it stopped.
+        self._release_stage_after_run(after_failed_move=not hardware_restored or stage_may_be_moving)
         # emit the acquisition finished signal to enable the UI
         self.callbacks.signal_acquisition_finished()
 

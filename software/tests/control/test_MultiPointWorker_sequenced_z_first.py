@@ -45,6 +45,7 @@ def _channel(name, exposure_ms, filter_position=None):
 def _worker(channels, z_stack_order, *, failing=(), laser_af_per_stack=False, nz=NZ):
     """failing: burst keys (channel name, attempt number) whose run fails with an injected reason."""
     w = MultiPointWorker.__new__(MultiPointWorker)
+    w._stepper_stack = None  # no stepper-sequenced stack is held
     w.selected_configurations = channels
     w.z_stack_order = z_stack_order
     w.NZ = nz

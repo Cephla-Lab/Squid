@@ -1928,9 +1928,10 @@ OBJECTIVE_PIEZO_FLIP_DIR = False
 MULTIPOINT_PIEZO_DELAY_MS = 20
 
 # Opt-in: hardware-sequenced acquisition (controller firmware >= 1.7). The microcontroller runs a
-# whole multichannel piezo z-stack at each position from one uploaded program instead of the host
-# commanding every z move, illumination switch and trigger. Decided once per acquisition; when an
-# acquisition is not eligible it runs software-sequenced exactly as before and the log says why.
+# whole multichannel z-stack at each position (on the piezo, or on its own Z stepper when the stack
+# does not use the piezo) from one uploaded program instead of the host commanding every z move,
+# illumination switch and trigger. Decided once per acquisition; when an acquisition is not eligible
+# it runs software-sequenced exactly as before and the log says why.
 USE_HARDWARE_SEQUENCED_ACQUISITION = False
 # Gate each trigger on the camera's trigger-ready output (new controller: Teensy pin 18). Off =
 # the controller models readiness from SEQUENCER_CAMERA_READOUT_MS after each exposure instead.
