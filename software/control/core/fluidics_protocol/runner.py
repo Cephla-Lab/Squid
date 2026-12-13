@@ -266,9 +266,14 @@ class ProtocolRunner:
         index = 0
         resume_position: Optional[int] = None
         pending_hold: Optional[Hold] = None
-        if self._recovering and self._manifest.cursor.step is not None and not self._manifest.is_terminal:
-            index = self._manifest.cursor.step
-            pending_hold = self._recovery_hold(index)
+        if self._recovering and not self._manifest.is_terminal:
+            reopened_at = self._recovery_index()
+            if reopened_at is not None and reopened_at >= len(self._steps):
+                self._log.warning("Every step had finished before the GUI stopped: the run is closed as finished")
+                return "finished"
+            if reopened_at is not None:
+                index = reopened_at
+                pending_hold = self._recovery_hold(index)
 
         while index < len(self._steps):
             step = self._steps[index]
@@ -516,11 +521,39 @@ class ProtocolRunner:
             self._set_state(RunnerState.RUNNING, status="running")
         return decision
 
+    def _step_done(self, index: int) -> bool:
+        """The step's last attempt ended well (or the step was skipped): a reopened run never runs it again."""
+        record = self._manifest.steps[index]
+        if record.skipped:
+            return True
+        last = record.attempts[-1] if record.attempts else None
+        ok = ("finished",) if isinstance(self._steps[index], FluidicsStep) else _OK_IMAGING
+        return last is not None and last.outcome in ok
+
+    def _recovery_index(self) -> Optional[int]:
+        """The first step a reopened run has not done (len(steps): all done), or None when no step ever began.
+
+        The cursor alone can lag behind the attempts: a step's end is saved before the cursor moves on, and after
+        the last step the cursor is cleared (step None) before the run's end is saved. A GUI that stops between
+        those two writes leaves a finished step under the cursor, or a cleared cursor on a run that is not over."""
+        cursor = self._manifest.cursor
+        if cursor.step is None:
+            if not any(record.attempts for record in self._manifest.steps):
+                return None  # stopped before its first step began: the run starts from the beginning
+            return len(self._steps)  # cleared past the last step (_advance_cursor): every step is done
+        index = cursor.step
+        while index < len(self._steps) and self._step_done(index):
+            index += 1
+        if index != cursor.step and index < len(self._steps):
+            self._advance_cursor(index)
+        return index
+
     def _recovery_hold(self, index: int) -> Hold:
         step = self._steps[index]
         cursor = self._manifest.cursor
         record = self._manifest.steps[step.index]
         last = record.attempts[-1] if record.attempts else None
+        not_started = cursor.attempt == 0 and (last is None or last.outcome is not None)
         if last is not None and last.outcome is None:
             last.outcome = "error"
             last.message = "The GUI stopped while this attempt was running"
@@ -537,8 +570,12 @@ class ProtocolRunner:
             kind=step.kind,
             reason="recovered",
             message=(
-                f"The GUI stopped while step {step.index + 1} ({step.label}) was running. "
-                "Pump and valve state is unknown - check before continuing."
+                (
+                    f"Step {step.index + 1} ({step.label}) had not started when the GUI stopped"
+                    if not_started
+                    else f"The GUI stopped while step {step.index + 1} ({step.label}) was running"
+                )
+                + ". Pump and valve state is unknown - check before continuing."
             ),
             resume_position=cursor.sequence if isinstance(step, FluidicsStep) else None,
             tec_before=self._manifest.tec,

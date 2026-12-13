@@ -320,6 +320,71 @@ def test_crash_recovery_starts_held_at_the_cursor_and_resumes_the_tail(tmp_path)
     assert len(imaging2.requests) == 1 and len(fluidics2.starts) == 2
 
 
+def _crashed_after_a_full_run(tmp_path):
+    """A run that finished every step, its manifest rewritten as an unfinished one (dead pid, status running)."""
+    runner, fluidics, imaging, run_dir = _runner(tmp_path)
+    runner.start()
+    assert runner.wait(10) and runner.outcome == "finished"
+    crashed = manifest_io.read_manifest(run_dir)
+    crashed.status, crashed.ended_at, crashed.pid = "running", None, 2**22 - 7
+    return crashed, run_dir
+
+
+def _reopen(tmp_path, run_dir, crashed):
+    manifest_io.write_manifest(run_dir, crashed)
+    fluidics2, imaging2 = FakeFluidicsPort(), FakeImagingPort()
+    resolved = resolve_protocol(_protocol(), tmp_path, fluidics=fluidics2)
+    recovered = ProtocolRunner(resolved, run_dir, imaging2, fluidics2, run_name="liver", manifest=crashed, poll_s=0.01)
+    recovered.start()
+    return recovered, fluidics2, imaging2
+
+
+def test_recovery_after_the_last_step_ends_the_run_without_running_a_step_again(tmp_path):
+    # The GUI stops after the last step moved the cursor past the end (step None) and before the run's end was
+    # saved. Reopening it must not run the protocol again from step 1.
+    crashed, run_dir = _crashed_after_a_full_run(tmp_path)
+    crashed.cursor.step, crashed.cursor.attempt, crashed.cursor.sequence = None, 0, None
+    recovered, fluidics2, imaging2 = _reopen(tmp_path, run_dir, crashed)
+
+    assert recovered.wait(10) and recovered.outcome == "finished"
+    assert fluidics2.starts == [] and imaging2.requests == []
+    man = manifest_io.read_manifest(run_dir)
+    assert man.status == "finished" and [len(s.attempts) for s in man.steps] == [1, 1, 1, 1]
+
+
+def test_recovery_after_a_step_ended_but_before_the_cursor_moved_holds_at_the_next_step(tmp_path):
+    # The GUI stops between saving the end of step 2 (finished) and moving the cursor on: the cursor still names
+    # step 2. Step 2 is done; the run is held at step 3, which had not started, and Restart runs step 3 onwards.
+    crashed, run_dir = _crashed_after_a_full_run(tmp_path)
+    crashed.cursor.step, crashed.cursor.attempt, crashed.cursor.sequence = 1, 1, 1
+    for record in crashed.steps[2:]:
+        record.attempts = []
+    os.rename(run_dir / "R01_image", run_dir / "R01_image_old")
+    recovered, fluidics2, imaging2 = _reopen(tmp_path, run_dir, crashed)
+
+    assert _held(recovered)
+    assert recovered.hold.reason == "recovered" and recovered.hold.step_index == 2 and recovered.hold.attempt == 0
+    assert "had not started" in recovered.hold.message and not recovered.hold.can_resume
+    cursor = manifest_io.read_manifest(run_dir).cursor
+    assert (cursor.step, cursor.attempt) == (2, 0)
+
+    recovered.hold_action(HoldAction.RESTART)
+    assert recovered.wait(10) and recovered.outcome == "finished"
+    assert len(imaging2.requests) == 1 and len(fluidics2.starts) == 1  # step 3 (imaging) and step 4, not step 2
+    man = manifest_io.read_manifest(run_dir)
+    assert [len(s.attempts) for s in man.steps] == [1, 1, 1, 1]
+    assert man.steps[1].attempts[0].outcome == "finished"
+
+
+def test_recovery_after_the_last_step_ended_but_before_the_cursor_moved_ends_the_run(tmp_path):
+    crashed, run_dir = _crashed_after_a_full_run(tmp_path)
+    crashed.cursor.step, crashed.cursor.attempt, crashed.cursor.sequence = 3, 1, None
+    recovered, fluidics2, imaging2 = _reopen(tmp_path, run_dir, crashed)
+
+    assert recovered.wait(10) and recovered.outcome == "finished"
+    assert fluidics2.starts == [] and imaging2.requests == []
+
+
 def test_held_at_is_recorded_once_in_the_manifest_and_survives_a_crash_while_held(tmp_path):
     # When the run went HELD is kept in run_manifest.json: the HELD panel, the control server and the watchdog
     # all read that one value, and a GUI restart (crash recovery) keeps it.
