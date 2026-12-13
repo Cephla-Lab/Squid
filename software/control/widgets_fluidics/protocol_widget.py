@@ -481,7 +481,19 @@ class FluidicsProtocolWidget(QFrame):
             message.setWordWrap(True)
             theme.set_role(message, "alert")
             self.held_layout.addWidget(message)
-        self.held_layout.addWidget(QLabel("Pump halted · TEC output OFF" if hold.tec_before else "System made safe"))
+        if hold.safe_failures or not hold.made_safe:
+            unsafe = QLabel(
+                "Making the system safe failed: " + "; ".join(hold.safe_failures) + " - check the rig"
+                if hold.safe_failures
+                else "The step did not start, so nothing was switched off: pump and TEC are as they were - check the rig"
+            )
+            unsafe.setWordWrap(True)
+            theme.set_role(unsafe, "alert-bold")
+            self.held_layout.addWidget(unsafe)
+        else:
+            self.held_layout.addWidget(
+                QLabel("Pump halted · TEC output OFF" if hold.tec_before else "System made safe")
+            )
         tec_checkbox = None
         if hold.tec_before is not None and any(hold.tec_before.output_enabled):
             targets = ", ".join(f"{t:.1f} °C" for t in hold.tec_before.targets)

@@ -1,8 +1,8 @@
 """What the ProtocolRunner tells its listener (one callable; the GUI marshals to the Qt thread)."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
-from typing import Callable, Optional, Union
+from typing import Callable, List, Optional, Union
 
 from control.models.fluidics_run import TecState
 
@@ -35,6 +35,10 @@ class Hold:
     tec_before: Optional[TecState]  # TEC targets/output before the step (offer "restore" on resume)
     can_resume: bool
     can_accept: bool
+    # what failed when the system was made safe for this hold (empty: nothing reported a failure)
+    safe_failures: List[str] = field(default_factory=list)
+    # False when nothing made the system safe for this hold (a fluidics step that never started): state unknown
+    made_safe: bool = True
 
 
 @dataclass(frozen=True)

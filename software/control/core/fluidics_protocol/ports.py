@@ -15,6 +15,8 @@ class FluidicsOutcome:
     position: Optional[int]  # index into the plan handed to start(); None when finished
     run_id: Optional[str]
     reagent_used_ul: Dict[int, float] = field(default_factory=dict)
+    # what the library could not switch off when the run ended early (its make_safe failures); empty: none reported
+    safe_failures: List[str] = field(default_factory=list)
 
 
 class FluidicsTicket(Protocol):
