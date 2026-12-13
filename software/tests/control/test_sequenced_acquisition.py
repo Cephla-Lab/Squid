@@ -2,18 +2,21 @@
 up front into one MCU program; when a burst may run at all; and when a finished burst may be saved.
 """
 
+from unittest.mock import MagicMock
+
 import pytest
 
 from control.core.sequenced_acquisition import (
-    BurstPlan,
-    burst_plans,
-    MAX_ATTEMPTS_PER_FOV,
-    PIEZO_DAC_ID,
     BurstOutcome,
+    BurstPlan,
     ChannelPlan,
     EmissionFilterUnit,
-    burst_failure_reason,
+    MAX_ATTEMPTS_PER_FOV,
+    PIEZO_DAC_ID,
+    StackPlan,
     build_program,
+    burst_failure_reason,
+    burst_plans,
     camera_record,
     ineligibility_reason,
     intensity_percent_to_dac,
@@ -27,6 +30,7 @@ from control.sequencer_program import (
     Order,
     SeqCameraSpec,
     SeqError,
+    SeqLoopSpec,
     SeqState,
     SequencerStatus,
     StackAxisType,
@@ -108,8 +112,7 @@ def test_the_piezo_step_is_truncated_so_a_full_range_stack_stays_inside_the_dac(
             [plan(source_code=11)],
             n_layers=n_layers,
             dz_um=dz_um,
-            piezo_range_um=300,
-            piezo_flip=False,
+            stack=StackPlan.for_acquisition(nz=n_layers, piezo_range_um=300, piezo_flip=False),
             z_settle_ms=20,
             intensity_factor=1.0,
             camera=CAMERA,
@@ -133,8 +136,7 @@ def test_build_program_resolves_each_channel_to_ttl_port_dac_and_intensity():
         channels,
         n_layers=10,
         dz_um=1.5,
-        piezo_range_um=300,
-        piezo_flip=False,
+        stack=StackPlan.for_acquisition(nz=10, piezo_range_um=300, piezo_flip=False),
         z_settle_ms=20,
         intensity_factor=0.6,
         camera=CAMERA,
@@ -165,8 +167,7 @@ def test_build_program_carries_per_channel_z_offsets_in_piezo_lsb():
         [plan(), plan(name="Fluorescence 638 nm Ex", source_code=13, z_offset_um=2.0)],
         n_layers=3,
         dz_um=1.0,
-        piezo_range_um=300,
-        piezo_flip=True,
+        stack=StackPlan.for_acquisition(nz=3, piezo_range_um=300, piezo_flip=True),
         z_settle_ms=20,
         intensity_factor=1.0,
         camera=CAMERA,
@@ -182,8 +183,7 @@ def test_build_program_applies_the_illumination_lead_to_every_channel():
     kwargs = dict(
         n_layers=3,
         dz_um=1.5,
-        piezo_range_um=300,
-        piezo_flip=False,
+        stack=StackPlan.for_acquisition(nz=3, piezo_range_um=300, piezo_flip=False),
         z_settle_ms=20,
         intensity_factor=0.6,
         camera=CAMERA,
@@ -201,13 +201,124 @@ def test_build_program_rejects_a_source_the_mcu_cannot_strobe():
             [plan(name="BF LED matrix full", source_code=0)],
             n_layers=1,
             dz_um=0,
-            piezo_range_um=300,
-            piezo_flip=False,
+            stack=StackPlan.for_acquisition(nz=1, piezo_range_um=300, piezo_flip=False),
             z_settle_ms=20,
             intensity_factor=1.0,
             camera=CAMERA,
             wait_timeout_s=5.0,
         )
+
+
+# --- StackPlan: how one burst drives its z axis, decided once per acquisition ---------------------
+
+
+def test_stack_plan_is_flat_for_a_single_plane_with_or_without_a_piezo():
+    assert StackPlan.for_acquisition(nz=1, piezo_range_um=None, piezo_flip=False).axis == StackAxisType.NONE
+    assert StackPlan.for_acquisition(nz=1, piezo_range_um=300, piezo_flip=False).axis == StackAxisType.NONE
+    assert StackPlan.for_acquisition(nz=3, piezo_range_um=300, piezo_flip=False).axis == StackAxisType.PIEZO
+    with pytest.raises(ValueError, match="piezo"):
+        StackPlan.for_acquisition(nz=3, piezo_range_um=None, piezo_flip=False)
+
+
+def test_only_a_piezo_stack_drives_the_piezo():
+    """The burst path asks the plan, not the piezo's presence: a flat program on a piezo system leaves it alone."""
+    assert not StackPlan.for_acquisition(nz=1, piezo_range_um=None, piezo_flip=False).drives_piezo
+    assert not StackPlan.for_acquisition(nz=1, piezo_range_um=300, piezo_flip=False).drives_piezo
+    assert StackPlan.for_acquisition(nz=3, piezo_range_um=300, piezo_flip=False).drives_piezo
+
+
+def test_a_hand_built_piezo_plan_needs_the_piezo_range():
+    with pytest.raises(ValueError, match="piezo range"):
+        StackPlan(StackAxisType.PIEZO, None, False)
+    assert StackPlan(StackAxisType.NONE, None, False).piezo_range_um is None  # a flat plan without a piezo is fine
+
+
+def test_a_plan_for_an_axis_without_conversions_is_refused():
+    """Every conversion of the plan is the piezo's; a stepper stack axis must not fall through to them."""
+    with pytest.raises(ValueError, match="STEPPER"):
+        StackPlan(StackAxisType.STEPPER, None, False)
+
+
+def test_the_laser_af_region_offset_a_flat_burst_follows_is_settled_by_the_controller(monkeypatch):
+    """A flat program sends z_settle_us = 0 (StackPlan.settle_us): the one settle between a FOV's open-loop
+    laser-AF region offset and the burst's first exposure is the laser AF controller's own, which #885 adds
+    (apply_relative_offset_um waits MULTIPOINT_PIEZO_DELAY_MS with a piezo). On a base without #885 this test is
+    red: this branch must not merge before it."""
+    import control._def
+    import control.core.laser_auto_focus_controller as laf
+
+    events = []
+    monkeypatch.setattr(laf.time, "sleep", lambda seconds: events.append(("sleep", seconds)))
+    piezo = MagicMock()
+    piezo.move_relative.side_effect = lambda um: events.append(("move", um))
+    live_controller = MagicMock()
+    live_controller.microscope.config_repo.current_profile = None  # nothing cached to load
+    controller = laf.LaserAutofocusController(
+        microcontroller=MagicMock(), camera=MagicMock(), liveController=live_controller, stage=MagicMock(), piezo=piezo
+    )
+
+    controller.apply_relative_offset_um(3.0)
+
+    assert events == [("move", 3.0), ("sleep", control._def.MULTIPOINT_PIEZO_DELAY_MS / 1000)]
+
+
+def test_flat_stack_start_is_zero_and_a_piezo_start_converts():
+    flat = StackPlan.for_acquisition(nz=1, piezo_range_um=None, piezo_flip=False)
+    assert flat.start_dac(None) == 0 and flat.start_dac(12.0) == 0
+    stack = StackPlan.for_acquisition(nz=3, piezo_range_um=300, piezo_flip=False)
+    assert stack.start_dac(150.0) == piezo_um_to_dac(150.0, 300, flip=False)
+    with pytest.raises(ValueError):
+        stack.start_dac(None)
+
+
+@pytest.mark.parametrize(
+    "piezo_range_um, z_settle_us",
+    [(None, 0), (300, 0)],
+    ids=[
+        "no piezo: nothing to settle",
+        "piezo present: still nothing, the program moves nothing (the worker settles its own moves)",
+    ],
+)
+def test_build_program_emits_a_flat_none_loop_for_a_single_plane(piezo_range_um, z_settle_us):
+    program = build_program(
+        [plan(source_code=11), plan(source_code=12)],
+        n_layers=1,
+        dz_um=0,
+        stack=StackPlan.for_acquisition(nz=1, piezo_range_um=piezo_range_um, piezo_flip=False),
+        z_settle_ms=20,
+        intensity_factor=1.0,
+        camera=CAMERA,
+        wait_timeout_s=5.0,
+    )
+    assert program.loop == SeqLoopSpec(
+        stack_axis_type=StackAxisType.NONE,
+        stack_axis_id=NONE_ID,
+        dz=0,
+        n_layers=1,
+        order=Order.CHANNELS_INNER,
+        z_settle_us=z_settle_us,
+        return_to_start=False,
+    )
+    assert [c.z_offset for c in program.channels] == [0, 0]
+    program.validate()
+
+
+def test_build_program_refuses_a_flat_stack_for_more_than_one_layer():
+    with pytest.raises(ValueError, match="one layer"):
+        build_program(
+            [plan()],
+            n_layers=3,
+            dz_um=1.0,
+            stack=StackPlan.for_acquisition(nz=1, piezo_range_um=300, piezo_flip=False),
+            z_settle_ms=20,
+            intensity_factor=1.0,
+            camera=CAMERA,
+            wait_timeout_s=5.0,
+        )
+
+
+def test_a_flat_run_without_a_piezo_is_eligible():
+    assert ineligibility_reason(**eligible_kwargs(use_piezo=False, nz=1)) is None
 
 
 # --- eligibility: decided once per acquisition, and it always says WHY ---------------------------

@@ -20,13 +20,14 @@ constexpr uint32_t kReadyStuckMinUs = 1000;
 // micros() timebase require.
 constexpr uint32_t kMaxDurationUs = 0x3FFFFFFF;
 
-enum class StackAxisType : uint8_t { Stepper = 0, Piezo = 1 };
+// None: a flat program, no stack axis; n_layers 1, dz 0, no return, stack_axis_id ignored
+enum class StackAxisType : uint8_t { Stepper = 0, Piezo = 1, None = 2 };
 enum class Order : uint8_t { ChannelsInner = 0, ZInner = 1 };
 enum class TriggerMode : uint8_t { Edge = 0, Level = 1 };
 
 struct __attribute__((packed)) SeqLoop {
     uint8_t stack_axis_type;  // StackAxisType
-    uint8_t stack_axis_id;    // stepper axis id, or DAC id when Piezo
+    uint8_t stack_axis_id;    // stepper axis id, DAC id when Piezo, ignored (kNone) when None
     int32_t dz;               // usteps (stepper) or DAC LSB (piezo) per layer, signed
     uint16_t n_layers;        // >= 1
     uint8_t order;            // Order

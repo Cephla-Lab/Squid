@@ -111,6 +111,21 @@ void test_intensity_dac_on_the_piezo_stack_dac_rejected(void) {
     TEST_ASSERT_EQUAL_UINT8((uint8_t)SeqError::None, (uint8_t)validate(l, ch, cams, 1, 8, 8).error);
 }
 
+// A flat program has no stack DAC (twin of test_intensity_dac_on_the_piezo_stack_dac_rejected): the axis id
+// is ignored, so a channel's intensity DAC may carry the same number.
+void test_none_axis_accepts_an_intensity_dac_equal_to_the_ignored_axis_id(void) {
+    SeqLoop l = good_loop();
+    l.stack_axis_type = (uint8_t)StackAxisType::None;
+    l.stack_axis_id = 7;
+    l.dz = 0;
+    l.n_layers = 1;
+    l.return_to_start = 0;
+    SeqChannel ch[2] = {good_channel(), good_channel()};
+    ch[1].intensity_dac = 7;
+    SeqCameraConfig cams[1] = {cam_level()};
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)SeqError::None, (uint8_t)validate(l, ch, cams, 1, 8, 8).error);
+}
+
 void test_channel_count_bounds(void) {
     SeqLoop l = good_loop();
     l.n_channels = 0;
@@ -173,6 +188,66 @@ void test_wire_struct_sizes_are_frozen(void) {
     TEST_ASSERT_EQUAL(24, (int)sizeof(seq::SeqChannel));  // v2: + illum_lead_us + reserved
 }
 
+// --- StackAxisType::None: a flat program with no stack axis -------------------------------------
+
+static SeqLoop flat_loop() {
+    SeqLoop l = good_loop();
+    l.stack_axis_type = (uint8_t)StackAxisType::None;
+    l.stack_axis_id = kNone;
+    l.dz = 0;
+    l.n_layers = 1;
+    l.z_settle_us = 0;
+    l.return_to_start = 0;
+    return l;
+}
+
+static uint8_t validate_flat(const SeqLoop& l, SeqChannel* ch) {
+    SeqCameraConfig cams[1] = {cam_level()};
+    return (uint8_t)validate(l, ch, cams, 1, 8, 8).error;
+}
+
+void test_flat_none_axis_program_passes(void) {
+    SeqChannel ch[2] = {good_channel(), good_channel()};
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)SeqError::None, validate_flat(flat_loop(), ch));
+}
+
+void test_none_axis_ignores_the_axis_id(void) {
+    SeqLoop l = flat_loop();
+    l.stack_axis_id = 200;  // past n_axes and n_dacs: irrelevant for None
+    SeqChannel ch[2] = {good_channel(), good_channel()};
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)SeqError::None, validate_flat(l, ch));
+}
+
+void test_none_axis_rejects_more_than_one_layer(void) {
+    SeqLoop l = flat_loop();
+    l.n_layers = 2;
+    SeqChannel ch[2] = {good_channel(), good_channel()};
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)SeqError::BadStackAxis, validate_flat(l, ch));
+}
+
+void test_none_axis_rejects_a_dz(void) {
+    SeqLoop l = flat_loop();
+    l.dz = 1;
+    SeqChannel ch[2] = {good_channel(), good_channel()};
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)SeqError::BadStackAxis, validate_flat(l, ch));
+}
+
+void test_none_axis_rejects_return_to_start(void) {
+    SeqLoop l = flat_loop();
+    l.return_to_start = 1;
+    SeqChannel ch[2] = {good_channel(), good_channel()};
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)SeqError::BadStackAxis, validate_flat(l, ch));
+}
+
+void test_none_axis_rejects_a_channel_z_offset(void) {
+    SeqChannel ch[2] = {good_channel(), good_channel()};
+    ch[1].z_offset = 5;
+    SeqCameraConfig cams[1] = {cam_level()};
+    ValidationResult r = validate(flat_loop(), ch, cams, 1, 8, 8);
+    TEST_ASSERT_EQUAL_UINT8((uint8_t)SeqError::BadChannel, (uint8_t)r.error);
+    TEST_ASSERT_EQUAL_UINT8(1, r.detail);
+}
+
 int main(int, char**) {
     UNITY_BEGIN();
     RUN_TEST(test_valid_program_passes);
@@ -186,5 +261,12 @@ int main(int, char**) {
     RUN_TEST(test_ttl_channel_cameras_must_share_a_strobe_delay);
     RUN_TEST(test_error_codes_keep_their_wire_numbers);
     RUN_TEST(test_wire_struct_sizes_are_frozen);
+    RUN_TEST(test_flat_none_axis_program_passes);
+    RUN_TEST(test_none_axis_ignores_the_axis_id);
+    RUN_TEST(test_none_axis_rejects_more_than_one_layer);
+    RUN_TEST(test_none_axis_rejects_a_dz);
+    RUN_TEST(test_none_axis_rejects_return_to_start);
+    RUN_TEST(test_none_axis_rejects_a_channel_z_offset);
+    RUN_TEST(test_none_axis_accepts_an_intensity_dac_equal_to_the_ignored_axis_id);
     return UNITY_END();
 }
