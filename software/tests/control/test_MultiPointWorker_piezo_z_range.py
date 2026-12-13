@@ -38,6 +38,7 @@ def _channel(name):
 
 def _worker(piezo_at_um, piezo_z_range_um, nz=4, z_stacking_config="FROM BOTTOM"):
     w = MultiPointWorker.__new__(MultiPointWorker)
+    w._stepper_stack = None  # no stepper-sequenced stack is held
     w.z_stack_order = "CHANNEL FIRST"
     w._sequenced_bursts = []  # software-sequenced (decided once per acquisition)
     w.NZ = nz

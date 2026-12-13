@@ -82,6 +82,7 @@ class _AFStub:
         self.laser_auto_focus_controller.move_to_target.return_value = move_result
         self._laser_af_successes = 0
         self._laser_af_failures = 0
+        self._stepper_stack = None  # no stepper-sequenced stack is held
         # Only touched on the exception path:
         self.base_path = "/tmp"
         self.experiment_ID = "exp"

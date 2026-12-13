@@ -40,6 +40,12 @@ ValidationResult validate(const SeqLoop& loop, const SeqChannel* channels,
         }
         if (c.filter_wheel != kNone && c.filter_wheel >= n_axes)
             return err(SeqError::BadChannel, i);
+        // A stepper stack axis is a motor axis like a filter wheel, and PREP commands the stack
+        // move and then the filter move (seq_engine.cpp begin_prep): on the same axis the filter
+        // target would replace the layer's position.
+        if (loop.stack_axis_type == (uint8_t)StackAxisType::Stepper && c.filter_wheel != kNone &&
+            c.filter_wheel == loop.stack_axis_id)
+            return err(SeqError::BadChannel, i);
         if (c.intensity_dac != kNone && c.intensity_dac >= n_dacs)
             return err(SeqError::BadChannel, i);
         // No stack axis, nothing to offset along: a per-channel z offset would be silently ignored.

@@ -90,6 +90,7 @@ void cancel_legacy_camera_outputs();
 /***************************************************************************************************/
 extern PacketSerial joystick_packetSerial;
 
+bool host_motion_in_progress();   // a commanded move, a homing or a homing preparation is in progress on any axis
 bool panel_locked_out();   // a commanded move, a homing or a hardware sequence is in progress: the panel's input is dropped
 bool seq_running();        // sequencer/seq_bind.cpp: a hardware sequence (SEQ_RUN) is running
 void onJoystickPacketReceived(const uint8_t* buffer, size_t size);
