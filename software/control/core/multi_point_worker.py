@@ -2036,12 +2036,7 @@ class MultiPointWorker:
         if held is None:
             z_ref_mm = self.stage.get_pos().z_mm
         else:
-            moved_mm = self.stage.get_config().Z_AXIS.convert_to_real_units(counter - held.stack_start)
-            z_ref_mm = held.z_ref_mm + moved_mm
-            self._log.info(
-                f"Z was moved by {moved_mm * 1000:+.2f} um from outside the acquisition while the stage rested on "
-                f"the stack bottom; the stack reference moves with it, to {z_ref_mm:.4f} mm."
-            )
+            z_ref_mm = self._reference_of_held_stack(held, counter)
             self._stepper_stack = None  # none is held while the stage is on its way
             self.stage.move_z_to(z_ref_mm)
         self.prepare_z_stack()
@@ -2058,6 +2053,40 @@ class MultiPointWorker:
                 "return to the bottom after each burst is not fully backlash-compensated."
             )
         return stack
+
+    def _reference_of_held_stack(self, held: StepperStack, counter: int) -> float:
+        """The reference (mm) of the stack held, with the stage resting at `counter`: the one it was prepared
+        from, moved by as much as Z was moved from outside since (the focus wheel) - logged when it was."""
+        if counter == held.stack_start:
+            return held.z_ref_mm
+        moved_mm = self.stage.get_config().Z_AXIS.convert_to_real_units(counter - held.stack_start)
+        z_ref_mm = held.z_ref_mm + moved_mm
+        self._log.info(
+            f"Z was moved by {moved_mm * 1000:+.2f} um from outside the acquisition while the stage rested on "
+            f"the stack bottom; the stack reference moves with it, to {z_ref_mm:.4f} mm."
+        )
+        return z_ref_mm
+
+    def _go_up_to_held_reference(self) -> None:
+        """Before a per-FOV autofocus of a stepper-sequenced run: from the stack bottom the stage rests on, up
+        to the reference of that stack - the focus of the FOV before, where a software-sequenced run is when its
+        autofocus starts. From the bottom of a From Center stack the focus is half a stack away, which can be
+        further than a contrast autofocus searches (it would end on the edge of its search, and that edge would
+        be the next reference).
+
+        The stack stays held: a laser autofocus that fails goes back down onto its bottom (the compensated
+        return), one that succeeds gives Z a new reference. An upward move: nothing to compensate. From Bottom:
+        the reference is the bottom, nothing moves."""
+        held = self._stepper_stack
+        self.wait_till_operation_is_completed()
+        counter = self.microcontroller.get_pos()[2]
+        z_ref_mm = self._reference_of_held_stack(held, counter)
+        if counter != held.stack_start:  # moved from outside: the stack held is the one shifted by as much
+            self._stepper_stack = StepperStack(z_ref_mm=z_ref_mm, stack_start=counter)
+        if self.stage.get_config().Z_AXIS.convert_real_units_to_ustep(z_ref_mm) == counter:
+            return
+        self.stage.move_z_to(z_ref_mm)
+        self._sleep(squid.stage.utils.z_stabilization_time_s())
 
     def _return_to_stepper_stack_bottom(self, stack: StepperStack) -> None:
         """Bring the stage back onto the stack bottom, wherever a burst or a failed autofocus left it.
@@ -2130,11 +2159,15 @@ class MultiPointWorker:
                 if (
                     self.af_fov_count % Acquisition.NUMBER_OF_FOVS_PER_AF == 0
                 ) or self.autofocusController.use_focus_map:
+                    if self._stepper_stack is not None:
+                        self._go_up_to_held_reference()  # the search starts from the focus, not the stack bottom
                     self.autofocusController.autofocus()
                     self.autofocusController.wait_till_autofocus_has_completed()
                     self._stepper_stack = None  # Z has a new reference
         else:
             self._log.info("laser reflection af")
+            if self._stepper_stack is not None:
+                self._go_up_to_held_reference()  # the attempt starts from the focus, not the stack bottom
             if not self._laser_af_anchor(region_id, fov, restore_on_failure=False):
                 self._laser_af_failures += 1
                 return False

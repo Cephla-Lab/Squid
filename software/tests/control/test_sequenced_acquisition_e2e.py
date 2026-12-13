@@ -874,16 +874,24 @@ def test_three_regions_and_two_time_points_do_not_drift(sequencing_setup, monkey
 
 
 def test_with_autofocus_between_fovs_the_stack_is_prepared_again(sequencing_setup, monkeypatch):
-    """Something moved Z since the return: the reference is the new focus, and the preparation runs from it."""
+    """Something moved Z since the return: the reference is the new focus, and the preparation runs from it.
+
+    The autofocus is one with a reach, as the real one (it scans a few um around where it starts): it finds the
+    focus only within 2 um of its start, and ends on the edge of its search otherwise. The stack's half height
+    is 3 um, so started from the stack bottom it would lose the focus; it starts from the focus of the FOV
+    before."""
     from control.core.auto_focus_controller import AutoFocusController
 
     monkeypatch.setattr(control._def.Acquisition, "NUMBER_OF_FOVS_PER_AF", 1)
     focus_mm = []
+    REACH_MM = 0.002
 
     def autofocus(self, focus_map_override=False):
-        # A contrast autofocus that finds the focus 3 um higher at every FOV (the real one scans Z to find it).
-        focus_mm.append(self.stage.get_pos().z_mm if not focus_mm else focus_mm[-1] + 0.003)
-        self.stage.move_z_to(focus_mm[-1])
+        # The sample's focus is 1.5 um higher at every FOV.
+        started_mm = self.stage.get_pos().z_mm
+        focus_mm.append(started_mm if not focus_mm else focus_mm[-1] + 0.0015)
+        found_mm = min(max(focus_mm[-1], started_mm - REACH_MM), started_mm + REACH_MM)
+        self.stage.move_z_to(found_mm)
 
     monkeypatch.setattr(AutoFocusController, "autofocus", autofocus)
     runs = _record_stepper_runs(monkeypatch)
@@ -901,7 +909,7 @@ def test_with_autofocus_between_fovs_the_stack_is_prepared_again(sequencing_setu
 
     assert len(focus_mm) == 3 and len(runs) == 3
     starts = [stack_start for _, stack_start, _ in runs]
-    assert [b - a for a, b in zip(starts, starts[1:])] == [_usteps(tracker, 3.0)] * 2  # the stack follows the focus
+    assert [b - a for a, b in zip(starts, starts[1:])] == [_usteps(tracker, 1.5)] * 2  # the stack follows the focus
     assert all(counter == stack_start for counter, stack_start, _ in runs)
     assert [name for name, _ in moves].count("move_z") == 3  # prepared again at every FOV
 

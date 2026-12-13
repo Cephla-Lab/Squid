@@ -84,6 +84,7 @@ class _Stage:
         self.calls = []  # ("move_z", rel_mm) / ("move_z_to", abs_mm), in order
         self.next_move_to_raises = None
         self.next_move_to_lands_off = 0  # usteps
+        self.moves_to_land_off = []  # usteps per move_z_to call, in order (then next_move_to_lands_off)
 
     def get_config(self):
         return SimpleNamespace(Z_AXIS=Z_AXIS)
@@ -103,7 +104,8 @@ class _Stage:
         if self.next_move_to_raises is not None:
             error, self.next_move_to_raises = self.next_move_to_raises, None
             raise error
-        self.controller.z = Z_AXIS.convert_real_units_to_ustep(abs_mm) + self.next_move_to_lands_off
+        off = self.moves_to_land_off.pop(0) if self.moves_to_land_off else self.next_move_to_lands_off
+        self.controller.z = Z_AXIS.convert_real_units_to_ustep(abs_mm) + off
         self.next_move_to_lands_off = 0
 
     def z_moves(self):
@@ -118,8 +120,10 @@ class _LaserAF:
     def __init__(self, controller: _Controller):
         self.controller = controller
         self.outcomes = []
+        self.started_at = []  # the Z counter each attempt started from
 
     def move_to_target(self, target_um):
+        self.started_at.append(self.controller.z)
         succeeded, moved_usteps = self.outcomes.pop(0)
         self.controller.z += moved_usteps
         return succeeded
@@ -346,11 +350,27 @@ def test_after_z_moved_from_outside_the_stage_comes_to_the_new_bottom_from_above
     assert preparation == ("move_z", pytest.approx(-_mm(HALF_STACK_USTEPS)))  # the compensated move down
 
 
-def test_a_successful_autofocus_that_moves_nothing_still_takes_a_new_reference():
-    """The stage rests on the bottom, and the autofocus ended on that very counter: it is still a new focus,
-    so the stack is prepared again from it (a reused bottom would image half a stack too high)."""
+def test_a_per_fov_laser_autofocus_starts_from_the_focus_of_the_fov_before_not_from_the_bottom():
+    """As in a software-sequenced run, which is back on the focus after every stack: from the bottom, half a
+    stack below, the focus can be out of the autofocus's reach."""
     w = _worker(laser_af=True)
     w.laser_auto_focus_controller.outcomes = [(True, 0), (True, 0)]
+
+    w.acquire_at_position("A1", "/tmp", 0)
+    moves_after_first_fov = len(w.stage.calls)
+    w.acquire_at_position("A1", "/tmp", 1)
+
+    assert w.laser_auto_focus_controller.started_at == [START, START]
+    assert w.stage.calls[moves_after_first_fov] == ("move_z_to", pytest.approx(_mm(START)))  # up: a plain move
+    assert w.runs[1]["stack_start"] == w.runs[1]["z_when_started"] == BOTTOM
+    assert w._stepper_stack.z_ref_mm == pytest.approx(_mm(START))
+
+
+def test_a_successful_autofocus_that_ends_on_the_counter_the_stage_rested_at_still_takes_a_new_reference():
+    """The focus really is where the bottom of the stack before was: the stack is prepared from it (a reused
+    bottom would image half a stack too high)."""
+    w = _worker(laser_af=True)
+    w.laser_auto_focus_controller.outcomes = [(True, 0), (True, -HALF_STACK_USTEPS)]
 
     w.acquire_at_position("A1", "/tmp", 0)
     w.acquire_at_position("A1", "/tmp", 1)
@@ -360,22 +380,86 @@ def test_a_successful_autofocus_that_moves_nothing_still_takes_a_new_reference()
     assert w._stepper_stack.z_ref_mm == pytest.approx(_mm(BOTTOM))
 
 
-def test_a_contrast_autofocus_that_moves_nothing_still_takes_a_new_reference(monkeypatch):
-    monkeypatch.setattr(control._def.Acquisition, "NUMBER_OF_FOVS_PER_AF", 1)
+def test_a_from_bottom_stack_needs_no_move_before_the_autofocus():
+    w = _worker(laser_af=True, z_stacking_config="FROM BOTTOM")
+    w.laser_auto_focus_controller.outcomes = [(True, 0), (True, 0)]
+
+    w.acquire_at_position("A1", "/tmp", 0)
+    moves_after_first_fov = len(w.stage.calls)
+    w.acquire_at_position("A1", "/tmp", 1)
+
+    assert w.laser_auto_focus_controller.started_at == [START, START]  # the reference is the bottom
+    assert w.runs[1]["z_moves_before"] == moves_after_first_fov
+
+
+@pytest.mark.parametrize("succeeds", [True, False])
+def test_an_autofocus_after_z_was_moved_from_outside_starts_from_the_shifted_focus(succeeds):
+    w = _worker(laser_af=True)
+    w.laser_auto_focus_controller.outcomes = [(True, 0), (succeeds, 0)]
+    w.acquire_at_position("A1", "/tmp", 0)
+
+    w.microcontroller.z += 5  # the focus wheel, while the stage rests on the bottom
+    w.acquire_at_position("A1", "/tmp", 1)
+
+    assert w.laser_auto_focus_controller.started_at[1] == START + 5
+    assert w.runs[1]["stack_start"] == w.runs[1]["z_when_started"] == BOTTOM + 5
+
+
+def _contrast_af_worker(monkeypatch, fovs_per_af, focus_moves=()):
+    """A worker whose contrast autofocus, when it runs, moves Z by the next of focus_moves (usteps; 0 when the
+    list has run out). w.af_started_at: the Z counter each autofocus started from."""
+    monkeypatch.setattr(control._def.Acquisition, "NUMBER_OF_FOVS_PER_AF", fovs_per_af)
     w = _worker()
     w.do_autofocus = True
     w._autofocus_channel_name = "BF LED matrix full"
     w.objectiveStore = MagicMock()
-    w.autofocusController = MagicMock()  # it finds the focus where Z already is
+    w.autofocusController = MagicMock()
+    w.af_started_at = []
+    pending = list(focus_moves)
+
+    def autofocus():
+        w.af_started_at.append(w.microcontroller.z)
+        w.microcontroller.z += pending.pop(0) if pending else 0
+
+    w.autofocusController.autofocus.side_effect = autofocus
+    return w
+
+
+def test_a_contrast_autofocus_starts_from_the_focus_of_the_fov_before_not_from_the_bottom(monkeypatch):
+    """Its search reaches a few um around where it starts: from the bottom of a tall From Center stack the
+    focus would be outside it, and the edge of the search would become the next reference."""
+    w = _contrast_af_worker(monkeypatch, fovs_per_af=1)
 
     w.acquire_at_position("A1", "/tmp", 0)
     w.acquire_at_position("A1", "/tmp", 1)
 
-    assert w.autofocusController.autofocus.call_count == 2
+    assert w.af_started_at == [START, START]
+    assert [run["stack_start"] for run in w.runs] == [BOTTOM, BOTTOM]
+    assert all(run["z_when_started"] == BOTTOM for run in w.runs)
+
+
+def test_a_contrast_autofocus_that_ends_on_the_counter_the_stage_rested_at_still_takes_a_new_reference(monkeypatch):
+    w = _contrast_af_worker(monkeypatch, fovs_per_af=1, focus_moves=[0, -HALF_STACK_USTEPS])
+
+    w.acquire_at_position("A1", "/tmp", 0)
+    w.acquire_at_position("A1", "/tmp", 1)
+
     assert [run["stack_start"] for run in w.runs] == [BOTTOM, BOTTOM - HALF_STACK_USTEPS]
 
 
-def test_a_failed_laser_autofocus_that_moved_nothing_keeps_the_bottom():
+def test_a_fov_whose_contrast_autofocus_is_not_due_stays_on_the_bottom(monkeypatch):
+    w = _contrast_af_worker(monkeypatch, fovs_per_af=1000)  # it runs at the first FOV only
+
+    w.acquire_at_position("A1", "/tmp", 0)
+    moves_after_first_fov = len(w.stage.calls)
+    w.acquire_at_position("A1", "/tmp", 1)
+
+    assert w.af_started_at == [START]
+    assert w.runs[1]["z_moves_before"] == moves_after_first_fov  # no move up, no preparation
+    assert w.runs[1]["stack_start"] == BOTTOM
+
+
+def test_a_failed_laser_autofocus_that_moved_nothing_keeps_the_stack():
     w = _worker(laser_af=True)
     w.laser_auto_focus_controller.outcomes = [(True, 0), (False, 0)]
 
@@ -383,8 +467,13 @@ def test_a_failed_laser_autofocus_that_moved_nothing_keeps_the_bottom():
     moves_after_first_fov = len(w.stage.calls)
     w.acquire_at_position("A1", "/tmp", 1)
 
-    assert w.runs[1]["z_moves_before"] == moves_after_first_fov  # no preparation, no return: nothing moved
-    assert w.runs[1]["stack_start"] == w.runs[0]["stack_start"]
+    # Up to the focus for the attempt, and back down onto the bottom held (compensated): no new preparation.
+    assert w.stage.calls[moves_after_first_fov:][:2] == [
+        ("move_z_to", pytest.approx(_mm(START))),
+        ("move_z_to", pytest.approx(_mm(BOTTOM))),
+    ]
+    assert w.runs[1]["z_moves_before"] == moves_after_first_fov + 2
+    assert w.runs[1]["stack_start"] == w.runs[1]["z_when_started"] == w.runs[0]["stack_start"]
 
 
 def test_a_failed_laser_autofocus_after_a_partial_move_goes_back_to_the_bottom():
@@ -395,9 +484,11 @@ def test_a_failed_laser_autofocus_after_a_partial_move_goes_back_to_the_bottom()
     moves_after_first_fov = len(w.stage.calls)
     w.acquire_at_position("A1", "/tmp", 1)
 
-    # One compensated move back to the held bottom, and the burst starts there: no new reference 3 um up.
-    assert w.stage.calls[moves_after_first_fov] == ("move_z_to", pytest.approx(_mm(BOTTOM)))
-    assert w.runs[1]["z_moves_before"] == moves_after_first_fov + 1
+    # From the focus the attempt started at, one compensated move back to the held bottom, and the burst
+    # starts there: no new reference 3 um up.
+    assert w.laser_auto_focus_controller.started_at[1] == START
+    assert w.stage.calls[moves_after_first_fov + 1] == ("move_z_to", pytest.approx(_mm(BOTTOM)))
+    assert w.runs[1]["z_moves_before"] == moves_after_first_fov + 2
     assert w.runs[1]["stack_start"] == w.runs[1]["z_when_started"] == BOTTOM
 
 
@@ -543,7 +634,7 @@ def test_a_failed_return_after_a_failed_autofocus_stops_the_acquisition():
     w = _worker(laser_af=True)
     w.laser_auto_focus_controller.outcomes = [(True, 0), (False, 32)]
     w.acquire_at_position("A1", "/tmp", 0)
-    w.stage.next_move_to_lands_off = 1
+    w.stage.moves_to_land_off = [0, 1]  # the move up to the focus is fine; the return lands one microstep off
 
     w.acquire_at_position("A1", "/tmp", 1)
 
