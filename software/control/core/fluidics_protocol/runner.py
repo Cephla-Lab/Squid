@@ -283,7 +283,10 @@ class ProtocolRunner:
                 self._pause_gate()
                 if self._abort_run_requested.is_set():
                     return "stopped"
-                attempt = self._begin_attempt(step)
+                # a resumed fluidics step records where it resumes in the same write as its new attempt
+                attempt = self._begin_attempt(
+                    step, sequence=resume_position if isinstance(step, FluidicsStep) else None
+                )
                 if isinstance(step, FluidicsStep):
                     result = self._run_fluidics_step(step, attempt, resume_position)
                 else:
@@ -543,6 +546,12 @@ class ProtocolRunner:
         last = record.attempts[-1] if record.attempts else None
         not_started = cursor.attempt == 0 and (last is None or last.outcome is not None)
         was_running = last is not None and last.outcome is None
+        # Where a fluidics step can resume: an attempt that ended (failed, stopped) saved the position in flight with its
+        # end, which can be newer than the cursor's last started position; one that was running has only the cursor.
+        resume_at = None
+        if isinstance(step, FluidicsStep) and not not_started:
+            ended_at_position = last.ended_position if last is not None and last.outcome is not None else None
+            resume_at = ended_at_position if ended_at_position is not None else cursor.sequence
         if was_running:
             last.outcome = "error"
             last.message = "The GUI stopped while this attempt was running"
@@ -570,9 +579,9 @@ class ProtocolRunner:
                 )
                 + ". Pump and valve state is unknown - check before continuing."
             ),
-            resume_position=cursor.sequence if isinstance(step, FluidicsStep) else None,
+            resume_position=resume_at,
             tec_before=self._manifest.tec,
-            can_resume=isinstance(step, FluidicsStep) and cursor.sequence is not None,
+            can_resume=resume_at is not None,
             # held for its errors when the GUI stopped (the acceptance not saved yet): the choice stays the person's
             can_accept=isinstance(step, ImagingStep) and last is not None and last.outcome == "completed_with_errors",
         )
@@ -600,14 +609,14 @@ class ProtocolRunner:
     def _row_indices(step) -> list:
         return list(step.row_indices) if isinstance(step, FluidicsStep) else [step.row_index]
 
-    def _begin_attempt(self, step) -> int:
+    def _begin_attempt(self, step, sequence: Optional[int] = None) -> int:
         with self._lock:
             record = self._manifest.steps[step.index]
             attempt = len(record.attempts) + 1
             record.attempts.append(AttemptRecord(attempt=attempt, started_at=time.time()))
             record.skipped = record.accepted = False  # this attempt decides now
             self._current_step, self._current_attempt = step.index, attempt
-            self._manifest.cursor = RunCursor(step=step.index, attempt=attempt, sequence=None)
+            self._manifest.cursor = RunCursor(step=step.index, attempt=attempt, sequence=sequence)
             self._tec_before = self._safe(self._fluidics.tec_state, "reading the TEC state")
             self._manifest.tec = self._tec_before
             self._save()

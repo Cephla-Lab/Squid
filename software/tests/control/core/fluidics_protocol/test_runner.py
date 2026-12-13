@@ -470,6 +470,40 @@ def test_accept_is_saved_with_the_cursor_move_and_reoffered_when_not_saved(tmp_p
     assert recovered.wait(10) and recovered.outcome == "finished" and imaging2.requests == []
 
 
+def test_recovery_resumes_from_where_the_failed_attempt_ended(tmp_path, monkeypatch):
+    # A fault at the 2nd sequence of R01's 2-row step, saved with the attempt's end (ended_position=1) before any poll
+    # moved the cursor's last started position past 0. Reopened while held: Resume offers sequence 2, not 1.
+    written = _every_manifest_written(monkeypatch)
+    runner, fluidics, imaging, run_dir = _runner(
+        tmp_path, fluidics=FakeFluidicsPort(script=[("finished",), ("failed", 1, "boom")])
+    )
+    runner.start()
+    assert _held(runner)
+    held = next(m for m in written if m.status == "held").model_copy(deep=True)
+    runner.hold_action(HoldAction.END)
+    assert runner.wait(10)
+    held.cursor.sequence = 0  # the last started position the cursor saw
+    held.pid, held.status = 2**22 - 7, "held"
+    recovered, fluidics2, imaging2 = _reopen(tmp_path, run_dir, held)
+    assert _held(recovered)
+    assert recovered.hold.step_index == 1 and recovered.hold.can_resume and recovered.hold.resume_position == 1
+    recovered.hold_action(HoldAction.END)
+    assert recovered.wait(10)
+
+
+def test_a_resumed_attempt_saves_its_resume_position_with_the_attempt(tmp_path, monkeypatch):
+    written = _every_manifest_written(monkeypatch)
+    runner, fluidics, imaging, run_dir = _runner(
+        tmp_path, fluidics=FakeFluidicsPort(script=[("finished",), ("failed", 1, "boom")])
+    )
+    runner.start()
+    assert _held(runner)
+    runner.hold_action(HoldAction.RESUME)
+    assert runner.wait(10) and runner.outcome == "finished"
+    begun = next(m for m in written if len(m.steps[1].attempts) == 2)  # the write that added the resumed attempt
+    assert (begun.cursor.step, begun.cursor.attempt, begun.cursor.sequence) == (1, 2, 1)
+
+
 def test_held_at_is_recorded_once_in_the_manifest_and_survives_a_crash_while_held(tmp_path):
     # When the run went HELD is kept in run_manifest.json: the HELD panel, the control server and the watchdog
     # all read that one value, and a GUI restart (crash recovery) keeps it.
