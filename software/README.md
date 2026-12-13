@@ -171,6 +171,10 @@ python3 main_hcs.py --simulation
 ```
 On Windows, use `py -3.12` (or `py`, if the setup script said it runs Python 3.12) in place of `python3`.
 
+With `--simulation` every device is simulated or left out, whatever the machine .ini enables (a Prior stage is replaced by the simulated stage), and opening a serial/USB device while the microscope is built raises an error.
+
+To load a specific machine .ini instead of the `configuration*.ini` in the software folder, set `SQUID_MACHINE_CONFIG=/path/to/configuration.ini`. The test suite does this itself: it loads a hardware-free copy of `configurations/configuration_Squid+.ini`, never the machine .ini in the software folder, and fails any test that opens a real serial/USB device (see `tests/hardware_safety.py`).
+
 ### Appearance
 **Settings > Appearance** offers two looks: **Classic** (the default) and **Dark**. Switching between them takes effect after a restart. The choice is saved in the machine `.ini` as `ui_theme` under `[GENERAL]` (`classic` or `dark`). Developers adding GUI code should read [docs/ui-theme.md](docs/ui-theme.md) for the colour rules every theme relies on.
 

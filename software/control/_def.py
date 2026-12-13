@@ -1998,7 +1998,23 @@ except FileNotFoundError:
 
 UI_THEME = "classic"  # [GENERAL] ui_theme: "classic" or "dark"
 
-config_files = glob.glob("." + "/" + "configuration*.ini")
+# SQUID_MACHINE_CONFIG names the machine .ini to load, bypassing the ./configuration*.ini search and the
+# cache/config_file_path.txt record (which it neither reads nor writes). The test suite sets it to a
+# hardware-free test config: under pytest, loading whatever machine .ini sits in software/ is refused,
+# since on a rig PC that is the rig's own config and it describes real hardware.
+_MACHINE_CONFIG_FROM_ENV = os.environ.get("SQUID_MACHINE_CONFIG") or None
+if _MACHINE_CONFIG_FROM_ENV is not None:
+    if not os.path.isfile(_MACHINE_CONFIG_FROM_ENV):
+        raise FileNotFoundError(f"SQUID_MACHINE_CONFIG={_MACHINE_CONFIG_FROM_ENV!r} is not a file")
+    config_files = [_MACHINE_CONFIG_FROM_ENV]
+elif "pytest" in sys.modules:
+    raise RuntimeError(
+        "control._def was imported under pytest without SQUID_MACHINE_CONFIG. Tests must not load the machine "
+        ".ini in software/ (on a rig PC it describes real hardware); tests/conftest.py sets SQUID_MACHINE_CONFIG "
+        "to a hardware-free test config before anything imports control._def."
+    )
+else:
+    config_files = glob.glob("." + "/" + "configuration*.ini")
 if config_files:
     if len(config_files) > 1:
         if CACHED_CONFIG_FILE_PATH in config_files:
@@ -2043,8 +2059,9 @@ if config_files:
         LASER_ENGINE, LASER_ENGINE_SN, USE_SQUID_LASER_ENGINE, SQUID_LASER_ENGINE_SN
     )
 
-    with open("cache/config_file_path.txt", "w") as file:
-        file.write(config_files[0])
+    if _MACHINE_CONFIG_FROM_ENV is None:
+        with open("cache/config_file_path.txt", "w") as file:
+            file.write(config_files[0])
     CACHED_CONFIG_FILE_PATH = config_files[0]
 else:
     log.warning("configuration*.ini file not found, defaulting to legacy configuration")

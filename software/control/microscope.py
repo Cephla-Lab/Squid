@@ -48,6 +48,7 @@ import control.squid_laser_engine as squid_laser_engine
 import squid.camera.utils
 import squid.config
 import squid.filter_wheel_controller.utils
+import squid.hardware_guard
 import squid.logging
 import squid.stage.cephla
 import squid.stage.lift
@@ -329,7 +330,12 @@ class MicroscopeAddons:
         sci_microscopy_led_array = None
         if control._def.SUPPORT_SCIMICROSCOPY_LED_ARRAY:
             # to do: add error handling
-            sci_microscopy_led_array = serial_peripherals.SciMicroscopyLEDArray(
+            led_array_cls = (
+                serial_peripherals.SciMicroscopyLEDArray
+                if not simulated
+                else serial_peripherals.SciMicroscopyLEDArray_Simulation
+            )
+            sci_microscopy_led_array = led_array_cls(
                 control._def.SCIMICROSCOPY_LED_ARRAY_SN,
                 control._def.SCIMICROSCOPY_LED_ARRAY_DISTANCE,
                 control._def.SCIMICROSCOPY_LED_ARRAY_TURN_ON_DELAY,
@@ -467,13 +473,30 @@ class Microscope:
         skip_init: bool = False,
         confirm_objective_lowered: Optional[Callable[[bool], bool]] = None,
     ) -> "Microscope":
+        """Build the microscope the machine config describes.
+
+        simulated=True builds it with no real hardware at all, whatever the machine config enables: every device
+        is a simulation or is left out, and while it is built (and prepared for use) any attempt to open a
+        serial/USB device raises squid.hardware_guard.RealHardwareForbidden.
+        """
+        if not simulated:
+            return Microscope._build_from_global_config(False, skip_init, confirm_objective_lowered)
+        with squid.hardware_guard.forbid_real_hardware("this is a simulated microscope (simulated=True)"):
+            return Microscope._build_from_global_config(True, skip_init, confirm_objective_lowered)
+
+    @staticmethod
+    def _build_from_global_config(
+        simulated: bool,
+        skip_init: bool,
+        confirm_objective_lowered: Optional[Callable[[bool], bool]],
+    ) -> "Microscope":
         low_level_devices = LowLevelDrivers.build_from_global_config(simulated, skip_init=skip_init)
 
         # Per-component simulation for camera
         camera_simulated = _should_simulate(simulated, control._def.SIMULATE_CAMERA)
 
         stage_config = squid.config.get_stage_config()
-        if control._def.USE_PRIOR_STAGE:
+        if control._def.USE_PRIOR_STAGE and not simulated:
             stage = PriorStage(
                 sn=control._def.PRIOR_STAGE_SN,
                 stage_config=stage_config,
@@ -484,6 +507,12 @@ class Microscope:
                 acceleration_limit=control._def.PRIOR_STAGE_ACCELERATION_LIMIT,
             )
         else:
+            if control._def.USE_PRIOR_STAGE:
+                # There is no Prior simulator: a simulated microscope must never open the Prior port (a
+                # "simulated" instance built from a rig's ini once opened the live stage's port and sent it
+                # its start-up commands). Stand in with the Cephla stage on the simulated microcontroller,
+                # which keeps positions and limits from the same stage config.
+                _log.info("Simulated microscope: using the simulated stage in place of the Prior stage")
             if low_level_devices.microcontroller is None:
                 raise ValueError("For a cephla stage microscope, you must provide a microcontroller.")
             stage = CephlaStage(low_level_devices.microcontroller, stage_config)
