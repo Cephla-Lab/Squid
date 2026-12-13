@@ -3,6 +3,7 @@ software-sequenced one does - same count, same order, same z / channel / file id
 real MultiPointWorker, the simulated controller's sequencer and the simulated camera."""
 
 import json
+import multiprocessing
 import os
 import threading
 import xml.etree.ElementTree as ET
@@ -12,6 +13,7 @@ import pandas as pd
 import pytest
 
 import control._def
+import control.core.job_processing as job_processing
 import control.core.live_controller
 import control.core.multi_point_worker as multi_point_worker
 import control.microcontroller
@@ -1163,12 +1165,29 @@ def test_the_ome_z_spacing_is_the_quantized_step_and_the_parameters_keep_the_req
 
 def test_the_zarr_z_scale_is_the_quantized_step(sequencing_setup, monkeypatch):
     monkeypatch.setattr(control._def, "FILE_SAVING_OPTION", control._def.FileSavingOption.ZARR_V3)
+    # What every frame's saving job is handed, in this process, before it goes to the saving process.
+    z_steps_handed_over = []
+    dispatch = job_processing.JobRunner.dispatch
+
+    def recorded_dispatch(self, job):
+        dispatch(self, job)
+        if isinstance(job, job_processing.SaveZarrJob):
+            z_steps_handed_over.append(job.zarr_writer_info.z_step_um)
+
+    monkeypatch.setattr(job_processing.JobRunner, "dispatch", recorded_dispatch)
 
     tracker, status, _ = run_acquisition(
         FLUORESCENCE, sequenced=True, monkeypatch=monkeypatch, dz_um=REQUESTED_UM, **STEPPER
     )
 
     assert status.frames_fired == NZ * len(FLUORESCENCE)
+    assert len(z_steps_handed_over) == NZ * len(FLUORESCENCE)
+    assert z_steps_handed_over == pytest.approx([QUANTIZED_UM] * len(z_steps_handed_over))
+    if multiprocessing.get_start_method() == "fork":
+        # The saving process is a fork of this one, and tensorstore aborts in a forked child once the parent
+        # has used it (the Zarr writer's own tests, when they ran earlier in this process). What the files
+        # say for a given z step is those tests' subject; here it is checked where the process is spawned.
+        return
     z_scales = []
     for name in tracker.files:
         if os.path.basename(name) != "zarr.json":

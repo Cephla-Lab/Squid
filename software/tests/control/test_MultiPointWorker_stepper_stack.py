@@ -15,6 +15,7 @@ import pytest
 import control._def
 import squid.abc
 from control._def import AXIS
+from control.core.job_processing import AcquisitionInfo, ZarrWriterInfo
 from control.core.multi_point_worker import MultiPointWorker
 from control.core.sequenced_acquisition import (
     ChannelPlan,
@@ -732,6 +733,59 @@ def test_the_floor_warning_uses_the_stages_own_overshoot():
 
 
 # --- metadata -----------------------------------------------------------------------------------------
+
+
+def test_the_quantized_spacing_is_handed_to_every_saving_process_for_ome_tiff_and_zarr():
+    """The job runners were given the requested spacing when they were made, before it was known that the run
+    is stepper-sequenced."""
+    w = _worker()
+    w._physical_size_z_um = 1.4
+    w.acquisition_info = AcquisitionInfo(
+        total_time_points=1,
+        total_z_levels=NZ,
+        total_channels=1,
+        channel_names=["A"],
+        experiment_path="/tmp",
+        time_increment_s=0.0,
+        physical_size_z_um=1.4,
+        physical_size_x_um=0.3,
+        physical_size_y_um=0.3,
+    )
+    w._zarr_writer_info = ZarrWriterInfo(base_path="/tmp", t_size=1, c_size=1, z_size=NZ, z_step_um=1.4)
+    runner, other_runner = MagicMock(), MagicMock()
+    w._job_runners = [("save", runner), ("no process", None), ("view", other_runner)]
+
+    w._record_stepper_z_spacing(1.40625)
+
+    assert w._physical_size_z_um == 1.40625
+    for each in (runner, other_runner):
+        (info,), _ = each.set_acquisition_info.call_args
+        (zarr_info,), _ = each.set_zarr_writer_info.call_args
+        assert (info.physical_size_z_um, zarr_info.z_step_um) == (1.40625, 1.40625)
+        assert (info.total_z_levels, info.physical_size_x_um, zarr_info.z_size) == (NZ, 0.3, NZ)  # the rest is kept
+
+
+def test_the_quantized_spacing_without_zarr_saving_touches_only_the_ome_info():
+    w = _worker()
+    w.acquisition_info = AcquisitionInfo(
+        total_time_points=1,
+        total_z_levels=NZ,
+        total_channels=1,
+        channel_names=["A"],
+        experiment_path="/tmp",
+        time_increment_s=0.0,
+        physical_size_z_um=1.4,
+        physical_size_x_um=0.3,
+        physical_size_y_um=0.3,
+    )
+    w._zarr_writer_info = None
+    runner = MagicMock()
+    w._job_runners = [("save", runner)]
+
+    w._record_stepper_z_spacing(1.40625)
+
+    assert runner.set_acquisition_info.call_args[0][0].physical_size_z_um == 1.40625
+    runner.set_zarr_writer_info.assert_not_called()
 
 
 def test_each_plane_is_recorded_at_the_controllers_own_target_and_without_a_piezo_z():
