@@ -35,8 +35,10 @@ class Hold:
     tec_before: Optional[TecState]  # TEC targets/output before the step (offer "restore" on resume)
     can_resume: bool
     can_accept: bool
-    # what failed when the runner made the system safe for this hold (empty: nothing reported a failure)
+    # what failed when the system was made safe for this hold (empty: nothing reported a failure)
     safe_failures: List[str] = field(default_factory=list)
+    # False when nothing made the system safe for this hold (a fluidics step that never started): state unknown
+    made_safe: bool = True
 
 
 @dataclass(frozen=True)

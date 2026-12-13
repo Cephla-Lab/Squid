@@ -13,6 +13,17 @@ from control.models.fluidics_run import TecState
 
 _log = squid.logging.get_logger(__name__)
 
+# The library's run ends early by making the rig safe; what it could not switch off it appends to the run's message
+# (fluidics.experiment_worker._end_early). The runner shows that part as an unsafe hold, never as "made safe".
+UNSAFE_PREFIX = "Making the rig safe failed: "
+
+
+def safe_failures(message: Optional[str]) -> List[str]:
+    """The library's make_safe failures named in a run's end message ([] when it names none)."""
+    if not message or UNSAFE_PREFIX not in message:
+        return []
+    return [part.strip() for part in message.split(UNSAFE_PREFIX, 1)[1].split("; ") if part.strip()]
+
 
 class LibraryTicket:
     """One library run. RunEnded is copied on the library's job thread (fields + usage rows) and an Event
@@ -43,6 +54,7 @@ class LibraryTicket:
                 position=event.position,
                 run_id=event.run_id,
                 reagent_used_ul=usage,
+                safe_failures=safe_failures(event.message),
             )
             self._ended.set()
 

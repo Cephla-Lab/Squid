@@ -481,8 +481,12 @@ class FluidicsProtocolWidget(QFrame):
             message.setWordWrap(True)
             theme.set_role(message, "alert")
             self.held_layout.addWidget(message)
-        if hold.safe_failures:
-            unsafe = QLabel("Making the system safe failed: " + "; ".join(hold.safe_failures) + " - check the rig")
+        if hold.safe_failures or not hold.made_safe:
+            unsafe = QLabel(
+                "Making the system safe failed: " + "; ".join(hold.safe_failures) + " - check the rig"
+                if hold.safe_failures
+                else "The step did not start, so nothing was switched off: pump and TEC are as they were - check the rig"
+            )
             unsafe.setWordWrap(True)
             theme.set_role(unsafe, "alert-bold")
             self.held_layout.addWidget(unsafe)

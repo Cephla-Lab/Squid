@@ -9,7 +9,7 @@ only writer of run_manifest.json, and never opens a dialog - the GUI adapts its 
 import os
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List, Optional, Tuple
 
@@ -68,6 +68,8 @@ class _StepResult:
     message: Optional[str] = None
     resume_position: Optional[int] = None
     can_accept: bool = False
+    safe_failures: List[str] = field(default_factory=list)  # a fluidics run that ended early: what it left unsafe
+    made_safe: bool = True  # False: the step never started, so nothing made the system safe
 
 
 class ProtocolRunner:
@@ -290,8 +292,9 @@ class ProtocolRunner:
                     continue
                 if self._abort_run_requested.is_set():
                     return "stopped"
-                # The library makes itself safe when a fluidics run ends early; imaging-side holds must do it here.
-                safe_failures = self._make_safe() if isinstance(step, ImagingStep) else []
+                # The library makes itself safe when a fluidics run ends early (and reports what failed); imaging-side
+                # holds must do it here.
+                safe_failures = self._make_safe() if isinstance(step, ImagingStep) else result.safe_failures
                 pending_hold = Hold(
                     step_index=step.index,
                     attempt=attempt,
@@ -303,6 +306,7 @@ class ProtocolRunner:
                     can_resume=isinstance(step, FluidicsStep) and result.resume_position is not None,
                     can_accept=result.can_accept,
                     safe_failures=safe_failures,
+                    made_safe=result.made_safe or isinstance(step, ImagingStep),
                 )
 
             action, restore_tec = self._enter_hold(pending_hold)
@@ -338,7 +342,7 @@ class ProtocolRunner:
         except Exception as e:  # a refused/failed launch holds like everything else
             self._log.error(f"Fluidics step {step.label} could not start: {e}")
             self._end_attempt(step, attempt, "failed_to_start", str(e))
-            return _StepResult(ok=False, outcome="failed_to_start", message=str(e))
+            return _StepResult(ok=False, outcome="failed_to_start", message=str(e), made_safe=False)
         # _active stays set if the drive raises, so _run's crash handler can abort it; cleared on a clean return.
         self._active = ticket
         outcome = self._drive_fluidics(ticket, step, offset, len(plan))
@@ -361,6 +365,7 @@ class ProtocolRunner:
             outcome=outcome.outcome,
             message=outcome.message,
             resume_position=position if position is not None else 0,
+            safe_failures=list(outcome.safe_failures),
         )
 
     def _drive_fluidics(self, ticket, step: FluidicsStep, offset: int, total: int) -> FluidicsOutcome:

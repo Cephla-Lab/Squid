@@ -326,6 +326,30 @@ def test_a_hold_records_a_make_safe_that_raised(tmp_path):
     assert runner.wait(10)
 
 
+def test_a_fluidics_hold_carries_what_the_library_could_not_make_safe(tmp_path):
+    fault = (
+        "failed",
+        0,
+        "Flow fault Making the rig safe failed: TEC channel 1 not answering",
+        ["TEC channel 1 not answering"],
+    )
+    runner, fluidics, imaging, run_dir = _runner(tmp_path, fluidics=FakeFluidicsPort(script=[fault]))
+    runner.start()
+    assert _held(runner)
+    assert runner.hold.safe_failures == ["TEC channel 1 not answering"] and runner.hold.made_safe
+    runner.hold_action(HoldAction.END)
+    assert runner.wait(10)
+
+
+def test_a_fluidics_step_that_never_started_is_not_called_safe(tmp_path):
+    runner, fluidics, imaging, run_dir = _runner(tmp_path, fluidics=FakeFluidicsPort(script=[("raise",)]))
+    runner.start()
+    assert _held(runner)
+    assert runner.hold.reason == "failed_to_start" and not runner.hold.made_safe and runner.hold.safe_failures == []
+    runner.hold_action(HoldAction.END)
+    assert runner.wait(10)
+
+
 def test_crash_recovery_starts_held_at_the_cursor_and_resumes_the_tail(tmp_path):
     # A first run "crashes" mid-R01 fluidics: reproduce its manifest with a dead pid.
     runner, fluidics, imaging, run_dir = _runner(tmp_path)

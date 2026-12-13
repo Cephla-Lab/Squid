@@ -499,6 +499,20 @@ def test_the_held_panel_says_when_making_the_system_safe_failed(qtbot, widget):
     assert wait_until(lambda: w.runner.outcome == "stopped", timeout=15)
 
 
+def test_the_held_panel_never_calls_a_step_that_did_not_start_safe(qtbot, widget):
+    from qtpy.QtWidgets import QLabel
+
+    w = widget[0]
+    w.set_fluidics_port(FakeFluidicsPort(script=[("raise",)]))
+    w.start_run()
+    qtbot.waitUntil(lambda: not w.held_box.isHidden() or w.runner.outcome is not None, timeout=15000)
+    labels = [label.text() for label in w.held_box.findChildren(QLabel)]
+    assert any("nothing was switched off" in text for text in labels)
+    assert not any("made safe" in text or "TEC output OFF" in text for text in labels)
+    w.runner.hold_action(protocol_widget_module.HoldAction.END)
+    assert wait_until(lambda: w.runner.outcome == "stopped", timeout=15)
+
+
 def test_after_a_gui_restart_the_held_panel_counts_from_when_the_run_went_held(qtbot, widget):
     # The run went HELD at 01:55 and the GUI was restarted at 09:27: the panel reads the manifest's held_at,
     # not the time the reopened run's panel appeared.
