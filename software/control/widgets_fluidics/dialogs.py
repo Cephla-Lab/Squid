@@ -200,6 +200,8 @@ class RecoveryDialog(QDialog):
         if cursor.step is not None and 0 <= cursor.step < len(manifest.steps):
             record = manifest.steps[cursor.step]
             step_line = f"step {cursor.step + 1}/{len(manifest.steps)} ({record.kind} {record.label})"
+        elif cursor.step is None and any(record.attempts for record in manifest.steps):
+            step_line = "its end: every step had finished (opening it closes the run)"
         heartbeat = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(manifest.heartbeat_at))
         layout = QVBoxLayout()
         layout.addWidget(QLabel(f"Run '{manifest.run_name}' was {manifest.status.upper()} at {step_line}."))

@@ -3,7 +3,7 @@ import os
 import pytest
 
 from control.models.fluidics_protocol import ProtocolFile
-from control.models.fluidics_run import RunCursor, RunManifest, StepRecord
+from control.models.fluidics_run import AttemptRecord, RunCursor, RunManifest, StepRecord
 from control.widgets_fluidics.dialogs import AddRoundsDialog, PreflightDialog, RecoveryDialog
 
 
@@ -118,6 +118,25 @@ def test_recovery_dialog_names_the_cursor_step(qtbot):
     qtbot.addWidget(dialog)
     texts = " ".join(label.text() for label in dialog.findChildren(type(dialog.layout().itemAt(0).widget())))
     assert "step 2/2" in texts and "liver" in texts
+
+
+def test_recovery_dialog_says_when_every_step_had_finished(qtbot):
+    # cleared past the last step, the end not saved yet: opening it closes the run (runner._recovery_index)
+    done = AttemptRecord(attempt=1, outcome="finished")
+    manifest = RunManifest(
+        run_name="liver",
+        run_dir="/data/liver_x",
+        status="running",
+        cursor=RunCursor(step=None, attempt=0),
+        steps=[StepRecord(index=0, kind="fluidics", round="setup", label="setup", row_indices=[0], attempts=[done])],
+        pid=os.getpid(),
+        heartbeat_at=1725100000.0,
+        started_at=1725090000.0,
+    )
+    dialog = RecoveryDialog(manifest)
+    qtbot.addWidget(dialog)
+    texts = " ".join(label.text() for label in dialog.findChildren(type(dialog.layout().itemAt(0).widget())))
+    assert "every step had finished" in texts
 
 
 def test_quick_op_calls_priming_or_clean_up_with_use_ports(qtbot, fluidics_config_path):
