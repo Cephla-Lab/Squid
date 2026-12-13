@@ -286,6 +286,46 @@ def test_restore_tec_on_resume(tmp_path):
     assert runner.wait(10) and fluidics.restored == [tec]
 
 
+def test_ending_a_held_run_never_turns_the_tec_back_on(tmp_path):
+    # The hold made the system safe (TEC output off). Ending the run keeps it that way, even with "restore" asked:
+    # restoring belongs to going on, never to the end.
+    tec = TecState(targets=[37.0, 37.0], output_enabled=[True, True])
+    fluidics = FakeFluidicsPort(script=[("failed", 0, "temperature timeout")], tec=tec)
+    runner, fluidics, imaging, run_dir = _runner(tmp_path, fluidics=fluidics)
+    runner.start()
+    assert _held(runner)
+    runner.hold_action(HoldAction.END, restore_tec=True)
+    assert runner.wait(10) and runner.outcome == "stopped" and fluidics.restored == []
+
+
+def test_a_hold_says_when_making_the_system_safe_failed(tmp_path):
+    imaging = FakeImagingPort(script=["error", "completed"])
+    fluidics = FakeFluidicsPort()
+    fluidics.make_safe = lambda: [RuntimeError("syringe pump did not answer")]
+    runner, fluidics, imaging, run_dir = _runner(tmp_path, fluidics=fluidics, imaging=imaging)
+    runner.start()
+    assert _held(runner)
+    assert runner.hold.kind == "imaging" and runner.hold.safe_failures == ["syringe pump did not answer"]
+    runner.hold_action(HoldAction.END)
+    assert runner.wait(10)
+
+
+def test_a_hold_records_a_make_safe_that_raised(tmp_path):
+    imaging = FakeImagingPort(script=["error"])
+    fluidics = FakeFluidicsPort()
+
+    def boom():
+        raise OSError("port closed")
+
+    fluidics.make_safe = boom
+    runner, fluidics, imaging, run_dir = _runner(tmp_path, fluidics=fluidics, imaging=imaging)
+    runner.start()
+    assert _held(runner)
+    assert runner.hold.safe_failures == ["port closed"]
+    runner.hold_action(HoldAction.END)
+    assert runner.wait(10)
+
+
 def test_crash_recovery_starts_held_at_the_cursor_and_resumes_the_tail(tmp_path):
     # A first run "crashes" mid-R01 fluidics: reproduce its manifest with a dead pid.
     runner, fluidics, imaging, run_dir = _runner(tmp_path)
