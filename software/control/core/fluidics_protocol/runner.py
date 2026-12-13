@@ -45,7 +45,7 @@ from control.models.fluidics_protocol import (
 )
 from control.models.fluidics_run import AttemptRecord, RunCursor, RunManifest, StepRecord, TecState
 
-_OK_IMAGING = ("completed",)
+_OK_IMAGING = manifest_io.STEP_DONE_OUTCOMES["imaging"]
 
 
 @dataclass(frozen=True)
@@ -317,9 +317,11 @@ class ProtocolRunner:
             if action is HoldAction.END:
                 return "stopped"
             if action in (HoldAction.SKIP, HoldAction.ACCEPT):
-                if action is HoldAction.SKIP:
-                    with self._lock:
+                with self._lock:  # saved with the cursor move below: a reopened run sees both or neither
+                    if action is HoldAction.SKIP:
                         self._manifest.steps[step.index].skipped = True
+                    else:
+                        self._manifest.steps[step.index].accepted = True
                 index += 1
                 self._advance_cursor(index)
                 continue
@@ -349,11 +351,17 @@ class ProtocolRunner:
         outcome = self._drive_fluidics(ticket, step, offset, len(plan))
         self._active = None
         position = None if outcome.position is None else offset + int(outcome.position)
+        # A finished step may have changed the TEC (a temperature step): what a reopened run restores is the state after
+        # it, saved with its end. An unfinished one keeps the state from before it (_begin_attempt).
+        tec_after = (
+            self._safe(self._fluidics.tec_state, "reading the TEC state") if outcome.outcome == "finished" else None
+        )
         self._end_attempt(
             step,
             attempt,
             outcome.outcome,
             outcome.message,
+            tec_after=tec_after,
             elapsed_s=outcome.elapsed_seconds,
             ended_position=position,
             fluidics_run_id=outcome.run_id or getattr(ticket, "run_id", None),
@@ -521,30 +529,10 @@ class ProtocolRunner:
             self._set_state(RunnerState.RUNNING, status="running")
         return decision
 
-    def _step_done(self, index: int) -> bool:
-        """The step's last attempt ended well (or the step was skipped): a reopened run never runs it again."""
-        record = self._manifest.steps[index]
-        if record.skipped:
-            return True
-        last = record.attempts[-1] if record.attempts else None
-        ok = ("finished",) if isinstance(self._steps[index], FluidicsStep) else _OK_IMAGING
-        return last is not None and last.outcome in ok
-
     def _recovery_index(self) -> Optional[int]:
-        """The first step a reopened run has not done (len(steps): all done), or None when no step ever began.
-
-        The cursor alone can lag behind the attempts: a step's end is saved before the cursor moves on, and after
-        the last step the cursor is cleared (step None) before the run's end is saved. A GUI that stops between
-        those two writes leaves a finished step under the cursor, or a cleared cursor on a run that is not over."""
-        cursor = self._manifest.cursor
-        if cursor.step is None:
-            if not any(record.attempts for record in self._manifest.steps):
-                return None  # stopped before its first step began: the run starts from the beginning
-            return len(self._steps)  # cleared past the last step (_advance_cursor): every step is done
-        index = cursor.step
-        while index < len(self._steps) and self._step_done(index):
-            index += 1
-        if index != cursor.step and index < len(self._steps):
+        """manifest_io.recovery_position, and the cursor moved there on disk when a finished step was under it."""
+        index = manifest_io.recovery_position(self._manifest)
+        if index is not None and index < len(self._steps) and index != self._manifest.cursor.step:
             self._advance_cursor(index)
         return index
 
@@ -554,7 +542,8 @@ class ProtocolRunner:
         record = self._manifest.steps[step.index]
         last = record.attempts[-1] if record.attempts else None
         not_started = cursor.attempt == 0 and (last is None or last.outcome is not None)
-        if last is not None and last.outcome is None:
+        was_running = last is not None and last.outcome is None
+        if was_running:
             last.outcome = "error"
             last.message = "The GUI stopped while this attempt was running"
             last.ended_at = time.time()
@@ -573,14 +562,19 @@ class ProtocolRunner:
                 (
                     f"Step {step.index + 1} ({step.label}) had not started when the GUI stopped"
                     if not_started
-                    else f"The GUI stopped while step {step.index + 1} ({step.label}) was running"
+                    else (
+                        f"The GUI stopped while step {step.index + 1} ({step.label}) was running"
+                        if was_running
+                        else f"Step {step.index + 1} ({step.label}) had ended ({last.outcome}) and was held when the GUI stopped"
+                    )
                 )
                 + ". Pump and valve state is unknown - check before continuing."
             ),
             resume_position=cursor.sequence if isinstance(step, FluidicsStep) else None,
             tec_before=self._manifest.tec,
             can_resume=isinstance(step, FluidicsStep) and cursor.sequence is not None,
-            can_accept=False,
+            # held for its errors when the GUI stopped (the acceptance not saved yet): the choice stays the person's
+            can_accept=isinstance(step, ImagingStep) and last is not None and last.outcome == "completed_with_errors",
         )
 
     # ---- manifest bookkeeping (runner thread only) ----
@@ -611,6 +605,7 @@ class ProtocolRunner:
             record = self._manifest.steps[step.index]
             attempt = len(record.attempts) + 1
             record.attempts.append(AttemptRecord(attempt=attempt, started_at=time.time()))
+            record.skipped = record.accepted = False  # this attempt decides now
             self._current_step, self._current_attempt = step.index, attempt
             self._manifest.cursor = RunCursor(step=step.index, attempt=attempt, sequence=None)
             self._tec_before = self._safe(self._fluidics.tec_state, "reading the TEC state")
@@ -632,8 +627,12 @@ class ProtocolRunner:
             self._manifest.cursor.sequence = position
             self._save()
 
-    def _end_attempt(self, step, attempt: int, outcome: str, message: Optional[str], **fields) -> None:
+    def _end_attempt(
+        self, step, attempt: int, outcome: str, message: Optional[str], tec_after: Optional[TecState] = None, **fields
+    ) -> None:
         with self._lock:
+            if tec_after is not None:
+                self._manifest.tec = tec_after
             record = self._manifest.steps[step.index].attempts[-1]
             record.outcome = outcome
             record.message = message

@@ -139,6 +139,24 @@ def test_recovery_dialog_says_when_every_step_had_finished(qtbot):
     assert "every step had finished" in texts
 
 
+def test_recovery_dialog_says_when_the_finished_last_step_is_under_the_cursor(qtbot):
+    done = AttemptRecord(attempt=1, outcome="finished")
+    manifest = RunManifest(
+        run_name="liver",
+        run_dir="/data/liver_x",
+        status="running",
+        cursor=RunCursor(step=0, attempt=1),
+        steps=[StepRecord(index=0, kind="fluidics", round="setup", label="setup", row_indices=[0], attempts=[done])],
+        pid=os.getpid(),
+        heartbeat_at=1725100000.0,
+        started_at=1725090000.0,
+    )
+    dialog = RecoveryDialog(manifest)
+    qtbot.addWidget(dialog)
+    texts = " ".join(label.text() for label in dialog.findChildren(type(dialog.layout().itemAt(0).widget())))
+    assert "every step had finished" in texts
+
+
 def test_quick_op_calls_priming_or_clean_up_with_use_ports(qtbot, fluidics_config_path):
     pytest.importorskip("fluidics")
     from types import SimpleNamespace

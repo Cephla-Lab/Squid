@@ -21,6 +21,7 @@ from qtpy.QtWidgets import (
 )
 
 import control.theme as theme
+from control.core.fluidics_protocol import manifest as manifest_io
 from control.models.fluidics_protocol import IMAGING_TYPE, ProtocolFile, expand_rounds, imaging_folder, parse_port_list
 
 _NO_PORT_ROW = "— none —"
@@ -197,11 +198,14 @@ class RecoveryDialog(QDialog):
         self.setWindowTitle("Unfinished fluidics run")
         cursor = manifest.cursor
         step_line = "—"
-        if cursor.step is not None and 0 <= cursor.step < len(manifest.steps):
-            record = manifest.steps[cursor.step]
-            step_line = f"step {cursor.step + 1}/{len(manifest.steps)} ({record.kind} {record.label})"
-        elif cursor.step is None and any(record.attempts for record in manifest.steps):
+        position = manifest_io.recovery_position(manifest)  # what reopening does (the runner reads the same)
+        if position is not None and position >= len(manifest.steps):
             step_line = "its end: every step had finished (opening it closes the run)"
+        elif position is not None:
+            record = manifest.steps[position]
+            step_line = f"step {position + 1}/{len(manifest.steps)} ({record.kind} {record.label})"
+            if position != cursor.step:
+                step_line += f", after step {position} had finished"
         heartbeat = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(manifest.heartbeat_at))
         layout = QVBoxLayout()
         layout.addWidget(QLabel(f"Run '{manifest.run_name}' was {manifest.status.upper()} at {step_line}."))

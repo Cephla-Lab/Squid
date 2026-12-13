@@ -64,6 +64,40 @@ def atomic_write_json(path: PathLike, data: dict) -> None:
         raise
 
 
+# A step whose last attempt ended with one of these is done: a reopened run never runs it again.
+STEP_DONE_OUTCOMES = {"fluidics": ("finished",), "imaging": ("completed",)}
+
+
+def step_done(record) -> bool:
+    """The step is done: its last attempt ended well, or it was skipped or accepted at its hold. An attempt that was
+    still running (no outcome) decides over an older skip or acceptance."""
+    last = record.attempts[-1] if record.attempts else None
+    if last is not None and last.outcome is None:
+        return False
+    if record.skipped or record.accepted:
+        return True
+    return last is not None and last.outcome in STEP_DONE_OUTCOMES.get(record.kind, ())
+
+
+def recovery_position(manifest: RunManifest) -> Optional[int]:
+    """Where a reopened run stands: the index of the first step it has not done, len(steps) when every step is done, or
+    None when no step ever began (it starts from the beginning). Reads the manifest only.
+
+    The cursor alone can lag behind the attempts: a step's end is saved before the cursor moves on, and after the last
+    step the cursor is cleared (step None) before the run's end is saved. A GUI that stops between those writes leaves a
+    finished step under the cursor, or a cleared cursor on a run that is not over."""
+    steps = manifest.steps
+    if manifest.cursor.step is None:
+        if not any(record.attempts for record in steps):
+            return None
+        # cleared past the last step: every step is done; a step that is not (never expected) is held, not skipped
+        return next((i for i, record in enumerate(steps) if not step_done(record)), len(steps))
+    index = manifest.cursor.step
+    while index < len(steps) and step_done(steps[index]):
+        index += 1
+    return index
+
+
 def write_manifest(run_dir: PathLike, manifest: RunManifest) -> Path:
     path = Path(run_dir) / MANIFEST_NAME
     atomic_write_json(path, manifest.model_dump(mode="json"))
