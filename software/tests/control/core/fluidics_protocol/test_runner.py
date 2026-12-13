@@ -1,5 +1,6 @@
 import json
 import os
+import threading
 import time
 from types import SimpleNamespace
 
@@ -295,6 +296,51 @@ def test_ending_a_held_run_never_turns_the_tec_back_on(tmp_path):
     runner.start()
     assert _held(runner)
     runner.hold_action(HoldAction.END, restore_tec=True)
+    assert runner.wait(10) and runner.outcome == "stopped" and fluidics.restored == []
+
+
+def test_a_hold_is_answered_once(tmp_path):
+    tec = TecState(targets=[37.0, 37.0], output_enabled=[True, True])
+    fluidics = FakeFluidicsPort(script=[("failed", 0, "temperature timeout")], tec=tec)
+    runner, fluidics, imaging, run_dir = _runner(tmp_path, fluidics=fluidics)
+    gate = threading.Event()
+    real_set_state = runner._set_state
+
+    def slow_set_state(state, **kw):  # hold the runner between taking the answer and acting on it
+        if (
+            state == RunnerState.RUNNING
+            and runner.hold is None
+            and runner._hold_decision is not None
+            and not gate.is_set()
+        ):
+            gate.wait(5)
+        return real_set_state(state, **kw)
+
+    runner._set_state = slow_set_state
+    runner.start()
+    assert _held(runner)
+    runner.hold_action(HoldAction.RESTART, restore_tec=True)
+    with pytest.raises(RuntimeError):
+        runner.hold_action(HoldAction.END)  # a second answer: refused, never replaces the first
+    gate.set()
+    assert runner.wait(10) and runner.outcome == "finished" and fluidics.restored == [tec]
+
+
+def test_an_abort_while_the_answer_is_taken_ends_without_restoring_the_tec(tmp_path):
+    tec = TecState(targets=[37.0, 37.0], output_enabled=[True, True])
+    fluidics = FakeFluidicsPort(script=[("failed", 0, "temperature timeout")], tec=tec)
+    runner, fluidics, imaging, run_dir = _runner(tmp_path, fluidics=fluidics)
+    real_set_state = runner._set_state
+
+    def abort_in_the_window(state, **kw):
+        if state == RunnerState.RUNNING and runner.hold is None and runner._hold_decision is not None:
+            runner.abort_run()
+        return real_set_state(state, **kw)
+
+    runner._set_state = abort_in_the_window
+    runner.start()
+    assert _held(runner)
+    runner.hold_action(HoldAction.RESTART, restore_tec=True)
     assert runner.wait(10) and runner.outcome == "stopped" and fluidics.restored == []
 
 

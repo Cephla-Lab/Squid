@@ -200,9 +200,14 @@ class ProtocolRunner:
         self._hold_event.set()
 
     def hold_action(self, action: HoldAction, restore_tec: bool = False) -> None:
-        if self._state != RunnerState.HELD:
-            raise RuntimeError(f"No hold to act on (state {self._state.value})")
-        self._hold_decision = (action, restore_tec)
+        # Checked and set under the lock _enter_hold takes to consume the answer: a hold is answered once. A second
+        # answer (another button, the guide) never replaces the first, also not while the runner is acting on it.
+        with self._lock:
+            if self._state != RunnerState.HELD or self._hold is None:
+                raise RuntimeError(f"No hold to act on (state {self._state.value})")
+            if self._hold_decision is not None:
+                raise RuntimeError(f"This hold was already answered ({self._hold_decision[0].value})")
+            self._hold_decision = (action, restore_tec)
         self._hold_event.set()
 
     def wait(self, timeout: Optional[float] = None) -> bool:
@@ -311,8 +316,10 @@ class ProtocolRunner:
 
             action, restore_tec = self._enter_hold(pending_hold)
             hold, pending_hold = pending_hold, None
-            if action is HoldAction.END:
-                return "stopped"  # never restores the TEC: the hold left it safe, and the run ends that way
+            if action is HoldAction.END or self._abort_run_requested.is_set():
+                # never restores the TEC: the hold left it safe, and the run ends that way (also an Abort run that came
+                # while the answer was being taken)
+                return "stopped"
             if restore_tec and hold.tec_before is not None:
                 self._safe(lambda: self._fluidics.restore_tec(hold.tec_before), "restoring the TEC")
             if action in (HoldAction.SKIP, HoldAction.ACCEPT):
@@ -506,11 +513,11 @@ class ProtocolRunner:
             self._heartbeat()
             if self._abort_run_requested.is_set():
                 break
-        if self._abort_run_requested.is_set():
-            decision = (HoldAction.END, False)
-        else:
-            decision = self._hold_decision or (HoldAction.END, False)
-        with self._lock:
+        with self._lock:  # the answer is consumed and the hold closed in one step (hold_action)
+            if self._abort_run_requested.is_set():
+                decision = (HoldAction.END, False)
+            else:
+                decision = self._hold_decision or (HoldAction.END, False)
             self._hold = None
             self._manifest.hold_reason = None
             self._manifest.hold_message = None
