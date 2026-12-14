@@ -920,15 +920,23 @@ class ToupcamCamera(AbstractCamera):
                 f"Requested trigger too early (last trigger was {time.time() - self._last_trigger_timestamp} [s] ago), refusing."
             )
 
-        if self.get_acquisition_mode() == CameraAcquisitionMode.HARDWARE_TRIGGER:
-            self._log.debug(f"Sending hardware trigger with {illumination_time=}")
-            self._hw_trigger_fn(illumination_time)
-        elif self.get_acquisition_mode() == CameraAcquisitionMode.SOFTWARE_TRIGGER:
-            self._log.debug("Sending software trigger..")
-            self._camera.Trigger(1)
-
+        # Mark the trigger as sent before sending it: the frame can arrive, and its callback clear _trigger_sent, before
+        # the trigger call returns. Setting it afterwards would then mark a finished frame as still in progress, and the
+        # next trigger would wait out the whole timeout in get_ready_for_trigger.
         self._last_trigger_timestamp = time.time()
         self._trigger_sent = True
+        try:
+            if self.get_acquisition_mode() == CameraAcquisitionMode.HARDWARE_TRIGGER:
+                self._log.debug(f"Sending hardware trigger with {illumination_time=}")
+                self._hw_trigger_fn(illumination_time)
+            elif self.get_acquisition_mode() == CameraAcquisitionMode.SOFTWARE_TRIGGER:
+                self._log.debug("Sending software trigger..")
+                self._camera.Trigger(1)
+        except BaseException:
+            self._trigger_sent = False  # nothing was triggered, so no frame will come to clear it
+            raise
+        # The timeout counts from the end of the call: a hardware trigger function can block through a whole scan.
+        self._last_trigger_timestamp = time.time()
 
     def _get_ready_for_trigger_imp(self) -> bool:
         # TODO(imo): Should we pass in the timeout?  This might be fine since it's calculated based on the exposure time.

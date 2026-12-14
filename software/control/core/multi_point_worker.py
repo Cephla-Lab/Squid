@@ -1679,10 +1679,6 @@ class MultiPointWorker:
 
         # trigger acquisition (including turning on the illumination) and read frame
         camera_illumination_time = self.camera.get_exposure_time()
-        if self.liveController.trigger_mode == TriggerMode.SOFTWARE:
-            self.liveController.turn_on_illumination()
-            self.wait_till_operation_is_completed()
-            camera_illumination_time = None
         # In HARDWARE mode with an NL5/AION (NL5_USE_DOUT), camera.send_trigger() below starts the confocal
         # scan through the camera's hardware trigger function. Do not also start one here: that second scan
         # gave every image an extra, untracked camera frame (black frames, channels mixed, aborts).
@@ -1708,7 +1704,13 @@ class MultiPointWorker:
             while not self.camera.get_ready_for_trigger():
                 self._sleep(0.001)
 
-            self._ready_for_next_trigger.clear()
+        # Only now that the camera can take the trigger: none of the waits above may expose the sample.
+        if self.liveController.trigger_mode == TriggerMode.SOFTWARE:
+            self.liveController.turn_on_illumination()
+            self.wait_till_operation_is_completed()
+            camera_illumination_time = None
+
+        self._ready_for_next_trigger.clear()
         with self._timing.get_timer("current_capture_info ="):
             # Even though the capture time will be slightly after this, we need to capture and set the capture info
             # before the trigger to be 100% sure the callback doesn't stomp on it.
