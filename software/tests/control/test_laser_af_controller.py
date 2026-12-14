@@ -391,6 +391,31 @@ def test_piezo_settles_between_the_move_to_the_target_and_the_frame_of_the_align
     assert hardware.events[-3:] == [("move", -5.0), SETTLE, ("frame", START_Z_UM - 5.0)]
 
 
+def test_piezo_settles_after_the_open_loop_region_offset(make_controller):
+    """The acquisition's region offset is the last move before a FOV's first exposure."""
+    controller, hardware = make_controller([AT_REFERENCE])
+
+    controller.apply_relative_offset_um(3.0)
+
+    assert hardware.events == [("move", 3.0), SETTLE]
+
+
+def test_a_region_offset_of_zero_moves_nothing_and_waits_for_nothing(make_controller):
+    controller, hardware = make_controller([AT_REFERENCE])
+
+    controller.apply_relative_offset_um(0.0)
+
+    assert hardware.events == []
+
+
+def test_the_region_offset_of_a_stage_does_not_wait_for_a_piezo(make_controller):
+    controller, hardware = make_controller([AT_REFERENCE], with_piezo=False)
+
+    controller.apply_relative_offset_um(3.0)
+
+    assert hardware.events == [("move", 3.0)]
+
+
 def test_calibration_of_a_stage_does_not_wait_for_a_piezo(make_controller):
     two_px_per_um = [spot_frame(REFERENCE_X_PX - 6), spot_frame(REFERENCE_X_PX + 6)]
     controller, hardware = make_controller(two_px_per_um, with_piezo=False, pixel_to_um_calibration_distance=6.0)

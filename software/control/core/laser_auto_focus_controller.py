@@ -668,9 +668,11 @@ class LaserAutofocusController(QObject):
         that reference. Spot-alignment verification (``_verify_spot_alignment``) always crops
         at ``x_reference`` and would fail for a deliberately-displaced spot, so it must NOT be
         used to reach a nonzero target; this method deliberately skips it. No-op for offset 0.
+
+        The piezo settles after the move, like after every other move of this controller: the next frame is
+        the acquisition's first exposure of the FOV.
         """
-        if offset_um:
-            self._move_z(offset_um)
+        self._move_z_and_settle(offset_um)
 
     def set_reference(self) -> bool:
         """Set the current spot position as the reference position.
