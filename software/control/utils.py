@@ -29,6 +29,7 @@ from control._def import (
     LASER_AF_MIN_PEAK_DISTANCE,
     LASER_AF_MIN_PEAK_PROMINENCE,
     LASER_AF_SPOT_SPACING,
+    LASER_AF_MIN_SPOT_SNR,
     SpotDetectionMode,
     FocusMeasureOperator,
 )
@@ -427,6 +428,8 @@ def find_spot_location(
             - min_peak_prominence (float): Minimum peak prominence, on the normalized 0-1 profile (default: 0.2)
             - intensity_threshold (float): Threshold for intensity filtering (default: 0.1)
             - spot_spacing (int): Expected spacing between spots for multi-spot modes (default: 100)
+            - min_spot_snr (float): How many times the frame's noise the brightest pixel near the spot must stand
+              above the frame's background (default: 10). A frame with no light in it has no spot.
 
     Returns:
         Optional[Tuple[float, float]]: (x,y) coordinates of selected spot, or None if detection fails
@@ -447,6 +450,7 @@ def find_spot_location(
         "min_peak_prominence": LASER_AF_MIN_PEAK_PROMINENCE,  # Minimum peak prominence
         "intensity_threshold": 0.1,  # Threshold for intensity filtering
         "spot_spacing": LASER_AF_SPOT_SPACING,  # Expected spacing between spots
+        "min_spot_snr": LASER_AF_MIN_SPOT_SNR,  # Brightest pixel near the spot above background, in noise units
     }
 
     if params is not None:
@@ -557,6 +561,10 @@ def find_spot_location(
             plt.tight_layout()
             plt.show()
 
+        # The profile was normalized, so a frame with no light in it has peaks too, in its noise: there is a spot
+        # only where there is light well above the noise.
+        _check_spot_stands_out(image, cropped_image, peak_x, p)
+
         # Calculate centroid in window around selected peak
         return _calculate_spot_centroid(cropped_image, peak_x, peak_y, p)
 
@@ -567,6 +575,22 @@ def find_spot_location(
         # case, and let exceptions raise otherwise.
         _log.exception(f"Error in spot detection")
         return None
+
+
+def _check_spot_stands_out(image: np.ndarray, cropped_image: np.ndarray, peak_x: int, params: dict) -> None:
+    """Raise ValueError unless the brightest pixel within x_window of peak_x stands min_spot_snr times the frame's
+    noise above its background. Background and noise (median and scaled median absolute deviation, at least one
+    count) are taken from every 4th pixel of the frame each way, so this costs little next to the detection."""
+    sample = image[::4, ::4].astype(np.float32)
+    background = float(np.median(sample))
+    noise = max(1.4826 * float(np.median(np.abs(sample - background))), 1.0)
+    window = cropped_image[:, max(peak_x - params["x_window"], 0) : peak_x + params["x_window"] + 1]
+    signal_to_noise = (float(window.max()) - background) / noise
+    if signal_to_noise < params["min_spot_snr"]:
+        raise ValueError(
+            f"No spot: the brightest pixel near x={peak_x} is {signal_to_noise:.1f} times the noise above the "
+            f"background (needs {params['min_spot_snr']:g})"
+        )
 
 
 def _calculate_spot_centroid(cropped_image: np.ndarray, peak_x: int, peak_y: int, params: dict) -> Tuple[float, float]:
