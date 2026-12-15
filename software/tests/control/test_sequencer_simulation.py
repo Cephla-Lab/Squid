@@ -658,30 +658,18 @@ class TestSimulatedSequencerUnit:
 class TestStatusBroadcasts:
     """The sequencer's 10 ms broadcast obeys the same packet policy as a command response."""
 
-    def test_sim_serial_drops_the_broadcast_on_a_lost_link(self):
+    @pytest.mark.parametrize("send", ["_emit_status_packet", "send_status_packet"])
+    def test_sim_serial_drops_the_broadcast_on_a_lost_link(self, send):
+        # send_status_packet() is the tests' hook for the same periodic packet: it must not acknowledge a
+        # command the test's lost link was meant to drop.
         serial = SimSerial()
         try:
             serial.reset_input_buffer()
             serial.drop_responses = True
-            serial._emit_status_packet()
+            getattr(serial, send)()
             assert serial.bytes_available() == 0
             serial.drop_responses = False
-            serial._emit_status_packet()
-            assert serial.bytes_available() > 0
-        finally:
-            serial.close()
-
-    def test_sim_serial_drops_a_periodic_status_packet_on_a_lost_link(self):
-        # send_status_packet() stands for the firmware's periodic packet. A link that loses the responses
-        # loses those too: one must not acknowledge a command the test's lost link was meant to drop.
-        serial = SimSerial()
-        try:
-            serial.reset_input_buffer()
-            serial.drop_responses = True
-            serial.send_status_packet()
-            assert serial.bytes_available() == 0
-            serial.drop_responses = False
-            serial.send_status_packet()
+            getattr(serial, send)()
             assert serial.bytes_available() > 0
         finally:
             serial.close()

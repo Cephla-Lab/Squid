@@ -26,16 +26,14 @@ def _fov_worker(**kwargs):
     the acquisition: through the worker's own abort, which the abort flag then reports."""
     w = _worker([A, B], "CHANNEL FIRST", **kwargs)
     del w._ask_user_to_intervene  # the worker's own: it ends in _abort_due_to_error()
-    aborted = []
-    w._abort_due_to_error = lambda: aborted.append("error")
-    w.abort_requested_fn = lambda: bool(aborted)
+    w._abort_due_to_error = MagicMock()
+    w.abort_requested_fn = lambda: w._abort_due_to_error.called
     w._slack_notifier = None
     w.use_piezo = True
     w.z_stacking_config = "FROM BOTTOM"
     w._timepoint_fov_count = 0
     w.perform_autofocus = MagicMock(return_value=True)
     w.prepare_z_stack = MagicMock()
-    w.move_z_back_after_stack = MagicMock()
     return w
 
 
@@ -61,11 +59,7 @@ def test_a_fov_whose_burst_was_given_up_is_not_counted_as_finished():
 
 def test_a_fov_the_controller_did_not_stop_under_is_not_counted_as_finished():
     w = _fov_worker()
-
-    def run(captures, stack_start, channel):
-        raise ControllerDidNotStop("the controller did not report it over")
-
-    w._run_sequenced_burst = run
+    w._run_sequenced_burst = MagicMock(side_effect=ControllerDidNotStop("the controller did not report it over"))
 
     w.acquire_at_position("A1", "/tmp", 0)
 
@@ -74,20 +68,17 @@ def test_a_fov_the_controller_did_not_stop_under_is_not_counted_as_finished():
 
 class _WallClockSetBack:
     """The time module as the worker sees it, with a wall clock that is set back an hour at every reading (a
-    clock correction while a wait runs). Its sleep() is real, and it stops a wait that never ends."""
+    clock correction while a wait runs). A wait that keeps reading it never ends, so the readings are limited."""
 
     def __init__(self):
         self._wall = time.time()
-        self._sleeps = 0
+        self._readings = 0
 
     def time(self):
+        self._readings += 1
+        assert self._readings < 50, "the wait is measured on the wall clock and did not end"
         self._wall -= 3600
         return self._wall
-
-    def sleep(self, seconds):
-        self._sleeps += 1
-        assert self._sleeps < 400, "the wait did not end"
-        time.sleep(0.001)
 
     def __getattr__(self, name):
         return getattr(time, name)
@@ -115,25 +106,18 @@ def _wait_for_the_fired_frames(w):
 def test_a_wall_clock_set_back_does_not_lengthen_a_sequencer_wait(monkeypatch, wait):
     """The waits are for an elapsed time. Measured on the wall clock, a clock set back during one lengthens it by
     the size of the correction: an hour here, under a controller that is not answering."""
-    clock = _WallClockSetBack()
-    monkeypatch.setattr(control.core.multi_point_worker, "time", clock)
-    w = _bare_worker()
-    w._sleep = clock.sleep
+    monkeypatch.setattr(control.core.multi_point_worker, "time", _WallClockSetBack())
 
-    wait(w)
+    wait(_bare_worker())
 
 
 class _AFrameLandsRightAfterTheGapWasRead(PendingCaptures):
     """A late frame is paired in the instant after the worker asked whether the burst had a gap."""
 
-    late_frame = None
-
     @property
     def first_gap(self):
         gap = super().first_gap
-        if self.late_frame is not None:
-            late_frame, self.late_frame = self.late_frame, None
-            late_frame()
+        self.late_frame()
         return gap
 
 
@@ -147,6 +131,6 @@ def test_a_frame_that_lands_while_the_burst_is_judged_cannot_hide_a_gap():
     w.microcontroller.seq_run.side_effect = lambda *_: w.camera.emit(100, "z0")
     w._pending_captures.late_frame = lambda: w.camera.emit(102, "the frame after a lost one")
 
-    frames, reason = w._run_sequenced_burst(_captures(2), 1000, None)
+    frames, _ = w._run_sequenced_burst(_captures(2), 1000, None)
 
     assert frames is None

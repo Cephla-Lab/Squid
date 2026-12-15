@@ -1710,7 +1710,7 @@ class MultiPointWorker:
                 self._log.warning("Timed out waiting for the frame callback to finish after the hardware sequence.")
         finally:
             # The batch is closed before it is asked for its gap: a late frame paired in between would be in
-            # the count with its gap unseen. Once the batch is dropped a late frame pairs with nothing.
+            # the count with its gap unseen.
             self._pending_captures.drop_remaining()
             first_gap = self._pending_captures.first_gap
             self._ready_for_next_trigger.set()
