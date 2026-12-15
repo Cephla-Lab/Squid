@@ -57,8 +57,9 @@ class BurstOutcome(enum.Enum):
 
 
 class ControllerDidNotStop(RuntimeError):
-    """The controller never reported a cancelled run over. Nothing may restart the camera or send another
-    SEQ_RUN under a run that may still be firing; the user has to look at the controller first."""
+    """The controller never reported a cancelled run over. Nothing may restart the camera, send another
+    SEQ_RUN, move the piezo or the stage, or set the microscope mode under a run that may still be firing
+    (MultiPointWorker.hardware_sequence_unresolved); the user has to look at the controller first."""
 
 
 def outcome_after_failed_burst(attempt: int) -> BurstOutcome:

@@ -2380,7 +2380,7 @@ class TestWarningErrorWidgetDroppedCount:
 
 @pytest.fixture
 def recording_widget(qtbot, tmp_path, monkeypatch):
-    # `widgets.py` imports DEFAULT_SAVING_PATH via `from control._def import *`, which binds a
+    # `control.widgets` imports DEFAULT_SAVING_PATH via `from control._def import *`, which binds a
     # separate name in the widgets module — both bindings must be patched.
     monkeypatch.setattr(control._def, "DEFAULT_SAVING_PATH", str(tmp_path))
     monkeypatch.setattr(control.widgets, "DEFAULT_SAVING_PATH", str(tmp_path))

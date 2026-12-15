@@ -171,6 +171,7 @@ def test_the_acquisition_uses_its_channels_and_the_contrast_autofocus_channel():
     worker.selected_configurations = [channel(488), channel(None)]  # None: an LED matrix channel
     worker.liveController = SimpleNamespace(get_channel_by_name=lambda objective, name: channel(561))
     worker.objectiveStore = SimpleNamespace(current_objective="10x")
+    worker._autofocus_channel_name = "Fluorescence 561 nm Ex"  # taken from the settings when a run starts
     worker.do_autofocus, worker.do_reflection_af = True, False  # contrast autofocus
     assert worker._compute_illumination_wavelengths() == [488, 561]
     worker.do_reflection_af = True  # laser autofocus: no autofocus channel is imaged
