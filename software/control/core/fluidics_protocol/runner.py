@@ -318,6 +318,8 @@ class ProtocolRunner:
                 self._pause_gate()
                 if self._abort_run_requested.is_set():
                     return "stopped"
+                # An "abort step" given between two steps had no step to abort: it must not abort this one.
+                self._abort_step_requested.clear()
                 attempt = self._begin_attempt(step)
                 if isinstance(step, FluidicsStep):
                     result = self._run_fluidics_step(step, attempt, resume_position)
@@ -512,9 +514,9 @@ class ProtocolRunner:
         if not self._pause_requested.is_set():
             return
         self._pause_requested.clear()
-        self._set_state(RunnerState.PAUSED, status="paused")
-        self._at_pause_gate = True
+        self._at_pause_gate = True  # before the state: whoever sees PAUSED finds paused_between_steps true at once
         try:
+            self._set_state(RunnerState.PAUSED, status="paused")
             while True:
                 if self._resume_requested.wait(self._poll_s) or self._abort_run_requested.is_set():
                     reason = self._control_refusal()
