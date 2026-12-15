@@ -30,6 +30,59 @@ sequences:
   - {type: flow_reagent, round: R01,   name: rinse, fluidic_port: 25, flow_rate: 10000, volume: 2000, repeat: 2}
 ```
 
+### Focus log around each fluidics sequence (optional)
+
+To see which fluidics sequence moves the coverslip (its height is otherwise seen only at imaging), add to the
+`imaging:` header:
+
+```yaml
+imaging:
+  focus_log: true   # default false
+```
+
+The runner then takes a laser AF displacement reading where the stage is — before each fluidics step starts,
+and after each of its sequences has completed (incubation included, before the next sequence starts) — and
+appends a row to `focus_log.csv` in the run folder: time, elapsed s, step, round, attempt, `point`
+(`before` / `after`), sequence (`k/n` in the step's plan, repeats counted), name, type, port, volume µL, flow
+rate µL/min, repeat, stage x/y mm, z µm, piezo µm, displacement µm (the mean of 3 readings), spread µm,
+readings ok, `ok`, message, then the flow columns below (empty unless `focus_log_flow` is on). One line per
+reading also goes to `run.log`.
+
+It only measures: z, the stage and the valves are not moved, and nothing about the run changes except a short
+wait between two sequences while the readings are taken. Rows are comparable within a step (the stage does not
+move during fluidics); across steps compare z (+ piezo) − displacement, the z at which laser AF would read 0,
+since imaging leaves the stage elsewhere. When laser AF is not initialized or has no reference, or there is no
+spot or the reading fails, the row says so (`ok = false`) and the run goes on. A row takes at most 30 s plus
+the one reading in flight: no new reading starts after that or after an abort (the message says how many were
+taken). When a sequence boundary stopped waiting before its readings were done, the next sequence was already
+running while they were taken, so that row is marked late (`ok = false`, no displacement).
+
+To also see what the flow sensor saw of each sequence, add `focus_log_flow` (it needs `focus_log`):
+
+```yaml
+imaging:
+  focus_log: true
+  focus_log_flow: true   # default false
+```
+
+The runner then listens to the first flow sensor for the whole run, and to the syringe pump's own reports
+(whether it is moving, the volume of each draw it dispatches). Nothing is commanded and nothing is judged. Each
+sequence's `after` row gets:
+
+| Column | Meaning |
+|---|---|
+| `flow_draws` | pump strokes that went through the sensor (a stroke under 3 µL and under 15 µL/min is left out: a dispense to waste, or a blocked line) |
+| `flow_measured_ul` | the sensor's volume over those draws, µL, raw reading, positive in the draw direction |
+| `flow_mean_ul_min` | that volume over the time the draws took, µL/min |
+| `flow_commanded_ul` | what the pump was told to draw in the sequence, µL (every extract, the fill-tubing draw included) |
+| `flow_ratio` | measured / commanded |
+| `flow_post_window_s` | how long the sensor was watched after the last draw ended: 30 s, less when the sequence ended first |
+| `flow_post_inflow_ul` | the volume that still came in during that window in the draw direction, µL (a line holding suction) |
+
+The ratio is logged, never acted on: a sensor calibrated for water reads about 0.55–0.6 × commanded on SSC.
+Without a flow sensor the columns stay empty and `run.log` says so. Draw protection (`DrawGuard`) is unchanged
+and independent of this.
+
 Models: `control/models/fluidics_protocol.py` (`ProtocolFile`, `SettingsBlock`, `CoordinatesBlock`,
 `split_into_steps`, `expand_rounds` for "Add rounds…") and `control/models/fluidics_run.py` (`RunManifest`).
 
@@ -43,7 +96,9 @@ Models: `control/models/fluidics_protocol.py` (`ProtocolFile`, `SettingsBlock`, 
   `runner.py` (`ProtocolRunner`: IDLE → RUNNING ⇄ PAUSED → HELD → … → ENDED; one library run per contiguous
   block of fluidics rows with the same round; one acquisition per imaging row; HELD actions resume-from-
   sequence / restart / skip / accept / end), `ports.py` (the two engines as `typing.Protocol`s),
-  `library_port.py` (`LibraryFluidicsPort` over `FluidicsSystem`), `manifest.py` (run folder, atomic
+  `library_port.py` (`LibraryFluidicsPort` over `FluidicsSystem`), `focus_log.py` (`imaging.focus_log`),
+  `flow_log.py` (`imaging.focus_log_flow`),
+  `manifest.py` (run folder, atomic
   `run_manifest.json`, `find_unfinished_runs` for crash recovery).
 - `control/core/acquisition_settings.py` — Qt-free `apply_acquisition_settings` shared by the TCP command and
   the imaging port; rebuilds Load-Coordinates regions from FOV lists
@@ -108,6 +163,7 @@ Slack when the notifier is configured.
 ├── protocol.yaml         exactly what ran (file-based blocks inlined)
 ├── run_manifest.json     status, cursor, per-step attempts, TEC state, pid + heartbeat
 ├── run.log               protocol + fluidics log for the whole run
+├── focus_log.csv         laser AF reading around each fluidics sequence (imaging.focus_log: true only)
 ├── R01_image/            a standard Squid experiment folder (+ protocol_step.json)
 ├── R02_image/            attempt 1 — aborted, kept, never renamed (aborted.json inside)
 └── R02_image_attempt2/   attempt 2 — completed
