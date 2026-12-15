@@ -1234,7 +1234,10 @@ class MultiPointWorker:
                 # the bottom, every FOV would start half a stack below the previous one. Not under a
                 # controller that may still be running the stack: the piezo is its until its word comes.
                 self.move_z_back_after_stack(0)
-            self._timepoint_fov_count += 1
+            # As below: a FOV the run was aborted in is not finished. Every burst that is given up aborts the
+            # run (the intervention, a controller that did not stop, the user's abort) and saves nothing.
+            if not self.abort_requested_fn():
+                self._timepoint_fov_count += 1
             return
 
         if self.z_stack_order == "Z FIRST" and self.NZ > 1:
@@ -1604,8 +1607,8 @@ class MultiPointWorker:
             # device is gone). That is no word that the run is over either; the wait below still listens for the
             # run's own completion, and without it the hardware stays the controller's, as after an unanswered cancel.
             self._log.error(f"The cancel of the hardware sequence could not be sent: {e!r}")
-        deadline = time.time() + self._overdue_cancel_wait_s()
-        while time.time() < deadline:
+        deadline = time.monotonic() + self._overdue_cancel_wait_s()
+        while time.monotonic() < deadline:
             if self.microcontroller.reported_idle_since_last_command():
                 return True
             self._sleep(0.005)
@@ -1637,14 +1640,14 @@ class MultiPointWorker:
     def _wait_for_sequence(self, timeout_s: float) -> None:
         """Wait for the pending SEQ_RUN. A user abort cancels the run (the controller finishes
         the exposure in progress, never truncates it) and the wait continues until it ends."""
-        deadline = time.time() + timeout_s
+        deadline = time.monotonic() + timeout_s
         cancel_sent = False
         while self.microcontroller.is_busy():
             if not cancel_sent and self.abort_requested_fn():
                 self._log.info("Abort requested: cancelling the running hardware sequence.")
                 self.microcontroller.seq_cancel()
                 cancel_sent = True
-            if time.time() > deadline:
+            if time.monotonic() > deadline:
                 raise TimeoutError(f"The hardware sequence did not finish within {timeout_s:.1f} s.")
             self._sleep(0.005)
         # Surfaces CommandAborted (with the decoded sequencer error) if the run failed.
@@ -1706,8 +1709,10 @@ class MultiPointWorker:
                 # way to pairing finds no batch (or the retry's, for a later run) and pairs with nothing.
                 self._log.warning("Timed out waiting for the frame callback to finish after the hardware sequence.")
         finally:
-            first_gap = self._pending_captures.first_gap
+            # The batch is closed before it is asked for its gap: a late frame paired in between would be in
+            # the count with its gap unseen. Once the batch is dropped a late frame pairs with nothing.
             self._pending_captures.drop_remaining()
+            first_gap = self._pending_captures.first_gap
             self._ready_for_next_trigger.set()
 
         reason = burst_failure_reason(
@@ -1742,8 +1747,8 @@ class MultiPointWorker:
             # The ready flag is set when the last expected frame was PAIRED.
             self._ready_for_next_trigger.wait(self._frame_wait_timeout_s())
             return
-        deadline = time.time() + self._frame_wait_timeout_s()
-        while len(collected) < fired and time.time() < deadline:
+        deadline = time.monotonic() + self._frame_wait_timeout_s()
+        while len(collected) < fired and time.monotonic() < deadline:
             time.sleep(0.005)
 
     def _dispatch_burst(self, burst) -> None:
