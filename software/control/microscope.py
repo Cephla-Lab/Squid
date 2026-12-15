@@ -9,7 +9,7 @@ import numpy as np
 import control._def
 from control.core.config import ConfigRepository
 from control.core.contrast_manager import ContrastManager
-from control.core.live_controller import LiveController
+from control.core.live_controller import LiveController, hardware_trigger_mode_for
 from control.core.objective_store import ObjectiveStore
 from control.core.stream_handler import StreamHandler, StreamHandlerFunctions, NoOpStreamHandlerFunctions
 from control.rcm_scan_trigger import ConfocalScanFailedError, RcmScanTrigger
@@ -797,6 +797,19 @@ class Microscope:
             raise StartupHomingDeclined("Startup homing declined: the nosepiece was not lowered")
         return True
 
+    def _apply_default_trigger_mode(self):
+        if control._def.DEFAULT_TRIGGER_MODE == control._def.TriggerMode.HARDWARE:
+            if not self.low_level_drivers.microcontroller:
+                raise RuntimeError("Hardware trigger mode requires a microcontroller, but none is configured.")
+            self._log.info("Setting acquisition mode to HARDWARE_TRIGGER")
+            self.camera.set_acquisition_mode(CameraAcquisitionMode.HARDWARE_TRIGGER)
+            # The camera may need a trigger mode other than the configured one (eg: a Tucsen Aries needs LEVEL).
+            self.low_level_drivers.microcontroller.set_trigger_mode(hardware_trigger_mode_for(self.camera))
+            self.live_controller.trigger_mode = control._def.TriggerMode.HARDWARE
+        else:
+            self.camera.set_acquisition_mode(CameraAcquisitionMode.SOFTWARE_TRIGGER)
+            self.live_controller.trigger_mode = control._def.TriggerMode.SOFTWARE
+
     def _prepare_for_use(self, skip_init: bool = False):
         mcu = self.low_level_drivers.microcontroller
         warm = mcu is not None and mcu.startup_was_warm  # a warm start homes no stage axis
@@ -825,16 +838,7 @@ class Microscope:
         self.camera.set_pixel_format(
             squid.config.CameraPixelFormat.from_string(control._def.CAMERA_CONFIG.PIXEL_FORMAT_DEFAULT)
         )
-        if control._def.DEFAULT_TRIGGER_MODE == control._def.TriggerMode.HARDWARE:
-            if not self.low_level_drivers.microcontroller:
-                raise RuntimeError("Hardware trigger mode requires a microcontroller, but none is configured.")
-            self._log.info("Setting acquisition mode to HARDWARE_TRIGGER")
-            self.camera.set_acquisition_mode(CameraAcquisitionMode.HARDWARE_TRIGGER)
-            self.low_level_drivers.microcontroller.set_trigger_mode(control._def.HARDWARE_TRIGGER_MODE)
-            self.live_controller.trigger_mode = control._def.TriggerMode.HARDWARE
-        else:
-            self.camera.set_acquisition_mode(CameraAcquisitionMode.SOFTWARE_TRIGGER)
-            self.live_controller.trigger_mode = control._def.TriggerMode.SOFTWARE
+        self._apply_default_trigger_mode()
 
         if self.addons.camera_focus:
             self.addons.camera_focus.set_pixel_format(squid.config.CameraPixelFormat.from_string("MONO8"))

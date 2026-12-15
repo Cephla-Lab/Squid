@@ -618,6 +618,18 @@ class AbstractCamera(metaclass=abc.ABCMeta):
         """
         return self.get_exposure_time() + self.get_strobe_time()
 
+    def get_required_hardware_trigger_mode(self) -> Optional[int]:
+        """
+        The microcontroller hardware trigger mode (a control._def.HardwareTriggerMode value) this camera needs in
+        HARDWARE_TRIGGER acquisition, or None if it works with either, in which case the machine's [GENERAL]
+        hardware_trigger_mode is used.
+
+        A camera that exposes for as long as the trigger pulse lasts needs LEVEL: an EDGE pulse is only
+        TRIGGER_PULSE_LENGTH_us long, so the exposure would end long before the strobe-delayed illumination and
+        every frame would be dark.
+        """
+        return None
+
     @abc.abstractmethod
     def set_frame_format(self, frame_format: CameraFrameFormat):
         """

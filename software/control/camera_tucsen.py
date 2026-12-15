@@ -559,6 +559,17 @@ class TucsenCamera(AbstractCamera):
     def get_strobe_time(self) -> float:
         return self._strobe_delay_ms
 
+    def _exposure_follows_trigger_width(self) -> bool:
+        # The GenICam cameras (Aries) are put in TriggerExposureType Width in hardware trigger mode (see
+        # _set_acquisition_mode_imp): they expose for as long as the trigger pulse is high, not for ExposureTime.
+        return self._model_properties.is_genicam
+
+    def get_required_hardware_trigger_mode(self) -> Optional[int]:
+        # With Width exposure an EDGE pulse (TRIGGER_PULSE_LENGTH_us, 50 us) is the whole exposure, over long before
+        # the illumination starts a strobe delay (the readout time, ~12 ms on a full Aries frame) later: every frame
+        # is dark, with no error. A LEVEL pulse lasts the strobe delay plus the illumination time.
+        return HardwareTriggerMode.LEVEL if self._exposure_follows_trigger_width() else None
+
     def set_frame_format(self, frame_format: CameraFrameFormat):
         if frame_format != CameraFrameFormat.RAW:
             raise ValueError("Only the RAW frame format is supported by this camera.")
@@ -765,6 +776,8 @@ class TucsenCamera(AbstractCamera):
             elif acquisition_mode == CameraAcquisitionMode.HARDWARE_TRIGGER:
                 if self._model_properties.is_genicam:
                     self._set_genicam_parameter("TriggerMode", 1, TUELEM_TYPE.TU_ElemEnumeration.value)
+                    # Width: the exposure is the trigger pulse width, so this camera needs the LEVEL trigger (see
+                    # get_required_hardware_trigger_mode).
                     self._set_genicam_parameter("TriggerExposureType", 1, TUELEM_TYPE.TU_ElemEnumeration.value)
                 else:
                     self._trigger_attr.nTgrMode = TUCAM_CAPTURE_MODES.TUCCM_TRIGGER_STANDARD.value

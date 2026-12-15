@@ -20,6 +20,25 @@ from control.models import merge_channel_configs
 if TYPE_CHECKING:
     from control.models import AcquisitionChannel, IlluminationChannelConfig
 
+_HARDWARE_TRIGGER_MODE_NAMES = {HardwareTriggerMode.EDGE: "edge", HardwareTriggerMode.LEVEL: "level"}
+
+
+def hardware_trigger_mode_for(camera: AbstractCamera) -> int:
+    """The microcontroller hardware trigger mode to use with this camera: the one the camera needs, if it needs
+    one, else the machine's [GENERAL] hardware_trigger_mode.  Overriding the configured mode is logged as a
+    warning, since the .ini then says something the rig does not do."""
+    configured = control._def.HARDWARE_TRIGGER_MODE
+    required = camera.get_required_hardware_trigger_mode()
+    if required is None or required == configured:
+        return configured
+    required_name = _HARDWARE_TRIGGER_MODE_NAMES.get(required, required)
+    squid.logging.get_logger(__name__).warning(
+        f"{type(camera).__name__} needs the {required_name} hardware trigger, so it is used instead of the "
+        f"configured {_HARDWARE_TRIGGER_MODE_NAMES.get(configured, configured)}. Set hardware_trigger_mode = "
+        f"{required_name} under [GENERAL] in the machine .ini to match."
+    )
+    return required
+
 
 class LiveController(QObject):
     # Emitted when live start encounters a non-fatal condition the user should see
@@ -759,11 +778,11 @@ class LiveController(QObject):
                 self._stop_triggerred_acquisition()
             self.camera.set_acquisition_mode(CameraAcquisitionMode.HARDWARE_TRIGGER)
             self.camera.set_exposure_time(self.currentConfiguration.exposure_time)
+            # Before live triggers resume, so none goes out in the previous (software: edge) trigger mode.
+            self.microscope.low_level_drivers.microcontroller.set_trigger_mode(hardware_trigger_mode_for(self.camera))
 
             if self.is_live and self.use_internal_timer_for_hardware_trigger:
                 self._start_triggerred_acquisition()
-
-            self.microscope.low_level_drivers.microcontroller.set_trigger_mode(HARDWARE_TRIGGER_MODE)
 
         if mode == TriggerMode.CONTINUOUS:
             if (self.trigger_mode == TriggerMode.SOFTWARE) or (
