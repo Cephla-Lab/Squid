@@ -1678,11 +1678,11 @@ class HighContentScreeningGui(QMainWindow):
         self.liveController.signal_warning.connect(self._on_live_controller_warning)
 
         if ENABLE_FLEXIBLE_MULTIPOINT:
-            self.flexibleMultiPointWidget.signal_acquisition_started.connect(self.toggleAcquisitionStart)
+            self.flexibleMultiPointWidget.signal_acquisition_started.connect(self._on_multipoint_acquisition_toggled)
             self.signal_performance_mode_changed.connect(self.flexibleMultiPointWidget.set_performance_mode)
 
         if ENABLE_WELLPLATE_MULTIPOINT:
-            self.wellplateMultiPointWidget.signal_acquisition_started.connect(self.toggleAcquisitionStart)
+            self.wellplateMultiPointWidget.signal_acquisition_started.connect(self._on_multipoint_acquisition_toggled)
             self.wellplateMultiPointWidget.signal_toggle_live_scan_grid.connect(self.toggle_live_scan_grid)
             self.signal_performance_mode_changed.connect(self.wellplateMultiPointWidget.set_performance_mode)
 
@@ -2310,6 +2310,8 @@ class HighContentScreeningGui(QMainWindow):
             self.fluidicsDisplayTab.protocol_tab,
             imaging_port=self.qtImagingPort,
             busy_check=fluidics_busy_check,
+            # The run's controls (buttons, python_exec) are refused while the agent drives or a stop is in progress.
+            run_control_blocker=self.microscope.agent_session.control_refusal,
         )
         # Acquisition history: a protocol run is one Gallery entry, its imaging rounds nested under it.
         self.fluidicsProtocolWidget.signal_run_started.connect(self._on_protocol_run_started)
@@ -2331,7 +2333,21 @@ class HighContentScreeningGui(QMainWindow):
         )
         if reply == QMessageBox.No:
             return False
-        if not widget.end_run_for_exit(15):
+        from control.core.fluidics_protocol.runner import RunControlRefused
+
+        try:
+            ended = widget.end_run_for_exit(15)
+        except RunControlRefused as refusal:
+            # An agent session. While a stop is in progress the question above can only be answered after the stop
+            # ran past its time limit, so "try again" alone would lead here again.
+            QMessageBox.warning(
+                self,
+                "Fluidics protocol",
+                f"{refusal}. Not {action}ing yet: wait until the banner says that you are driving, or click "
+                f'"Unlock anyway" in it, then try again.',
+            )
+            return False
+        if not ended:
             # Tearing hardware out from under a still-unwinding run is worse than staying open:
             # an abort on real hardware can legitimately take longer than the wait.
             QMessageBox.warning(
@@ -2864,10 +2880,14 @@ class HighContentScreeningGui(QMainWindow):
         # the next one itself, and the input shield does not stop a start that the program makes.
         if self.workflowRunner is not None and self.workflowRunner.is_running():
             return "a workflow is running"
-        # The same for a fluidics protocol between two imaging rounds (also while it waits or is held), and for
-        # tracking between two frames: each one moves the stage or starts an acquisition by itself.
-        if self.fluidicsProtocolWidget is not None and self.fluidicsProtocolWidget.is_run_active():
-            return "a fluidics protocol is running"
+        # The same for a fluidics protocol run that runs, is held, or is paused part way through a fluidics step,
+        # and for tracking between two frames: each one moves the stage or starts an acquisition by itself. A run
+        # paused at a step boundary starts nothing by itself, and its controls are refused while the agent drives
+        # (AgentSession.control_refusal): the agent can get the control then.
+        if self.fluidicsProtocolWidget is not None:
+            reason = self.fluidicsProtocolWidget.agent_session_refusal()
+            if reason:
+                return reason
         if self.trackingController is not None and self.trackingController.is_active():
             return "tracking is running"
         if (
@@ -3308,6 +3328,14 @@ class HighContentScreeningGui(QMainWindow):
         # Update button text
         if hasattr(self.imageDisplayWindow, "btn_well_selector"):
             self.imageDisplayWindow.btn_well_selector.setText("Hide Well Selector" if show else "Show Well Selector")
+
+    def _on_multipoint_acquisition_toggled(self, acquisition_started: bool) -> None:
+        """A multipoint widget started or finished an acquisition. Inside a fluidics protocol run (an agent's retake
+        while the run is paused between two steps) the window stays as the run locked it: the run locks it at its
+        start and unlocks it at its end."""
+        if self._fluidics_protocol_active:
+            return
+        self.toggleAcquisitionStart(acquisition_started)
 
     def toggleAcquisitionStart(self, acquisition_started):
         self.log.debug(f"toggleAcquisitionStarted({acquisition_started=})")

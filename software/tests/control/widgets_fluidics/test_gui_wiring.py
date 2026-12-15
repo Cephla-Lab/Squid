@@ -5,8 +5,12 @@ integration points at the source level instead of instantiating the window.
 """
 
 import inspect
+from types import SimpleNamespace
+
+from qtpy.QtWidgets import QMessageBox
 
 import control.gui_hcs as gui_hcs
+from control.core.fluidics_protocol.runner import RunControlRefused
 
 GUI = gui_hcs.HighContentScreeningGui
 
@@ -80,10 +84,46 @@ def test_close_and_show_events_cover_the_protocol_lifecycle():
     # Ending the run is irreversible: it must come only after the user consents.
     assert helper_src.index("question") < helper_src.index("end_run_for_exit(15)")
     # A run that will not unwind cancels the exit rather than racing hardware teardown.
-    assert "return False" in helper_src.split("end_run_for_exit(15)")[1]
+    assert "return False" in helper_src.split("if not ended:")[1]
     assert "offer_recovery" not in _source("showEvent")  # deferred to system_ready
     assert "fluidicsDisplayTab.shutdown()" in _source("_cleanup_common")
     from control.widgets_fluidics.display_tab import FluidicsDisplayTab
 
     shutdown_src = inspect.getsource(FluidicsDisplayTab.shutdown)
     assert "disconnect_logging" in shutdown_src and "close_recordings" in shutdown_src
+
+
+def _confirm_end_with(monkeypatch, end_run_for_exit, action="exit"):
+    """_confirm_end_fluidics_run with an active run that the user agrees to end: (its answer, the warnings shown)."""
+    warnings = []
+    monkeypatch.setattr(QMessageBox, "question", lambda *args, **kwargs: QMessageBox.Yes)
+    monkeypatch.setattr(QMessageBox, "warning", lambda parent, title, text, *args, **kwargs: warnings.append(text))
+    window = SimpleNamespace(
+        fluidicsProtocolWidget=SimpleNamespace(is_run_active=lambda: True, end_run_for_exit=end_run_for_exit)
+    )
+    return GUI._confirm_end_fluidics_run(window, action), warnings
+
+
+def test_a_run_that_ends_in_time_lets_squid_close(monkeypatch):
+    assert _confirm_end_with(monkeypatch, lambda timeout: True) == (True, [])
+
+
+def test_a_run_that_does_not_end_in_time_cancels_the_exit(monkeypatch):
+    confirmed, warnings = _confirm_end_with(monkeypatch, lambda timeout: False)
+    assert confirmed is False
+    assert len(warnings) == 1 and "did not end within 15 s" in warnings[0]
+
+
+def test_a_run_whose_controls_are_refused_cancels_the_exit_and_says_what_to_do(monkeypatch):
+    """An agent session: the run cannot be ended while a stop is in progress. The question could only be answered
+    after the stop ran past its time limit, so "try again" alone would lead to the same refusal."""
+
+    def refused(timeout):
+        raise RunControlRefused("cannot abort the protocol run: a stop is in progress")
+
+    confirmed, warnings = _confirm_end_with(monkeypatch, refused, action="restart")
+    assert confirmed is False
+    assert len(warnings) == 1
+    assert "cannot abort the protocol run: a stop is in progress" in warnings[0]
+    assert "Not restarting yet" in warnings[0]
+    assert "you are driving" in warnings[0] and "Unlock anyway" in warnings[0]

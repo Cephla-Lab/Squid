@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 from control.core.fluidics_protocol import manifest as manifest_io
-from control.core.fluidics_protocol.events import HoldAction, RunnerState
+from control.core.fluidics_protocol.events import HoldAction, RunnerState, StateChanged
 from control.core.fluidics_protocol.resolve import resolve_protocol
 from control.core.fluidics_protocol.runner import ProtocolRunner
 from control.models.fluidics_protocol import ProtocolFile, expand_rounds
@@ -261,6 +261,46 @@ def test_pause_during_imaging_parks_at_the_boundary(tmp_path):
 
     runner.resume()
     assert runner.wait(10) and runner.outcome == "finished" and len(fluidics.starts) == 3
+
+
+def test_an_abort_step_given_between_two_steps_does_not_abort_the_next_step(tmp_path):
+    fluidics = FakeFluidicsPort(script=[("finished",), ("finished",), ("hold",)])
+    imaging = FakeImagingPort(script=["hold"])
+    runner, fluidics, imaging, _ = _runner(tmp_path, fluidics=fluidics, imaging=imaging)
+    runner.start()
+    assert wait_until(lambda: len(imaging.requests) == 1)
+    runner.pause()
+    imaging.handles[0].release()
+    assert wait_until(lambda: runner.paused_between_steps)
+
+    runner.abort_step()  # no step is in progress: there is nothing to abort
+    runner.resume()
+    assert wait_until(lambda: len(fluidics.starts) == 3)
+    assert not wait_until(lambda: runner.state == RunnerState.HELD, timeout=0.3)
+    fluidics.tickets[2].release()
+    assert runner.wait(10) and runner.outcome == "finished"
+
+
+def test_a_run_that_says_paused_at_a_step_boundary_is_paused_between_steps_at_that_moment(tmp_path):
+    """A listener that waits for the pause to do its own work (a run guard that begins an agent session) asks at
+    once."""
+    seen = []
+
+    class AskAtPaused:
+        def append(self, event):
+            if isinstance(event, StateChanged) and event.state is RunnerState.PAUSED:
+                seen.append(runner.paused_between_steps)
+
+    imaging = FakeImagingPort(script=["hold"])
+    runner, fluidics, imaging, _ = _runner(tmp_path, imaging=imaging, events=AskAtPaused())
+    runner.start()
+    assert wait_until(lambda: len(imaging.requests) == 1)
+    runner.pause()
+    imaging.handles[0].release()
+    assert wait_until(lambda: runner.paused_between_steps)
+    assert seen == [True]
+    runner.abort_run()
+    assert runner.wait(10)
 
 
 def test_abort_run_during_fluidics_ends_without_a_hold(tmp_path):

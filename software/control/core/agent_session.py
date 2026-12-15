@@ -262,6 +262,17 @@ class AgentSession:
         self._handover = {"before": None, "after": None, "note": ""}
         self._handover_count = 0
 
+    def control_refusal(self) -> Optional[str]:
+        """Why a control that the agent's commands do not go through must be refused now, or None: while the agent
+        drives and while a stop is in progress. For controls that a program can reach past the input shield, e.g.
+        those of a fluidics protocol run (python_exec). A human who drives, or no session, uses them as usual."""
+        state = self._state
+        if state is SessionState.AGENT:
+            return REFUSAL_AGENT_DRIVES
+        if state is SessionState.STOPPING:
+            return REFUSAL_STOPPING
+        return None
+
     @contextlib.contextmanager
     def admit(self, command: str):
         """Admission of one control-server command. A read or a session command is admitted in every state. Another
