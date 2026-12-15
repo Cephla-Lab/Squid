@@ -511,6 +511,8 @@ class SimSerial(AbstractCephlaMicroSerial):
     def send_status_packet(self) -> None:
         """Queue one status packet, as the firmware sends periodically: the last command's id, the current status."""
         with self._update_lock:
+            if self.drop_responses:  # a lost link loses these too, as it does the responses and the broadcasts
+                return
             self._queue_response(self._last_cmd_id, self._packet_status(self.sequencer.execution_status()))
 
     def _emit_status_packet(self):

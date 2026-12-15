@@ -671,6 +671,21 @@ class TestStatusBroadcasts:
         finally:
             serial.close()
 
+    def test_sim_serial_drops_a_periodic_status_packet_on_a_lost_link(self):
+        # send_status_packet() stands for the firmware's periodic packet. A link that loses the responses
+        # loses those too: one must not acknowledge a command the test's lost link was meant to drop.
+        serial = SimSerial()
+        try:
+            serial.reset_input_buffer()
+            serial.drop_responses = True
+            serial.send_status_packet()
+            assert serial.bytes_available() == 0
+            serial.drop_responses = False
+            serial.send_status_packet()
+            assert serial.bytes_available() > 0
+        finally:
+            serial.close()
+
     def test_firmware_sim_serial_broadcast_carries_a_pending_startup_verdict(self):
         # hv_packet_status() applies to every packet the firmware sends, the broadcasts included.
         serial = FirmwareSimSerial(strict=True)
