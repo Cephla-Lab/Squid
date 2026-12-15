@@ -130,9 +130,13 @@ the agent gets it back at that step, so the agent reads the run state again afte
 A take over during an acquisition of the agent asks that acquisition to abort, as always; the paused run is not
 touched and stays paused.
 
+The run locks the main window from its start to its end (click-to-move, the Z lift, the other acquisition tabs). An
+acquisition of the agent inside the run, for example a retake, does not change that: when it ends, the window stays
+locked as the run set it.
+
 Closing Squid with a paused run asks to end the run. While the agent drives that question is a dialog, so a take
 over first; if the stop is still in progress when the human answers, the run is not ended and Squid stays open:
-try again once the human drives.
+try again once the human drives (the banner says so when the stop has ended, or after **Unlock anyway**).
 
 ## What the human sees
 
