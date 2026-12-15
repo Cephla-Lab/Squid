@@ -43,12 +43,14 @@ def test_freed_blocks_below_one_still_in_use_are_given_back():
     gc.collect()
     held = get_process_memory_mb()
     freed_mb = (_BLOCKS - 1) * _BLOCK_MB
-    if allocated - held > freed_mb / 2:
+    returned_on_free = max(allocated - held, 0)
+    if returned_on_free > freed_mb / 2:
         pytest.skip("this allocator returned the freed blocks on its own")
 
     assert release_freed_memory()
 
-    assert held - get_process_memory_mb() > 0.8 * freed_mb
+    # Measured against what the allocator still kept: one that returns part of the blocks on free leaves less.
+    assert held - get_process_memory_mb() > 0.8 * (freed_mb - returned_on_free)
     assert in_use[0] == 1 and in_use[-1] == 1  # what is in use is untouched
 
 
