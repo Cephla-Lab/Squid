@@ -619,7 +619,11 @@ class TestSaveAndCloseWorkflow:
 
         getattr(dialog, checkbox).setChecked(True)
         dialog.accept = MagicMock()
-        with patch.object(dialog, "_offer_restart_dialog") as mock_restart_dialog:
+        # The live half of Save is not what is tested, and it would leave this dialog's values (the saving
+        # path, the limits, ...) in control._def for the tests that run after this one.
+        with patch.object(dialog, "_offer_restart_dialog") as mock_restart_dialog, patch.object(
+            dialog, "_apply_live_settings"
+        ):
             dialog._save_and_close()
 
         dialog.accept.assert_called_once()
@@ -627,6 +631,45 @@ class TestSaveAndCloseWorkflow:
         saved_config = ConfigParser()
         saved_config.read(temp_config_file)
         assert saved_config.get("GENERAL", ini_key) == "true"
+
+    @pytest.mark.parametrize(
+        "checkbox, ini_key",
+        [
+            ("hardware_sequenced_acquisition_checkbox", "use_hardware_sequenced_acquisition"),
+            ("sequencer_camera_ready_line_checkbox", "sequencer_use_camera_ready_line"),
+        ],
+    )
+    def test_save_and_close_saves_a_sequencer_opt_in_changed_on_its_own(
+        self, qtbot, monkeypatch, sample_config, temp_config_file, checkbox, ini_key
+    ):
+        """Toggling only one of the sequencer opt-ins is a change too: Save writes it and offers the restart."""
+        import control._def
+
+        monkeypatch.setattr(control._def, "USE_HARDWARE_SEQUENCED_ACQUISITION", False)
+        monkeypatch.setattr(control._def, "SEQUENCER_USE_CAMERA_READY_LINE", False)
+        dialog = control.widgets.PreferencesDialog(sample_config, temp_config_file)
+        qtbot.addWidget(dialog)
+
+        getattr(dialog, checkbox).setChecked(True)
+        dialog.accept = MagicMock()
+        with patch.object(dialog, "_offer_restart_dialog") as mock_restart_dialog, patch.object(
+            dialog, "_apply_live_settings"
+        ):
+            dialog._save_and_close()
+
+        dialog.accept.assert_called_once()
+        mock_restart_dialog.assert_called_once()
+        saved_config = ConfigParser()
+        saved_config.read(temp_config_file)
+        assert saved_config.get("GENERAL", ini_key) == "true"
+
+    def test_the_ready_line_tooltip_names_the_camera_setting_it_needs(self, qtbot, sample_config, temp_config_file):
+        """The sequencer refuses the ready line unless the camera's trigger-ready output is on as well; the
+        tooltip that asks for the wiring has to ask for that setting too."""
+        dialog = control.widgets.PreferencesDialog(sample_config, temp_config_file)
+        qtbot.addWidget(dialog)
+
+        assert "Camera Trigger Ready Output" in dialog.sequencer_camera_ready_line_checkbox.toolTip()
 
 
 class TestUIInitialization:
