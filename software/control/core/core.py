@@ -846,7 +846,7 @@ GREEN_TINT_PIXEL = np.array([[[0, 255, 0]]], dtype=np.uint8)
 # Mask overlay: 0 = see-through, 1 = red
 OVEREXPOSURE_LUT = np.array([[0, 0, 0, 0], [255, 0, 0, 255]], dtype=np.uint8)
 # Stacking order above the live image (z = 0): tint multiplies, reference adds, the red mask covers both
-Z_LIVE_TINT, Z_ALIGNMENT_REFERENCE, Z_OVEREXPOSURE, Z_FRAME = 1, 2, 3, 4
+Z_LIVE_TINT, Z_ALIGNMENT_REFERENCE, Z_OVEREXPOSURE, Z_FRAME, Z_REGION_OUTLINE, Z_SELECTED_REGION = 1, 2, 3, 4, 5, 6
 
 
 def _overexposure_mask(image: np.ndarray, saturation: float) -> np.ndarray:
@@ -881,6 +881,7 @@ def _unnamed_image_view() -> "pg.ImageView":
 
 class ImageDisplayWindow(QMainWindow):
     image_click_coordinates = Signal(int, int, int, int)
+    signal_point_selected = Signal(float, float)  # x, y of a click on the image, while set_point_selection is on
     signal_z_um_delta = Signal(float)
 
     # Line colors, in the order lines are added; the first matches the original single-line profiler
@@ -896,10 +897,14 @@ class ImageDisplayWindow(QMainWindow):
         window_title="",
         show_LUT=False,
         autoLevels=False,
+        refit_on_new_frame_size=False,
     ):
         super().__init__()
         self._log = squid.logging.get_logger(self.__class__.__name__)
         self.liveController = liveController
+        # Show a frame of another size whole, whatever zoom was set on the size before. For a display whose camera
+        # switches between regions of its sensor; elsewhere the zoom is the user's and stays.
+        self.refit_on_new_frame_size = refit_on_new_frame_size
         self.contrastManager = contrastManager
         self.setWindowTitle(window_title)
         self.setWindowFlags(self.windowFlags() | Qt.CustomizeWindowHint)
@@ -1079,6 +1084,26 @@ class ImageDisplayWindow(QMainWindow):
         self.frame_item.setPen(pg.mkPen("w"))
         self.frame_item.setZValue(Z_FRAME)
         self._active_view().addItem(self.frame_item)
+
+        # Outline of a sensor region in image pixels (the laser AF crop region while the focus
+        # camera shows its whole sensor); hidden until show_region_outline, and on a frame that it does not lie on
+        self.region_outline_item = QGraphicsRectItem()
+        self.region_outline_item.setPen(pg.mkPen((255, 200, 0), width=2))
+        self.region_outline_item.setZValue(Z_REGION_OUTLINE)
+        self.region_outline_item.hide()
+        self._region_outline_wanted = False
+        self._active_view().addItem(self.region_outline_item)
+
+        # A second region in image pixels, one that is being chosen (the area that the laser AF Initialize will
+        # search), dashed to tell it from the outline of the region in use; hidden until show_selected_region, and
+        # on a frame that it does not lie on
+        self.selected_region_item = QGraphicsRectItem()
+        self.selected_region_item.setPen(pg.mkPen((0, 220, 255), width=2, style=Qt.DashLine))
+        self.selected_region_item.setZValue(Z_SELECTED_REGION)
+        self.selected_region_item.hide()
+        self._selected_region_wanted = False
+        self._active_view().addItem(self.selected_region_item)
+        self._selecting_points = False
 
         ## Create ROI
         self.roi_pos = (500, 500)
@@ -1262,6 +1287,7 @@ class ImageDisplayWindow(QMainWindow):
         """Keep the overlays in step with the live image and its contrast range."""
         image_rect = self.graphics_widget.img.boundingRect()
         self.frame_item.setRect(image_rect)
+        self._show_outlines_on_a_frame_they_lie_on()
         if self.live_tint_item is not None:
             self.live_tint_item.setRect(image_rect)
         levels = self.graphics_widget.img.getLevels()
@@ -1728,6 +1754,13 @@ class ImageDisplayWindow(QMainWindow):
                 self._remove_line_preview_items()
             return
 
+        if self._selecting_points:
+            if evt.button() == Qt.LeftButton and not evt.double():
+                image_coord = self.graphics_widget.img.mapFromScene(evt.scenePos())
+                if self.is_within_image(image_coord):
+                    self.signal_point_selected.emit(image_coord.x(), image_coord.y())
+            return
+
         # Handle double clicks for other purposes
         if not evt.double():
             if evt.button() == Qt.LeftButton:
@@ -1800,6 +1833,7 @@ class ImageDisplayWindow(QMainWindow):
                 self.contrastManager.scale_contrast_limits(np.dtype(image.dtype))
             min_val, max_val = self.contrastManager.get_limits(channel_name, image.dtype)
 
+        size_before = self._image_size()
         self.graphics_widget.img.setImage(image, autoLevels=self.autoLevels, levels=(min_val, max_val))
 
         if not self.autoLevels:
@@ -1811,6 +1845,9 @@ class ImageDisplayWindow(QMainWindow):
 
         self.graphics_widget.img.updateImage()
         self._update_overlays()
+
+        if self.refit_on_new_frame_size and self._image_size() != size_before:
+            self._active_view().autoRange()
 
         # Update pixel value based on last valid position
         if self.has_valid_position:
@@ -1856,6 +1893,45 @@ class ImageDisplayWindow(QMainWindow):
         cv2.line(marked_image, (x, y - crosshair_size), (x, y + crosshair_size), crosshair_color, crosshair_thickness)
 
         self.display_image(marked_image)
+
+    def show_region_outline(self, x: int, y: int, width: int, height: int) -> None:
+        """Outline a region of the sensor, in image pixels, on top of the live image.
+
+        It is drawn on a frame that the region lies on. The frame on screen may not be one: the outline is asked for
+        when the camera changes to its whole sensor, and the first frame of the whole sensor comes later. The outline
+        comes with it.
+        """
+        self.region_outline_item.setRect(QRectF(x, y, width, height))
+        self._region_outline_wanted = True
+        self._show_outlines_on_a_frame_they_lie_on()
+
+    def hide_region_outline(self) -> None:
+        self._region_outline_wanted = False
+        self.region_outline_item.hide()
+
+    def show_selected_region(self, x: int, y: int, width: int, height: int) -> None:
+        """Outline a region that is being chosen, in image pixels, on top of the live image. Like the outline of
+        show_region_outline, it is drawn on a frame that the region lies on."""
+        self.selected_region_item.setRect(QRectF(x, y, width, height))
+        self._selected_region_wanted = True
+        self._show_outlines_on_a_frame_they_lie_on()
+
+    def hide_selected_region(self) -> None:
+        self._selected_region_wanted = False
+        self.selected_region_item.hide()
+
+    def _show_outlines_on_a_frame_they_lie_on(self) -> None:
+        frame = self.graphics_widget.img.boundingRect()
+        for item, wanted in (
+            (self.region_outline_item, self._region_outline_wanted),
+            (self.selected_region_item, self._selected_region_wanted),
+        ):
+            item.setVisible(wanted and frame.contains(item.rect()))
+
+    def set_point_selection(self, enabled: bool) -> None:
+        """While on, a click on the image gives its point (signal_point_selected) and does nothing else."""
+        self._selecting_points = enabled
+        self._active_view().setCursor(self.drawing_cursor if enabled else self.normal_cursor)
 
     def update_contrast_limits(self):
         if self.show_LUT and self.contrastManager and self.contrastManager.acquisition_dtype:

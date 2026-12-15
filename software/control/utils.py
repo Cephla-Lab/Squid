@@ -330,6 +330,37 @@ def write_ini_atomically(config, path: str):
             pass
 
 
+def save_general_ini_values(ini_path: Optional[str], updates: dict, comment: str) -> bool:
+    """Set `updates` (key -> value) in [GENERAL] of the ini at ini_path, keeping every other line and comment, and
+    write it with write_ini_atomically (the ini is either untouched or fully replaced; a read-only ini is refused).
+    A missing [GENERAL] is added. False, with the ini untouched, if there is no ini, it cannot be read or written, or the
+    edited text would not read back as the old settings plus `updates` (values continued on indented lines can do that).
+    """
+    if not ini_path:
+        return False
+    from configparser import ConfigParser, Error as ConfigParserError
+
+    try:
+        if not pathlib.Path(ini_path).is_file():
+            return False
+        text = pathlib.Path(ini_path).read_text(encoding="utf-8")
+        parser = ConfigParser()
+        parser.read_string(text)  # refuse an ini Squid could not read back
+        if not parser.has_section("GENERAL"):
+            text = text + ("" if text.endswith("\n") or not text else "\n") + "\n[GENERAL]\n"
+        new_text, _ = update_ini_text(text, updates, comment)
+        new_parser = ConfigParser()
+        new_parser.read_string(new_text)
+        expected = {section: dict(parser.items(section, raw=True)) for section in parser.sections()}
+        expected.setdefault("GENERAL", dict(parser.defaults())).update({k.lower(): str(v) for k, v in updates.items()})
+        if {section: dict(new_parser.items(section, raw=True)) for section in new_parser.sections()} != expected:
+            return False
+        write_ini_atomically(new_text, ini_path)
+        return True
+    except (OSError, UnicodeDecodeError, ConfigParserError, ValueError):
+        return False
+
+
 def _give_the_access_of(path: str, new_path: str):
     """Give new_path the group and permission bits of path, so a shared ini stays as usable to its other users as
     writing it in place left it. The group goes only where this user may set it (a member of that group); otherwise
@@ -471,19 +502,14 @@ def find_spot_location(
             if len(peak_locations) > 1:
                 raise ValueError(f"Found {len(peak_locations)} peaks but expected single peak")
             peak_x = peak_locations[0]
-        elif mode == SpotDetectionMode.DUAL_RIGHT:
-            peak_x = peak_locations[-1]
-        elif mode == SpotDetectionMode.DUAL_LEFT:
+        elif mode == SpotDetectionMode.MULTI_LEFT:
             peak_x = peak_locations[0]
         elif mode == SpotDetectionMode.MULTI_RIGHT:
             peak_x = peak_locations[-1]
         elif mode == SpotDetectionMode.MULTI_SECOND_RIGHT:
-            raise NotImplementedError("MULTI_SECOND_RIGHT is not supported")
-            # if len(peak_locations) < 2:
-            #     raise ValueError("Not enough peaks for MULTI_SECOND_RIGHT mode")
-            # peak_x = peak_locations[-2]
-            # (peak_x, _) = _calculate_spot_centroid(cropped_image, peak_x, peak_y, p)
-            # peak_x = peak_x - p["spot_spacing"]
+            if len(peak_locations) < 2:
+                raise ValueError(f"Found {len(peak_locations)} peak but expected at least two")
+            peak_x = peak_locations[-2]
         else:
             raise ValueError(f"Unknown spot detection mode: {mode}")
 
