@@ -156,6 +156,12 @@ class ProtocolRunner:
             raise RunControlRefused(f"cannot {what} the protocol run: {reason}")
 
     @property
+    def at_step_boundary(self) -> bool:
+        """True while the runner thread is in _pause_gate, between two steps: paused there, or in the moment in which
+        the pause is announced or a resume or an end is on its way."""
+        return self._at_pause_gate
+
+    @property
     def paused_between_steps(self) -> bool:
         """True while the run is paused at a step boundary (_pause_gate) with nothing of its own in progress (no
         fluidics sequence, no imaging step) and no resume or end requested: it starts nothing until resume()."""

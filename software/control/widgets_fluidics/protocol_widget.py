@@ -227,7 +227,7 @@ class FluidicsProtocolWidget(QFrame):
             return None
         if runner.state is RunnerState.HELD:
             return "a fluidics protocol run is held"
-        if runner.state is RunnerState.PAUSED:
+        if runner.state is RunnerState.PAUSED and not runner.at_step_boundary:
             return "a fluidics protocol run is paused part way through a fluidics step"
         return "a fluidics protocol is running"
 

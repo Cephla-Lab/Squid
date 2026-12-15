@@ -1,6 +1,7 @@
 """An agent session while a fluidics protocol run is paused between two steps: the agent can get the control then,
 and while it has it (agent, stopping) nothing resumes, aborts or otherwise advances the run."""
 
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -164,6 +165,28 @@ def test_the_widget_says_why_a_run_keeps_the_agent_out(qtbot, widget):  # noqa: 
     w.runner.abort_run()
     assert wait_until(lambda: w.runner.state is RunnerState.ENDED)
     assert w.agent_session_refusal() is None
+
+
+def test_a_resume_on_its_way_at_a_step_boundary_is_not_called_a_pause_part_way_through_a_step(
+    qtbot, widget
+):  # noqa: F811
+    w, fluidics, imaging, _ = widget
+    seen_by_runner, go_on = threading.Event(), threading.Event()
+
+    def blocker():  # holds the runner thread at the moment it has seen the resume and has not yet acted on it
+        if threading.current_thread() is not threading.main_thread():
+            seen_by_runner.set()
+            go_on.wait(5)
+        return None
+
+    w.run_control_blocker = blocker
+    _start_paused_after_imaging(w, imaging)
+    w.runner.resume()
+    assert seen_by_runner.wait(5)
+    assert w.runner.state is RunnerState.PAUSED and not w.runner.paused_between_steps
+    assert w.agent_session_refusal() == "a fluidics protocol is running"
+    go_on.set()
+    assert wait_until(lambda: w.runner.outcome == "finished", timeout=15)
 
 
 def test_a_launched_run_that_still_opens_its_folder_keeps_the_agent_out(qtbot, widget):  # noqa: F811
