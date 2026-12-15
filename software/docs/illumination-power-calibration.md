@@ -75,6 +75,16 @@ resource with Thorlabs' vendor ID; `--resource` picks another in the headless to
 
 Live view, laser-AF live view and acquisitions must be stopped first.
 
+## Widefield laser limit (spinning disk microscopes)
+
+`widefield_max_intensity_percent` in the machine ini (`[GENERAL]`), or Settings > Advanced > Widefield Laser Limit, is the
+highest laser intensity in widefield mode, where the disk no longer blocks most of the light. Default 100 (no limit). A channel
+set higher runs at the limit and keeps its own setting for confocal mode; acquisition metadata records the channel's setting,
+and the log says when it was limited. A calibrated channel whose lowest power is above the limit stays off in widefield.
+Switching to widefield lowers the laser before the disk moves out; if the laser cannot be lowered the disk stays in, and if the
+disk move fails the limit stays on. The disk cannot be switched from the Confocal tab during an acquisition. The limit covers live view, acquisitions and scripts, but **not this calibration or its test beam**, which need the
+full range.
+
 ## Laser engine v2
 
 On an instrument whose light source is a Cephla laser engine v2 (`laser_engine = v2`), the dialog lists the
@@ -84,7 +94,9 @@ firmware ceiling (amps, or volts for the DF 560 nm AOM): the sweep goes up to it
 - Each line is woken and must be ready (TEC at temperature; on DF line 3, the 560 nm source at its power and the
   shutter open) before it runs. The dialog says what it is waiting for. Exposure is the controller's TTL, as in
   imaging.
-- A reading counts only while the line is ready and holds the set-point Squid sent; otherwise the channel stops with
+- A TEC that leaves its window (3 °C; the line-3 heater 0.5 °C) while the line runs (it undershoots when the light goes off after full power) does not
+  stop the channel: the reading under way is finished, then the light stays off until the TEC is back, for up to 2 minutes.
+- Otherwise a reading counts only while the line is ready and holds the set-point Squid sent; otherwise the channel stops with
   the engine's reason and the light off.
 - The verification sets each requested % through the engine's own intensity call, the one live view and
   acquisitions use.

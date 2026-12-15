@@ -37,8 +37,12 @@ if USE_TERMINAL_CONSOLE:
     from control.console import ConsoleThread
 
 if ENABLE_MCP_SERVER_SUPPORT:
-    from control.microscope_control_server import MicroscopeControlServer
-    from control.widgets_claude import ClaudeApiKeyDialog, load_claude_api_key_from_cache
+    from control.microscope_control_server import MicroscopeControlServer, python_exec_enabled_at_startup
+    from control.widgets_claude import (
+        ClaudeApiKeyDialog,
+        add_python_exec_menu_actions,
+        load_claude_api_key_from_cache,
+    )
     import shlex
     import subprocess
     import shutil
@@ -54,11 +58,22 @@ if __name__ == "__main__":
         "--start-server", help="Auto-start the MCP control server for programmatic control", action="store_true"
     )
     parser.add_argument(
+        "--enable-python-exec",
+        help="With --start-server: start with the MCP python_exec command enabled, without the confirmation dialog "
+        "(e.g. for an unattended relaunch). Whoever can reach the control server (by default only this computer) can "
+        "then run Python in Squid.",
+        action="store_true",
+    )
+    parser.add_argument(
         "--skip-init",
         help="Skip hardware initialization and homing (for restart after settings change)",
         action="store_true",
     )
     args = parser.parse_args()
+    if args.enable_python_exec and not args.start_server:
+        parser.error("--enable-python-exec needs --start-server")
+    if args.enable_python_exec and not ENABLE_MCP_SERVER_SUPPORT:
+        parser.error("--enable-python-exec: MCP support is off (enable_mcp_server_support in the machine .ini)")
 
     # This GUI embeds several napari viewers (Live, Multichannel, Mosaic), each
     # backed by its own vispy/OpenGL canvas, in a single process. Multiple vispy
@@ -85,7 +100,8 @@ if __name__ == "__main__":
 
     # Single-instance check before file logging or migration so a losing
     # second instance does not interleave log output or race the migration.
-    lock_result = acquire_single_instance_lock()
+    # --skip-init: restarted from inside Squid, and the old process may still be on its way out.
+    lock_result = acquire_single_instance_lock(wait_s=10.0 if args.skip_init else 0.0)
     if lock_result.lock is None:
         if lock_result.busy:
             QMessageBox.critical(
@@ -192,6 +208,7 @@ if __name__ == "__main__":
             scan_coordinates=win.scanCoordinates,
             gui=win,
         )
+        win.control_server = control_server
         # Ensure clean shutdown of control server socket on app exit
         app.aboutToQuit.connect(control_server.stop)
 
@@ -205,6 +222,18 @@ if __name__ == "__main__":
 
         # Load cached Anthropic API key for Claude Code
         load_claude_api_key_from_cache()
+
+        # python_exec on from the start, without the confirmation dialog: only when --enable-python-exec or the saved
+        # keep_mcp_python_exec_enabled asks for it (an unattended relaunch must not wait on a dialog).
+        python_exec_reason = python_exec_enabled_at_startup(
+            args.enable_python_exec, control._def.KEEP_MCP_PYTHON_EXEC_ENABLED
+        )
+        if python_exec_reason:
+            control_server.set_python_exec_enabled(True, source=python_exec_reason)
+            log.warning(
+                f"MCP python_exec is ENABLED at startup ({python_exec_reason}), without the confirmation dialog: "
+                f"MCP clients on {CONTROL_SERVER_HOST}:{CONTROL_SERVER_PORT} can run arbitrary Python in Squid"
+            )
 
         # Auto-start server if --start-server flag is provided
         if args.start_server:
@@ -223,7 +252,7 @@ if __name__ == "__main__":
             # Control server toggle
             control_server_action = QAction("Enable MCP Control Server", win)
             control_server_action.setCheckable(True)
-            control_server_action.setChecked(False)
+            control_server_action.setChecked(control_server.is_running())  # on already with --start-server
             control_server_action.setToolTip("Start/stop the MCP control server for Claude Code integration")
 
             def on_control_server_toggled(checked):
@@ -236,35 +265,8 @@ if __name__ == "__main__":
             control_server_action.toggled.connect(on_control_server_toggled)
             settings_menu.addAction(control_server_action)
 
-            # Python exec toggle
-            python_exec_action = QAction("Enable MCP Python Exec", win)
-            python_exec_action.setCheckable(True)
-            python_exec_action.setChecked(False)
-            python_exec_action.setToolTip("Allow MCP clients (e.g., Claude Code) to execute arbitrary Python code")
-
-            def on_python_exec_toggled(checked):
-                if checked:
-                    reply = QMessageBox.warning(
-                        win,
-                        "Security Warning",
-                        "Enabling MCP Python Exec allows AI agents to execute arbitrary Python code "
-                        "with full access to microscope hardware and system resources.\n\n"
-                        "Only enable this if you trust the connected MCP client.\n\n"
-                        "Warning: Even trusted clients can execute code that may cause unintended "
-                        "damage to hardware or samples due to bugs or mistakes.\n\n"
-                        "Do you want to continue?",
-                        QMessageBox.Yes | QMessageBox.No,
-                        QMessageBox.No,
-                    )
-                    if reply == QMessageBox.Yes:
-                        control_server.set_python_exec_enabled(True)
-                    else:
-                        python_exec_action.setChecked(False)
-                else:
-                    control_server.set_python_exec_enabled(False)
-
-            python_exec_action.toggled.connect(on_python_exec_toggled)
-            settings_menu.addAction(python_exec_action)
+            # Python exec toggle, and the saved setting that keeps it on across restarts
+            add_python_exec_menu_actions(settings_menu, win, control_server)
 
             # Add Set Anthropic API Key action
             def open_api_key_dialog():

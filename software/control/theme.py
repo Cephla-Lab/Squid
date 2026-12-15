@@ -808,27 +808,11 @@ def load_theme_choice() -> str:
 def save_theme_choice(ini_path: Optional[str], choice: str) -> bool:
     """Write ``ui_theme = choice`` into ``[GENERAL]`` of ``ini_path``, keeping every other line and comment;
     False if it cannot be written."""
-    if not ini_path:
-        return False
-    from configparser import ConfigParser, Error as ConfigParserError
-
     # The same atomic writer the Preferences dialog uses: the ini is either untouched or fully replaced, keeps its
     # mode, group and symlink, and a read-only ini is refused.
-    from control.utils import update_ini_text, write_ini_atomically
+    from control.utils import save_general_ini_values
 
-    try:
-        if not Path(ini_path).is_file():
-            return False
-        text = Path(ini_path).read_text(encoding="utf-8")
-        parser = ConfigParser()
-        parser.read_string(text)  # refuse an ini Squid could not read back
-        if not parser.has_section("GENERAL"):
-            text = text + ("" if text.endswith("\n") or not text else "\n") + "\n[GENERAL]\n"
-        new_text, _ = update_ini_text(text, {"ui_theme": choice}, "UI theme (Settings > Appearance)")
-        write_ini_atomically(new_text, ini_path)
-        return True
-    except (OSError, UnicodeDecodeError, ConfigParserError, ValueError):
-        return False
+    return save_general_ini_values(ini_path, {"ui_theme": choice}, "UI theme (Settings > Appearance)")
 
 
 # ---------------------------------------------------------------------------
