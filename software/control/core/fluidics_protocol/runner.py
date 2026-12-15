@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, Tuple
 
+import squid.acquisition_state
 import squid.logging
 from control.core.fluidics_protocol import manifest as manifest_io
 from control.core.fluidics_protocol.events import (
@@ -244,6 +245,16 @@ class ProtocolRunner:
         if not self._recovering or not self._manifest.protocol_sha256:
             self._manifest.protocol_sha256 = manifest_io.sha256_of_file(protocol_copy)
         self._set_state(RunnerState.RUNNING, status="running")
+        # The acquisition watchdog finds the run (and alerts on a long hold or a stall) through this breadcrumb.
+        self._safe(
+            lambda: squid.acquisition_state.write_protocol_run(
+                run_dir=str(self.run_dir.resolve()),
+                manifest_path=str((self.run_dir / manifest_io.MANIFEST_NAME).resolve()),  # read from another cwd
+                run_name=self._manifest.run_name,
+                pid=os.getpid(),
+            ),
+            "writing the watchdog breadcrumb",
+        )
         self._log.info(f"Protocol run '{self._manifest.run_name}' started: {len(self._steps)} steps in {self.run_dir}")
 
     def _close_run(self, outcome: str) -> None:
