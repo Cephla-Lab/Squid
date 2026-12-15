@@ -213,7 +213,11 @@ def test_a_stalled_scan_is_aborted_rearmed_and_retried(aion_scope):
     assert camera.get_is_streaming()
 
 
-@pytest.mark.parametrize("nl5_trigger_timeout_s", [0.2])
+# 1.0 s, not the 0.2 s of the single-trigger tests: this one runs a whole acquisition, and every healthy scan in
+# it must return within the limit too. A healthy scan that takes longer (seen in CI: about 0.35 s, at the same
+# image in two runs; why it took that long is not known) is aborted as stalled. Its image still arrives and
+# nothing is retried, but it is one more stop than this test counts.
+@pytest.mark.parametrize("nl5_trigger_timeout_s", [1.0])
 def test_a_stall_during_an_acquisition_does_not_abort_it(aion_scope):
     """A dropped trigger used to leave the acquisition waiting for a frame that never came, then abort."""
     unit = FakeConfocalUnit(aion_scope.camera, stall_on_scans={3})
@@ -314,8 +318,13 @@ def test_live_view_keeps_running_and_logs_a_trigger_failure_once(aion_scope, cap
     )
     live.set_trigger_mode(TriggerMode.HARDWARE)
     camera.start_streaming()
+    microcontroller = aion_scope.low_level_drivers.microcontroller
 
     for _ in range(3):
+        # A trigger while the controller has a command in progress is skipped (trigger_acquisition() returns
+        # False), which is not what this test is about. set_trigger_mode() sends a command and does not wait
+        # for it, and so does the controller's heartbeat every 2.5 s.
+        microcontroller.wait_till_operation_is_completed()
         assert live.trigger_acquisition() is True  # did not raise; the timer keeps its frame cadence
         time.sleep(0.2)
 

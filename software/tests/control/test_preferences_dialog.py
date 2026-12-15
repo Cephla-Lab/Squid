@@ -354,7 +354,41 @@ class TestChangeDetection:
         current = preferences_dialog.flexible_multipoint_checkbox.isChecked()
         preferences_dialog.flexible_multipoint_checkbox.setChecked(not current)
         changes = preferences_dialog._get_changes()
-        assert any(c[0] == "Enable Flexible Multipoint" for c in changes)
+        assert any(c[0] == "Enable Flexible Multipoint *" for c in changes)
+
+    def test_a_tab_that_is_built_at_start_asks_for_a_restart(self, preferences_dialog):
+        # The Flexible Multipoint and Tracking tabs are made once, when the window is built. Without the
+        # restart offer the change does nothing and the dialog does not say why.
+        for checkbox in (preferences_dialog.flexible_multipoint_checkbox, preferences_dialog.enable_tracking_checkbox):
+            checkbox.setChecked(not checkbox.isChecked())
+
+        needs_restart = {change[0]: change[3] for change in preferences_dialog._get_changes()}
+
+        assert needs_restart == {"Enable Flexible Multipoint *": True, "Enable Tracking *": True}
+
+    def test_an_led_factor_above_one_in_the_config_is_kept_when_preferences_are_saved(
+        self, qtbot, sample_config, temp_config_file, sync_def_with_config, monkeypatch
+    ):
+        # configuration_squid_6060.ini ships a red factor of 1.8. A control limited to 1.0 showed 1.0, and any
+        # Save then wrote 1.0.
+        sample_config.set("GENERAL", "led_matrix_r_factor", "1.8")
+        monkeypatch.setattr(control._def, "LED_MATRIX_R_FACTOR", 1.8)
+        dialog = control.widgets.PreferencesDialog(sample_config, temp_config_file)
+        qtbot.addWidget(dialog)
+
+        assert dialog.led_r_factor.value() == pytest.approx(1.8)
+        assert not [change for change in dialog._get_changes() if "LED Matrix" in change[0]]
+        dialog._apply_live_settings()
+        assert control._def.LED_MATRIX_R_FACTOR == pytest.approx(1.8)
+
+    def test_every_tab_that_marks_a_setting_with_an_asterisk_says_what_it_means(self, preferences_dialog):
+        from qtpy.QtWidgets import QLabel
+
+        tabs = preferences_dialog.tab_widget
+        for index in range(tabs.count()):
+            texts = [label.text() for label in tabs.widget(index).findChildren(QLabel)]
+            if any(text.endswith("*:") for text in texts):
+                assert "* Requires software restart to take effect" in texts, tabs.tabText(index)
 
     def test_detect_int_change(self, preferences_dialog):
         preferences_dialog.binning_spinbox.setValue(4)
@@ -1708,3 +1742,36 @@ class TestPriorStageSettings:
         with patch.object(QMessageBox, "warning"):
             assert dialog._apply_settings()
         assert stage.sent == []
+
+
+class TestWidefieldLimit:
+    KEY = ("GENERAL", "widefield_max_intensity_percent")
+
+    def _dialog(self, qtbot, config, path, value=None):
+        if value is not None:
+            config.set(*self.KEY, value)
+        dialog = control.widgets.PreferencesDialog(config, str(path))
+        qtbot.addWidget(dialog)
+        return dialog
+
+    @pytest.mark.parametrize("value", ["0.005", "33.333"])
+    def test_a_hand_written_limit_is_kept(
+        self, qtbot, sample_config, temp_config_file, sync_def_with_config, monkeypatch, value
+    ):
+        monkeypatch.setattr(control._def, "WIDEFIELD_MAX_INTENSITY_PERCENT", float(value))
+        dialog = self._dialog(qtbot, sample_config, temp_config_file, value)
+        assert not any(change[0] == "Widefield Laser Limit" for change in dialog._get_changes())
+        assert dialog._apply_settings()
+        assert sample_config.get(*self.KEY) == value
+        assert control._def.WIDEFIELD_MAX_INTENSITY_PERCENT == float(value)
+        dialog.widefield_limit_spinbox.setValue(12.5)
+        assert dialog._apply_settings()
+        assert sample_config.get(*self.KEY) == "12.5"
+
+    def test_the_key_is_not_added_without_a_limit(
+        self, qtbot, sample_config, temp_config_file, sync_def_with_config, monkeypatch
+    ):
+        monkeypatch.setattr(control._def, "WIDEFIELD_MAX_INTENSITY_PERCENT", 100.0)
+        dialog = self._dialog(qtbot, sample_config, temp_config_file)
+        assert dialog._apply_settings()
+        assert not sample_config.has_option(*self.KEY)
