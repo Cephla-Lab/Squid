@@ -1599,6 +1599,45 @@ def test_agent_session_commands_of_the_server_drive_the_window(qtbot, confirm_ex
     assert PANEL_LOCK_AGENT not in gui._panel_lock.held()
 
 
+def test_an_acquisition_that_ends_inside_a_fluidics_protocol_run_leaves_the_window_locked(qtbot, confirm_exit_yes):
+    """An agent's retake while the run is paused between two steps: run_acquisition_from_yaml goes through the
+    multipoint widget, and the start and the end of that acquisition must not lift the lock that the run holds
+    until it ends."""
+    gui = _gui(qtbot)
+    tabs = gui.recordTabWidget
+    other_tabs = [index for index in range(tabs.count()) if index != tabs.currentIndex()]
+    assert other_tabs
+
+    def locked():
+        return not gui.navigationWidget.get_click_to_move_enabled() and not any(
+            tabs.isTabEnabled(index) for index in other_tabs
+        )
+
+    # The run starts: what FluidicsProtocolWidget.signal_acquisition_started(True) calls (make_connections)
+    gui.toggleAcquisitionStart(True)
+    gui._set_fluidics_protocol_active(True)
+    assert locked()
+
+    # The retake: the control server sets the widget running, and the controller's finish ends it
+    widget = gui.wellplateMultiPointWidget
+    widget.set_acquisition_running_state(True, 1, 1.0)
+    assert widget.is_current_acquisition_widget and locked()
+    widget.acquisition_is_finished()
+    assert not widget.is_current_acquisition_widget
+    assert locked()
+
+    # The run ends: signal_acquisition_started(False)
+    gui.toggleAcquisitionStart(False)
+    gui._set_fluidics_protocol_active(False)
+    assert gui.navigationWidget.get_click_to_move_enabled() and all(tabs.isTabEnabled(index) for index in other_tabs)
+
+    # With no protocol run, an acquisition of the widget locks and unlocks the window as before
+    widget.set_acquisition_running_state(True, 1, 1.0)
+    assert locked()
+    widget.acquisition_is_finished()
+    assert gui.navigationWidget.get_click_to_move_enabled() and all(tabs.isTabEnabled(index) for index in other_tabs)
+
+
 def test_agent_session_begin_is_refused_when_the_microscope_is_not_free(qtbot, confirm_exit_yes):
     gui = _gui(qtbot)
     with unittest.mock.patch.object(gui.multipointController, "acquisition_in_progress", return_value=True):

@@ -1678,11 +1678,11 @@ class HighContentScreeningGui(QMainWindow):
         self.liveController.signal_warning.connect(self._on_live_controller_warning)
 
         if ENABLE_FLEXIBLE_MULTIPOINT:
-            self.flexibleMultiPointWidget.signal_acquisition_started.connect(self.toggleAcquisitionStart)
+            self.flexibleMultiPointWidget.signal_acquisition_started.connect(self._on_multipoint_acquisition_toggled)
             self.signal_performance_mode_changed.connect(self.flexibleMultiPointWidget.set_performance_mode)
 
         if ENABLE_WELLPLATE_MULTIPOINT:
-            self.wellplateMultiPointWidget.signal_acquisition_started.connect(self.toggleAcquisitionStart)
+            self.wellplateMultiPointWidget.signal_acquisition_started.connect(self._on_multipoint_acquisition_toggled)
             self.wellplateMultiPointWidget.signal_toggle_live_scan_grid.connect(self.toggle_live_scan_grid)
             self.signal_performance_mode_changed.connect(self.wellplateMultiPointWidget.set_performance_mode)
 
@@ -3321,6 +3321,14 @@ class HighContentScreeningGui(QMainWindow):
         # Update button text
         if hasattr(self.imageDisplayWindow, "btn_well_selector"):
             self.imageDisplayWindow.btn_well_selector.setText("Hide Well Selector" if show else "Show Well Selector")
+
+    def _on_multipoint_acquisition_toggled(self, acquisition_started: bool) -> None:
+        """A multipoint widget started or finished an acquisition. Inside a fluidics protocol run (an agent's retake
+        while the run is paused between two steps) the window stays as the run locked it: the run locks it at its
+        start and unlocks it at its end."""
+        if self._fluidics_protocol_active:
+            return
+        self.toggleAcquisitionStart(acquisition_started)
 
     def toggleAcquisitionStart(self, acquisition_started):
         self.log.debug(f"toggleAcquisitionStarted({acquisition_started=})")
