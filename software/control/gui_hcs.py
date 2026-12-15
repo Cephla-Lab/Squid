@@ -2338,7 +2338,14 @@ class HighContentScreeningGui(QMainWindow):
         try:
             ended = widget.end_run_for_exit(15)
         except RunControlRefused as refusal:
-            QMessageBox.warning(self, "Fluidics protocol", f"{refusal}. Not {action}ing yet: try again in a moment.")
+            # An agent session. While a stop is in progress the question above can only be answered after the stop
+            # ran past its time limit, so "try again" alone would lead here again.
+            QMessageBox.warning(
+                self,
+                "Fluidics protocol",
+                f"{refusal}. Not {action}ing yet: wait until the banner says that you are driving, or click "
+                f'"Unlock anyway" in it, then try again.',
+            )
             return False
         if not ended:
             # Tearing hardware out from under a still-unwinding run is worse than staying open:
