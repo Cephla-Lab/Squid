@@ -35,6 +35,15 @@ _GPIO1_IO_LINE = 3
 _GPIODIR_OUTPUT = 0x01
 # TOUPCAM_IOCONTROLTYPE_GET_SUPPORTEDMODE bit for a line that can be an output (0x01 is input).
 _IO_SUPPORTS_OUTPUT = 0x02
+# Models that drive GPIO1 as it is set but do not report it: every read-back of the line answers the same
+# whatever was written, so the trigger-ready output is set on them and not asked about (asked, the direction
+# check could only refuse a line that works).  ITR10CMOS26000KMA, bench 2026-11-23, SDK 60.32891.20261012:
+# GET_GPIODIR 0, GET_OUTPUTMODE 0, GET_OUTPUTINVERTER 1 and GET_USERVALUE 0 before and after each write, while
+# the controller's ready input followed the direction, the inverter and the user value; gated on the line,
+# every frame of the bursts arrived, each trigger about 40 ms after the previous exposure ended.  Add a model
+# only after checking the line from the controller's side: nothing on the camera's side can tell this from a
+# camera that left GPIO1 an input.
+_GPIO1_SETTINGS_NOT_READ_BACK = {ToupcamCameraModel.ITR10CMOS26000KMA}
 
 # Mono format above 8 bits a sensor really delivers, (unbinned, binned).  Requesting any of them selects one
 # SDK mode and the sensor decides the depth per resolution; the SDK cannot be asked (it reports RAW16
@@ -1106,10 +1115,12 @@ class ToupcamCamera(AbstractCamera):
         cable reads HIGH. HIGH therefore has to mean NOT ready.
 
         Read back or raise: a line that is not what the controller expects would either stall
-        the sequence or let it trigger without waiting for the camera.
+        the sequence or let it trigger without waiting for the camera. A model that does not report
+        the line (_GPIO1_SETTINGS_NOT_READ_BACK) is set and not asked; a write it refuses still raises.
         """
         if not control._def.CAMERA_TRIGGER_READY_OUTPUT:
             return
+        asked = self._config.camera_model not in _GPIO1_SETTINGS_NOT_READ_BACK
 
         def gpio1(io_type, value=0):
             try:
@@ -1124,16 +1135,23 @@ class ToupcamCamera(AbstractCamera):
         # The output mode and inverter only say what an output line drives; a GPIO that is an input drives
         # nothing, and the controller's pulled-up ready input would read NOT ready forever. Direction first.
         gpio1(toupcam.TOUPCAM_IOCONTROLTYPE_SET_GPIODIR, _GPIODIR_OUTPUT)
-        direction = gpio1(toupcam.TOUPCAM_IOCONTROLTYPE_GET_GPIODIR)
-        if direction != _GPIODIR_OUTPUT:
-            raise CameraError(
-                f"This camera reports GPIO1 direction {direction} instead of {_GPIODIR_OUTPUT} (output). "
-                "Refusing to let a controller gate triggers on a line the camera does not drive."
-            )
+        if asked:
+            direction = gpio1(toupcam.TOUPCAM_IOCONTROLTYPE_GET_GPIODIR)
+            if direction != _GPIODIR_OUTPUT:
+                raise CameraError(
+                    f"This camera reports GPIO1 direction {direction} instead of {_GPIODIR_OUTPUT} (output). "
+                    "Refusing to let a controller gate triggers on a line the camera does not drive."
+                )
 
         frame_trigger_wait = 0
         gpio1(toupcam.TOUPCAM_IOCONTROLTYPE_SET_OUTPUTMODE, frame_trigger_wait)
         gpio1(toupcam.TOUPCAM_IOCONTROLTYPE_SET_OUTPUTINVERTER, 1)
+        if not asked:
+            self._log.info(
+                "Camera GPIO1 is set to trigger ready (Frame Trigger Wait), active low. This model does not "
+                "report the line's settings, so the camera was not asked to confirm them."
+            )
+            return
         mode = gpio1(toupcam.TOUPCAM_IOCONTROLTYPE_GET_OUTPUTMODE)
         inverter = gpio1(toupcam.TOUPCAM_IOCONTROLTYPE_GET_OUTPUTINVERTER)
 
