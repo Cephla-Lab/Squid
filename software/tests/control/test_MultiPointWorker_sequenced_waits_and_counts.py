@@ -1,8 +1,9 @@
-"""Three small rules of the hardware-sequenced worker, from the review of the worker PR (#656):
+"""Four small rules of the hardware-sequenced worker, from the review of the worker PR (#656):
 
 - a FOV whose burst was given up is not counted as finished;
 - the sequencer's waits are for an elapsed time, whatever happens to the wall clock meanwhile;
-- a burst's batch is closed before it is asked whether it had a gap.
+- a burst's batch is closed before it is asked whether it had a gap;
+- a failed burst leaves the piezo at the stack start, also when the camera does not restart after it.
 
 The workers are the fixtures of the retry and the Z FIRST tests.
 """
@@ -18,7 +19,7 @@ from control.core.pending_captures import PendingCaptures
 from control.core.sequenced_acquisition import ControllerDidNotStop
 from control.sequencer_program import SeqError, SeqState, SequencerStatus
 from tests.control.test_MultiPointWorker_sequenced_retry import _bare_worker, _captures
-from tests.control.test_MultiPointWorker_sequenced_z_first import A, B, _worker
+from tests.control.test_MultiPointWorker_sequenced_z_first import A, B, START_UM, _worker
 
 
 def _fov_worker(**kwargs):
@@ -134,3 +135,24 @@ def test_a_frame_that_lands_while_the_burst_is_judged_cannot_hide_a_gap():
     frames, _ = w._run_sequenced_burst(_captures(2), 1000, None)
 
     assert frames is None
+
+
+def test_a_camera_that_does_not_restart_after_a_failed_burst_ends_the_run_with_the_piezo_at_the_stack_start():
+    """A failed run leaves the piezo where the controller stopped it, while the cache (and the GUI) say the stack
+    start. The camera restart that discards the burst can raise (the camera is gone). The controller's run is over
+    by then, so the burst is given up as any failed one - the piezo is put back - and, with a camera that may still
+    deliver a frame of it, not retried: the user is told and the run ends."""
+    w = _fov_worker()
+    w.camera.start_streaming.side_effect = RuntimeError("the camera is gone")
+    w._run_sequenced_burst = lambda captures, stack_start, channel: MultiPointWorker._discard_failed_burst(
+        w, "the sequence ended FAILED/WAIT_TIMEOUT"
+    )
+    moves_before = w.piezo._mc.set_piezo_um.call_count  # the fixture's own move to START_UM
+
+    w._acquire_sequenced_stack("A1", "/tmp", 0, af_succeeded=True)
+
+    assert [m.args[0] for m in w.piezo._mc.set_piezo_um.call_args_list[moves_before:]] == [START_UM]
+    w._abort_due_to_error.assert_called_once()
+    told = w.callbacks.signal_user_intervention_needed.call_args.args[0]
+    assert "the camera is gone" in told and "FAILED/WAIT_TIMEOUT" in told
+    assert not w._burst_dispatcher.submit.called

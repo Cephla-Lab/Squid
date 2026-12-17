@@ -1735,8 +1735,19 @@ class MultiPointWorker:
         at pairing - also when its callback was already running when this burst was given up.
         """
         self._log.warning(f"Hardware-sequenced burst failed and was discarded (nothing saved): {reason}.")
-        self.camera.stop_streaming()
-        self.camera.start_streaming()
+        try:
+            self.camera.stop_streaming()
+            self.camera.start_streaming()
+        except Exception as e:
+            # Without the restart a frame of this burst may still arrive, so there is no retry: the user is told,
+            # which ends the run. The burst is still returned as a failed one, not raised: the controller's run is
+            # over, and the caller puts back what a failed run leaves where it stopped (the piezo).
+            self._log.exception("The camera's stream could not be restarted after the failed burst.")
+            self._ask_user_to_intervene(
+                f"Hardware-sequenced acquisition stopped: the camera's stream could not be restarted after a failed "
+                f"image burst ({reason}): {e!r}. Nothing from the failed burst was saved. Check the camera "
+                "connection, then restart the acquisition."
+            )
         return None, reason
 
     def _wait_for_fired_frames(self, collected: list, *, expected: int) -> None:
