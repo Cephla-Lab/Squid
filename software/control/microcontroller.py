@@ -1429,7 +1429,11 @@ class Microcontroller:
     def get_encoder_state(self):
         """The last reported encoder reading: reporting / pid_enabled / axis (from byte 19),
         encoder_pos and deviation (ENC_POS - XACTUAL) in microsteps. `reporting` is False when the
-        last packet carried no encoder; the two values are then the last ones seen."""
+        last packet carried no encoder; the two values are then the last ones seen.
+
+        Except while the hardware sequencer owns the field (a run, and 1 s after its last activity): its packets
+        carry no encoder either, but everything here, `reporting` included, keeps what the last encoder packet
+        said. The firmware keeps counting and reports again once the sequencer lets go."""
         flags = self.encoder_flags
         return {
             "reporting": bool(flags & (1 << ENC_FLAG.REPORTING)),
