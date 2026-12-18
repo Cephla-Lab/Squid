@@ -728,9 +728,31 @@ class MultiPointWorker:
 
     def _drain_validated_bursts(self) -> None:
         """Validated bursts still being handed to the save jobs are outstanding frames too. A validated
-        burst is never dropped, on an abort either - as captured frames are saved in software mode."""
-        if self._burst_dispatcher is not None and not self._burst_dispatcher.drain(self._frame_wait_timeout_s() + 60):
-            self._log.warning("Timed out waiting for validated bursts to reach the save jobs!")
+        burst is never dropped while its frames keep reaching the save jobs, on an abort either - as captured
+        frames are saved in software mode: that wait has no limit, so a time point never ends with frames of
+        it still on their way.
+
+        A hand-over that has stopped (no frame taken for the frame timeout + 60 s) is given up instead:
+        nothing more of it is handed over, the user is told which bursts were not saved, and the run ends.
+        That bounds the end of the run under a save pipeline that never takes another frame.
+        """
+        dispatcher = self._burst_dispatcher
+        if dispatcher is None or dispatcher.given_up:
+            return
+        stalled_after_s = self._frame_wait_timeout_s() + 60
+        not_saved = dispatcher.drain_or_give_up(stalled_after_s)
+        if not not_saved:
+            return
+        what = "; ".join(
+            f"region {frames[0][1].region_id} FOV {frames[0][1].fov}: {taken} of {len(frames)} frames reached "
+            "the save jobs"
+            for (frames, _), taken in not_saved
+        )
+        self._ask_user_to_intervene(
+            f"Hardware-sequenced acquisition: the save jobs took no frame for {stalled_after_s:.0f} s, so the "
+            f"hand-over of validated image bursts was given up and the acquisition ends. Not saved completely: "
+            f"{what}. Check the disk and its free space, then restart the acquisition."
+        )
 
     def _wait_for_outstanding_callback_images(self):
         self._drain_validated_bursts()
@@ -1234,7 +1256,10 @@ class MultiPointWorker:
                 # the bottom, every FOV would start half a stack below the previous one. Not under a
                 # controller that may still be running the stack: the piezo is its until its word comes.
                 self.move_z_back_after_stack(0)
-            self._timepoint_fov_count += 1
+            # As below: a FOV the run was aborted in is not finished. Every burst that is given up aborts the
+            # run (the intervention, a controller that did not stop, the user's abort) and saves nothing.
+            if not self.abort_requested_fn():
+                self._timepoint_fov_count += 1
             return
 
         if self.z_stack_order == "Z FIRST" and self.NZ > 1:
@@ -1546,9 +1571,17 @@ class MultiPointWorker:
             self.camera.set_analog_gain(configs[0].analog_gain)
         except NotImplementedError:
             pass
-        self.liveController.apply_emission_filter(
-            next((config for config in configs if config.filter_position), configs[0])
-        )
+        filter_config = next((config for config in configs if config.filter_position), configs[0])
+        if not self.liveController.apply_emission_filter(filter_config):
+            # A channel switch of the software path tries again at the next switch; a burst has none. Nothing is
+            # run through the filter that was left in place: the user is told, which ends the run before the burst.
+            unit = self.liveController.emission_filter_unit()
+            self._ask_user_to_intervene(
+                f"Hardware-sequenced acquisition stopped: the {unit.name if unit else 'emission filter unit'} could "
+                f"not be set for channel '{filter_config.name}' before an image burst (the log has the unit's "
+                "error), so the burst's images would have been taken through the filter that was in place. "
+                "Check the unit, then restart the acquisition."
+            )
         self._burst_configs = tuple(configs)
         self._applied_config = None
 
@@ -1604,8 +1637,8 @@ class MultiPointWorker:
             # device is gone). That is no word that the run is over either; the wait below still listens for the
             # run's own completion, and without it the hardware stays the controller's, as after an unanswered cancel.
             self._log.error(f"The cancel of the hardware sequence could not be sent: {e!r}")
-        deadline = time.time() + self._overdue_cancel_wait_s()
-        while time.time() < deadline:
+        deadline = time.monotonic() + self._overdue_cancel_wait_s()
+        while time.monotonic() < deadline:
             if self.microcontroller.reported_idle_since_last_command():
                 return True
             self._sleep(0.005)
@@ -1637,14 +1670,14 @@ class MultiPointWorker:
     def _wait_for_sequence(self, timeout_s: float) -> None:
         """Wait for the pending SEQ_RUN. A user abort cancels the run (the controller finishes
         the exposure in progress, never truncates it) and the wait continues until it ends."""
-        deadline = time.time() + timeout_s
+        deadline = time.monotonic() + timeout_s
         cancel_sent = False
         while self.microcontroller.is_busy():
             if not cancel_sent and self.abort_requested_fn():
                 self._log.info("Abort requested: cancelling the running hardware sequence.")
                 self.microcontroller.seq_cancel()
                 cancel_sent = True
-            if time.time() > deadline:
+            if time.monotonic() > deadline:
                 raise TimeoutError(f"The hardware sequence did not finish within {timeout_s:.1f} s.")
             self._sleep(0.005)
         # Surfaces CommandAborted (with the decoded sequencer error) if the run failed.
@@ -1706,8 +1739,10 @@ class MultiPointWorker:
                 # way to pairing finds no batch (or the retry's, for a later run) and pairs with nothing.
                 self._log.warning("Timed out waiting for the frame callback to finish after the hardware sequence.")
         finally:
-            first_gap = self._pending_captures.first_gap
+            # The batch is closed before it is asked for its gap: a late frame paired in between would be in
+            # the count with its gap unseen.
             self._pending_captures.drop_remaining()
+            first_gap = self._pending_captures.first_gap
             self._ready_for_next_trigger.set()
 
         reason = burst_failure_reason(
@@ -1730,8 +1765,19 @@ class MultiPointWorker:
         at pairing - also when its callback was already running when this burst was given up.
         """
         self._log.warning(f"Hardware-sequenced burst failed and was discarded (nothing saved): {reason}.")
-        self.camera.stop_streaming()
-        self.camera.start_streaming()
+        try:
+            self.camera.stop_streaming()
+            self.camera.start_streaming()
+        except Exception as e:
+            # Without the restart a frame of this burst may still arrive, so there is no retry: the user is told,
+            # which ends the run. The burst is still returned as a failed one, not raised: the controller's run is
+            # over, and the caller puts back what a failed run leaves where it stopped (the piezo).
+            self._log.exception("The camera's stream could not be restarted after the failed burst.")
+            self._ask_user_to_intervene(
+                f"Hardware-sequenced acquisition stopped: the camera's stream could not be restarted after a failed "
+                f"image burst ({reason}): {e!r}. Nothing from the failed burst was saved. Check the camera "
+                "connection, then restart the acquisition."
+            )
         return None, reason
 
     def _wait_for_fired_frames(self, collected: list, *, expected: int) -> None:
@@ -1742,20 +1788,24 @@ class MultiPointWorker:
             # The ready flag is set when the last expected frame was PAIRED.
             self._ready_for_next_trigger.wait(self._frame_wait_timeout_s())
             return
-        deadline = time.time() + self._frame_wait_timeout_s()
-        while len(collected) < fired and time.time() < deadline:
+        deadline = time.monotonic() + self._frame_wait_timeout_s()
+        while len(collected) < fired and time.monotonic() < deadline:
             time.sleep(0.005)
 
     def _dispatch_burst(self, burst) -> None:
         """Runs on the burst dispatcher's thread: one validated burst into the save / display pipeline."""
         frames, first_index = burst
+        dispatcher = self._burst_dispatcher  # held here: the worker lets go of it at the end of the run
         for index, (camera_frame, info) in enumerate(frames):
+            if dispatcher.given_up:
+                return  # the hand-over stopped and the user was told what was not saved (_drain_validated_bursts)
             if self._backpressure.should_throttle():
                 if not self._backpressure.wait_for_capacity():
                     self._log.error(
                         f"Backpressure timeout - disk I/O cannot keep up. Stats: {self._backpressure.get_stats()}"
                     )
             self._dispatch_frame(camera_frame, info)
+            dispatcher.progressed()
             self.callbacks.signal_region_progress(
                 RegionProgressUpdate(current_fov=first_index + index + 1, region_fovs=self.total_scans)
             )

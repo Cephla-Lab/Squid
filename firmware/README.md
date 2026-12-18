@@ -405,7 +405,8 @@ controller/
     ├── def/
     │   └── def_v1.h                # Hardware configuration
     ├── sequencer/                   # Hardware-sequenced acquisition engine (pure C++,
-    │   │                           #   natively tested; NOT yet wired to hardware)
+    │   │                           #   natively tested; seq_bind.cpp binds it to the
+    │   │                           #   controller's hardware)
     │   ├── seq_types.cpp/h         # Acquisition program structs + validation
     │   ├── seq_hal.h               # Hardware interface the engine drives
     │   └── seq_engine.cpp/h        # Timing state machine (readout overlap, trigger-
@@ -471,12 +472,17 @@ protocol tracks ONE pending command, which shapes everything:
 | `SEQ_CANCEL` 63 | — | completes when the run is terminal; never truncates an exposure |
 
 The host never polls during a run. Status rides bytes 14–17 of the 10 ms status packet:
-`[14]` = state (3 b) · `SeqError` (5 b), `[15]` = detail, `[16..17]` = frames fired. While a
-sequence runs the dispatcher refuses every opcode except `HEARTBEAT`, `SEQ_CANCEL`,
-`TURN_OFF_ALL_PORTS` and `RESET` (one allow-table, natively tested), and the joystick / focus
-wheel are ignored. `TURN_OFF_ALL_PORTS` and `RESET` abort the run through the engine; the
-shutdown command itself still reports success. Opcodes 44–50 and status bytes 19–21 are left
-to the Z encoder interface (firmware 1.6). **Firmware without the sequencer (every release
+`[14]` = state (3 b) · `SeqError` (5 b), `[15]` = detail, `[16..17]` = frames fired. Those
+bytes are a shared field, and byte 19 says whose they are: they are the sequencer's status only
+when byte 19 is `1 << SEQ_FLAG_STATUS` (bit 2; bytes 20–21 are then zero). The sequencer holds
+the field while a sequence runs and for 1 s after any sequencer command or terminal state, long
+enough for the host to read a terminal status or a refusal; after that the bytes are again the
+Z encoder report (byte 19 bit 0, firmware 1.6), the focus wheel count (bit 7, firmware 1.8) or
+zero. While a sequence runs the dispatcher refuses every opcode except `HEARTBEAT`,
+`SEQ_CANCEL`, `TURN_OFF_ALL_PORTS` and `RESET` (one allow-table, natively tested), and the
+joystick / focus wheel are ignored. `TURN_OFF_ALL_PORTS` and `RESET` abort the run through the
+engine; the shutdown command itself still reports success. Opcodes 44–50 are left to the Z
+encoder interface (firmware 1.6). **Firmware without the sequencer (every release
 through 1.9) answers these opcodes with success and does nothing.** The host does not trust the
 version number for this: at connection it sends an empty `SEQ_COMMIT`, which only sequencer
 firmware refuses, and every `seq_*` call raises when that probe found no sequencer.
