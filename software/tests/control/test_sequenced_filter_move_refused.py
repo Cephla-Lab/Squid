@@ -3,8 +3,6 @@ refuses then is not put right at the next channel switch, as it is in the softwa
 would be taken through the filter that was in place. The run stops and the user is told instead.
 """
 
-from unittest.mock import MagicMock
-
 import pytest
 
 from control.core.live_controller import LiveController
@@ -14,7 +12,7 @@ from tests.control.spinning_disk_test_utils import build_simulated_microscope, e
 from tests.control.test_live_controller_confocal_iris import StuckIlluminationIrisXLight
 from tests.control.test_live_controller_emission_wheel import _RecordingWheel
 from tests.control.test_MultiPointWorker_sequenced_waits_and_counts import _fov_worker
-from tests.control.test_MultiPointWorker_sequenced_z_first import A, B
+from tests.control.test_MultiPointWorker_sequenced_z_first import B
 
 
 class _StuckWheel(_RecordingWheel):
