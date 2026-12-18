@@ -243,6 +243,19 @@ class StackPlan:
             return 0
         return piezo_step_lsb(z_offset_um, self.piezo_range_um, self.piezo_flip)
 
+    def piezo_step_um(self, dz_um: float) -> float:
+        """The spacing a PIEZO stack really has: the requested step, truncated to whole DAC counts (dz_lsb)."""
+        return abs(piezo_step_lsb(dz_um, self.piezo_range_um, False)) * self.piezo_range_um / 65535
+
+    def piezo_plane_z_um(self, start_um: float, layer: int, dz_um: float) -> float:
+        """Where the piezo is for a layer of a burst that started with it at start_um. A PIEZO stack puts it
+        whole DAC counts from there (the controller repeats dz_lsb per layer, so the truncation adds up: at
+        0.1 um on a 300 um piezo the 100th plane is 0.38 um short of the request); a burst that does not drive
+        the piezo leaves it at start_um."""
+        if self.axis is not StackAxisType.PIEZO:
+            return start_um
+        return start_um + layer * piezo_step_lsb(dz_um, self.piezo_range_um, False) * self.piezo_range_um / 65535
+
     def stepper_step_um(self, dz_um: float) -> float:
         """The spacing a STEPPER stack really has: the requested step, quantized to whole microsteps."""
         return abs(self.z_axis.convert_to_real_units(self.dz_lsb(dz_um))) * 1000

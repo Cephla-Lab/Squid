@@ -755,7 +755,7 @@ def test_the_quantized_spacing_is_handed_to_every_saving_process_for_ome_tiff_an
     runner, other_runner = MagicMock(), MagicMock()
     w._job_runners = [("save", runner), ("no process", None), ("view", other_runner)]
 
-    w._record_stepper_z_spacing(1.40625)
+    w._record_sequenced_z_spacing(1.40625)
 
     assert w._physical_size_z_um == 1.40625
     for each in (runner, other_runner):
@@ -782,7 +782,7 @@ def test_the_quantized_spacing_without_zarr_saving_touches_only_the_ome_info():
     runner = MagicMock()
     w._job_runners = [("save", runner)]
 
-    w._record_stepper_z_spacing(1.40625)
+    w._record_sequenced_z_spacing(1.40625)
 
     assert runner.set_acquisition_info.call_args[0][0].physical_size_z_um == 1.40625
     runner.set_zarr_writer_info.assert_not_called()
