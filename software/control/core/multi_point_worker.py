@@ -1549,9 +1549,17 @@ class MultiPointWorker:
             self.camera.set_analog_gain(configs[0].analog_gain)
         except NotImplementedError:
             pass
-        self.liveController.apply_emission_filter(
-            next((config for config in configs if config.filter_position), configs[0])
-        )
+        filter_config = next((config for config in configs if config.filter_position), configs[0])
+        if not self.liveController.apply_emission_filter(filter_config):
+            # A channel switch of the software path tries again at the next switch; a burst has none. Nothing is
+            # run through the filter that was left in place: the user is told, which ends the run before the burst.
+            unit = self.liveController.emission_filter_unit()
+            self._ask_user_to_intervene(
+                f"Hardware-sequenced acquisition stopped: the {unit.name if unit else 'emission filter unit'} could "
+                f"not be set for channel '{filter_config.name}' before an image burst (the log has the unit's "
+                "error), so the burst's images would have been taken through the filter that was in place. "
+                "Check the unit, then restart the acquisition."
+            )
         self._burst_configs = tuple(configs)
         self._applied_config = None
 
