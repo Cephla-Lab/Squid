@@ -2,6 +2,7 @@
 
 import os
 
+import numpy as np
 import pytest
 
 from control.plate_viewer import run_reader
@@ -165,3 +166,147 @@ class TestPlanProblems:
 
         with pytest.raises(run_reader.PlanError, match="channel"):
             run_reader.load_plan(str(run))
+
+
+@pytest.fixture
+def plan(tmp_path):
+    return run_reader.load_plan(str(three_wells(tmp_path)))
+
+
+@pytest.fixture
+def reader(plan):
+    reader = run_reader.PlaneReader(plan)
+    yield reader
+    reader.close()
+
+
+class TestPlanes:
+    def test_no_layout_before_the_first_image(self, reader):
+        assert reader.layout() is None
+        assert reader.read(0, 0, 0, 0, 0) is None
+
+    def test_a_written_plane_is_read_back(self, plan, reader):
+        writer = helpers.PlateWriter(plan, height=32, width=40)
+        image = writer.write(1, 2, t=1, c=1, z=0)
+
+        layout = reader.layout()
+        assert (layout.height, layout.width, layout.dtype) == (32, 40, "uint16")
+        assert layout.live
+        assert os.path.isfile(run_reader.plane_file(plan, layout, 1, 2, 1, 1, 0))
+        np.testing.assert_array_equal(reader.read(1, 2, 1, 1, 0), image)
+        writer.close()
+
+    def test_the_layout_is_found_whichever_fov_is_imaged_first(self, plan, reader):
+        writer = helpers.PlateWriter(plan)
+        writer.write(2, 0, t=0, c=0, z=0)
+
+        assert reader.layout() is not None
+        writer.close()
+
+    def test_a_plane_that_was_not_written_is_none(self, plan, reader):
+        writer = helpers.PlateWriter(plan)
+        writer.write(0, 0, t=0, c=0, z=0)
+
+        layout = reader.layout()
+        assert not os.path.exists(run_reader.plane_file(plan, layout, 0, 0, 0, 1, 0))
+        assert reader.read(0, 0, 0, 1, 0) is None  # same FOV, another channel
+        assert reader.read(0, 1, 0, 0, 0) is None  # a FOV with no array yet
+        writer.close()
+
+    def test_a_plane_of_zeros_is_none(self, plan, reader):
+        writer = helpers.PlateWriter(plan)
+        writer.write(0, 0, t=0, c=0, z=0, image=np.zeros((32, 40), np.uint16))
+        writer.write(0, 0, t=0, c=1, z=0)
+
+        assert reader.read(0, 0, 0, 0, 0) is None
+        assert reader.read(0, 0, 0, 1, 0) is not None
+        writer.close()
+
+    def test_an_eight_bit_run(self, plan, reader):
+        writer = helpers.PlateWriter(plan, dtype=np.uint8)
+        image = writer.write(0, 0, t=0, c=0, z=1)
+
+        assert reader.layout().dtype == "uint8"
+        np.testing.assert_array_equal(reader.read(0, 0, 0, 0, 1), image)
+        writer.close()
+
+    def test_balanced_compression_shares_a_file_between_channels(self, plan, reader):
+        from control._def import ZarrCompression
+
+        writer = helpers.PlateWriter(plan, compression=ZarrCompression.BALANCED)
+        first = writer.write(0, 0, t=1, c=0, z=1)
+        second = writer.write(0, 0, t=1, c=1, z=1)
+
+        layout = reader.layout()
+        assert layout.sharded and not layout.live
+        shared = run_reader.plane_file(plan, layout, 0, 0, 1, 0, 1)
+        assert shared == run_reader.plane_file(plan, layout, 0, 0, 1, 1, 1)
+        assert os.path.isfile(shared)
+        np.testing.assert_array_equal(reader.read(0, 0, 1, 0, 1), first)
+        np.testing.assert_array_equal(reader.read(0, 0, 1, 1, 1), second)
+        writer.close()
+
+    def test_tiled_chunks_are_several_files_per_plane(self, plan, reader):
+        from control._def import ZarrChunkMode
+
+        writer = helpers.PlateWriter(plan, height=600, width=520, chunk_mode=ZarrChunkMode.TILED_512)
+        image = writer.write(0, 0, t=0, c=1, z=0)
+
+        layout = reader.layout()
+        assert layout.tiles == (2, 2) and not layout.live
+        assert run_reader.plane_file(plan, layout, 0, 0, 0, 1, 0).endswith(os.path.join("c", "0", "1", "0", "1", "1"))
+        assert os.path.isfile(run_reader.plane_file(plan, layout, 0, 0, 0, 1, 0))
+        np.testing.assert_array_equal(reader.read(0, 0, 0, 1, 0), image)
+        writer.close()
+
+
+class TestPictures:
+    def test_bin_mean_averages_blocks(self):
+        plane = np.array([[1, 3, 10, 10], [5, 7, 10, 10], [0, 0, 65535, 65535], [0, 0, 65535, 65535]], np.uint16)
+
+        binned = run_reader.bin_mean(plane, 2)
+
+        assert binned.dtype == np.uint16
+        np.testing.assert_array_equal(binned, [[4, 10], [0, 65535]])
+
+    def test_bin_mean_drops_an_incomplete_edge_block(self):
+        assert run_reader.bin_mean(np.ones((9, 7), np.uint16), 4).shape == (2, 1)
+
+    def test_step_one_is_the_plane_itself_as_sixteen_bit(self):
+        plane = helpers.frame(6, 5, 1, np.uint8)
+
+        out = run_reader.bin_mean(plane, 1)
+
+        assert out.dtype == np.uint16
+        np.testing.assert_array_equal(out, plane)
+
+    def test_a_frame_smaller_than_the_step_is_not_binned(self):
+        assert run_reader.bin_mean(np.ones((3, 3), np.uint16), 8).shape == (3, 3)
+
+    def test_histogram_of_sixteen_bit_counts_in_bins_of_sixteen(self):
+        plane = np.zeros((10, 10), np.uint16)
+        plane[0, :3] = 1000
+        plane[1, 0] = 65535
+
+        counts, bin_width = run_reader.histogram(plane)
+
+        assert (len(counts), bin_width) == (4096, 16)
+        assert sum(counts) == 100
+        assert (counts[0], counts[1000 // 16], counts[4095]) == (96, 3, 1)
+
+    def test_histogram_of_eight_bit_counts_every_value(self):
+        plane = np.full((4, 4), 200, np.uint8)
+
+        counts, bin_width = run_reader.histogram(plane)
+
+        assert (len(counts), bin_width) == (256, 1)
+        assert counts[200] == 16
+
+    def test_thumbnail_keeps_the_longest_side_within_the_size(self):
+        thumb = run_reader.thumbnail(np.full((200, 100), 7, np.uint16), size=64)
+
+        assert thumb.shape == (50, 25)
+        assert thumb.dtype == np.uint16 and int(thumb[0, 0]) == 7
+
+    def test_thumbnail_of_a_small_frame_is_the_frame(self):
+        assert run_reader.thumbnail(np.ones((32, 40), np.uint16), size=64).shape == (32, 40)

@@ -65,3 +65,49 @@ def frame(height: int, width: int, seed: int, dtype=np.uint16) -> np.ndarray:
     rng = np.random.default_rng(seed)
     top = 4000 if np.dtype(dtype) == np.uint16 else 250
     return rng.integers(1, top, size=(height, width)).astype(dtype)
+
+
+class PlateWriter:
+    """Writes planes of a plan's FOVs with Squid's ZarrWriter, one writer per FOV, as a run does."""
+
+    def __init__(self, plan, height: int = 32, width: int = 40, dtype=np.uint16, compression=None, chunk_mode=None):
+        self.plan = plan
+        self.height, self.width, self.dtype = height, width, np.dtype(dtype)
+        self._compression, self._chunk_mode = compression, chunk_mode
+        self._writers = {}
+        self._seed = 0
+
+    def array_dir(self, well_i: int, fov: int) -> str:
+        return os.path.join(self.plan.plate_dir, *self.plan.wells[well_i].path.split("/"), str(fov), "0")
+
+    def write(self, well_i: int, fov: int, t: int, c: int, z: int, image=None) -> np.ndarray:
+        from control.core.zarr_writer import ZarrAcquisitionConfig, ZarrWriter
+
+        writer = self._writers.get((well_i, fov))
+        if writer is None:
+            extra = {}
+            if self._compression is not None:
+                extra["compression"] = self._compression
+            if self._chunk_mode is not None:
+                extra["chunk_mode"] = self._chunk_mode
+            config = ZarrAcquisitionConfig(
+                output_path=self.array_dir(well_i, fov),
+                shape=(self.plan.nt, len(self.plan.channels), self.plan.nz, self.height, self.width),
+                dtype=self.dtype,
+                pixel_size_um=self.plan.pixel_size_um,
+                channel_names=[c.name for c in self.plan.channels],
+                **extra,
+            )
+            writer = ZarrWriter(config)
+            writer.initialize()
+            self._writers[(well_i, fov)] = writer
+        if image is None:
+            self._seed += 1
+            image = frame(self.height, self.width, self._seed, self.dtype)
+        writer.write_frame(image, t=t, c=c, z=z)
+        return image
+
+    def close(self) -> None:
+        for writer in self._writers.values():
+            writer.finalize()
+        self._writers.clear()
