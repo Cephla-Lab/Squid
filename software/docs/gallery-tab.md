@@ -25,6 +25,7 @@ The mosaic overview of a z-stack is a max intensity projection (MIP) across z. M
 
 - **Open in Squid** loads the folder into the NDViewer tab and switches to it. It is hidden when "Enable NDViewer" is off, and disabled while an acquisition is running (the NDViewer tab is feeding the live run). See [NDViewer Tab](ndviewer-tab.md).
 - **Open in window** starts a standalone ndviewer_light window as a separate process that outlives Squid. The program is found in this order: the location set in Preferences > Views > "ndviewer_light location"; the `ndviewer-light` command on the PATH; the `ndviewer_light` package in Squid's Python; the `ndviewer_light` submodule. If none is found the button is disabled and gives the reason (the tab is then there only because the NDViewer tab is, or because the program went away after Squid started). The viewer's output goes to `ndviewer_light.log` in the history folder (rewritten at each launch); if the viewer exits within a few seconds, Squid shows the last lines of that log.
+- **Open in plate viewer** shows a plate run saved as Zarr (a folder with `plate.ome.zarr` and its `acquisition.yaml`) in the plate viewer, a separate window. The button and its menu entry appear only for such a run. Unlike the two above it also works while the run is going on. See [Plate viewer](plate-viewer.md).
 - Double-click or Enter does Open in Squid when available, otherwise Open in window, otherwise Show folder.
 
 ## Other actions

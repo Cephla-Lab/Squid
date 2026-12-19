@@ -367,8 +367,9 @@ function fitTop(ch) {                           // the right end of the histogra
   ch.top = Math.max(ch.top > most ? most : ch.top, Math.min(top, most));
 }
 function autoRange(ch) {
-  const lo = percentile(ch.hist, ch.bin, 0.01), hi = percentile(ch.hist, ch.bin, 0.9999) + ch.bin;
-  return [lo, Math.max(hi, lo + ch.bin)];
+  const most = ch.bin === 1 ? 255 : 65535;
+  const lo = Math.min(most - 1, percentile(ch.hist, ch.bin, 0.01));
+  return [lo, Math.min(most, Math.max(percentile(ch.hist, ch.bin, 0.9999) + ch.bin, lo + ch.bin))];
 }
 function autoWindow(ch) {                       // the Auto button: this image's range, kept from then on
   [ch.lo, ch.hi] = autoRange(ch); ch.top = 0; ch.set = true; ch.mine = true; fitTop(ch);
