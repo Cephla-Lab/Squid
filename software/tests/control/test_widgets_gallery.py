@@ -1274,8 +1274,8 @@ def test_initial_offer_asks_once_and_imports_on_yes(qtbot, tmp_path, saving_root
 def test_initial_offer_asked_for_again_while_pending_checks_and_asks_once(
     qtbot, tmp_path, saving_root, marker, monkeypatch
 ):
-    """The Gallery tab hidden and shown again (a viewer lost and found in Preferences) asks for the offer again:
-    no second folder check while the first is running, and no second question while the first is open."""
+    """The offer asked for again while it is being made: no second folder check while the first is running, and
+    no second question while the first is open."""
     write_acquisition(saving_root, "first", start_time=T0 + 10)
     widget = _new_gallery(qtbot, tmp_path, saving_root)
     asked = []
@@ -1305,47 +1305,6 @@ def test_initial_offer_asked_for_again_while_pending_checks_and_asks_once(
 
     assert checks == [str(saving_root)] and asked == ["Add existing acquisitions?"]
     assert marker.exists()
-    widget.shutdown()
-
-
-@pytest.mark.parametrize("back_before_the_check_returns", [False, True])
-def test_initial_offer_withdrawn_while_the_folder_is_checked_asks_nothing(
-    qtbot, tmp_path, saving_root, marker, monkeypatch, back_before_the_check_returns
-):
-    """The Gallery tab hidden while the folder is checked (the viewer lost in Preferences, the folder on a slow
-    drive): the check's answer asks no question and writes no marker, and the offer is made when the tab is back.
-    A tab that is back before the check returns gets that check's answer."""
-    write_acquisition(saving_root, "first", start_time=T0 + 10)
-    widget = _new_gallery(qtbot, tmp_path, saving_root)
-    asked = []
-    no = control.widgets_gallery.QMessageBox.No
-    monkeypatch.setattr(
-        control.widgets_gallery.QMessageBox, "question", lambda parent, title, text, *args: asked.append(title) or no
-    )
-    release = threading.Event()
-    checks = []
-    real_check = widget._holds_acquisitions
-
-    def slow_check(root):
-        checks.append(root)
-        release.wait(10)
-        return real_check(root)
-
-    monkeypatch.setattr(widget, "_holds_acquisitions", slow_check)
-
-    widget.offer_initial_import()
-    widget.withdraw_initial_import()  # the tab is hidden while the folder is checked
-    if back_before_the_check_returns:
-        widget.offer_initial_import()
-    release.set()
-    qtbot.waitUntil(lambda: not widget._offer_pending, timeout=10000)
-    if not back_before_the_check_returns:
-        qtbot.wait(300)  # a question would come now
-        assert asked == [] and not marker.exists()
-        _offer(widget, qtbot)  # the tab is back: the folder is checked again
-
-    assert asked == ["Add existing acquisitions?"] and marker.exists()
-    assert checks == [str(saving_root)] * (1 if back_before_the_check_returns else 2)
     widget.shutdown()
 
 
@@ -1547,6 +1506,24 @@ def test_double_click_on_a_plate_run_still_opens_the_usual_viewer(gallery, qtbot
     gallery.open_selected()
 
     assert seen["squid"] == [folder] and plate_seen == []
+
+
+def test_double_click_on_a_plate_run_opens_the_plate_viewer_when_no_other_viewer_can(
+    gallery, qtbot, opened_urls, store_with_entries, tmp_path
+):
+    folder = _add_plate_run(store_with_entries.store, tmp_path)
+    _reload_and_wait(gallery, qtbot)
+    gallery.set_open_in_squid(False, hidden=True)  # no NDViewer tab
+    gallery.set_open_in_window(False, "ndviewer_light was not found")
+    seen, plate_seen = _signals(gallery), _plate_viewer_opens(gallery)
+
+    gallery.select_entry("plate")
+    gallery.open_selected()
+    assert (plate_seen, seen["squid"], seen["window"], opened_urls) == ([folder], [], [], [])
+
+    gallery.select_entry("complete")  # not a plate run saved as Zarr: no viewer opens it, its folder is shown
+    gallery.open_selected()
+    assert plate_seen == [folder] and len(opened_urls) == 1
 
 
 def test_a_run_that_is_not_a_zarr_plate_does_not_offer_the_plate_viewer(gallery):

@@ -510,8 +510,7 @@ class AcquisitionGalleryWidget(QWidget):
         self._acquisition_idle.set()
         self._history_write_error: Optional[str] = None  # the import worker's last failed history write
         self._deferred_import: Optional[str] = None  # the first-launch import accepted during an acquisition
-        self._offer_pending = False  # the first-launch offer's folder check is running
-        self._offer_withdrawn = False  # ... and its answer is to ask nothing: the Gallery tab was hidden since
+        self._offer_pending = False  # the first-launch offer's folder check is running, or its question is open
 
         self._events = _GalleryEvents()
         self._events.loaded.connect(self._on_loaded)
@@ -829,9 +828,7 @@ class AcquisitionGalleryWidget(QWidget):
         The history and the marker (local files) are checked here; whether the saving folder (possibly on a slow
         network drive) holds acquisitions is checked on the scan worker, and the question comes after.
 
-        Called again whenever the Gallery tab comes back after being hidden: it does nothing while an earlier
-        call's folder check is running or its question is open."""
-        self._offer_withdrawn = False
+        Called again, it does nothing while an earlier call's folder check is running or its question is open."""
         if self._offer_pending:
             return
         marker = IMPORT_OFFER_MARKER
@@ -849,11 +846,6 @@ class AcquisitionGalleryWidget(QWidget):
             self._scan_executor.submit(self._check_offer_in_background, root)
         except RuntimeError:  # shut down
             self._offer_pending = False
-
-    def withdraw_initial_import(self) -> None:
-        """The Gallery tab was hidden: a folder check of offer_initial_import that is still running asks nothing
-        when it comes back. The next offer_initial_import makes the offer again."""
-        self._offer_withdrawn = True
 
     @staticmethod
     def _holds_acquisitions(root: str) -> bool:
@@ -881,7 +873,7 @@ class AcquisitionGalleryWidget(QWidget):
         self._emit(self._events.offer_checked, root, found)
 
     def _on_offer_checked(self, root: str, found: bool) -> None:
-        if self._closed or not found or self._offer_withdrawn:
+        if self._closed or not found:
             self._offer_pending = False
             return
         marker = IMPORT_OFFER_MARKER
@@ -1220,7 +1212,8 @@ class AcquisitionGalleryWidget(QWidget):
             self._open_folder(self.signal_open_in_plate_viewer, open_target(entry).folder)
 
     def open_selected(self) -> None:
-        """Open in Squid when it can, else in a viewer window, else show the folder (double-click and Enter)."""
+        """Open in Squid when it can, else in a viewer window, else (a plate run saved as Zarr) in the plate viewer,
+        else show the folder (double-click and Enter)."""
         if self.selected_entry() is None:
             return
         states = self._action_states
@@ -1228,6 +1221,8 @@ class AcquisitionGalleryWidget(QWidget):
             self.open_selected_in_squid()
         elif states["open_in_window"].enabled:
             self.open_selected_in_window()
+        elif states["open_in_plate_viewer"].enabled:
+            self.open_selected_in_plate_viewer()
         else:
             self.show_selected_in_file_browser()
 

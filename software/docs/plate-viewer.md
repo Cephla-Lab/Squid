@@ -26,8 +26,8 @@ A run is shown image by image while it goes on only with the default Zarr settin
 
 - **Gallery tab**: select a run; a plate run saved as Zarr has an **Open in plate viewer** button (also in the
   right-click menu). It works for a run that is still going on too. The run replaces the one shown in the
-  viewer window; a run that starts later replaces it again. The Gallery tab itself is shown only when Squid
-  has NDViewer or ndviewer_light (see [Gallery tab](gallery-tab.md)); without them, use the command line.
+  viewer window; a run that starts later replaces it again. Without NDViewer and ndviewer_light, double-click
+  and Enter on such a run open the plate viewer too (see [Gallery tab](gallery-tab.md)).
 - **Command line**, from the `software` folder:
 
   ```
