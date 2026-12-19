@@ -5,9 +5,11 @@ Needs no hardware. On a microscope's computer, run it from the software folder:
     python -m pytest tests/control/test_zarr_plate_acquisition.py
 """
 
+import contextlib
 import dataclasses
 import json
 import logging
+import multiprocessing
 import threading
 import time
 from pathlib import Path
@@ -48,7 +50,31 @@ def _well_row_col(well: str) -> Tuple[str, str]:
     return letters, well[len(letters) :]
 
 
-def run_plate(
+@contextlib.contextmanager
+def fresh_save_process():
+    """Start save processes as a fresh Python ("spawn", what Windows and macOS do) also where the default is
+    "fork" (Linux). TensorStore aborts in a forked child of a process that has used it ("fork() use detected"),
+    and a test process has: other test files write Zarr in-process, and this one reads the planes back. Squid
+    itself uses TensorStore only inside the save process."""
+    default = multiprocessing.get_start_method()
+    if default == "spawn":
+        yield
+        return
+    multiprocessing.set_start_method("spawn", force=True)
+    try:
+        yield
+    finally:
+        multiprocessing.set_start_method(default, force=True)
+
+
+def run_plate(monkeypatch, **settings) -> "PlateRun":
+    """Run a Select Wells acquisition with Zarr saving and return what it acquired and where it saved it.
+    The settings are those of _run_plate."""
+    with fresh_save_process():
+        return _run_plate(monkeypatch, **settings)
+
+
+def _run_plate(
     monkeypatch,
     *,
     wells: Sequence[str] = ("A1", "A2", "B1"),
@@ -62,7 +88,6 @@ def run_plate(
     on_first_image: Optional[Callable[[], None]] = None,
     at_finish: Optional[Callable[[MultiPointController, Path], Any]] = None,
 ) -> PlateRun:
-    """Run a Select Wells acquisition with Zarr saving and return what it acquired and where it saved it."""
     monkeypatch.setattr(control._def, "FILE_SAVING_OPTION", control._def.FileSavingOption.ZARR_V3)
     monkeypatch.setattr(control._def, "MERGE_CHANNELS", False)
     monkeypatch.setattr(squid.config._camera_config, "crop_width", _CROP_UNBINNED)
@@ -240,3 +265,16 @@ def test_the_queue_limit_is_reset_once_per_run(monkeypatch):
     run_plate(monkeypatch, wells=("A1",), nx=1, n_channels=1, nz=1, nt=3)
 
     assert len(resets) == 1
+
+
+def test_the_save_process_is_started_fresh_whatever_the_platform_default():
+    # Linux forks by default, and TensorStore aborts in a forked child of a process that has used it.
+    before = multiprocessing.get_start_method()
+    default = "fork" if "fork" in multiprocessing.get_all_start_methods() else before
+    multiprocessing.set_start_method(default, force=True)
+    try:
+        with fresh_save_process():
+            assert multiprocessing.get_start_method() == "spawn"
+        assert multiprocessing.get_start_method() == default
+    finally:
+        multiprocessing.set_start_method(before, force=True)
