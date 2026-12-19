@@ -52,7 +52,7 @@ default browser. The address is `http://127.0.0.1:5075/` and is only reachable f
 | FOVs | The selected well's FOVs, laid out as on the plate. Click one |
 | Channels | Tick to show, range in camera counts (drag the two lines on the histogram or type), **Auto** sets the range from the image on screen |
 | Image | Scroll to zoom, drag to move, double-click or **Fit** to fit. The pixel under the pointer is read out in camera counts |
-| z, Time | Sliders; the play button steps through the time points of the FOV on screen |
+| z, Time | Sliders; the play button steps through the time points of the FOV on screen. A run with one z plane has no z slider; a run with one time point has no time slider |
 
 The range of a channel is set from its first image and only widens by itself (a brighter image later widens
 it) until you set it by hand or press Auto; then it stays.
