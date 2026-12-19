@@ -182,6 +182,7 @@ const S = {
   frame: null,                              // {height, width, dtype}
   shown: [],                                // the planes on screen: [{c, e}] (e = a cache entry)
   shownSel: null,
+  stopped: false,                           // the viewer no longer answers: nothing more can be loaded
 };
 const visitOf = (t, flat) => t * S.plan.nFovs + flat;
 const flatOf = (well, fov) => S.plan.flatStart[well] + fov;
@@ -240,8 +241,12 @@ async function poll() {
   clearTimeout(pollTimer);
   let p;
   try { p = await getJson('/api/progress?since=' + S.rev); }
-  catch (e) { setState('', 'Viewer stopped'); pollTimer = setTimeout(poll, 2000); return; }
+  catch (e) {                                   // the viewer has stopped; asked again, as one started again reloads the page
+    S.stopped = true; setState('', 'Viewer stopped'); settle();
+    pollTimer = setTimeout(poll, 2000); return;
+  }
   if (p.server !== S.server || p.run_id !== S.runId || !p.ready) { location.reload(); return; }   // another run, or the viewer was started again
+  S.stopped = false;
   for (const [v, n] of p.changes) S.counts[v] = n;
   S.rev = p.rev;
   const wasEnded = S.prog && S.prog.state === 'ended';
@@ -275,7 +280,8 @@ function renderHeader() {
   const p = S.prog, plan = S.plan;
   if (!p) return;
   const quiet = p.seconds_since_new_plane;
-  if (p.state === 'ended') setState('ended', 'Ended');
+  if (S.stopped) setState('', 'Viewer stopped');
+  else if (p.state === 'ended') setState('ended', 'Ended');
   else if (!p.live) setState('', 'Running: shown when it ends');
   else if (p.state === 'waiting') setState('', 'Waiting for the first image');
   else if (quiet != null && quiet > 10) setState('', 'No new image for ' + Math.round(quiet) + ' s');
@@ -460,18 +466,20 @@ function requestPlanes() {
       else Object.assign(e, { status: 'ok', data: r.data, w: r.head.width, h: r.head.height, step, fullW: r.head.full_width, fullH: r.head.full_height,
         hist: r.head.hist, bin: r.head.hist_bin, bytes: r.data.byteLength });
       cacheBytes += e.bytes || 0; evict(); settle();
-    }).catch(err => { if (cache.get(key) === e) cache.delete(key); if (err.name !== 'AbortError') console.warn(err); });
+    }).catch(err => { if (cache.get(key) === e) cache.delete(key); if (err.name !== 'AbortError') { console.warn(err); settle(); } });
   }
   settle();
 }
 function settle() {                             // put the selection on screen once every plane it needs has answered
   if (!S.plan) return;
   const s = S.sel, step = wantedStep(), list = [];
+  let unloadable = false;
   for (const c of visibleChannels()) {
     const e = cache.get(keyOf(s, c, step));
     if (!e || e.status === 'loading') {         // not here yet: keep what is shown, unless another level of it is
       const other = STEPS.map(st => cache.get(keyOf(s, c, st))).find(x => x && x.status === 'ok');
       if (other) { list.push({ c, e: other }); continue; }
+      if (S.stopped) { unloadable = true; continue; }   // it will not come: do not keep another FOV's image on screen
       if (S.shownSel && sameSel(S.shownSel, s)) continue;
       return;
     }
@@ -486,7 +494,8 @@ function settle() {                             // put the selection on screen o
   S.ch.forEach(drawHist);
   if (widened) picturesChanged();
   const st = visitState(s.t, s.well, s.fov);
-  $('empty').textContent = list.length ? '' : !S.frame ? 'Waiting for the first image.' : st === 'planned' ? 'Not imaged yet at this time point.'
+  $('empty').textContent = list.length ? '' : unloadable ? 'The plate viewer has stopped, so this image cannot be loaded.'
+    : !S.frame ? 'Waiting for the first image.' : st === 'planned' ? 'Not imaged yet at this time point.'
     : visibleChannels().length ? 'This plane is not imaged yet.' : 'No channel is ticked.';
   draw();
 }
