@@ -153,3 +153,18 @@ def test_every_plane_of_a_plate_run_is_saved_as_acquired(monkeypatch, z_stack_or
 
     plate = json.loads((run.plate / "zarr.json").read_text())["attributes"]["ome"]["plate"]
     assert [w["path"] for w in plate["wells"]] == ["A/1", "A/2", "B/1"]
+
+
+def test_an_aborted_run_marks_only_fully_written_fovs_complete(monkeypatch):
+    run = run_plate(monkeypatch, nt=3, abort_after_images=10)
+
+    nt, n_channels, nz = run.shape
+    dirs = fov_dirs(run)
+    for (well, fov), fov_dir in dirs.items():
+        written = sum(
+            (well, fov, t, c, z) in run.acquired for t in range(nt) for c in range(n_channels) for z in range(nz)
+        )
+        assert marked_complete(fov_dir) == (written == nt * n_channels * nz), f"{well} fov {fov}: {written} planes"
+    assert dirs and not all(marked_complete(fov_dir) for fov_dir in dirs.values())
+    for (well, fov, t, c, z), image in run.acquired.items():  # what was written stays readable
+        np.testing.assert_array_equal(read_plane(dirs[(well, fov)], t, c, z), image)
