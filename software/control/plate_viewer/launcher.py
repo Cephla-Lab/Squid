@@ -1,0 +1,126 @@
+"""Squid's side of the plate viewer: start its process, hand it each new run, end it with Squid.
+
+The viewer is a separate process. Squid passes it a run folder when a run starts and nothing else: the first
+as a command line argument, later ones as lines on the process's standard input. That pipe is also the
+viewer's lifetime: when Squid exits, or crashes, the pipe closes and the viewer ends by itself.
+
+Nothing here may disturb an acquisition: show_run() does not wait for the viewer and never raises.
+"""
+
+import os
+import subprocess
+import sys
+from typing import Callable, Optional
+
+import squid.logging
+
+_SOFTWARE_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+LOG_FILE_NAME = "plate_viewer.log"
+
+_log = squid.logging.get_logger(__name__)
+
+
+def wants_plate_viewer(saves_zarr: bool, is_plate_run: bool, skip_saving: bool, enabled: bool) -> bool:
+    """Whether a run that is starting should be shown in the plate viewer: the preference is on and the run
+    writes a Zarr plate."""
+    return bool(enabled and saves_zarr and is_plate_run and not skip_saving)
+
+
+def plate_run_folder(parameters, widget_type: str) -> Optional[str]:
+    """The folder of a run that is starting, when the plate viewer should show it; else None.
+
+    parameters is the run's AcquisitionParameters; widget_type is the tab that started it ("wellplate" or
+    "flexible"). Only the wellplate tab sets the scan mode and writes the plate section of acquisition.yaml,
+    so a run of the flexible tab is never shown, whatever scan mode was left over.
+    """
+    import control._def
+
+    if not (parameters.base_path and parameters.experiment_ID):
+        return None
+    if not wants_plate_viewer(
+        saves_zarr=control._def.FILE_SAVING_OPTION == control._def.FileSavingOption.ZARR_V3,
+        is_plate_run=widget_type == "wellplate" and parameters.xy_mode == "Select Wells",
+        skip_saving=parameters.skip_saving,
+        enabled=control._def.OPEN_PLATE_VIEWER,
+    ):
+        return None
+    return os.path.join(parameters.base_path, parameters.experiment_ID)
+
+
+def default_log_path() -> str:
+    from squid.acquisition_history import history_dir
+
+    return os.path.join(str(history_dir()), LOG_FILE_NAME)
+
+
+class PlateViewerLauncher:
+    def __init__(
+        self,
+        *,
+        popen: Callable = subprocess.Popen,
+        python: str = sys.executable,
+        log_path: Optional[str] = None,
+    ):
+        self._popen = popen
+        self._python = python
+        self._log_path = log_path
+        self._process = None
+
+    def show_run(self, folder: str) -> bool:
+        """Show the run in folder: in the viewer that is running, or in a new one. False when it could not."""
+        try:
+            if self._process is not None and self._process.poll() is None:
+                if self._send(folder):
+                    return True
+                self._end(self._process)  # it runs but does not listen: replace it
+            self._process = self._start(folder)
+            return True
+        except Exception:
+            _log.exception("The plate viewer could not be started; the acquisition is not affected.")
+            return False
+
+    def _send(self, folder: str) -> bool:
+        try:
+            self._process.stdin.write((folder + "\n").encode("utf-8"))
+            self._process.stdin.flush()
+            return True
+        except (OSError, ValueError):
+            return False
+
+    def _start(self, folder: str):
+        log_path = self._log_path or default_log_path()
+        os.makedirs(os.path.dirname(os.path.abspath(log_path)), exist_ok=True)
+        kwargs = {}
+        if sys.platform == "win32":
+            kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+        with open(log_path, "wb") as log:  # the child keeps its own handle
+            process = self._popen(
+                [self._python, "-m", "control.plate_viewer", "--follow-stdin", folder],
+                cwd=_SOFTWARE_DIR,
+                stdin=subprocess.PIPE,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                **kwargs,
+            )
+        _log.info(f"Plate viewer started for {folder} (its log: {log_path})")
+        return process
+
+    @staticmethod
+    def _end(process) -> None:
+        try:
+            process.stdin.close()
+        except (OSError, ValueError):
+            pass
+        try:
+            process.wait(timeout=2)
+        except Exception:
+            try:
+                process.terminate()
+            except Exception:
+                pass
+
+    def close(self) -> None:
+        """End the viewer (it would also end by itself when this process exits)."""
+        process, self._process = self._process, None
+        if process is not None and process.poll() is None:
+            self._end(process)

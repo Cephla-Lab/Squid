@@ -1,0 +1,348 @@
+"""The plate viewer's local web server (127.0.0.1 only).
+
+GET /                      the page
+GET /api/plan              the open run's plan, or {"ready": false, "message": ...}
+GET /api/progress?since=N  what the scan has found; the visits whose count changed after revision N
+GET /api/plane?...         one plane as 16-bit values, whole or averaged down, with its histogram
+GET /api/thumbs?...        small pictures of every FOV of a well at a time point
+
+Every request must name this server in its Host header (127.0.0.1 or localhost, this port), so a page of
+another site that resolves its own name to 127.0.0.1 (DNS rebinding) is refused. Only GET is answered and no
+request changes anything. Planes are asked for by their indexes in the plan, never by a path.
+
+A plane or thumbnail answer is: a uint32 (little endian) with the length of a JSON header, the header
+(padded with spaces so that the pixels start at a multiple of 4 bytes), then the pixels as uint16, little
+endian, row by row.
+"""
+
+import json
+import logging
+import os
+import secrets
+import struct
+import sys
+import threading
+import time
+import urllib.parse
+from collections import OrderedDict
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Dict, Optional, Tuple
+
+import numpy as np
+
+from control.plate_viewer import run_reader
+from control.plate_viewer.progress import Progress
+
+log = logging.getLogger(__name__)
+
+DEFAULT_PORT = 5075
+LOCAL_HOSTS = ("127.0.0.1", "localhost")
+STEPS = (1, 2, 4, 8)
+THUMB_SIZE = 64
+MAX_THUMBS = 8000
+PAGE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "page.html")
+
+
+class Refused(Exception):
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status = status
+
+
+def framed(header: dict, pixels: np.ndarray) -> bytes:
+    head = json.dumps(header, separators=(",", ":")).encode("utf-8")
+    head += b" " * (-len(head) % 4)
+    return struct.pack("<I", len(head)) + head + np.ascontiguousarray(pixels, dtype="<u2").tobytes()
+
+
+class RunSession:
+    """One run folder being shown: its plan once it can be read, its planes, its progress."""
+
+    def __init__(self, run_id: int, folder: str, scan_interval_s: float):
+        self.run_id = run_id
+        self.folder = os.path.abspath(folder)
+        self.plan: Optional[run_reader.RunPlan] = None
+        self.reader: Optional[run_reader.PlaneReader] = None
+        self.progress: Optional[Progress] = None
+        self.message = ""
+        self._scan_interval_s = scan_interval_s
+        self._stop = threading.Event()
+        self._lock = threading.Lock()
+        self._thumbs: "OrderedDict[Tuple[int, int, int, int, int], np.ndarray]" = OrderedDict()
+
+    def ready(self) -> bool:
+        """True once the plan is read. Tried again on every call until then: the yaml may not be there yet."""
+        with self._lock:
+            if self.plan is not None:
+                return True
+            if self._stop.is_set():
+                return False
+            try:
+                plan = run_reader.load_plan(self.folder)
+            except (run_reader.PlanNotReady, run_reader.PlanError) as e:
+                self.message = str(e)
+                return False
+            self.reader = run_reader.PlaneReader(plan)
+            self.progress = Progress(plan, self.reader)
+            self.plan = plan
+            threading.Thread(
+                target=self.progress.run_forever,
+                args=(self._stop, self._scan_interval_s),
+                name="plate-viewer-scan",
+                daemon=True,
+            ).start()
+            return True
+
+    def close(self) -> None:
+        self._stop.set()
+        with self._lock:
+            if self.reader is not None:
+                self.reader.close()
+
+    # ---- answers ----
+
+    def plane(self, q: Dict[str, int]) -> bytes:
+        plan = self._plan_for(q)
+        well_i, fov = self._fov(q)
+        t, c, z = _index(q, "t", plan.nt), _index(q, "c", len(plan.channels)), _index(q, "z", plan.nz)
+        step = q.get("step")
+        if step not in STEPS:
+            raise Refused(400, "step must be 1, 2, 4 or 8")
+        plane = self.reader.read(well_i, fov, t, c, z)
+        if plane is None:
+            raise Refused(404, "not imaged")
+        counts, bin_width = run_reader.histogram(plane)
+        out = run_reader.bin_mean(plane, step)
+        header = {
+            "height": out.shape[0],
+            "width": out.shape[1],
+            "step": step,
+            "full_height": plane.shape[0],
+            "full_width": plane.shape[1],
+            "min": int(plane.min()),
+            "max": int(plane.max()),
+            "hist": counts,
+            "hist_bin": bin_width,
+        }
+        return framed(header, out)
+
+    def thumbs(self, q: Dict[str, int]) -> bytes:
+        plan = self._plan_for(q)
+        well_i = _index(q, "well", len(plan.wells))
+        t = _index(q, "t", plan.nt)
+        layout = self.reader.layout()
+        if layout is None:
+            raise Refused(404, "nothing imaged yet")
+        factor = -(-max(layout.height, layout.width) // THUMB_SIZE)
+        height, width = (
+            (layout.height // factor, layout.width // factor) if factor > 1 else (layout.height, layout.width)
+        )
+        n_fovs, n_channels = len(plan.wells[well_i].fovs), len(plan.channels)
+        out = np.zeros((n_fovs, n_channels, height, width), dtype=np.uint16)
+        chosen = []
+        middle = plan.nz // 2
+        for fov in range(n_fovs):
+            have = self.progress.planes_of(well_i, fov, t)
+            row = []
+            for c in range(n_channels):
+                present = np.flatnonzero(have[c])
+                z = middle if have[c, middle] else (int(present[-1]) if len(present) else -1)
+                thumb = self._thumb(well_i, fov, t, c, z) if z >= 0 else None
+                if thumb is None or thumb.shape != (height, width):
+                    z = -1
+                else:
+                    out[fov, c] = thumb
+                row.append(z)
+            chosen.append(row)
+        header = {"height": height, "width": width, "fovs": n_fovs, "channels": n_channels, "z": chosen}
+        return framed(header, out)
+
+    def _thumb(self, well_i: int, fov: int, t: int, c: int, z: int) -> Optional[np.ndarray]:
+        key = (well_i, fov, t, c, z)
+        with self._lock:
+            thumb = self._thumbs.get(key)
+            if thumb is not None:
+                self._thumbs.move_to_end(key)
+                return thumb
+        plane = self.reader.read(well_i, fov, t, c, z)
+        if plane is None:
+            return None
+        thumb = run_reader.thumbnail(plane, THUMB_SIZE)
+        with self._lock:
+            self._thumbs[key] = thumb
+            while len(self._thumbs) > MAX_THUMBS:
+                self._thumbs.popitem(last=False)
+        return thumb
+
+    def _plan_for(self, q: Dict[str, int]) -> run_reader.RunPlan:
+        if not self.ready():
+            raise Refused(404, self.message or "the run's plan is not read yet")
+        if "run" in q and q["run"] != self.run_id:
+            raise Refused(409, "another run is open now")
+        return self.plan
+
+    def _fov(self, q: Dict[str, int]) -> Tuple[int, int]:
+        well_i = _index(q, "well", len(self.plan.wells))
+        return well_i, _index(q, "fov", len(self.plan.wells[well_i].fovs))
+
+
+def _index(q: Dict[str, int], name: str, size: int) -> int:
+    value = q.get(name)
+    if value is None or not 0 <= value < size:
+        raise Refused(400, f"{name} must be a whole number from 0 to {size - 1}")
+    return value
+
+
+class _Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    viewer: "ViewerServer" = None  # set by ViewerServer
+
+    def log_message(self, *args):  # the page asks twice a second: no access log
+        pass
+
+    def _send(self, status: int, content_type: str, body: bytes) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _json(self, status: int, data: dict) -> None:
+        self._send(status, "application/json", json.dumps(data, separators=(",", ":")).encode("utf-8"))
+
+    def _refusal(self) -> Optional[str]:
+        host = (self.headers.get("Host") or "").strip().lower()
+        name, _, port = host.rpartition(":")
+        if name not in LOCAL_HOSTS or port != str(self.server.server_address[1]):
+            return f"Host {host!r} is not this server"
+        return None
+
+    def do_GET(self):
+        try:
+            refusal = self._refusal()
+            if refusal:
+                return self._json(403, {"error": refusal})
+            url = urllib.parse.urlsplit(self.path)
+            session = self.viewer.session
+            if url.path == "/":
+                with open(PAGE_PATH, "rb") as f:
+                    return self._send(200, "text/html; charset=utf-8", f.read())
+            if url.path == "/api/plan":
+                return self._json(200, self.viewer.plan_answer())
+            if url.path == "/api/progress":
+                return self._json(200, self.viewer.progress_answer(_numbers(url.query).get("since", 0)))
+            if url.path in ("/api/plane", "/api/thumbs"):
+                if session is None:
+                    raise Refused(404, "no run is open")
+                q = _numbers(url.query)
+                body = session.plane(q) if url.path == "/api/plane" else session.thumbs(q)
+                return self._send(200, "application/octet-stream", body)
+            return self._json(404, {"error": "no such address"})
+        except Refused as e:
+            self._json(e.status, {"error": str(e)})
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # the page went away while it was being answered
+        except Exception as e:
+            log.exception("answering %s failed", self.path)
+            try:
+                self._json(500, {"error": f"{type(e).__name__}: {e}"})
+            except OSError:
+                pass
+
+
+def _numbers(query: str) -> Dict[str, int]:
+    """The query's whole-number values; anything else makes the request a bad one."""
+    out: Dict[str, int] = {}
+    for name, value in urllib.parse.parse_qsl(query, keep_blank_values=True):
+        try:
+            out[name] = int(value)
+        except ValueError:
+            raise Refused(400, f"{name} must be a whole number") from None
+    return out
+
+
+def reuses_address(platform: str = sys.platform) -> bool:
+    """Whether the listening socket sets SO_REUSEADDR. On Windows that option lets a second server bind a port
+    that is in use, and both then get requests; without it the second bind fails and a free port is taken.
+    Elsewhere it only allows a port to be used again right after its server has closed."""
+    return platform != "win32"
+
+
+class _Httpd(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = reuses_address()
+
+
+class ViewerServer:
+    """The server and the run it shows. open_run() may be called again with another folder at any time."""
+
+    def __init__(self, port: int = DEFAULT_PORT, scan_interval_s: float = 0.5):
+        handler = type("Handler", (_Handler,), {"viewer": self})
+        try:
+            self._httpd = _Httpd(("127.0.0.1", port), handler)
+        except OSError:  # the port is taken (another viewer, or anything else): any free one will do
+            self._httpd = _Httpd(("127.0.0.1", 0), handler)
+        self._scan_interval_s = scan_interval_s
+        self._thread: Optional[threading.Thread] = None
+        self._lock = threading.Lock()
+        self._run_id = 0
+        self._id = secrets.token_hex(4)  # in every answer: a page left open sees when the viewer was started again
+        self._page_seen: Optional[float] = None
+        self.session: Optional[RunSession] = None
+
+    @property
+    def port(self) -> int:
+        return self._httpd.server_address[1]
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self.port}/"
+
+    def start(self) -> None:
+        self._thread = threading.Thread(
+            target=self._httpd.serve_forever, kwargs={"poll_interval": 0.05}, name="plate-viewer-http", daemon=True
+        )
+        self._thread.start()
+
+    def open_run(self, folder: str) -> None:
+        with self._lock:
+            old = self.session
+            self._run_id += 1
+            self.session = RunSession(self._run_id, folder, self._scan_interval_s)
+        if old is not None:
+            old.close()
+        self.session.ready()
+
+    def seconds_since_page_seen(self) -> float:
+        """How long ago a page last asked for progress (very long when none ever did)."""
+        return float("inf") if self._page_seen is None else time.monotonic() - self._page_seen
+
+    def plan_answer(self) -> dict:
+        session = self.session
+        if session is None:
+            return self._answer(0, False, message="No run is open.")
+        if not session.ready():
+            return self._answer(session.run_id, False, message=session.message, folder=session.folder)
+        return self._answer(session.run_id, True, **session.plan.to_json())
+
+    def progress_answer(self, since: int) -> dict:
+        self._page_seen = time.monotonic()
+        session = self.session
+        if session is None:
+            return self._answer(0, False, message="No run is open.")
+        if not session.ready():
+            return self._answer(session.run_id, False, message=session.message)
+        return self._answer(session.run_id, True, **session.progress.snapshot(since))
+
+    def _answer(self, run_id: int, ready: bool, **rest) -> dict:
+        return {"server": self._id, "run_id": run_id, "ready": ready, **rest}
+
+    def close(self) -> None:
+        if self._thread is not None:
+            self._httpd.shutdown()
+            self._thread.join(timeout=5)
+        self._httpd.server_close()
+        if self.session is not None:
+            self.session.close()

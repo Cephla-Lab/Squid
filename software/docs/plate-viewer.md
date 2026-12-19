@@ -1,0 +1,103 @@
+# Plate viewer
+
+A separate window that shows a plate acquisition saved as Zarr, while it runs or after it: the plate, the FOVs
+of a well, the channels with their contrast, z and time. It is a web page served by a small program on the same
+computer (`control/plate_viewer`), in its own process. It reads the files the acquisition saves and nothing
+else, so it does not slow a run, and closing or killing it does not affect a run.
+
+## Turn it on
+
+**Settings > Preferences > Views > Plate Viewer > Open the plate viewer** (off by default, no restart needed).
+
+With it on, the viewer opens when a run starts that is all of:
+
+- started from the wellplate tab with XY mode **Select Wells**,
+- saved as **Zarr** (Preferences > General > File Saving Format),
+- not run with saving skipped.
+
+The first such run starts the viewer. Later runs appear in the same window. The viewer ends when Squid closes.
+
+A run is shown image by image while it goes on only with the default Zarr settings: **Zarr Compression**
+`fast` or `none` (Preferences > General) and **Chunk Mode** `full_frame` (Preferences > Advanced). With
+`balanced` or `best` compression the planes of a z level share one growing file; the viewer then says
+"Running: shown when it ends" and shows the run at its end.
+
+## Finished runs
+
+- **Gallery tab**: select a run; a plate run saved as Zarr has an **Open in plate viewer** button (also in the
+  right-click menu). It works for a run that is still going on too. The run replaces the one shown in the
+  viewer window; a run that starts later replaces it again. Without NDViewer and ndviewer_light, double-click
+  and Enter on such a run open the plate viewer too (see [Gallery tab](gallery-tab.md)).
+- **Command line**, from the `software` folder:
+
+  ```
+  python -m control.plate_viewer "D:\data\my_run_2026-12-22_10-00-00"
+  ```
+
+  The folder is the run's own folder (the one that holds `acquisition.yaml` and `plate.ome.zarr`). Options:
+  `--port N` (default 5075; a free port is taken when it is in use), `--no-browser` (print the address only).
+
+The window is Microsoft Edge or Google Chrome without address bar when one is installed, else a tab of the
+default browser. The address is `http://127.0.0.1:5075/` and is only reachable from the same computer.
+
+## The window
+
+| Part | What it does |
+|---|---|
+| Top line | Run name, state (Acquiring, Ended, ...), where the run is, planes saved of planes planned |
+| **Follow the run** | Shows each new image as it is saved. On at the start of a run. Picking a well, a FOV or a time point turns it off; the button (or `f`) turns it on again. Moving z while following keeps that z |
+| Wells | The plate with a small picture of every imaged well. Click a well. Amber border: the well being imaged |
+| FOVs | The selected well's FOVs, laid out as on the plate. Click one |
+| Channels | Tick to show, range in camera counts (drag the two lines on the histogram or type), **Auto** sets the range from the image on screen |
+| Image | Scroll to zoom, drag to move, double-click or **Fit** to fit. The pixel under the pointer is read out in camera counts |
+| z, Time | Sliders; the play button steps through the time points of the FOV on screen |
+
+The range of a channel is set from its first image and only widens by itself (a brighter image later widens
+it) until you set it by hand or press Auto; then it stays.
+
+Keys:
+
+| Key | |
+|---|---|
+| `[` `]` | z down, up |
+| `,` `.` | previous, next FOV |
+| `;` `'` | previous, next time point |
+| `p` | play, pause the time points |
+| `f` | follow the run |
+| `1` to `9` | that channel alone, in grey |
+| `0` | all ticked channels, in colour |
+| `+` `-` | zoom |
+| arrows (on the plate) | neighbouring well |
+
+## Try it without a microscope
+
+```
+python tools/make_demo_plate_run.py C:\temp\demo_run --wells B2:D6 --interval 0.2
+python -m control.plate_viewer C:\temp\demo_run
+```
+
+The first command writes a run folder with made-up images through Squid's own Zarr writer, a plane every
+0.2 s, so the second (in another terminal) can be watched following it.
+
+## Limits
+
+- Plate runs only (Select Wells of the wellplate tab). Runs of the flexible tab, and runs saved as TIFF, are
+  not shown.
+- Monochrome 8 or 16 bit images.
+- One run at a time: the window shows the run it was given last.
+- A viewer window that is already open shows the new run but does not come to the front by itself. A window that was closed is opened again at the next run.
+- A plane whose pixels are all zero is shown as not imaged.
+- The viewer needs the run's `acquisition.yaml` (written since the acquisition settings file was introduced).
+- Its log: `plate_viewer.log` in the acquisition history folder.
+
+## How it works
+
+- `run_reader.py` reads the plan (wells, FOVs, channels, z, time) from `acquisition.yaml` and single planes
+  from `plate.ome.zarr`.
+- `progress.py` finds what has been saved by looking for the plane files, which appear whole (they are written
+  under another name and renamed). The run's `.done` file marks the end.
+- `server.py` answers the page on 127.0.0.1 only, GET only, and refuses requests that name another host. It
+  sends 16-bit values; the page sets the contrast.
+- `launcher.py` is Squid's side: it starts the process and hands it run folders over the process's standard
+  input. When that pipe closes (Squid closed, or crashed), the viewer ends.
+- Tests: `tests/control/plate_viewer/`; `test_live_run.py` follows a whole simulated acquisition.

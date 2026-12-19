@@ -50,6 +50,7 @@ import control._def
 import squid.logging
 from control.gallery_import import ImportResult, image_format_for_saving_option, import_folder, is_acquisition_folder
 from control.gallery_previews import array_to_pixmap, load_thumbnail_array, write_preview_png
+from control.plate_viewer.run_reader import PLATE_NAME
 from control.widgets_gallery_details import (
     NO_SELECTION,
     PREVIEW_SIDE,
@@ -80,6 +81,9 @@ class GalleryRow:
     # A protocol run's rounds: round id -> (availability, has_settings); empty for other entries.
     round_states: Dict[str, Tuple[str, bool]] = field(default_factory=dict)
     preview_mtime: Optional[float] = None  # of the entry's preview PNG; None when it has none or it is missing
+    # The folder that the open actions act on (open_target) is a plate run saved as Zarr, with its acquisition.yaml:
+    # what the plate viewer opens.
+    is_plate: bool = False
 
 
 def _percent(fraction: float) -> int:
@@ -149,6 +153,12 @@ def _folder_state(entry: HistoryEntry) -> Tuple[str, bool]:
     return availability, has_settings
 
 
+def _holds_plate(entry: HistoryEntry, has_settings: bool) -> bool:
+    """Whether the entry's folder is a plate run saved as Zarr that the plate viewer can open: it reads the plan
+    from acquisition.yaml (has_settings) and the planes from plate.ome.zarr. A path test, for the loading worker."""
+    return bool(has_settings and entry.folder) and os.path.isdir(os.path.join(entry.folder, PLATE_NAME))
+
+
 def _preview_mtime(entry: HistoryEntry, previews_dir) -> Optional[float]:
     if not entry.preview or previews_dir is None:
         return None
@@ -166,6 +176,9 @@ def build_rows(
     rows = []
     for entry in entries:
         availability, has_settings = _folder_state(entry)
+        round_states = {r.id: _folder_state(r) for r in entry.rounds} if entry.kind == "protocol_run" else {}
+        target = open_target(entry)
+        target_settings = has_settings if target is entry else round_states.get(target.id, ("", False))[1]
         rows.append(
             GalleryRow(
                 entry=entry,
@@ -173,8 +186,9 @@ def build_rows(
                 status_label=status_label_for(entry, availability, running_fraction),
                 search_text=_search_text(entry),
                 has_settings=has_settings,
-                round_states={r.id: _folder_state(r) for r in entry.rounds} if entry.kind == "protocol_run" else {},
+                round_states=round_states,
                 preview_mtime=_preview_mtime(entry, previews_dir),
+                is_plate=_holds_plate(target, target_settings),
             )
         )
     return rows
@@ -441,6 +455,7 @@ class AcquisitionGalleryWidget(QWidget):
 
     signal_open_in_squid = Signal(str)  # an acquisition folder to show in Squid's viewer tab
     signal_open_in_window = Signal(str)  # an acquisition folder to show in a standalone viewer window
+    signal_open_in_plate_viewer = Signal(str)  # a plate run's folder to show in the plate viewer
     signal_load_settings = Signal(str)  # an acquisition folder whose acquisition.yaml to load
     signal_shown = Signal()
 
@@ -495,8 +510,7 @@ class AcquisitionGalleryWidget(QWidget):
         self._acquisition_idle.set()
         self._history_write_error: Optional[str] = None  # the import worker's last failed history write
         self._deferred_import: Optional[str] = None  # the first-launch import accepted during an acquisition
-        self._offer_pending = False  # the first-launch offer's folder check is running
-        self._offer_withdrawn = False  # ... and its answer is to ask nothing: the Gallery tab was hidden since
+        self._offer_pending = False  # the first-launch offer's folder check is running, or its question is open
 
         self._events = _GalleryEvents()
         self._events.loaded.connect(self._on_loaded)
@@ -587,6 +601,7 @@ class AcquisitionGalleryWidget(QWidget):
         self.raw_yaml_text = pane.raw_yaml_text
         self.btn_open_in_squid = pane.btn_open_in_squid
         self.btn_open_in_window = pane.btn_open_in_window
+        self.btn_open_in_plate_viewer = pane.btn_open_in_plate_viewer
         self.btn_show_folder = pane.btn_show_folder
         self.btn_load_settings = pane.btn_load_settings
 
@@ -626,6 +641,7 @@ class AcquisitionGalleryWidget(QWidget):
         )
         self.btn_open_in_squid.clicked.connect(self.open_selected_in_squid)
         self.btn_open_in_window.clicked.connect(self.open_selected_in_window)
+        self.btn_open_in_plate_viewer.clicked.connect(self.open_selected_in_plate_viewer)
         self.btn_show_folder.clicked.connect(self.show_selected_in_file_browser)
         self.btn_load_settings.clicked.connect(self.load_selected_settings)
         self.details.round_open_in_squid.connect(lambda folder: self._open_folder(self.signal_open_in_squid, folder))
@@ -812,9 +828,7 @@ class AcquisitionGalleryWidget(QWidget):
         The history and the marker (local files) are checked here; whether the saving folder (possibly on a slow
         network drive) holds acquisitions is checked on the scan worker, and the question comes after.
 
-        Called again whenever the Gallery tab comes back after being hidden: it does nothing while an earlier
-        call's folder check is running or its question is open."""
-        self._offer_withdrawn = False
+        Called again, it does nothing while an earlier call's folder check is running or its question is open."""
         if self._offer_pending:
             return
         marker = IMPORT_OFFER_MARKER
@@ -832,11 +846,6 @@ class AcquisitionGalleryWidget(QWidget):
             self._scan_executor.submit(self._check_offer_in_background, root)
         except RuntimeError:  # shut down
             self._offer_pending = False
-
-    def withdraw_initial_import(self) -> None:
-        """The Gallery tab was hidden: a folder check of offer_initial_import that is still running asks nothing
-        when it comes back. The next offer_initial_import makes the offer again."""
-        self._offer_withdrawn = True
 
     @staticmethod
     def _holds_acquisitions(root: str) -> bool:
@@ -864,7 +873,7 @@ class AcquisitionGalleryWidget(QWidget):
         self._emit(self._events.offer_checked, root, found)
 
     def _on_offer_checked(self, root: str, found: bool) -> None:
-        if self._closed or not found or self._offer_withdrawn:
+        if self._closed or not found:
             self._offer_pending = False
             return
         marker = IMPORT_OFFER_MARKER
@@ -1125,6 +1134,7 @@ class AcquisitionGalleryWidget(QWidget):
             has_settings=target_online and target_settings,
             squid=self._squid,
             window=self._window,
+            is_plate=row.is_plate,
         )
         self.details.show_entry(
             entry,
@@ -1174,7 +1184,13 @@ class AcquisitionGalleryWidget(QWidget):
         return entry
 
     def _open_folder(self, signal, folder: str) -> None:
-        where = "Squid" if signal is self.signal_open_in_squid else "a viewer window"
+        # == and not is: every read of a signal attribute gives a new bound object
+        if signal == self.signal_open_in_squid:
+            where = "Squid"
+        elif signal == self.signal_open_in_plate_viewer:
+            where = "the plate viewer"
+        else:
+            where = "a viewer window"
         self.status_label.setText(f"Opening {os.path.basename(os.path.normpath(folder))} in {where}")
         signal.emit(folder)
 
@@ -1190,8 +1206,14 @@ class AcquisitionGalleryWidget(QWidget):
         if entry is not None:
             self._open_folder(self.signal_open_in_window, open_target(entry).folder)
 
+    def open_selected_in_plate_viewer(self) -> None:
+        entry = self._allowed("open_in_plate_viewer")
+        if entry is not None:
+            self._open_folder(self.signal_open_in_plate_viewer, open_target(entry).folder)
+
     def open_selected(self) -> None:
-        """Open in Squid when it can, else in a viewer window, else show the folder (double-click and Enter)."""
+        """Open in Squid when it can, else in a viewer window, else (a plate run saved as Zarr) in the plate viewer,
+        else show the folder (double-click and Enter)."""
         if self.selected_entry() is None:
             return
         states = self._action_states
@@ -1199,6 +1221,8 @@ class AcquisitionGalleryWidget(QWidget):
             self.open_selected_in_squid()
         elif states["open_in_window"].enabled:
             self.open_selected_in_window()
+        elif states["open_in_plate_viewer"].enabled:
+            self.open_selected_in_plate_viewer()
         else:
             self.show_selected_in_file_browser()
 
@@ -1272,6 +1296,7 @@ class AcquisitionGalleryWidget(QWidget):
         entries = [
             ("Open in Squid", self.open_selected_in_squid, "open_in_squid"),
             ("Open in window", self.open_selected_in_window, "open_in_window"),
+            ("Open in plate viewer", self.open_selected_in_plate_viewer, "open_in_plate_viewer"),
             ("Show folder", self.show_selected_in_file_browser, "show_folder"),
             ("Load settings", self.load_selected_settings, "load_settings"),
             None,
@@ -1287,6 +1312,8 @@ class AcquisitionGalleryWidget(QWidget):
             if action == "open_in_squid" and self._squid_hidden:
                 continue
             state = self._action_states.get(action, NO_SELECTION[action])
+            if action == "open_in_plate_viewer" and not state.enabled:
+                continue  # like its button: offered only for a run it can open
             menu_action = menu.addAction(text, slot)
             menu_action.setEnabled(state.enabled)
             menu_action.setToolTip(state.reason)
