@@ -88,7 +88,8 @@ The first command writes a run folder with made-up images through Squid's own Za
 - A viewer window that is already open shows the new run but does not come to the front by itself. A window that was closed is opened again at the next run.
 - A plane whose pixels are all zero is shown as not imaged.
 - The viewer needs the run's `acquisition.yaml` (written since the acquisition settings file was introduced).
-- Its log: `plate_viewer.log` in the acquisition history folder.
+- Its log: when Squid starts the viewer, `plate_viewer.log` in the acquisition history folder. A viewer started
+  from the command line writes to its terminal instead.
 
 ## How it works
 

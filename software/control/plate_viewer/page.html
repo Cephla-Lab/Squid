@@ -322,10 +322,11 @@ function renderTexts() {
   $('tText').textContent = `${s.t + 1}/${plan.nt} · ${tNote}`;
   let wellsDone = 0;
   plan.wells.forEach((_, i) => { const q = wellSummary(s.t, i); if (q.done === q.total) wellsDone++; });
-  $('plateNote').textContent = `${wellsDone} of ${plan.wells.length} wells imaged`;
+  const atT = plan.nt > 1 ? ` at time point ${s.t + 1}` : '';  // both counts are for the time point shown
+  $('plateNote').textContent = `${wellsDone} of ${plan.wells.length} wells imaged${atT}`;
   const q = wellSummary(s.t, s.well);
   $('wellName').textContent = w.name;
-  $('fovNote').textContent = `${q.done} of ${q.total} FOVs imaged`;
+  $('fovNote').textContent = `${q.done} of ${q.total} FOVs imaged${atT}`;
   $('soloNote').textContent = S.solo >= 0 ? `${plan.channels[S.solo].name} alone, in grey (0: all)` : '';
 }
 
