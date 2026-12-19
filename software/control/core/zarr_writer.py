@@ -15,7 +15,7 @@ import asyncio
 import json
 import os
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
@@ -358,8 +358,8 @@ class ZarrWriter:
         self._config = config
         self._dataset = None
         self._pending_futures: List[Any] = []
-        # Index of every plane whose write has finished: (t, c, z), or (fov, t, c, z) for a 6D dataset.
-        self._planes_written: Set[Tuple[int, ...]] = set()
+        # One flag per planned plane, set when its write has finished: [fov, t, c, z], fov 0 for a 5D dataset.
+        self._written = np.zeros((config.fov_size, config.t_size, config.c_size, config.z_size), dtype=bool)
         self._initialized = False
         self._finalized = False
         self._loop: Optional[asyncio.AbstractEventLoop] = None
@@ -716,7 +716,7 @@ class ZarrWriter:
         # Wait for write to complete (blocking)
         # TensorStore futures have a .result() method that blocks until complete
         future.result()
-        self._planes_written.add((t, c, z) if config.ndim == 5 else (fov, t, c, z))
+        self._written[fov if config.ndim == 6 else 0, t, c, z] = True
         if config.ndim == 5:
             log.debug(f"Write complete for frame t={t}, c={c}, z={z}")
         else:
@@ -757,13 +757,12 @@ class ZarrWriter:
     @property
     def planes_written(self) -> int:
         """Number of different planes written so far (a plane written twice counts once)."""
-        return len(self._planes_written)
+        return int(np.count_nonzero(self._written))
 
     @property
     def planes_expected(self) -> int:
         """Number of planes in the whole dataset: every time point, channel and z, of every FOV for 6D."""
-        config = self._config
-        return config.fov_size * config.t_size * config.c_size * config.z_size
+        return self._written.size
 
     def finalize(self) -> None:
         """Finalize the dataset (blocking)."""
@@ -779,11 +778,6 @@ class ZarrWriter:
         # Complete means every planned plane is there. After an abort, a failed save or a skipped time point some
         # are not, and a reader must be able to tell.
         complete = self.planes_written == self.planes_expected
-        if not complete:
-            log.warning(
-                f"Zarr v3 dataset is incomplete: {self.planes_written} of {self.planes_expected} planes written: "
-                f"{self._config.output_path}"
-            )
 
         # Update metadata with completion status (in zarr.json attributes)
         zarr_json_path = self._get_metadata_zarr_json_path()
@@ -803,7 +797,9 @@ class ZarrWriter:
 
         self._finalized = True
         self._cleanup_event_loop()
-        log.info(f"Zarr v3 dataset finalized: {self._config.output_path}")
+        # One line per dataset, complete or not: an aborted plate run has hundreds of incomplete ones.
+        planes = "complete" if complete else f"incomplete, {self.planes_written} of {self.planes_expected} planes"
+        log.info(f"Zarr v3 dataset finalized ({planes}): {self._config.output_path}")
 
     def abort(self) -> None:
         """Abort and clean up (blocking).
