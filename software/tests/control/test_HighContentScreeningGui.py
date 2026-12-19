@@ -431,6 +431,21 @@ def test_cleanup_stops_the_versalase_tab_before_shutting_the_lasers_down(qtbot, 
     assert order == ["tab stopped", "lasers shut down"]
 
 
+def test_cleanup_ends_the_plate_viewer(qtbot, confirm_exit_yes):
+    """The viewer's process is told to end when Squid closes or restarts, and a failure to do so is only logged."""
+    scope = control.microscope.Microscope.build_from_global_config(True)
+    gui = control.gui_hcs.HighContentScreeningGui(microscope=scope, is_simulation=True)
+    qtbot.add_widget(gui)
+    launcher = unittest.mock.MagicMock()
+    launcher.close.side_effect = RuntimeError("the viewer is in a bad way")
+    gui._plate_viewer_launcher = launcher
+    gui.closeEvent = lambda event: event.accept()  # keep teardown from re-running cleanup
+
+    gui._cleanup_common(for_restart=True)
+
+    launcher.close.assert_called_once_with()
+
+
 def test_create_simulated_hcs_with_dragonfly(qtbot, monkeypatch, confirm_exit_yes):
     """Regression: with a Dragonfly as the spinning disk unit, GUI construction wired the
     X-Light-only iris signals onto DragonflyConfocalWidget and raised AttributeError."""

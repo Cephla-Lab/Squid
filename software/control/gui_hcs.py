@@ -3964,9 +3964,6 @@ class HighContentScreeningGui(QMainWindow):
         """
         context = "restart" if for_restart else "shutdown"
 
-        if self._plate_viewer_launcher is not None:
-            self._plate_viewer_launcher.close()  # never raises; the viewer would also end by itself with Squid
-
         # A Z lift system closed at the loading position: unlock the control panel first, before any step below
         # can fail and abort the rest (Microscope.close() unlocks it too), so the joystick works without Squid.
         if self._loading_position_locked:
@@ -4041,6 +4038,13 @@ class HighContentScreeningGui(QMainWindow):
                 self.acquisitionGalleryWidget.shutdown()
             except Exception:
                 self.log.exception(f"Error shutting down the gallery tab during {context}")
+
+        # End the plate viewer's process (it would also end by itself when this process exits)
+        if getattr(self, "_plate_viewer_launcher", None) is not None:
+            try:
+                self._plate_viewer_launcher.close()
+            except Exception:
+                self.log.exception(f"Error closing the plate viewer during {context}")
 
         # Close napari viewers — they run background threads that prevent clean exit.
         for widget_name in [
