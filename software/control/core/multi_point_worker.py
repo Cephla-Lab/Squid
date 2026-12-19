@@ -86,6 +86,9 @@ def _z_steps_below_center(nz: int) -> int:
 class MultiPointWorker:
     _laser_af_record: Optional[LaserAFRecord] = None  # laser_af.csv; None: not recorded
 
+    # How long a job runner gets to exit at the end of a run, see _finish_jobs.
+    RUNNER_SHUTDOWN_TIMEOUT_S = 30.0
+
     def __init__(
         self,
         scope: Microscope,
@@ -535,6 +538,11 @@ class MultiPointWorker:
             # Warn once if non-zero channel offsets won't be applied this run.
             self._log_ignored_offsets()
 
+            # Reset backpressure counters once, before any camera trigger. Not at each time point: images of the
+            # previous one may still be waiting to be saved, and a reset forgets them, so the queue could grow by
+            # its limit at every time point.
+            self._backpressure.reset()
+
             while self.time_point < self.Nt:
                 # check if abort acquisition has been requested
                 if self.abort_requested_fn():
@@ -718,9 +726,6 @@ class MultiPointWorker:
         def timed_out():
             return time.time() > timeout_time
 
-        def time_left():
-            return max(timeout_time - time.time(), 0)
-
         # Wait for all pending jobs across all runners (round-robin to avoid blocking on one)
         while not timed_out():
             any_pending = False
@@ -745,25 +750,35 @@ class MultiPointWorker:
         # Drain results before shutdown
         self._summarize_runner_outputs(drain_all=True)
 
-        # Shut down all job runners in parallel (in background to avoid blocking on subprocess termination).
-        # Using daemon threads is safe here because:
-        # 1. All jobs are complete and results are already drained
-        # 2. The subprocess termination is best-effort cleanup only
-        # 3. If app exits before threads complete, OS will terminate subprocesses anyway
-        # 4. This prevents slow subprocess termination from blocking acquisition completion
+        # Shut down all job runners in parallel, and wait for them. The save process of a Zarr run marks each FOV
+        # complete while it exits, so the run is not finished before that; reporting it earlier let a quick close
+        # of the application terminate the process with FOVs still unmarked. All jobs are done and their results
+        # drained by now, so a runner normally exits at once. The threads are daemons so that one that never
+        # returns cannot keep the application alive.
         log = self._log  # Capture for closure
 
         def shutdown_runner(job_runner, timeout):
             try:
                 job_runner.shutdown(timeout)
             except Exception as e:
-                log.error(f"Error shutting down job runner in background: {e}")
+                log.error(f"Error shutting down job runner: {e}")
 
-        self._log.info("Shutting down job runners (non-blocking)...")
-        remaining_time = time_left()
+        self._log.info("Shutting down job runners...")
+        shutdown_threads = []
         for job_class, job_runner in active_runners:
-            t = threading.Thread(target=shutdown_runner, args=(job_runner, remaining_time), daemon=True)
+            t = threading.Thread(target=shutdown_runner, args=(job_runner, self.RUNNER_SHUTDOWN_TIMEOUT_S), daemon=True)
             t.start()
+            shutdown_threads.append((job_class, t))
+        # shutdown() terminates a process that has not exited after its timeout; the margin is for that.
+        give_up_time = time.time() + self.RUNNER_SHUTDOWN_TIMEOUT_S + 5
+        for job_class, t in shutdown_threads:
+            t.join(max(give_up_time - time.time(), 0))
+            if t.is_alive():
+                self._log.error(
+                    f"The {job_class.__name__} job runner did not shut down within "
+                    f"{self.RUNNER_SHUTDOWN_TIMEOUT_S + 5:.0f} s. Ending the acquisition without it; "
+                    f"its last files may be incomplete."
+                )
 
         # Final drain of all output queues (should be empty, but check anyway)
         self._summarize_runner_outputs(drain_all=True)
@@ -1189,10 +1204,6 @@ class MultiPointWorker:
             self._log.info(f"Calculated overlap pixels: {self._overlap_pixels} (dx={dx_mm}mm, dy={dy_mm}mm)")
 
     def run_coordinate_acquisition(self, current_path):
-        # Reset backpressure counters at acquisition start
-        # IMPORTANT: Must be before any camera triggers
-        self._backpressure.reset()
-
         n_regions = len(self.scan_region_coords_mm)
 
         for region_index, (region_id, coordinates) in enumerate(self.scan_region_fov_coords_mm.items()):
