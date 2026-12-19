@@ -1,0 +1,339 @@
+"""The plate viewer's server, asked over HTTP as the page asks it."""
+
+import http.client
+import json
+import socket
+import struct
+import time
+
+import numpy as np
+import pytest
+
+from control.plate_viewer import run_reader
+from control.plate_viewer.server import ViewerServer
+from tests.control.plate_viewer import helpers
+
+WELLS = {"A1": helpers.square_fovs(20.0, 16.0), "A2": helpers.square_fovs(29.0, 16.0), "B1": [(20.0, 25.0)]}
+
+
+def wait_until(condition, timeout_s=10.0):
+    end = time.time() + timeout_s
+    while time.time() < end:
+        value = condition()
+        if value:
+            return value
+        time.sleep(0.02)
+    raise AssertionError("the condition did not become true in time")
+
+
+class Client:
+    def __init__(self, server):
+        self.server = server
+
+    def get(self, path, host=None, method="GET"):
+        conn = http.client.HTTPConnection("127.0.0.1", self.server.port, timeout=10)
+        try:
+            conn.putrequest(method, path, skip_host=True)
+            conn.putheader("Host", host or f"127.0.0.1:{self.server.port}")
+            conn.endheaders()
+            response = conn.getresponse()
+            return response.status, dict(response.getheaders()), response.read()
+        finally:
+            conn.close()
+
+    def json(self, path):
+        status, _, body = self.get(path)
+        return status, json.loads(body)
+
+    def framed(self, path):
+        """(status, header, pixels as a flat uint16 array) of a framed binary answer."""
+        status, headers, body = self.get(path)
+        if status != 200:
+            return status, json.loads(body), None
+        assert headers["Content-Type"] == "application/octet-stream"
+        (n,) = struct.unpack("<I", body[:4])
+        assert (4 + n) % 4 == 0
+        return status, json.loads(body[4 : 4 + n]), np.frombuffer(body[4 + n :], dtype="<u2")
+
+
+@pytest.fixture
+def run(tmp_path):
+    folder = tmp_path / "run_a"
+    helpers.write_run_yaml(folder, WELLS, nz=2, nt=2)
+    return folder
+
+
+@pytest.fixture
+def server():
+    server = ViewerServer(port=0, scan_interval_s=0.02)
+    server.start()
+    yield server
+    server.close()
+
+
+@pytest.fixture
+def client(server):
+    return Client(server)
+
+
+@pytest.fixture
+def writer(run):
+    writer = helpers.PlateWriter(run_reader.load_plan(str(run)), height=32, width=40)
+    yield writer
+    writer.close()
+
+
+def found(client, n):
+    return wait_until(lambda: client.json("/api/progress?since=0")[1].get("planes_found") == n)
+
+
+class TestPlanAndPage:
+    def test_the_page_is_served(self, client):
+        status, headers, body = client.get("/")
+
+        assert status == 200
+        assert headers["Content-Type"].startswith("text/html")
+        assert body.lstrip().lower().startswith(b"<!doctype html")
+        assert headers["Cache-Control"] == "no-store"
+
+    def test_no_run_open(self, client):
+        status, plan = client.json("/api/plan")
+
+        assert status == 200
+        assert plan["ready"] is False and plan["run_id"] == 0
+
+    def test_the_plan_of_the_open_run(self, server, client, run):
+        server.open_run(str(run))
+
+        status, plan = client.json("/api/plan")
+
+        assert status == 200
+        assert plan["ready"] is True and plan["run_id"] == 1
+        assert plan["name"] == "run_a"
+        assert [w["name"] for w in plan["wells"]] == ["A1", "A2", "B1"]
+        assert (plan["nz"], plan["nt"]) == (2, 2)
+
+    def test_the_plan_appears_when_the_yaml_does(self, server, client, tmp_path):
+        folder = tmp_path / "later"
+        folder.mkdir()
+        server.open_run(str(folder))
+
+        _, plan = client.json("/api/plan")
+        assert plan["ready"] is False and "acquisition.yaml" in plan["message"]
+        _, progress = client.json("/api/progress?since=0")
+        assert progress["ready"] is False and progress["run_id"] == 1
+
+        helpers.write_run_yaml(folder, WELLS)
+        _, plan = client.json("/api/plan")
+        assert plan["ready"] is True
+
+    def test_a_run_that_is_not_a_plate_run_gets_a_message(self, server, client, tmp_path):
+        folder = tmp_path / "flexible"
+        helpers.write_run_yaml(folder, WELLS, scan_section="flexible_scan")
+        server.open_run(str(folder))
+
+        _, plan = client.json("/api/plan")
+
+        assert plan["ready"] is False and "not a plate run" in plan["message"]
+
+    def test_a_second_run_replaces_the_first(self, server, client, run, tmp_path):
+        server.open_run(str(run))
+        other = tmp_path / "run_b"
+        helpers.write_run_yaml(other, {"C3": [(1.0, 1.0)]})
+
+        server.open_run(str(other))
+
+        _, plan = client.json("/api/plan")
+        assert plan["run_id"] == 2 and plan["name"] == "run_b"
+        assert [w["name"] for w in plan["wells"]] == ["C3"]
+
+
+class TestProgress:
+    def test_progress_follows_the_planes_on_disk(self, server, client, run, writer):
+        (run / "0").mkdir()
+        server.open_run(str(run))
+        writer.write(0, 0, t=0, c=0, z=0)
+        writer.write(0, 0, t=0, c=1, z=0)
+
+        found(client, 2)
+
+        _, progress = client.json("/api/progress?since=0")
+        assert progress["ready"] is True and progress["run_id"] == 1
+        assert progress["state"] == "acquiring"
+        assert progress["frame"] == {"height": 32, "width": 40, "dtype": "uint16"}
+        assert progress["changes"] == [[0, 2]]
+        assert progress["newest"]["fov"] == 0 and progress["newest"]["well"] == 0
+        _, later = client.json(f"/api/progress?since={progress['rev']}")
+        assert later["changes"] == []
+
+    def test_a_page_that_asks_for_progress_is_seen(self, server, client, run):
+        server.open_run(str(run))
+        assert server.seconds_since_page_seen() > 1e6
+
+        client.json("/api/progress?since=0")
+
+        assert server.seconds_since_page_seen() < 5
+
+    def test_the_end_of_the_run(self, server, client, run, writer):
+        (run / "0").mkdir()
+        server.open_run(str(run))
+        writer.write(0, 0, t=0, c=0, z=0)
+        (run / ".done").write_text("")
+
+        wait_until(lambda: client.json("/api/progress?since=0")[1]["state"] == "ended")
+        assert client.json("/api/progress?since=0")[1]["planes_found"] == 1
+
+
+class TestPlane:
+    def test_a_plane_at_full_resolution(self, server, client, run, writer):
+        server.open_run(str(run))
+        image = writer.write(1, 2, t=1, c=1, z=0)
+
+        status, header, pixels = client.framed("/api/plane?run=1&well=1&fov=2&t=1&c=1&z=0&step=1")
+
+        assert status == 200
+        assert (header["height"], header["width"], header["step"]) == (32, 40, 1)
+        assert (header["full_height"], header["full_width"]) == (32, 40)
+        assert (header["min"], header["max"]) == (int(image.min()), int(image.max()))
+        assert header["hist_bin"] == 16 and len(header["hist"]) == 4096 and sum(header["hist"]) == 32 * 40
+        np.testing.assert_array_equal(pixels.reshape(32, 40), image)
+
+    def test_a_plane_binned(self, server, client, run, writer):
+        server.open_run(str(run))
+        image = writer.write(0, 0, t=0, c=0, z=1)
+
+        status, header, pixels = client.framed("/api/plane?run=1&well=0&fov=0&t=0&c=0&z=1&step=2")
+
+        assert status == 200
+        assert (header["height"], header["width"], header["step"]) == (16, 20, 2)
+        assert sum(header["hist"]) == 32 * 40  # the histogram is of the whole plane
+        np.testing.assert_array_equal(pixels.reshape(16, 20), run_reader.bin_mean(image, 2))
+
+    def test_a_plane_that_was_not_imaged(self, server, client, run, writer):
+        server.open_run(str(run))
+        status, answer, _ = client.framed("/api/plane?run=1&well=0&fov=0&t=0&c=0&z=0&step=1")
+        assert status == 404 and "not imaged" in answer["error"]
+
+        writer.write(0, 0, t=0, c=0, z=0)
+        status, answer, _ = client.framed("/api/plane?run=1&well=0&fov=0&t=0&c=1&z=0&step=1")
+        assert status == 404
+
+    @pytest.mark.parametrize(
+        "query",
+        [
+            "well=99&fov=0&t=0&c=0&z=0&step=1",
+            "well=2&fov=1&t=0&c=0&z=0&step=1",  # B1 has one FOV
+            "well=0&fov=0&t=2&c=0&z=0&step=1",
+            "well=0&fov=0&t=-1&c=0&z=0&step=1",
+            "well=0&fov=0&t=0&c=2&z=0&step=1",
+            "well=0&fov=0&t=0&c=0&z=2&step=1",
+            "well=0&fov=0&t=0&c=0&z=0&step=3",
+            "well=0&fov=0&t=0&c=0&z=abc&step=1",
+            "well=0&fov=0&t=0&c=0&step=1",
+            "well=..%2F..&fov=0&t=0&c=0&z=0&step=1",
+        ],
+    )
+    def test_a_request_outside_the_plan_is_refused(self, server, client, run, writer, query):
+        server.open_run(str(run))
+        writer.write(0, 0, t=0, c=0, z=0)
+
+        status, answer = client.json("/api/plane?run=1&" + query)
+
+        assert status == 400 and answer["error"]
+
+    def test_a_request_for_another_run_is_refused(self, server, client, run, writer):
+        server.open_run(str(run))
+        writer.write(0, 0, t=0, c=0, z=0)
+
+        status, _ = client.json("/api/plane?run=7&well=0&fov=0&t=0&c=0&z=0&step=1")
+
+        assert status == 409
+
+
+class TestThumbs:
+    def test_thumbnails_of_a_well(self, server, client, run, writer):
+        (run / "0").mkdir()
+        server.open_run(str(run))
+        mid = writer.write(0, 0, t=0, c=0, z=1)  # the middle plane of 2 is z 1
+        low = writer.write(0, 0, t=0, c=1, z=0)  # channel 1 has only z 0 so far
+        found(client, 2)
+
+        status, header, pixels = client.framed("/api/thumbs?run=1&well=0&t=0")
+
+        assert status == 200
+        assert (header["height"], header["width"], header["fovs"], header["channels"]) == (32, 40, 4, 2)
+        assert header["z"] == [[1, 0], [-1, -1], [-1, -1], [-1, -1]]
+        thumbs = pixels.reshape(4, 2, 32, 40)
+        np.testing.assert_array_equal(thumbs[0, 0], mid)
+        np.testing.assert_array_equal(thumbs[0, 1], low)
+        assert not thumbs[1:].any()
+
+    def test_a_thumbnail_moves_to_the_middle_plane_when_it_arrives(self, server, client, run, writer):
+        (run / "0").mkdir()
+        server.open_run(str(run))
+        writer.write(0, 0, t=0, c=0, z=0)
+        found(client, 1)
+        assert client.framed("/api/thumbs?run=1&well=0&t=0")[1]["z"][0] == [0, -1]
+
+        mid = writer.write(0, 0, t=0, c=0, z=1)
+        found(client, 2)
+
+        _, header, pixels = client.framed("/api/thumbs?run=1&well=0&t=0")
+        assert header["z"][0] == [1, -1]
+        np.testing.assert_array_equal(pixels.reshape(4, 2, 32, 40)[0, 0], mid)
+
+    def test_thumbnails_before_the_first_image(self, server, client, run):
+        server.open_run(str(run))
+
+        status, answer = client.json("/api/thumbs?run=1&well=0&t=0")
+
+        assert status == 404 and answer["error"]
+
+    def test_a_big_frame_is_averaged_down(self, server, client, tmp_path):
+        folder = tmp_path / "big"
+        helpers.write_run_yaml(folder, {"A1": [(1.0, 1.0)]}, nz=1, nt=1)
+        (folder / "0").mkdir()
+        writer = helpers.PlateWriter(run_reader.load_plan(str(folder)), height=200, width=100)
+        image = writer.write(0, 0, 0, 0, 0)
+        server.open_run(str(folder))
+        found(client, 1)
+
+        _, header, pixels = client.framed("/api/thumbs?run=1&well=0&t=0")
+
+        assert (header["height"], header["width"]) == (50, 25)
+        np.testing.assert_array_equal(pixels.reshape(1, 2, 50, 25)[0, 0], run_reader.thumbnail(image))
+        writer.close()
+
+
+class TestRefusals:
+    def test_a_host_that_is_not_this_server(self, server, client, run):
+        server.open_run(str(run))
+
+        assert client.get("/api/plan", host="evil.example")[0] == 403
+        assert client.get("/api/plan", host=f"evil.example:{server.port}")[0] == 403
+        assert client.get("/api/plan", host="127.0.0.1:1")[0] == 403
+        assert client.get("/", host="evil.example")[0] == 403
+        assert client.get("/api/plan", host=f"localhost:{server.port}")[0] == 200
+
+    def test_an_address_that_does_not_exist(self, client):
+        assert client.get("/api/nothing")[0] == 404
+        assert client.get("/acquisition.yaml")[0] == 404
+        assert client.get("/../server.py")[0] == 404
+
+    def test_only_get_is_answered(self, client):
+        assert client.get("/api/plan", method="POST")[0] in (405, 501)
+
+
+def test_a_busy_port_is_replaced_by_a_free_one():
+    busy = socket.socket()
+    busy.bind(("127.0.0.1", 0))
+    busy.listen(1)
+    try:
+        server = ViewerServer(port=busy.getsockname()[1])
+        try:
+            assert server.port != busy.getsockname()[1]
+            assert server.url == f"http://127.0.0.1:{server.port}/"
+        finally:
+            server.close()
+    finally:
+        busy.close()
