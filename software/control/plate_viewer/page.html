@@ -88,10 +88,15 @@ aside section { display: flex; flex-direction: column; gap: 8px; }
 #empty { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; padding: 24px;
   text-align: center; color: var(--muted); pointer-events: none; }
 #sliders { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; font-size: 12.5px; }
-#sliders label { display: flex; align-items: center; gap: 10px; min-height: 26px; }
-#sliders label > b { flex: 0 0 34px; }
-#sliders label > input { flex: 1 1 0; }
-#sliders label > span { flex: 0 0 170px; text-align: right; color: var(--muted); white-space: nowrap; }
+#sliders .srow { display: flex; align-items: center; gap: 10px; min-height: 28px; }
+#sliders .srow > label { flex: 0 0 34px; font-weight: 700; }
+#sliders .srow > input { flex: 1 1 0; }
+#sliders .srow > .note { flex: 0 0 170px; text-align: right; color: var(--muted); white-space: nowrap; }
+#sliders .srow > .side { flex: 0 0 32px; height: 26px; }
+#play { padding: 0; display: inline-flex; align-items: center; justify-content: center; }
+#play svg { width: 12px; height: 12px; fill: currentColor; }
+#play[aria-pressed=true] { background: var(--accent); border-color: var(--accent); color: #0b1a2a; }
+#play:disabled { opacity: 0.4; cursor: default; }
 #message { position: fixed; inset: 0; display: none; align-items: center; justify-content: center; padding: 40px;
   background: var(--bg); color: var(--muted); text-align: center; font-size: 15px; z-index: 5; white-space: pre-line; }
 kbd { font: 12px ui-monospace, Consolas, monospace; background: var(--raised); border: 1px solid var(--line);
@@ -135,7 +140,7 @@ kbd { font: 12px ui-monospace, Consolas, monospace; background: var(--raised); b
       <div id="channels" style="display:flex;flex-direction:column;gap:10px"></div>
       <p class="muted tiny" style="margin:0">Camera counts; the height is on a log scale. Drag the lines, or type a value.
         Keys: <kbd>[</kbd> <kbd>]</kbd> z, <kbd>,</kbd> <kbd>.</kbd> FOV, <kbd>;</kbd> <kbd>'</kbd> time,
-        <kbd>1</kbd>–<kbd>9</kbd> one channel in grey, <kbd>0</kbd> all, <kbd>f</kbd> follow.</p>
+        <kbd>1</kbd>–<kbd>9</kbd> one channel in grey, <kbd>0</kbd> all, <kbd>f</kbd> follow, <kbd>p</kbd> play.</p>
     </section>
   </aside>
 
@@ -155,8 +160,10 @@ kbd { font: 12px ui-monospace, Consolas, monospace; background: var(--raised); b
       <div id="empty"></div>
     </div>
     <div id="sliders">
-      <label><b>z</b><input id="zSlider" type="range" min="1" max="1" value="1"><span id="zText"></span></label>
-      <label><b>Time</b><input id="tSlider" type="range" min="1" max="1" value="1"><span id="tText"></span></label>
+      <div class="srow"><label for="zSlider">z</label><span class="side"></span>
+        <input id="zSlider" type="range" min="1" max="1" value="1"><span class="note" id="zText"></span></div>
+      <div class="srow"><label for="tSlider">Time</label><button id="play" class="side" aria-pressed="false"></button>
+        <input id="tSlider" type="range" min="1" max="1" value="1"><span class="note" id="tText"></span></div>
     </div>
   </section>
 </main>
@@ -169,7 +176,7 @@ const POLL_MS = 500, CACHE_BYTES = 450e6, THUMB_MIN_GAP_MS = 1000, STEPS = [8, 4
 
 const S = {
   runId: null, plan: null, rev: 0, prog: null, counts: null,
-  sel: { t: 0, well: 0, fov: 0, z: 0 }, follow: false, zPinned: false, solo: -1,
+  sel: { t: 0, well: 0, fov: 0, z: 0 }, follow: false, zPinned: false, solo: -1, playing: false,
   ch: [],                                   // {on, lo, hi, set, color:[r,g,b], top, hist, bin, cv, loIn, hiIn, box, row}
   view: { scale: 1, cx: 0, cy: 0, fit: true },
   frame: null,                              // {height, width, dtype}
@@ -221,6 +228,7 @@ async function start() {
   buildChannels();
   $('zSlider').max = plan.nz; $('tSlider').max = plan.nt;
   $('zSlider').disabled = plan.nz < 2; $('tSlider').disabled = plan.nt < 2;
+  $('play').disabled = plan.nt < 2; setPlaying(false);
   layoutPlate();
   buildTiles();
   renderAll();
@@ -411,7 +419,7 @@ function contrastChanged() {
 }
 function picturesChanged() {                    // the small pictures follow the contrast, a moment later
   clearTimeout(contrastTimer);
-  contrastTimer = setTimeout(() => { wellPics.clear(); drawPlate(); drawTiles(); }, 120);
+  contrastTimer = setTimeout(() => { wellPics.clear(); lastPics.clear(); drawPlate(); drawTiles(); }, 120);
 }
 
 // ---------------------------------------------------------------- planes: fetch and keep
@@ -631,12 +639,23 @@ function pumpThumbs() {
     });
   }
 }
+const THUMB_BYTES = 200e6;
+let thumbTimes = [];                            // the time points whose small pictures are kept, newest shown last
 function requestThumbs() {
   const t = S.sel.t;
+  if (thumbTimes[thumbTimes.length - 1] !== t) {
+    thumbTimes = thumbTimes.filter(u => u !== t); thumbTimes.push(t);
+    for (const [qt, well] of thumbQueue) if (qt !== t) { const e = thumbs.get(qt + '|' + well); if (e) e.queued = false; }
+    thumbQueue = thumbQueue.filter(([qt]) => qt === t);   // nobody is looking at the other time points now
+    let bytes = 0; const size = new Map();
+    for (const [k, e] of thumbs) { const kt = +k.split('|')[0], n = e.data ? e.data.byteLength : 0; size.set(kt, (size.get(kt) || 0) + n); bytes += n; }
+    while (bytes > THUMB_BYTES && thumbTimes.length > 1) {
+      const old = thumbTimes.shift(); bytes -= size.get(old) || 0;
+      for (const k of [...thumbs.keys()]) if (+k.split('|')[0] === old) { thumbs.delete(k); wellPics.delete(k); }
+    }
+  }
   wantThumbs(t, S.sel.well, true);
   S.plan.wells.forEach((_, i) => wantThumbs(t, i));
-  const keep = new Set([t]);                    // keep this time point and the one shown before it
-  for (const k of [...thumbs.keys()].reverse()) { const kt = +k.split('|')[0]; if (keep.size < 2) keep.add(kt); if (!keep.has(kt)) { thumbs.delete(k); wellPics.delete(k); } }
 }
 function fovPicture(e, fov) {                   // one FOV's thumbnail in the current contrast, as ImageData
   const { height: h, width: w, channels: nc } = e.head, img = new ImageData(w, h), out = img.data, n = w * h;
@@ -661,9 +680,10 @@ function wellPicture(t, well) {                 // a canvas with the well's FOVs
   pic = document.createElement('canvas'); pic.width = tw * w.grid[0]; pic.height = h * w.grid[1];
   const g = pic.getContext('2d');
   w.fovs.forEach(([gx, gy], f) => { if (e.head.z[f].some(z => z >= 0)) g.putImageData(fovPicture(e, f), gx * tw, gy * h); });
-  wellPics.set(key, pic);
+  wellPics.set(key, pic); lastPics.set(well, pic);
   return pic;
 }
+const lastPics = new Map();                     // well -> its newest picture, shown while another time point's is on its way
 
 // ---------------------------------------------------------------- plate map
 const P = { cell: 20, gap: 2, left: 18, top: 16 };
@@ -693,7 +713,7 @@ function drawPlate() {
       stroke = q.now ? '#e3b35c' : q.any ? '#3d4b52' : '#6b7d85';
       fill = q.now ? '#2c2414' : q.any ? '#0b1114' : null;
       if (fill) { g.fillStyle = fill; g.fillRect(x, y, size, size); }
-      const pic = q.any ? wellPicture(t, wi) : null;
+      const pic = q.any ? (wellPicture(t, wi) || lastPics.get(wi)) : null;
       if (pic) { g.imageSmoothingEnabled = true; g.imageSmoothingQuality = 'high'; g.drawImage(pic, x + line, y + line, size - 2 * line, size - 2 * line); }
     }
     g.lineWidth = line; g.strokeStyle = stroke; g.strokeRect(x + line / 2, y + line / 2, size - line, size - line);
@@ -773,9 +793,37 @@ function onProgress(changedVisits) {
   renderHeader(); renderTexts(); requestThumbs(); drawPlate(); drawTiles(); requestPlanes();
 }
 $('zSlider').oninput = e => { S.zPinned = true; pick({ z: +e.target.value - 1 }, true); };
-$('tSlider').oninput = e => { pick({ t: +e.target.value - 1 }); };
+$('tSlider').oninput = e => { setPlaying(false); pick({ t: +e.target.value - 1 }); };
+
+const PLAY_MS = 500;                            // between two time points, once the image of the first is on screen
+const ICON_PLAY = '<svg viewBox="0 0 12 12" aria-hidden="true"><path d="M2 1l9 5-9 5z"/></svg>';
+const ICON_PAUSE = '<svg viewBox="0 0 12 12" aria-hidden="true"><path d="M2 1h3v10H2zM7 1h3v10H7z"/></svg>';
+let playTimer = 0;
+function setPlaying(on) {
+  S.playing = !!on && !!S.plan && S.plan.nt > 1;
+  clearTimeout(playTimer);
+  const b = $('play'), text = S.playing ? 'Pause' : 'Play the time points (key: p)';
+  b.setAttribute('aria-pressed', S.playing ? 'true' : 'false'); b.innerHTML = S.playing ? ICON_PAUSE : ICON_PLAY;
+  b.title = text; b.setAttribute('aria-label', text);
+  if (S.playing) { S.follow = false; renderHeader(); playTimer = setTimeout(playStep, PLAY_MS); }
+}
+function nextImagedTime(t) {                    // the next time point with an image of this FOV, going round
+  const flat = flatOf(S.sel.well, S.sel.fov);
+  for (let i = 1; i <= S.plan.nt; i++) { const u = (t + i) % S.plan.nt; if (S.counts[visitOf(u, flat)]) return u; }
+  return t;
+}
+function playStep() {
+  if (!S.playing) return;
+  if (S.shownSel && sameSel(S.shownSel, S.sel)) {   // the image of this time point is on screen: go on
+    const next = nextImagedTime(S.sel.t);
+    if (next !== S.sel.t) { S.sel.t = next; renderAll(); }
+  }
+  playTimer = setTimeout(playStep, PLAY_MS);
+}
+$('play').onclick = () => setPlaying(!S.playing);
 $('follow').onclick = () => {
   S.follow = !S.follow; S.zPinned = false;
+  if (S.follow) setPlaying(false);
   if (S.follow && S.prog && S.prog.newest) { const n = S.prog.newest; S.sel = { t: n.t, well: n.well, fov: n.fov, z: n.z }; }
   selectionChanged();
 };
@@ -789,7 +837,8 @@ document.addEventListener('keydown', e => {
   const k = e.key, s = S.sel, plan = S.plan;
   if (k === '[' || k === ']') { const z = s.z + (k === ']' ? 1 : -1); if (z >= 0 && z < plan.nz) { S.zPinned = true; pick({ z }, true); } }
   else if (k === ',' || k === '.') stepFov(k === '.' ? 1 : -1);
-  else if (k === ';' || k === "'") { const t = s.t + (k === "'" ? 1 : -1); if (t >= 0 && t < plan.nt) pick({ t }); }
+  else if (k === ';' || k === "'") { const t = s.t + (k === "'" ? 1 : -1); if (t >= 0 && t < plan.nt) { setPlaying(false); pick({ t }); } }
+  else if (k === 'p') $('play').click();
   else if (k === '0') { S.solo = -1; selectionChanged(); contrastChanged(); }
   else if (/^[1-9]$/.test(k) && S.ch[k - 1]) { S.solo = k - 1; selectionChanged(); contrastChanged(); }
   else if (k === 'f') $('follow').click();
