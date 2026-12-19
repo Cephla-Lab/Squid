@@ -53,6 +53,29 @@ def test_the_process_serves_a_run_follows_its_input_and_ends_with_it(tmp_path):
         process.stdout.close()
 
 
+def test_waiting_is_done_in_short_sleeps_that_an_interrupt_ends():
+    # Ctrl+C does not interrupt a wait on a lock on Windows; it does interrupt a sleep.
+    naps = []
+
+    def nap(seconds):
+        naps.append(seconds)
+        if len(naps) == 3:
+            raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        cli.wait_forever(sleep=nap)
+    assert len(naps) == 3 and max(naps) <= 1.0
+
+
+def test_an_interrupt_ends_the_viewer_cleanly(tmp_path, monkeypatch, capsys):
+    def interrupted():
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli, "wait_forever", interrupted)
+    assert cli.main([str(tmp_path), "--no-browser", "--port", "0"]) == 0
+    assert "Plate viewer: http://127.0.0.1:" in capsys.readouterr().out
+
+
 class FakeServer:
     url = "http://127.0.0.1:5075/"
 

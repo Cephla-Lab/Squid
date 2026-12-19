@@ -13,7 +13,7 @@ import os
 import shutil
 import subprocess
 import sys
-import threading
+import time
 import webbrowser
 from typing import Callable, Optional
 
@@ -96,6 +96,12 @@ def follow_input(server, stream, show: Optional[Callable[[str], object]]) -> Non
             show(server.url)
 
 
+def wait_forever(sleep: Callable[[float], object] = time.sleep) -> None:
+    """Wait until interrupted. In short sleeps: on Windows Ctrl+C interrupts a sleep but not a wait on a lock."""
+    while True:
+        sleep(0.5)
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m control.plate_viewer", description="Show a Zarr plate acquisition in the browser."
@@ -122,7 +128,7 @@ def main(argv=None) -> int:
         if args.follow_stdin:
             follow_input(server, sys.stdin.buffer, show)
         else:
-            threading.Event().wait()
+            wait_forever()
     except KeyboardInterrupt:
         pass
     finally:

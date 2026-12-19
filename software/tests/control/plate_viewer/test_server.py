@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 
 from control.plate_viewer import run_reader
+from control.plate_viewer import server as viewer_server
 from control.plate_viewer.server import ViewerServer
 from tests.control.plate_viewer import helpers
 
@@ -350,3 +351,23 @@ def test_a_busy_port_is_replaced_by_a_free_one():
             server.close()
     finally:
         busy.close()
+
+
+def test_two_viewers_never_share_a_port():
+    first = ViewerServer(port=0)
+    try:
+        second = ViewerServer(port=first.port)
+        try:
+            assert second.port != first.port
+        finally:
+            second.close()
+    finally:
+        first.close()
+
+
+def test_a_port_in_use_is_not_taken_again_on_windows():
+    # With SO_REUSEADDR set, Windows lets a second server bind a port that is in use, and both get requests.
+    # Elsewhere the option only allows a port to be used again right after its server has closed.
+    assert viewer_server.reuses_address("win32") is False
+    assert viewer_server.reuses_address("linux") is True
+    assert viewer_server.reuses_address("darwin") is True

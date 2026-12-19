@@ -20,6 +20,7 @@ import logging
 import os
 import secrets
 import struct
+import sys
 import threading
 import time
 import urllib.parse
@@ -262,16 +263,27 @@ def _numbers(query: str) -> Dict[str, int]:
     return out
 
 
+def reuses_address(platform: str = sys.platform) -> bool:
+    """Whether the listening socket sets SO_REUSEADDR. On Windows that option lets a second server bind a port
+    that is in use, and both then get requests; without it the second bind fails and a free port is taken.
+    Elsewhere it only allows a port to be used again right after its server has closed."""
+    return platform != "win32"
+
+
+class _Httpd(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = reuses_address()
+
+
 class ViewerServer:
     """The server and the run it shows. open_run() may be called again with another folder at any time."""
 
     def __init__(self, port: int = DEFAULT_PORT, scan_interval_s: float = 0.5):
         handler = type("Handler", (_Handler,), {"viewer": self})
         try:
-            self._httpd = ThreadingHTTPServer(("127.0.0.1", port), handler)
+            self._httpd = _Httpd(("127.0.0.1", port), handler)
         except OSError:  # the port is taken (another viewer, or anything else): any free one will do
-            self._httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
-        self._httpd.daemon_threads = True
+            self._httpd = _Httpd(("127.0.0.1", 0), handler)
         self._scan_interval_s = scan_interval_s
         self._thread: Optional[threading.Thread] = None
         self._lock = threading.Lock()
