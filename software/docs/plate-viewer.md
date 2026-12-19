@@ -85,6 +85,7 @@ The first command writes a run folder with made-up images through Squid's own Za
   not shown.
 - Monochrome 8 or 16 bit images.
 - One run at a time: the window shows the run it was given last.
+- A viewer window that is already open shows the new run but does not come to the front by itself. A window that was closed is opened again at the next run.
 - A plane whose pixels are all zero is shown as not imaged.
 - The viewer needs the run's `acquisition.yaml` (written since the acquisition settings file was introduced).
 - Its log: `plate_viewer.log` in the acquisition history folder.

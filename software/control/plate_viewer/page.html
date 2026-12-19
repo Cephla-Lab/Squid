@@ -232,7 +232,7 @@ async function start() {
   layoutPlate();
   buildTiles();
   renderAll();
-  poll(true);
+  poll();
 }
 
 let pollTimer = 0, firstPoll = true;
@@ -242,8 +242,7 @@ async function poll() {
   try { p = await getJson('/api/progress?since=' + S.rev); }
   catch (e) { setState('', 'Viewer stopped'); pollTimer = setTimeout(poll, 2000); return; }
   if (p.server !== S.server || p.run_id !== S.runId || !p.ready) { location.reload(); return; }   // another run, or the viewer was started again
-  const changedVisits = [];
-  for (const [v, n] of p.changes) { if (S.counts[v] !== n) { S.counts[v] = n; changedVisits.push(v); } }
+  for (const [v, n] of p.changes) S.counts[v] = n;
   S.rev = p.rev;
   const wasEnded = S.prog && S.prog.state === 'ended';
   S.prog = p;
@@ -258,7 +257,7 @@ async function poll() {
     const n = p.newest;
     S.sel = { t: n.t, well: n.well, fov: n.fov, z: S.zPinned ? S.sel.z : n.z };
   }
-  onProgress(changedVisits);
+  renderAll();
   pollTimer = setTimeout(poll, POLL_MS);
 }
 function selectFirstImaged() {
@@ -788,9 +787,6 @@ function pick(change, keepFollow) {             // the person picked something: 
 function selectionChanged() { renderAll(); }
 function renderAll() {
   if (!S.plan) return;
-  renderHeader(); renderTexts(); requestThumbs(); drawPlate(); drawTiles(); requestPlanes();
-}
-function onProgress(changedVisits) {
   renderHeader(); renderTexts(); requestThumbs(); drawPlate(); drawTiles(); requestPlanes();
 }
 $('zSlider').oninput = e => { S.zPinned = true; pick({ z: +e.target.value - 1 }, true); };
