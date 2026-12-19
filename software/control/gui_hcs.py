@@ -1812,6 +1812,7 @@ class HighContentScreeningGui(QMainWindow):
             gallery = self.acquisitionGalleryWidget
             gallery.signal_open_in_squid.connect(self._open_acquisition_in_ndviewer)
             gallery.signal_open_in_window.connect(self._open_acquisition_in_window)
+            gallery.signal_open_in_plate_viewer.connect(self._on_plate_viewer_run)
             gallery.signal_load_settings.connect(self._load_acquisition_settings_from_folder)
             gallery.signal_shown.connect(self._refresh_ndviewer_launcher)
             self.multipointController.signal_acquisition_start.connect(self._on_gallery_acquisition_start)

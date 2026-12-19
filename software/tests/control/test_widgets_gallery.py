@@ -1475,3 +1475,121 @@ def test_a_reload_of_the_same_rows_keeps_the_scroll_position(gallery, qtbot):
     _reload_and_wait(gallery, qtbot)
     assert bar.value() == bar.maximum() > 0
     assert gallery.list_widget.currentItem().data(gallery._ROLE_ID) == _ids(gallery)[0]
+
+
+# ---------------------------------------------------------------------------------------------------------
+# Plate viewer: a plate run saved as Zarr can be opened in it
+# ---------------------------------------------------------------------------------------------------------
+
+
+def _add_plate_run(store, tmp_path, id_="plate", *, zarr=True, yaml_file=True, finished=True):
+    """A history entry whose folder looks like a Select Wells run saved as Zarr (or lacks a part of it)."""
+    folder = tmp_path / "data" / id_
+    folder.mkdir(parents=True)
+    if zarr:
+        (folder / "plate.ome.zarr").mkdir()
+    if yaml_file:
+        (folder / "acquisition.yaml").write_text("acquisition: {}\n", encoding="utf-8")
+    at = T0 + 5000
+    store.append(
+        {
+            "type": "started",
+            "id": id_,
+            "kind": "run",
+            "name": id_,
+            "folder": str(folder),
+            "metadata": _metadata(["Fluorescence 488 nm Ex"], image_format="OME-Zarr"),
+            "at": at,
+        }
+    )
+    if finished:
+        store.append(
+            {
+                "type": "finished",
+                "id": id_,
+                "outcome": "complete",
+                "fraction_done": 1.0,
+                "ended_at": at + 9,
+                "at": at + 9,
+            }
+        )
+    return str(folder)
+
+
+def _plate_viewer_opens(widget):
+    seen = []
+    widget.signal_open_in_plate_viewer.connect(seen.append)
+    return seen
+
+
+def test_a_plate_run_saved_as_zarr_opens_in_the_plate_viewer(gallery, qtbot, store_with_entries, tmp_path):
+    folder = _add_plate_run(store_with_entries.store, tmp_path)
+    _reload_and_wait(gallery, qtbot)
+    seen = _plate_viewer_opens(gallery)
+    gallery.select_entry("plate")
+
+    assert _row(gallery, "plate").is_plate
+    assert not gallery.btn_open_in_plate_viewer.isHidden() and gallery.btn_open_in_plate_viewer.isEnabled()
+    assert ("Open in plate viewer", True) in _menu_entries(gallery)
+
+    gallery.btn_open_in_plate_viewer.click()
+
+    assert seen == [folder]
+    assert gallery.status_label.text() == "Opening plate in the plate viewer"
+
+
+def test_double_click_on_a_plate_run_still_opens_the_usual_viewer(gallery, qtbot, store_with_entries, tmp_path):
+    folder = _add_plate_run(store_with_entries.store, tmp_path)
+    _reload_and_wait(gallery, qtbot)
+    seen, plate_seen = _signals(gallery), _plate_viewer_opens(gallery)
+    gallery.select_entry("plate")
+
+    gallery.open_selected()
+
+    assert seen["squid"] == [folder] and plate_seen == []
+
+
+def test_a_run_that_is_not_a_zarr_plate_does_not_offer_the_plate_viewer(gallery):
+    seen = _plate_viewer_opens(gallery)
+    gallery.select_entry("complete")
+
+    assert not _row(gallery, "complete").is_plate
+    assert gallery.btn_open_in_plate_viewer.isHidden()
+    assert "Open in plate viewer" not in dict(_menu_entries(gallery))
+
+    gallery.open_selected_in_plate_viewer()
+
+    assert seen == []
+    assert "plate run saved as Zarr" in gallery.status_label.text()
+
+
+@pytest.mark.parametrize("missing", ["zarr", "yaml_file"])
+def test_a_folder_that_lacks_the_plate_or_its_run_file_is_not_offered(
+    gallery, qtbot, store_with_entries, tmp_path, missing
+):
+    """The plate viewer reads the plan from acquisition.yaml and the planes from plate.ome.zarr: it needs both."""
+    _add_plate_run(store_with_entries.store, tmp_path, **{missing: False})
+    _reload_and_wait(gallery, qtbot)
+    gallery.select_entry("plate")
+
+    assert not _row(gallery, "plate").is_plate
+    assert gallery.btn_open_in_plate_viewer.isHidden()
+
+
+def test_a_plate_run_that_is_still_running_can_be_opened_in_the_plate_viewer(
+    gallery, qtbot, store_with_entries, tmp_path
+):
+    """The other viewers wait for the end of a run; the plate viewer follows a run that is going on."""
+    folder = _add_plate_run(store_with_entries.store, tmp_path, finished=False)
+    _reload_and_wait(gallery, qtbot)
+    seen = _plate_viewer_opens(gallery)
+    gallery.select_entry("plate")
+
+    assert not gallery.btn_open_in_squid.isEnabled()
+    gallery.btn_open_in_plate_viewer.click()
+
+    assert seen == [folder]
+
+
+def test_nothing_selected_hides_the_plate_viewer_button(gallery):
+    assert gallery.btn_open_in_plate_viewer.isHidden()
