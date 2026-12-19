@@ -538,6 +538,11 @@ class MultiPointWorker:
             # Warn once if non-zero channel offsets won't be applied this run.
             self._log_ignored_offsets()
 
+            # Reset backpressure counters once, before any camera trigger. Not at each time point: images of the
+            # previous one may still be waiting to be saved, and a reset forgets them, so the queue could grow by
+            # its limit at every time point.
+            self._backpressure.reset()
+
             while self.time_point < self.Nt:
                 # check if abort acquisition has been requested
                 if self.abort_requested_fn():
@@ -1199,10 +1204,6 @@ class MultiPointWorker:
             self._log.info(f"Calculated overlap pixels: {self._overlap_pixels} (dx={dx_mm}mm, dy={dy_mm}mm)")
 
     def run_coordinate_acquisition(self, current_path):
-        # Reset backpressure counters at acquisition start
-        # IMPORTANT: Must be before any camera triggers
-        self._backpressure.reset()
-
         n_regions = len(self.scan_region_coords_mm)
 
         for region_index, (region_id, coordinates) in enumerate(self.scan_region_fov_coords_mm.items()):

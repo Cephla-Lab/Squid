@@ -20,6 +20,7 @@ import control._def
 import control.microscope
 import squid.config
 import tests.control.test_stubs as ts
+from control.core.backpressure import BackpressureController
 from control.core.job_processing import JobRunner
 from control.core.multi_point_controller import MultiPointController, NoOpCallbacks
 from control.core.multi_point_worker import MultiPointWorker
@@ -222,3 +223,20 @@ def test_a_save_process_that_does_not_exit_does_not_hold_the_run_forever(monkeyp
     assert shutdown_called_at, "the save process was never asked to shut down"
     assert run.finish_note - shutdown_called_at[0] < 10
     assert any("did not shut down" in record.getMessage() for record in caplog.records)
+
+
+def test_the_queue_limit_is_reset_once_per_run(monkeypatch):
+    """A reset at every time point forgets the images still waiting to be saved, so the queue could grow by its
+    limit at each time point when saving is slower than imaging."""
+    resets = []
+    real_reset = BackpressureController.reset
+
+    def counting_reset(self):
+        resets.append(1)
+        real_reset(self)
+
+    monkeypatch.setattr(BackpressureController, "reset", counting_reset)
+
+    run_plate(monkeypatch, wells=("A1",), nx=1, n_channels=1, nz=1, nt=3)
+
+    assert len(resets) == 1
