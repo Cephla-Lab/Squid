@@ -242,8 +242,8 @@ class _Handler(BaseHTTPRequestHandler):
             return self._json(404, {"error": "no such address"})
         except Refused as e:
             self._json(e.status, {"error": str(e)})
-        except (BrokenPipeError, ConnectionResetError):
-            pass  # the page went away while it was being answered
+        except ConnectionError:
+            pass  # the page went away while it was being answered (on Windows: WinError 10053 or 10054)
         except Exception as e:
             log.exception("answering %s failed", self.path)
             try:
@@ -273,6 +273,13 @@ def reuses_address(platform: str = sys.platform) -> bool:
 class _Httpd(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = reuses_address()
+
+    def handle_error(self, request, client_address):
+        # A browser closes connections it no longer needs. On Windows the server sees that as an error where
+        # elsewhere it mostly reads the end of the input; it is not a fault, so no traceback is printed for it.
+        if isinstance(sys.exc_info()[1], ConnectionError):
+            return
+        super().handle_error(request, client_address)
 
 
 class ViewerServer:

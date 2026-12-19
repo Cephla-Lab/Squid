@@ -2,8 +2,11 @@
 
 import http.client
 import json
+import logging
 import socket
 import struct
+import sys
+import threading
 import time
 
 import numpy as np
@@ -336,6 +339,75 @@ class TestRefusals:
 
     def test_only_get_is_answered(self, client):
         assert client.get("/api/plan", method="POST")[0] in (405, 501)
+
+
+def reset(sock):
+    """Close a socket the hard way: the other end gets a connection reset, not the end of the input."""
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("hh" if sys.platform == "win32" else "ii", 1, 0))
+    sock.close()
+
+
+class TestAPageThatGoesAway:
+    """A browser drops connections all the time: a request it no longer needs, a kept-open connection it closes.
+    On Windows each of these reaches the server as an error (WinError 10053 or 10054), where elsewhere most read
+    as the end of the input. None is a fault of the viewer, so none is reported."""
+
+    def test_a_connection_reset_between_two_requests_is_not_reported(self, server, capsys):
+        handled = threading.Event()
+        report = server._httpd.handle_error
+        server._httpd.handle_error = lambda *args: (report(*args), handled.set())
+        sock = socket.create_connection(("127.0.0.1", server.port), timeout=10)
+        sock.sendall(f"GET /api/plan HTTP/1.1\r\nHost: 127.0.0.1:{server.port}\r\n\r\n".encode("ascii"))
+        assert sock.recv(65536).startswith(b"HTTP/1.1 200")  # answered, and kept open for the next request
+
+        reset(sock)
+
+        assert handled.wait(10)
+        assert capsys.readouterr().err == ""
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            ConnectionAbortedError(10053, "An established connection was aborted by the software in your host machine"),
+            ConnectionResetError(10054, "An existing connection was forcibly closed by the remote host"),
+            BrokenPipeError(32, "Broken pipe"),
+        ],
+        ids=lambda error: type(error).__name__,
+    )
+    def test_whatever_the_platform_calls_it(self, server, capsys, error):
+        try:
+            raise error
+        except ConnectionError:
+            server._httpd.handle_error(None, ("127.0.0.1", 50000))
+
+        assert capsys.readouterr().err == ""
+
+    def test_any_other_failure_is_still_reported(self, server, capsys):
+        try:
+            raise ValueError("not about the connection")
+        except ValueError:
+            server._httpd.handle_error(None, ("127.0.0.1", 50000))
+
+        assert "ValueError: not about the connection" in capsys.readouterr().err
+
+    def test_an_answer_the_page_no_longer_takes_is_not_an_error(self, server, caplog):
+        sent = []
+
+        def send_to_a_page_that_went_away(status, content_type, body):
+            sent.append(status)
+            raise ConnectionAbortedError(10053, "An established connection was aborted")
+
+        handler = object.__new__(server._httpd.RequestHandlerClass)  # no socket: do_GET is called directly
+        handler.server = server._httpd
+        handler.path = "/api/plan"
+        handler.headers = {"Host": f"127.0.0.1:{server.port}"}
+        handler._send = send_to_a_page_that_went_away
+
+        with caplog.at_level(logging.ERROR):
+            handler.do_GET()
+
+        assert sent == [200]  # and no second answer is tried on the dead connection
+        assert [record.getMessage() for record in caplog.records] == []
 
 
 def test_a_busy_port_is_replaced_by_a_free_one():
