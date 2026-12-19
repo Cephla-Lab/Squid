@@ -7,7 +7,9 @@ Needs no hardware. On a microscope's computer, run it from the software folder:
 
 import dataclasses
 import json
+import logging
 import threading
+import time
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional, Sequence, Tuple
 
@@ -18,7 +20,9 @@ import control._def
 import control.microscope
 import squid.config
 import tests.control.test_stubs as ts
+from control.core.job_processing import JobRunner
 from control.core.multi_point_controller import MultiPointController, NoOpCallbacks
+from control.core.multi_point_worker import MultiPointWorker
 
 tensorstore = pytest.importorskip("tensorstore")
 
@@ -54,6 +58,7 @@ def run_plate(
     nt: int = 2,
     z_stack_order: str = "CHANNEL FIRST",
     abort_after_images: Optional[int] = None,
+    on_first_image: Optional[Callable[[], None]] = None,
     at_finish: Optional[Callable[[MultiPointController, Path], Any]] = None,
 ) -> PlateRun:
     """Run a Select Wells acquisition with Zarr saving and return what it acquired and where it saved it."""
@@ -72,6 +77,8 @@ def run_plate(
         acquired[(str(info.region_id), info.fov, info.time_point, info.configuration_idx, info.z_index)] = (
             frame.frame.copy()
         )
+        if on_first_image is not None and len(acquired) == 1:
+            on_first_image()
         if abort_after_images is not None and len(acquired) == abort_after_images:
             run.mpc.request_abort_aquisition()
 
@@ -168,3 +175,50 @@ def test_an_aborted_run_marks_only_fully_written_fovs_complete(monkeypatch):
     assert dirs and not all(marked_complete(fov_dir) for fov_dir in dirs.values())
     for (well, fov, t, c, z), image in run.acquired.items():  # what was written stays readable
         np.testing.assert_array_equal(read_plane(dirs[(well, fov)], t, c, z), image)
+
+
+def test_at_the_finished_signal_every_fov_is_marked_and_the_save_process_is_gone(monkeypatch):
+    def at_finish(mpc, plate):
+        alive = [runner.is_alive() for _, runner in mpc.multiPointWorker._job_runners if runner is not None]
+        marks = [marked_complete(fov_dir) for fov_dir in sorted(plate.glob("*/*/*")) if (fov_dir / "0").is_dir()]
+        return alive, marks
+
+    run = run_plate(monkeypatch, at_finish=at_finish)
+
+    alive, marks = run.finish_note
+    assert alive and not any(alive), "a save process was still running when the run was reported finished"
+    assert len(marks) == 6 and all(marks)
+
+
+def test_a_save_process_that_does_not_exit_does_not_hold_the_run_forever(monkeypatch, caplog):
+    monkeypatch.setattr(MultiPointWorker, "RUNNER_SHUTDOWN_TIMEOUT_S", 1.0, raising=False)
+    acquiring = threading.Event()  # a save process replaced before the run starts is shut down as usual
+    release = threading.Event()
+    shutdown_called_at = []
+    real_shutdown = JobRunner.shutdown
+
+    def stuck_shutdown(self, timeout_s=1.0):
+        if acquiring.is_set():
+            shutdown_called_at.append(time.monotonic())
+            release.wait(60)
+        real_shutdown(self, timeout_s)
+
+    monkeypatch.setattr(JobRunner, "shutdown", stuck_shutdown)
+    try:
+        with caplog.at_level(logging.ERROR):
+            run = run_plate(
+                monkeypatch,
+                wells=("A1",),
+                nx=1,
+                n_channels=1,
+                nz=1,
+                nt=1,
+                on_first_image=acquiring.set,
+                at_finish=lambda *_: time.monotonic(),
+            )
+    finally:
+        release.set()
+
+    assert shutdown_called_at, "the save process was never asked to shut down"
+    assert run.finish_note - shutdown_called_at[0] < 10
+    assert any("did not shut down" in record.getMessage() for record in caplog.records)
