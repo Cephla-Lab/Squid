@@ -18,6 +18,7 @@ endian, row by row.
 import json
 import logging
 import os
+import secrets
 import struct
 import threading
 import time
@@ -275,6 +276,7 @@ class ViewerServer:
         self._thread: Optional[threading.Thread] = None
         self._lock = threading.Lock()
         self._run_id = 0
+        self._id = secrets.token_hex(4)  # in every answer: a page left open sees when the viewer was started again
         self._page_seen: Optional[float] = None
         self.session: Optional[RunSession] = None
 
@@ -308,19 +310,22 @@ class ViewerServer:
     def plan_answer(self) -> dict:
         session = self.session
         if session is None:
-            return {"run_id": 0, "ready": False, "message": "No run is open."}
+            return self._answer(0, False, message="No run is open.")
         if not session.ready():
-            return {"run_id": session.run_id, "ready": False, "message": session.message, "folder": session.folder}
-        return {"run_id": session.run_id, "ready": True, **session.plan.to_json()}
+            return self._answer(session.run_id, False, message=session.message, folder=session.folder)
+        return self._answer(session.run_id, True, **session.plan.to_json())
 
     def progress_answer(self, since: int) -> dict:
         self._page_seen = time.monotonic()
         session = self.session
         if session is None:
-            return {"run_id": 0, "ready": False, "message": "No run is open."}
+            return self._answer(0, False, message="No run is open.")
         if not session.ready():
-            return {"run_id": session.run_id, "ready": False, "message": session.message}
-        return {"run_id": session.run_id, "ready": True, **session.progress.snapshot(since)}
+            return self._answer(session.run_id, False, message=session.message)
+        return self._answer(session.run_id, True, **session.progress.snapshot(since))
+
+    def _answer(self, run_id: int, ready: bool, **rest) -> dict:
+        return {"server": self._id, "run_id": run_id, "ready": ready, **rest}
 
     def close(self) -> None:
         if self._thread is not None:

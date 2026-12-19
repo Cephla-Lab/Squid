@@ -113,6 +113,19 @@ class TestPlanAndPage:
         assert [w["name"] for w in plan["wells"]] == ["A1", "A2", "B1"]
         assert (plan["nz"], plan["nt"]) == (2, 2)
 
+    def test_every_answer_names_the_server_that_gave_it(self, server, client, run):
+        """A page left open while the viewer is started again must see that its run is not the same one."""
+        other = ViewerServer(port=0, scan_interval_s=0.02)
+        try:
+            before = client.json("/api/plan")[1]["server"]
+            server.open_run(str(run))
+
+            assert client.json("/api/plan")[1]["server"] == before
+            assert client.json("/api/progress?since=0")[1]["server"] == before
+            assert other.plan_answer()["server"] != before
+        finally:
+            other.close()
+
     def test_the_plan_appears_when_the_yaml_does(self, server, client, tmp_path):
         folder = tmp_path / "later"
         folder.mkdir()
