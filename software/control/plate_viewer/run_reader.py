@@ -355,15 +355,33 @@ class PlaneReader:
     def read(self, well_i: int, fov: int, t: int, c: int, z: int) -> Optional[np.ndarray]:
         """The plane as a 2D array, or None when it was not imaged: its file is absent, or it holds only zeros
         (what a plane that was never written reads as)."""
+        return self.read_many([(well_i, fov, t, c, z)])[0]
+
+    def read_many(self, planes: Sequence[Tuple[int, int, int, int, int]]) -> List[Optional[np.ndarray]]:
+        """The planes (well, fov, t, c, z) as read() gives them, in the order asked. Every read is started before
+        the first is waited for, so TensorStore reads and decodes them side by side: several times faster than
+        one after another. All of them are in memory at once: the caller keeps the list short."""
+        out: List[Optional[np.ndarray]] = [None] * len(planes)
         layout = self.layout()
-        if layout is None or not os.path.isfile(plane_file(self._plan, layout, well_i, fov, t, c, z)):
-            return None
-        try:
-            plane = np.asarray(self._array(well_i, fov)[t, c, z, :, :].read().result())
-        except Exception as e:  # TensorStore raises its own errors; a plane that cannot be read is not shown
-            log.warning("plane %s could not be read: %s", (well_i, fov, t, c, z), e)
-            return None
-        return plane if plane.any() else None
+        if layout is None:
+            return out
+        started = []
+        for i, (well_i, fov, t, c, z) in enumerate(planes):
+            if not os.path.isfile(plane_file(self._plan, layout, well_i, fov, t, c, z)):
+                continue
+            try:
+                started.append((i, self._array(well_i, fov)[t, c, z, :, :].read()))
+            except Exception as e:  # TensorStore raises its own errors; a plane that cannot be read is not shown
+                log.warning("plane %s could not be read: %s", tuple(planes[i]), e)
+        for i, future in started:
+            try:
+                plane = np.asarray(future.result())
+            except Exception as e:
+                log.warning("plane %s could not be read: %s", tuple(planes[i]), e)
+                continue
+            if plane.any():
+                out[i] = plane
+        return out
 
     def close(self) -> None:
         with self._lock:

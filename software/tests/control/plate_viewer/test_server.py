@@ -299,6 +299,62 @@ class TestThumbs:
         assert header["z"][0] == [1, -1]
         np.testing.assert_array_equal(pixels.reshape(4, 2, 32, 40)[0, 0], mid)
 
+    def one_well_imaged(self, server, client, run, writer, monkeypatch):
+        """Well 0 with its 4 FOVs, 2 channels and 2 z planes imaged; returns (the images of the middle plane, the
+        one a small picture is made from, and the sizes of the groups read)."""
+        (run / "0").mkdir()
+        server.open_run(str(run))
+        images = {}
+        for fov in range(4):
+            for c in range(2):
+                writer.write(0, fov, t=0, c=c, z=0)
+                images[(fov, c)] = writer.write(0, fov, t=0, c=c, z=1)
+        found(client, 16)
+        reader = server.session.reader
+        groups, read_many = [], reader.read_many
+        monkeypatch.setattr(reader, "read_many", lambda planes: groups.append(len(planes)) or read_many(planes))
+        monkeypatch.setattr(reader, "read", lambda *plane: pytest.fail("a plane was read by itself"))
+        return images, groups
+
+    def test_the_planes_of_a_well_are_read_in_groups(self, server, client, run, writer, monkeypatch):
+        """Read one after another, a well of many FOVs and channels takes seconds: the plate cannot keep up."""
+        images, groups = self.one_well_imaged(server, client, run, writer, monkeypatch)
+        monkeypatch.setattr(viewer_server, "READ_TOGETHER_MAX", 3)
+
+        status, header, pixels = client.framed("/api/thumbs?run=1&well=0&t=0")
+
+        assert status == 200 and groups == [3, 3, 2]
+        assert header["z"] == [[1, 1]] * 4
+        thumbs = pixels.reshape(4, 2, 32, 40)
+        for (fov, c), image in images.items():
+            np.testing.assert_array_equal(thumbs[fov, c], image)
+
+    def test_a_group_holds_no_more_frames_than_its_memory_limit(self, server, client, run, writer, monkeypatch):
+        _, groups = self.one_well_imaged(server, client, run, writer, monkeypatch)
+        monkeypatch.setattr(viewer_server, "READ_TOGETHER_BYTES", 2 * 32 * 40 * 2)  # two frames of 32 x 40, 16 bit
+
+        assert client.framed("/api/thumbs?run=1&well=0&t=0")[0] == 200
+
+        assert groups == [2, 2, 2, 2]
+
+    def test_a_frame_bigger_than_the_memory_limit_is_still_read(self, server, client, run, writer, monkeypatch):
+        _, groups = self.one_well_imaged(server, client, run, writer, monkeypatch)
+        monkeypatch.setattr(viewer_server, "READ_TOGETHER_BYTES", 100)
+
+        assert client.framed("/api/thumbs?run=1&well=0&t=0")[0] == 200
+
+        assert groups == [1] * 8
+
+    def test_thumbnails_asked_again_are_not_read_again(self, server, client, run, writer, monkeypatch):
+        images, groups = self.one_well_imaged(server, client, run, writer, monkeypatch)
+        client.framed("/api/thumbs?run=1&well=0&t=0")
+        del groups[:]
+
+        _, _, pixels = client.framed("/api/thumbs?run=1&well=0&t=0")
+
+        assert groups == []
+        np.testing.assert_array_equal(pixels.reshape(4, 2, 32, 40)[3, 1], images[(3, 1)])
+
     def test_thumbnails_before_the_first_image(self, server, client, run):
         server.open_run(str(run))
 

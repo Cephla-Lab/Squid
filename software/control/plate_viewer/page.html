@@ -625,6 +625,7 @@ const shortName = n => { const m = n.match(/(\d{3})\s*nm/); return m ? m[1] : n.
 const thumbs = new Map();                       // `${t}|${well}` -> {sig, at, loading, head, data}
 const wellPics = new Map();                     // `${t}|${well}` -> canvas of the well's FOVs in the current contrast
 let thumbQueue = [], thumbBusy = 0;
+let thumbPx = 0;                                // the pixels of one FOV's small picture, known from the first answer
 function wellSig(t, well) { let s = 0; const w = S.plan.wells[well]; for (let f = 0; f < w.fovs.length; f++) s += S.counts[visitOf(t, flatOf(well, f))]; return s; }
 function wantThumbs(t, well, first) {
   const key = t + '|' + well, sig = wellSig(t, well); let e = thumbs.get(key);
@@ -636,14 +637,14 @@ function wantThumbs(t, well, first) {
 }
 function pumpThumbs() {
   while (thumbBusy < 3 && thumbQueue.length) {
-    const [t, well] = thumbQueue.shift(), key = t + '|' + well, e = thumbs.get(key);
+    const [t, well] = nextThumb(), key = t + '|' + well, e = thumbs.get(key);
     if (!e) continue;
     const wait = e.at + THUMB_MIN_GAP_MS - performance.now();
     if (wait > 0) { setTimeout(() => { thumbQueue.push([t, well]); pumpThumbs(); }, wait); continue; }
     e.queued = false; e.loading = true; thumbBusy++;
     const sig = wellSig(t, well);
     getFramed(`/api/thumbs?run=${S.runId}&well=${well}&t=${t}`).then(r => {
-      if (r) { e.head = r.head; e.data = r.data; e.sig = sig; wellPics.delete(key); }
+      if (r) { e.head = r.head; e.data = r.data; e.sig = sig; wellPics.delete(key); thumbPx = thumbPx || r.head.height * r.head.width; }
     }).catch(err => console.warn(err)).finally(() => {
       e.loading = false; e.at = performance.now(); thumbBusy--;
       if (t === S.sel.t) { drawPlate(); if (well === S.sel.well) drawTiles(); }
@@ -653,22 +654,28 @@ function pumpThumbs() {
   }
 }
 const THUMB_BYTES = 200e6;
-let thumbTimes = [];                            // the time points whose small pictures are kept, newest shown last
-function requestThumbs() {
-  const t = S.sel.t;
-  if (thumbTimes[thumbTimes.length - 1] !== t) {
-    thumbTimes = thumbTimes.filter(u => u !== t); thumbTimes.push(t);
-    for (const [qt, well] of thumbQueue) if (qt !== t) { const e = thumbs.get(qt + '|' + well); if (e) e.queued = false; }
-    thumbQueue = thumbQueue.filter(([qt]) => qt === t);   // nobody is looking at the other time points now
-    let bytes = 0; const size = new Map();
-    for (const [k, e] of thumbs) { const kt = +k.split('|')[0], n = e.data ? e.data.byteLength : 0; size.set(kt, (size.get(kt) || 0) + n); bytes += n; }
-    while (bytes > THUMB_BYTES && thumbTimes.length > 1) {
-      const old = thumbTimes.shift(); bytes -= size.get(old) || 0;
-      for (const k of [...thumbs.keys()]) if (+k.split('|')[0] === old) { thumbs.delete(k); wellPics.delete(k); }
-    }
+function nextThumb() {                          // of the queued ones: the time point on screen first, then the ones after it in turn
+  const t = S.sel.t, nt = S.plan.nt; let best = 0, least = Infinity;
+  for (let i = 0; i < thumbQueue.length && least; i++) {
+    const d = (thumbQueue[i][0] - t + nt) % nt;
+    if (d < least) { least = d; best = i; }
   }
+  return thumbQueue.splice(best, 1)[0];
+}
+function keptTimes(t) {                         // the time point on screen and the ones after it, going round: as many as fit in THUMB_BYTES
+  const { nt, nFovs, channels } = S.plan, each = nFovs * channels.length * thumbPx * 2;   // bytes of one time point's small pictures
+  const n = each ? Math.max(1, Math.min(nt, Math.floor(THUMB_BYTES / each))) : 1;
+  return Array.from({ length: n }, (_, i) => (t + i) % nt);
+}
+function requestThumbs() {
+  // The plate's pictures of the later time points are loaded too, behind the ones on screen: playing the time points
+  // then finds them here, where asking for them at each step cannot keep up with it.
+  const t = S.sel.t, times = keptTimes(t), keep = new Set(times);
+  for (const [qt, well] of thumbQueue) if (!keep.has(qt)) { const e = thumbs.get(qt + '|' + well); if (e) e.queued = false; }
+  thumbQueue = thumbQueue.filter(([qt]) => keep.has(qt));
+  for (const [k, e] of thumbs) if (!keep.has(+k.split('|')[0]) && !e.loading) { thumbs.delete(k); wellPics.delete(k); }
   wantThumbs(t, S.sel.well, true);
-  S.plan.wells.forEach((_, i) => wantThumbs(t, i));
+  for (const u of times) S.plan.wells.forEach((_, i) => wantThumbs(u, i));
 }
 function fovPicture(e, fov) {                   // one FOV's thumbnail in the current contrast, as ImageData
   const { height: h, width: w, channels: nc } = e.head, img = new ImageData(w, h), out = img.data, n = w * h;

@@ -26,7 +26,7 @@ import time
 import urllib.parse
 from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Dict, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 
@@ -40,7 +40,13 @@ LOCAL_HOSTS = ("127.0.0.1", "localhost")
 STEPS = (1, 2, 4, 8)
 THUMB_SIZE = 64
 MAX_THUMBS = 8000
+# The full frames behind a well's small pictures are read several at a time (one after another, a well of
+# 13 FOVs and 5 channels took over a second). No more at a time than this, and than fit in this much memory.
+READ_TOGETHER_MAX = 16
+READ_TOGETHER_BYTES = 128e6
 PAGE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "page.html")
+
+Plane = Tuple[int, int, int, int, int]  # well, fov, t, c, z
 
 
 class Refused(Exception):
@@ -68,7 +74,7 @@ class RunSession:
         self._scan_interval_s = scan_interval_s
         self._stop = threading.Event()
         self._lock = threading.Lock()
-        self._thumbs: "OrderedDict[Tuple[int, int, int, int, int], np.ndarray]" = OrderedDict()
+        self._thumbs: "OrderedDict[Plane, np.ndarray]" = OrderedDict()
 
     def ready(self) -> bool:
         """True once the plan is read. Tried again on every call until then: the yaml may not be there yet."""
@@ -139,40 +145,54 @@ class RunSession:
         )
         n_fovs, n_channels = len(plan.wells[well_i].fovs), len(plan.channels)
         out = np.zeros((n_fovs, n_channels, height, width), dtype=np.uint16)
-        chosen = []
+        chosen = []  # per FOV and channel: the z of its picture (the middle plane, or the last one imaged), or -1
         middle = plan.nz // 2
         for fov in range(n_fovs):
             have = self.progress.planes_of(well_i, fov, t)
             row = []
             for c in range(n_channels):
                 present = np.flatnonzero(have[c])
-                z = middle if have[c, middle] else (int(present[-1]) if len(present) else -1)
-                thumb = self._thumb(well_i, fov, t, c, z) if z >= 0 else None
+                row.append(middle if have[c, middle] else (int(present[-1]) if len(present) else -1))
+            chosen.append(row)
+        frame_bytes = layout.height * layout.width * np.dtype(layout.dtype).itemsize
+        made = self._thumbs_of(
+            [(well_i, fov, t, c, z) for fov, row in enumerate(chosen) for c, z in enumerate(row) if z >= 0],
+            max(1, min(READ_TOGETHER_MAX, int(READ_TOGETHER_BYTES // frame_bytes))),
+        )
+        for fov, row in enumerate(chosen):
+            for c, z in enumerate(row):
+                thumb = made.get((well_i, fov, t, c, z))
                 if thumb is None or thumb.shape != (height, width):
-                    z = -1
+                    row[c] = -1
                 else:
                     out[fov, c] = thumb
-                row.append(z)
-            chosen.append(row)
         header = {"height": height, "width": width, "fovs": n_fovs, "channels": n_channels, "z": chosen}
         return framed(header, out)
 
-    def _thumb(self, well_i: int, fov: int, t: int, c: int, z: int) -> Optional[np.ndarray]:
-        key = (well_i, fov, t, c, z)
+    def _thumbs_of(self, planes: List[Plane], together: int) -> Dict[Plane, np.ndarray]:
+        """The small pictures of these planes (none for a plane that cannot be read). The ones not kept from an
+        earlier call are made from their full frames, read `together` at a time."""
+        found: Dict[Plane, np.ndarray] = {}
         with self._lock:
-            thumb = self._thumbs.get(key)
-            if thumb is not None:
-                self._thumbs.move_to_end(key)
-                return thumb
-        plane = self.reader.read(well_i, fov, t, c, z)
-        if plane is None:
-            return None
-        thumb = run_reader.thumbnail(plane, THUMB_SIZE)
-        with self._lock:
-            self._thumbs[key] = thumb
-            while len(self._thumbs) > MAX_THUMBS:
-                self._thumbs.popitem(last=False)
-        return thumb
+            for plane in planes:
+                thumb = self._thumbs.get(plane)
+                if thumb is not None:
+                    self._thumbs.move_to_end(plane)
+                    found[plane] = thumb
+        missing = [plane for plane in planes if plane not in found]
+        for i in range(0, len(missing), together):
+            group = missing[i : i + together]
+            made = {
+                plane: run_reader.thumbnail(frame, THUMB_SIZE)
+                for plane, frame in zip(group, self.reader.read_many(group))
+                if frame is not None
+            }
+            with self._lock:
+                self._thumbs.update(made)
+                while len(self._thumbs) > MAX_THUMBS:
+                    self._thumbs.popitem(last=False)
+            found.update(made)
+        return found
 
     def _plan_for(self, q: Dict[str, int]) -> run_reader.RunPlan:
         if not self.ready():

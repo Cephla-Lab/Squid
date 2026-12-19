@@ -48,7 +48,7 @@ default browser. The address is `http://127.0.0.1:5075/` and is only reachable f
 |---|---|
 | Top line | Run name, state (Acquiring, Ended, ...), where the run is, planes saved of planes planned |
 | **Follow the run** | Shows each new image as it is saved. On at the start of a run. Picking a well, a FOV or a time point turns it off; the button (or `f`) turns it on again. Moving z while following keeps that z |
-| Wells | The plate with a small picture of every imaged well. Click a well. Amber border: the well being imaged |
+| Wells | The plate with a small picture of every imaged well. Click a well. Amber border: the well being imaged. In a run with several time points the pictures of the later time points are loaded in the background (as many time points as fit in 200 MB), so the plate changes with the image when the time points are played |
 | FOVs | The selected well's FOVs, laid out as on the plate. Click one |
 | Channels | Tick to show, range in camera counts (drag the two lines on the histogram or type), **Auto** sets the range from the image on screen |
 | Image | Scroll to zoom, drag to move, double-click or **Fit** to fit. The pixel under the pointer is read out in camera counts |

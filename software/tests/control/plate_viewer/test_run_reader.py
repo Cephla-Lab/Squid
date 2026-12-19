@@ -222,6 +222,63 @@ class TestPlanes:
         assert reader.read(0, 0, 0, 1, 0) is not None
         writer.close()
 
+    def test_several_planes_are_read_in_one_call_in_the_order_asked(self, plan, reader):
+        writer = helpers.PlateWriter(plan, height=32, width=40)
+        first = writer.write(0, 0, t=0, c=0, z=0)
+        second = writer.write(1, 2, t=1, c=1, z=0)
+        writer.write(0, 1, t=0, c=0, z=0, image=np.zeros((32, 40), np.uint16))
+
+        planes = reader.read_many([(1, 2, 1, 1, 0), (0, 0, 0, 1, 0), (0, 0, 0, 0, 0), (0, 1, 0, 0, 0), (2, 0, 0, 0, 0)])
+
+        np.testing.assert_array_equal(planes[0], second)
+        assert planes[1] is None  # not written
+        np.testing.assert_array_equal(planes[2], first)
+        assert planes[3] is None  # only zeros
+        assert planes[4] is None  # a FOV with no array yet
+        writer.close()
+
+    def test_several_planes_before_the_first_image(self, reader):
+        assert reader.read_many([(0, 0, 0, 0, 0), (0, 0, 0, 1, 0)]) == [None, None]
+
+    def test_the_reads_of_one_call_are_all_started_before_the_first_is_waited_for(self, plan, reader, monkeypatch):
+        """What makes reading together faster: TensorStore works on every read that has been started."""
+        writer = helpers.PlateWriter(plan, height=32, width=40)
+        for c in (0, 1):
+            writer.write(0, 0, t=0, c=c, z=0)
+        events = []
+
+        class Started:
+            def __init__(self, future):
+                self._future = future
+
+            def result(self):
+                events.append("waited for")
+                return self._future.result()
+
+        class View:
+            def __init__(self, view):
+                self._view = view
+
+            def read(self):
+                events.append("started")
+                return Started(self._view.read())
+
+        class Array:
+            def __init__(self, array):
+                self._array = array
+
+            def __getitem__(self, index):
+                return View(self._array[index])
+
+        real = reader._array
+        monkeypatch.setattr(reader, "_array", lambda well_i, fov: Array(real(well_i, fov)))
+
+        planes = reader.read_many([(0, 0, 0, 0, 0), (0, 0, 0, 1, 0)])
+
+        assert events == ["started", "started", "waited for", "waited for"]
+        assert all(plane is not None for plane in planes)
+        writer.close()
+
     def test_an_eight_bit_run(self, plan, reader):
         writer = helpers.PlateWriter(plan, dtype=np.uint8)
         image = writer.write(0, 0, t=0, c=0, z=1)
