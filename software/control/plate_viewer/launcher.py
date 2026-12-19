@@ -26,6 +26,27 @@ def wants_plate_viewer(saves_zarr: bool, is_plate_run: bool, skip_saving: bool, 
     return bool(enabled and saves_zarr and is_plate_run and not skip_saving)
 
 
+def plate_run_folder(parameters, widget_type: str) -> Optional[str]:
+    """The folder of a run that is starting, when the plate viewer should show it; else None.
+
+    parameters is the run's AcquisitionParameters; widget_type is the tab that started it ("wellplate" or
+    "flexible"). Only the wellplate tab sets the scan mode and writes the plate section of acquisition.yaml,
+    so a run of the flexible tab is never shown, whatever scan mode was left over.
+    """
+    import control._def
+
+    if not (parameters.base_path and parameters.experiment_ID):
+        return None
+    if not wants_plate_viewer(
+        saves_zarr=control._def.FILE_SAVING_OPTION == control._def.FileSavingOption.ZARR_V3,
+        is_plate_run=widget_type == "wellplate" and parameters.xy_mode == "Select Wells",
+        skip_saving=parameters.skip_saving,
+        enabled=control._def.OPEN_PLATE_VIEWER,
+    ):
+        return None
+    return os.path.join(parameters.base_path, parameters.experiment_ID)
+
+
 def default_log_path() -> str:
     from squid.acquisition_history import history_dir
 

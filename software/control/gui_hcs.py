@@ -129,6 +129,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from control.acquisition_history_recorder import AcquisitionHistoryRecorder
 from control.ndviewer_launcher import default_log_path, launch_ndviewer_light, read_log_tail, resolve_ndviewer_light
+from control.plate_viewer.launcher import PlateViewerLauncher, plate_run_folder
 from squid.acquisition_history import HistoryStore, history_dir, normalize_folder
 from squid.version import software_version
 
@@ -225,6 +226,7 @@ class QtMultiPointController(MultiPointController, QObject):
     signal_set_display_tabs = Signal(list, int, str)  # configs: list, Nz: int, xy_mode: str
     signal_acquisition_save_target = Signal(object)  # Optional[str] — output dir for save view
     signal_history_run_started = Signal(object, object)  # history entry id or None, run folder or None
+    signal_plate_viewer_run = Signal(str)  # folder of a starting run that the plate viewer should show
     signal_acquisition_progress = Signal(int, int, int)
     signal_region_progress = Signal(int, int)
     signal_coordinates = Signal(float, float, float, int)  # x, y, z, region
@@ -340,6 +342,9 @@ class QtMultiPointController(MultiPointController, QObject):
         self.signal_acquisition_save_target.emit(save_target)
         # The history id is read now, on the starting thread: a short run clears it before a queued slot runs.
         self.signal_history_run_started.emit(self.history_entry_id, save_target)
+        plate_viewer_folder = plate_run_folder(parameters, self.widget_type)
+        if plate_viewer_folder is not None:
+            self.signal_plate_viewer_run.emit(plate_viewer_folder)
 
         # NDViewer push-based API: emit start_acquisition signal
         scan_info = parameters.scan_position_information
@@ -689,6 +694,8 @@ class HighContentScreeningGui(QMainWindow):
         self._panel_lock_unsupported_logged = False
         # A transient status-bar message for startup, shown once the window first appears (showEvent)
         self._startup_status_message: Optional[str] = None
+        # The plate viewer's process (control/plate_viewer): made when the first plate run is shown
+        self._plate_viewer_launcher: Optional[PlateViewerLauncher] = None
 
         self.microscope: control.microscope.Microscope = microscope
         self.stage: AbstractStage = microscope.stage
@@ -1735,6 +1742,7 @@ class HighContentScreeningGui(QMainWindow):
         # builds during the run and only its redraw is deferred, by keeping the tab hidden
         # until the run finishes (UnifiedMosaicWidget.showEvent, toggleAcquisitionStart).
         self.multipointController.signal_acquisition_save_target.connect(self._on_acquisition_save_target)
+        self.multipointController.signal_plate_viewer_run.connect(self._on_plate_viewer_run)
         self.multipointController.timepoint_finished.connect(self._on_timepoint_finished)
         if self.unifiedMosaicWidget is not None:
             self.multipointController.mosaic_tile_update.connect(self.unifiedMosaicWidget.updateTile)
@@ -2092,6 +2100,12 @@ class HighContentScreeningGui(QMainWindow):
         self._set_napari_tabs_enabled(not self.performance_mode)
         self.signal_performance_mode_changed.emit(self.performance_mode)
         print(f"Performance mode {'enabled' if self.performance_mode else 'disabled'}")
+
+    def _on_plate_viewer_run(self, folder: str):
+        """Show a starting plate run in the plate viewer (a separate process; started on its first run)."""
+        if self._plate_viewer_launcher is None:
+            self._plate_viewer_launcher = PlateViewerLauncher()
+        self._plate_viewer_launcher.show_run(folder)
 
     def _on_acquisition_save_target(self, save_target):
         """Route the controller's per-run save dir to the unified widget."""
@@ -3981,6 +3995,9 @@ class HighContentScreeningGui(QMainWindow):
                         restart skips this block (turret re-inits cleanly from any position).
         """
         context = "restart" if for_restart else "shutdown"
+
+        if self._plate_viewer_launcher is not None:
+            self._plate_viewer_launcher.close()  # never raises; the viewer would also end by itself with Squid
 
         # A Z lift system closed at the loading position: unlock the control panel first, before any step below
         # can fail and abort the rest (Microscope.close() unlocks it too), so the joystick works without Squid.
