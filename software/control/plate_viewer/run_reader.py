@@ -106,6 +106,7 @@ class RunPlan:
                     "col": w.col,
                     "grid": list(w.grid),
                     "fovs": [[f.gx, f.gy] for f in w.fovs],
+                    "mm": _from_corner(w.fovs),
                 }
                 for w in self.wells
             ],
@@ -117,6 +118,13 @@ class RunPlan:
             "pixel_size_um": self.pixel_size_um,
             "objective": self.objective,
         }
+
+
+def _from_corner(fovs: Sequence[Fov]) -> List[List[float]]:
+    """Each FOV's stage position in mm, counted from the well's smallest x and y. The page places a well's FOVs
+    by these where they tile (the whole well in the list of FOVs)."""
+    x0, y0 = min(f.x_mm for f in fovs), min(f.y_mm for f in fovs)
+    return [[round(f.x_mm - x0, 6), round(f.y_mm - y0, 6)] for f in fovs]
 
 
 def _grid_lines(values: Sequence[float]) -> Dict[float, int]:

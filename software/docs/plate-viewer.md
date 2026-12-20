@@ -50,8 +50,8 @@ default browser. The address is `http://127.0.0.1:5075/` and is only reachable f
 |---|---|
 | Top line | Run name, state (Acquiring, Ended, ...), where the run is, planes saved of planes planned |
 | **Follow the run** | Shows each new image as it is saved. On at the start of a run. Picking a well, a FOV or a time point turns it off; the button (or `f`) turns it on again. Moving z while following keeps that z |
-| Wells | The plate with a small picture of every imaged well. Click a well. Amber border: the well being imaged. In a run with several time points the pictures of the later time points are loaded in the background (as many time points as fit in 200 MB), so the plate changes with the image when the time points are played For a run with z-stacks, **Max projection** / **Middle plane** above the plate (or `m`) chooses what the small pictures show: each FOV by its brightest values over all z planes, or by its middle z plane. A stack that is still being imaged is shown by its newest plane |
-| FOVs | The selected well's FOVs, laid out as on the plate. Click one |
+| Wells | The plate with a thumbnail of every imaged well. Click a well. Amber border: the well being imaged. In a run with several time points the pictures of the later time points are loaded in the background (as many time points as fit in 200 MB), so the plate changes with the image when the time points are played For a run with z-stacks, **Max projection** / **Middle plane** above the plate (or `m`) chooses what the thumbnails show: each FOV by its brightest values over all z planes, or by its middle z plane. A stack that is still being imaged is shown by its newest plane |
+| FOVs | The selected well's FOVs, as thumbnails. Click one to open it in the image. **Grid** shows them as numbered tiles side by side. **Whole well** puts them at their stage positions, edge to edge, so the well is seen as one picture (FOVs that overlap do so there, the later one on top; nothing is blended or aligned). The page starts with the grid, and with the whole well for a well of more than 5 FOVs along a side, where grid tiles would be too small; a click on the switch holds from then on. FOVs with room between them have the grid only |
 | Channels | Tick to show, range in camera counts (drag the two lines on the histogram or type), **Auto** sets the range from the image on screen |
 | Image | Scroll to zoom, drag to move, double-click or **Fit** to fit. The pixel under the pointer is read out in camera counts. The scale bar at the bottom right follows the zoom (from the pixel size in `acquisition.yaml`; none when the run gives no pixel size) |
 | z, Time | Sliders; the play button steps through the time points of the FOV on screen, at the speed chosen at the right of the time slider (1 to 20 time points per second, 5 at first). A time point is left only once its image is on screen, so playing is never faster than the images load. A run with one z plane has no z slider; a run with one time point has no time slider |
@@ -68,13 +68,13 @@ Keys:
 | `;` `'` | previous, next time point |
 | `p` | play, pause the time points |
 | `f` | follow the run |
-| `m` | small pictures: max projection or middle plane |
+| `m` | thumbnails: max projection or middle plane |
 | `1` to `9` | that channel alone, in grey |
 | `0` | all ticked channels, in colour |
 | `+` `-` | zoom |
 | arrows (on the plate) | neighbouring well |
 
-The plate's small pictures are read from the previews Squid saves of every z-stack (its middle plane and its
+The thumbnails are read from the previews Squid saves of every z-stack (its middle plane and its
 max projection, 8 times smaller, see [Zarr v3 Output Format](zarr-v3-format.md)). A run saved without them (an
 older run, or one saved with `zarr_previews = False`) shows the middle planes only, with no switch; its
 pictures are then made from the full planes, which takes longer: on a run with many time points the plate
@@ -95,6 +95,8 @@ The first command writes a run folder with made-up images through Squid's own Za
 - Plate runs only (Select Wells of the wellplate tab). Runs of the flexible tab, and runs saved as TIFF, are
   not shown.
 - Monochrome 8 or 16 bit images.
+- The image shows one FOV at a time. A whole well there needs stitched images in a full-resolution pyramid, which
+  Squid does not write; the whole well in the list of FOVs is made of the thumbnails.
 - One run at a time: the window shows the run it was given last.
 - A viewer window that is already open shows the new run but does not come to the front by itself. A window that was closed is opened again at the next run.
 - A plane whose pixels are all zero is shown as not imaged.

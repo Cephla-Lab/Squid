@@ -108,13 +108,16 @@ class TestPlan:
 
         assert data["name"] == "run_a"
         assert data["plate"] == {"rows": 8, "cols": 12}
-        assert data["wells"][0] == {
+        well = data["wells"][0]
+        assert {k: v for k, v in well.items() if k != "mm"} == {
             "name": "A1",
             "row": 0,
             "col": 0,
             "grid": [2, 2],
             "fovs": [[0, 0], [1, 0], [0, 1], [1, 1]],
         }
+        # where each FOV is, from the well's smallest x and y: the page places the FOVs by these
+        assert well["mm"] == [pytest.approx(p) for p in ([0, 0], [0.7, 0], [0, 0.7], [0.7, 0.7])]
         assert data["channels"][0] == {"name": "Fluorescence 405 nm Ex", "color": "#20ADF8"}
         assert (data["nz"], data["nt"], data["dz_um"]) == (5, 3, pytest.approx(1.5))
 
