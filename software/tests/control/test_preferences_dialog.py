@@ -436,7 +436,7 @@ class TestChangeDetection:
 
 
 class TestPlateViewerPreference:
-    """Preferences > Views: open the plate viewer when a plate run with Zarr saving starts."""
+    """Preferences > Views: open the plate viewer when a run with Zarr saving starts."""
 
     def test_the_box_shows_the_current_setting(self, qtbot, sample_config, temp_config_file, monkeypatch):
         import control._def

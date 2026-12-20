@@ -41,9 +41,22 @@ aside section { display: flex; flex-direction: column; gap: 8px; }
 .row { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
 #plate { display: block; width: 100%; cursor: pointer; border-radius: 3px; }
 #plate:focus-visible { outline: 1px solid #46565e; outline-offset: 3px; }
+#plate[hidden] { display: none; }
 .legend { display: flex; flex-wrap: wrap; gap: 4px 12px; }
 .legend span { display: inline-flex; align-items: center; gap: 5px; }
 .legend i { width: 12px; height: 12px; border-radius: 3px; border: 2px solid; }
+.legend span[hidden] { display: none; }
+#regions { display: grid; grid-template-columns: repeat(auto-fill, minmax(62px, 1fr)); gap: 6px; max-height: 312px;
+  overflow-y: auto; padding: 3px; }
+#regions[hidden] { display: none; }
+#regions button { display: flex; flex-direction: column; align-items: stretch; gap: 2px; min-width: 0; padding: 2px;
+  border-radius: 3px; border: 2px solid #6b7d85; background: transparent; }
+#regions button.imaged { border-color: #3d4b52; background: #0b1114; }
+#regions button.now { border-color: var(--amber); background: var(--amber-bg); }
+#regions button.sel { outline: 2px solid var(--accent); outline-offset: 1px; }
+#regions button i { display: block; aspect-ratio: 1 / 1; }
+#regions canvas { display: block; width: 100%; height: 100%; object-fit: contain; }
+#regions b { font-weight: 500; font-size: 11.5px; line-height: 1.25; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #mipRow { align-items: center; justify-content: flex-start; flex-wrap: wrap; }
 #mipRow[hidden] { display: none; }
 .seg { display: inline-flex; }
@@ -133,8 +146,8 @@ kbd { font: 12px ui-monospace, Consolas, monospace; background: var(--raised); b
 
 <main>
   <aside>
-    <section aria-label="Wells">
-      <div class="row"><h2>Wells</h2><span class="muted small" id="plateNote"></span></div>
+    <section id="plateSection" aria-label="Wells">
+      <div class="row"><h2 id="plateHead">Wells</h2><span class="muted small" id="plateNote"></span></div>
       <div class="row small" id="mipRow" hidden>
         <span class="muted">Small pictures show the</span>
         <span class="seg" role="group" aria-label="What the small pictures of a z-stack show">
@@ -143,11 +156,12 @@ kbd { font: 12px ui-monospace, Consolas, monospace; background: var(--raised); b
         </span>
       </div>
       <canvas id="plate" tabindex="0" role="application" aria-label="Plate map. Click a well, or use the arrow keys."></canvas>
+      <div id="regions" role="listbox" aria-label="Regions of the run. Click one, or use the arrow keys." hidden></div>
       <div class="legend muted tiny">
         <span><i style="border-color:#3d4b52;background:#0b1114"></i>imaged</span>
         <span><i style="border-color:#e3b35c;background:#2c2414"></i>imaging now</span>
         <span><i style="border-color:#6b7d85"></i>planned</span>
-        <span><i style="border-color:#232d32"></i>not in run</span>
+        <span id="legendNotInRun"><i style="border-color:#232d32"></i>not in run</span>
       </div>
     </section>
 
@@ -156,7 +170,7 @@ kbd { font: 12px ui-monospace, Consolas, monospace; background: var(--raised); b
       <div id="fovText">
         <h2 id="wellName"></h2>
         <span class="muted small" id="fovNote"></span>
-        <span class="muted tiny">The well's FOVs, laid out as on the plate. Click one to select it.</span>
+        <span class="muted tiny" id="fovHint">The well's FOVs, laid out as on the plate. Click one to select it.</span>
       </div>
     </section>
 
@@ -166,7 +180,7 @@ kbd { font: 12px ui-monospace, Consolas, monospace; background: var(--raised); b
       <p class="muted tiny" style="margin:0">Camera counts; the height is on a log scale. Drag the lines, or type a value.
         Keys: <kbd>[</kbd> <kbd>]</kbd> z, <kbd>,</kbd> <kbd>.</kbd> FOV, <kbd>;</kbd> <kbd>'</kbd> time,
         <kbd>1</kbd>–<kbd>9</kbd> one channel in grey, <kbd>0</kbd> all, <kbd>f</kbd> follow, <kbd>p</kbd> play,
-        <kbd>m</kbd> max projection or middle plane, <kbd>w</kbd> whole well.</p>
+        <kbd>m</kbd> max projection or middle plane, <kbd>w</kbd> whole <span class="unit">well</span>.</p>
     </section>
   </aside>
 
@@ -282,6 +296,16 @@ async function start() {
   plan.wells.forEach((w, wi) => { plan.flatStart.push(plan.nFovs); w.fovs.forEach((_, fi) => plan.flat.push([wi, fi])); plan.nFovs += w.fovs.length; });
   plan.wellAt = new Map(plan.wells.map((w, i) => [w.row + ',' + w.col, i]));
   S.plan = plan;
+  // A run whose regions are not the wells of a plate (the flexible tab's, say): a list of regions stands where
+  // the plate is, and a region is everything else a well is.
+  const regions = plan.kind === 'regions';
+  $('plate').hidden = regions; $('regions').hidden = !regions; $('legendNotInRun').hidden = regions;
+  $('plateHead').textContent = regions ? 'Regions' : 'Wells'; $('plateSection').setAttribute('aria-label', regions ? 'Regions' : 'Wells');
+  $('fovSection').setAttribute('aria-label', `FOVs of the selected ${unit()}`);
+  $('fovHint').textContent = regions ? "The region's FOVs, laid out as on the stage. Click one to select it."
+    : "The well's FOVs, laid out as on the plate. Click one to select it.";
+  $('viewWell').textContent = `Whole ${unit()}`; $('viewWell').title = `All the FOVs of the selected ${unit()} in one picture (key: w)`;
+  document.querySelectorAll('.unit').forEach(e => { e.textContent = unit(); });
   S.counts = new Int32Array(plan.nt * plan.nFovs);
   S.sel = { t: 0, well: 0, fov: 0, z: Math.floor(plan.nz / 2) };
   document.title = plan.name + ' · Plate viewer';
@@ -356,7 +380,7 @@ function renderHeader() {
   let where = '';
   if (p.newest && p.state !== 'ended') {
     const n = p.newest, w = plan.wells[n.well];
-    where = `Time point ${n.t + 1} of ${plan.nt} · well ${w.name} · FOV ${n.fov + 1} of ${w.fovs.length} · `;
+    where = `Time point ${n.t + 1} of ${plan.nt} · ${unit()} ${w.name} · FOV ${n.fov + 1} of ${w.fovs.length} · `;
   }
   $('where').textContent = where + `${nf(p.planes_found)} of ${nf(p.planes_planned)} planes`;
   $('bar').firstElementChild.style.width = (100 * p.planes_found / Math.max(1, p.planes_planned)).toFixed(1) + '%';
@@ -370,6 +394,7 @@ function visitState(t, well, fov) {            // 'now' | 'imaged' | 'part' | 'p
   if (p && p.state !== 'ended' && p.newest && p.newest.t === t && p.newest.well === well && p.newest.fov === fov) return 'now';
   return n >= ppv() ? 'imaged' : n ? 'part' : 'planned';
 }
+const unit = () => S.plan && S.plan.kind === 'regions' ? 'region' : 'well';   // what the run's regions are called
 function wellSummary(t, well) {
   const w = S.plan.wells[well]; let done = 0, any = 0, now = false;
   for (let f = 0; f < w.fovs.length; f++) {
@@ -385,7 +410,7 @@ function renderTexts() {
   const b = $('badge'), n = S.counts[visitOf(s.t, flatOf(s.well, s.fov))];
   if (S.wellView) {
     const q = wellSummary(s.t, s.well), e = S.wellShown, h = e && e.well === s.well ? e.head : null;
-    $('title').textContent = `${w.name} · whole well`;
+    $('title').textContent = `${w.name} · whole ${unit()}`;
     b.className = q.now ? 'now' : q.done === q.total ? 'imaged' : '';
     b.textContent = q.now ? 'Imaging now' : q.done === q.total ? 'Imaged' : q.any ? `${q.done} of ${q.total} FOVs` : 'Planned';
     $('frameNote').textContent = !h ? '' : `${h.width} × ${h.height} px`
@@ -407,7 +432,7 @@ function renderTexts() {
   let wellsDone = 0;
   plan.wells.forEach((_, i) => { const q = wellSummary(s.t, i); if (q.done === q.total) wellsDone++; });
   const atT = plan.nt > 1 ? ` at time point ${s.t + 1}` : '';  // both counts are for the time point shown
-  $('plateNote').textContent = `${wellsDone} of ${plan.wells.length} wells imaged${atT}`;
+  $('plateNote').textContent = `${wellsDone} of ${plan.wells.length} ${unit()}s imaged${atT}`;
   const q = wellSummary(s.t, s.well);
   $('wellName').textContent = w.name;
   $('fovNote').textContent = `${q.done} of ${q.total} FOVs imaged${atT}`;
@@ -802,8 +827,8 @@ function settleWell() {                         // put the selected well's pictu
   if (e && e.data) S.wellShown = e;
   else if (!wellSig(t, well) || S.stopped) S.wellShown = null;   // none will come: do not keep another one on screen
   const now = S.wellShown;
-  $('empty').textContent = now ? '' : S.stopped ? 'The plate viewer has stopped, so this well cannot be loaded.'
-    : wellSig(t, well) ? 'Loading the well.' : 'Not imaged yet at this time point.';
+  $('empty').textContent = now ? '' : S.stopped ? `The plate viewer has stopped, so this ${unit()} cannot be loaded.`
+    : wellSig(t, well) ? `Loading the ${unit()}.` : 'Not imaged yet at this time point.';
   renderTexts();
   if (now && now !== was) {
     if (S.playing && now.t === t) armPlay(Math.max(0, playDue - performance.now()));   // as settle() does for an FOV
@@ -827,8 +852,8 @@ function setWellView(on) {
   S.wellView = on;
   $('viewWell').setAttribute('aria-pressed', on ? 'true' : 'false'); $('viewFov').setAttribute('aria-pressed', on ? 'false' : 'true');
   $('zSlider').disabled = on || S.plan.nz < 2;  // the whole well shows each stack's max projection or middle plane
-  $('zSlider').title = on ? 'The whole well shows each z-stack by its max projection or its middle plane.' : '';
-  $('gl').setAttribute('aria-label', on ? 'Picture of the whole well' : 'Image of the selected FOV');
+  $('zSlider').title = on ? `The whole ${unit()} shows each z-stack by its max projection or its middle plane.` : '';
+  $('gl').setAttribute('aria-label', on ? `Picture of the whole ${unit()}` : 'Image of the selected FOV');
   if (!on) S.wellShown = null;
   renderAll();
   if (V().fit) fitView(); else viewChanged();
@@ -933,6 +958,7 @@ $('mipOff').onclick = () => setMip(false);
 // ---------------------------------------------------------------- plate map
 const P = { cell: 20, gap: 2, left: 18, top: 16 };
 function layoutPlate() {
+  if (S.plan.kind === 'regions') return buildRegions();
   const cv = $('plate'), plan = S.plan, wide = cv.parentElement.clientWidth;
   P.gap = plan.plate.cols > 24 ? 1 : plan.plate.cols > 12 ? 2 : 3;
   P.cell = Math.max(5, Math.min(46, Math.floor((wide - P.left - 2) / plan.plate.cols)));
@@ -941,6 +967,7 @@ function layoutPlate() {
 }
 const rowName = i => { let s = ''; i += 1; while (i) { const r = (i - 1) % 26; s = String.fromCharCode(65 + r) + s; i = Math.floor((i - 1) / 26); } return s; };
 function drawPlate() {
+  if (S.plan && S.plan.kind === 'regions') return drawRegions();
   const cv = $('plate'), plan = S.plan; if (!plan) return;
   const g = cv.getContext('2d'), dpr = devicePixelRatio || 1, t = S.sel.t;
   g.setTransform(dpr, 0, 0, dpr, 0, 0); g.clearRect(0, 0, cv.width, cv.height);
@@ -984,6 +1011,45 @@ $('plate').onkeydown = e => {
     const wi = S.plan.wellAt.get(r + ',' + c); if (wi !== undefined) { pick({ well: wi, fov: bestFov(wi) }); return; }
     r += d[0]; c += d[1];
   }
+};
+// The list of regions: what stands in the plate's place for a run that is not one of wells. One button per region,
+// in the order they are imaged, with the region's small picture and its name.
+function buildRegions() {
+  const box = $('regions'), wells = S.plan.wells;
+  if (box.children.length === wells.length && box.dataset.run === String(S.runId)) return;
+  box.textContent = ''; box.dataset.run = S.runId;
+  wells.forEach((w, i) => {
+    const b = document.createElement('button'); b.setAttribute('role', 'option');
+    b.innerHTML = '<i><canvas hidden></canvas></i><b></b>'; b.lastChild.textContent = w.name;
+    b.onclick = () => pick({ well: i, fov: bestFov(i) });
+    box.appendChild(b);
+  });
+}
+function drawRegions() {
+  const box = $('regions'), t = S.sel.t;
+  [...box.children].forEach((b, i) => {
+    const q = wellSummary(t, i), sel = i === S.sel.well;
+    b.className = (q.now ? 'now' : q.any ? 'imaged' : '') + (sel ? ' sel' : '');
+    b.title = `${S.plan.wells[i].name}: ${q.now ? 'imaging now, ' : ''}${q.done} of ${q.total} FOVs imaged`;
+    b.setAttribute('aria-label', b.title); b.setAttribute('aria-selected', sel ? 'true' : 'false'); b.tabIndex = sel ? 0 : -1;
+    const cv = b.firstChild.firstChild, pic = q.any ? (wellPicture(t, i) || lastPics.get(i)) : null;
+    if (pic !== b.pic) {                        // a picture is a new canvas whenever its pixels or the contrast changed
+      b.pic = pic; cv.hidden = !pic;
+      if (pic) { cv.width = pic.width; cv.height = pic.height; cv.getContext('2d').drawImage(pic, 0, 0); }
+    }
+  });
+  if (box.dataset.sel !== String(S.sel.well)) {  // the selection moved (the person, or the run being followed): keep it in sight
+    box.dataset.sel = S.sel.well;
+    const b = box.children[S.sel.well];
+    if (b) { const lo = b.offsetTop - box.offsetTop, hi = lo + b.offsetHeight; if (lo < box.scrollTop) box.scrollTop = lo - 3; else if (hi > box.scrollTop + box.clientHeight) box.scrollTop = hi - box.clientHeight + 3; }
+  }
+}
+$('regions').onkeydown = e => {
+  const box = $('regions'), cols = getComputedStyle(box).gridTemplateColumns.split(' ').length;
+  const d = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -cols, ArrowDown: cols }[e.key]; if (!d || !S.plan) return;
+  e.preventDefault();
+  const i = S.sel.well + d; if (i < 0 || i >= S.plan.wells.length) return;
+  pick({ well: i, fov: bestFov(i) }); box.children[i].focus({ preventScroll: true });
 };
 function bestFov(well) {                        // the newest FOV being imaged in that well, else its first imaged one, else the first
   const p = S.prog, t = S.sel.t, w = S.plan.wells[well];

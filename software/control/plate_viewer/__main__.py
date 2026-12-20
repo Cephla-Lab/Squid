@@ -119,7 +119,7 @@ def wait_forever(sleep: Callable[[float], object] = time.sleep) -> None:
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(
-        prog="python -m control.plate_viewer", description="Show a Zarr plate acquisition in the browser."
+        prog="python -m control.plate_viewer", description="Show an acquisition saved as Zarr in the browser."
     )
     parser.add_argument("run_folder", help="the acquisition's folder (the one that holds acquisition.yaml)")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT, help="preferred port (a free one is taken if busy)")

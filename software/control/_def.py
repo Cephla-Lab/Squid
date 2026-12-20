@@ -1249,7 +1249,7 @@ LIVE_ONLY_MODE = False
 ENABLE_NDVIEWER = False
 # Location of a standalone ndviewer_light (file, folder holding ndviewer_light/, or command line); empty = auto-detect
 NDVIEWER_LIGHT_COMMAND = ""
-# Open the plate viewer (a separate window, control/plate_viewer) when a Select Wells run with Zarr saving starts
+# Open the plate viewer (a separate window, control/plate_viewer) when a run with Zarr saving starts
 OPEN_PLATE_VIEWER = False
 # Also record Snap images in the acquisition history
 RECORD_SNAPS_IN_HISTORY = False

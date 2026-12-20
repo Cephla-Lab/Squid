@@ -84,6 +84,9 @@ def _run_plate(
     nz: int = 2,
     nt: int = 2,
     z_stack_order: str = "CHANNEL FIRST",
+    xy_mode: str = "Select Wells",
+    widget_type: str = "wellplate",
+    places: Optional[Sequence[Tuple[int, int]]] = None,
     abort_after_images: Optional[int] = None,
     on_first_image: Optional[Callable[[], None]] = None,
     at_finish: Optional[Callable[[MultiPointController, Path], Any]] = None,
@@ -124,12 +127,16 @@ def _run_plate(
     y0 = stage_config.Y_AXIS.MIN_POSITION + 12.0
     z0 = stage_config.Z_AXIS.MIN_POSITION + 1.0
     mpc.scanCoordinates.clear_regions()
-    for well in wells:
-        letters, digits = _well_row_col(well)
-        row, col = ord(letters) - ord("A"), int(digits) - 1
+    for i, well in enumerate(wells):
+        if places is not None:  # regions that are not wells: (row, column) of a 9 mm grid for each
+            row, col = places[i]
+        else:
+            letters, digits = _well_row_col(well)
+            row, col = ord(letters) - ord("A"), int(digits) - 1
         mpc.scanCoordinates.add_flexible_region(well, x0 + 9.0 * col, y0 + 9.0 * row, z0, nx, ny)
     run.planned = {name: len(coords) for name, coords in mpc.scanCoordinates.region_fov_coordinates.items()}
-    mpc.set_xy_mode("Select Wells")
+    mpc.set_xy_mode(xy_mode)  # set by the wellplate tab only: the flexible tab runs with what was left
+    mpc.set_widget_type(widget_type)
 
     channel_names = [m.name for m in mpc.liveController.get_channels(scope.objective_store.current_objective)]
     mpc.set_selected_configurations(selected_configurations_name=channel_names[:n_channels])

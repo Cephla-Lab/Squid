@@ -1441,11 +1441,14 @@ def test_a_reload_of_the_same_rows_keeps_the_scroll_position(gallery, qtbot):
 # ---------------------------------------------------------------------------------------------------------
 
 
-def _add_plate_run(store, tmp_path, id_="plate", *, zarr=True, yaml_file=True, finished=True):
-    """A history entry whose folder looks like a Select Wells run saved as Zarr (or lacks a part of it)."""
+def _add_plate_run(store, tmp_path, id_="plate", *, zarr=True, yaml_file=True, finished=True, regions=False):
+    """A history entry whose folder looks like a Select Wells run saved as Zarr (or lacks a part of it); with
+    regions, like a run that is not one of wells (the flexible tab's), which Squid saves in other folders."""
     folder = tmp_path / "data" / id_
     folder.mkdir(parents=True)
-    if zarr:
+    if zarr and regions:
+        (folder / "zarr" / "R0" / "fov_0.ome.zarr").mkdir(parents=True)
+    elif zarr:
         (folder / "plate.ome.zarr").mkdir()
     if yaml_file:
         (folder / "acquisition.yaml").write_text("acquisition: {}\n", encoding="utf-8")
@@ -1487,7 +1490,7 @@ def test_a_plate_run_saved_as_zarr_opens_in_the_plate_viewer(gallery, qtbot, sto
     seen = _plate_viewer_opens(gallery)
     gallery.select_entry("plate")
 
-    assert _row(gallery, "plate").is_plate
+    assert _row(gallery, "plate").in_plate_viewer
     assert not gallery.btn_open_in_plate_viewer.isHidden() and gallery.btn_open_in_plate_viewer.isEnabled()
     assert ("Open in plate viewer", True) in _menu_entries(gallery)
 
@@ -1526,18 +1529,28 @@ def test_double_click_on_a_plate_run_opens_the_plate_viewer_when_no_other_viewer
     assert plate_seen == [folder] and len(opened_urls) == 1
 
 
+def test_a_run_of_regions_saved_as_zarr_opens_in_the_plate_viewer_too(gallery, qtbot, store_with_entries, tmp_path):
+    """A run of the flexible tab: the plate viewer shows it as a list of regions."""
+    _add_plate_run(store_with_entries.store, tmp_path, regions=True)
+    _reload_and_wait(gallery, qtbot)
+    gallery.select_entry("plate")
+
+    assert _row(gallery, "plate").in_plate_viewer
+    assert not gallery.btn_open_in_plate_viewer.isHidden() and gallery.btn_open_in_plate_viewer.isEnabled()
+
+
 def test_a_run_that_is_not_a_zarr_plate_does_not_offer_the_plate_viewer(gallery):
     seen = _plate_viewer_opens(gallery)
     gallery.select_entry("complete")
 
-    assert not _row(gallery, "complete").is_plate
+    assert not _row(gallery, "complete").in_plate_viewer
     assert gallery.btn_open_in_plate_viewer.isHidden()
     assert "Open in plate viewer" not in dict(_menu_entries(gallery))
 
     gallery.open_selected_in_plate_viewer()
 
     assert seen == []
-    assert "plate run saved as Zarr" in gallery.status_label.text()
+    assert "Only a run saved as Zarr" in gallery.status_label.text()
 
 
 @pytest.mark.parametrize("missing", ["zarr", "yaml_file"])
@@ -1549,7 +1562,7 @@ def test_a_folder_that_lacks_the_plate_or_its_run_file_is_not_offered(
     _reload_and_wait(gallery, qtbot)
     gallery.select_entry("plate")
 
-    assert not _row(gallery, "plate").is_plate
+    assert not _row(gallery, "plate").in_plate_viewer
     assert gallery.btn_open_in_plate_viewer.isHidden()
 
 

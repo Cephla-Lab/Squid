@@ -1,7 +1,8 @@
 # Plate viewer
 
-A separate window that shows a plate acquisition saved as Zarr, while it runs or after it: the plate, the FOVs
-of a well one by one or all in one picture, the channels with their contrast, z and time. It is a web page served by a small program on the same
+A separate window that shows an acquisition saved as Zarr, while it runs or after it: the plate (or, for a
+run that is not one of wells, the list of its regions), the FOVs of a well one by one or all in one picture, the
+channels with their contrast, z and time. It is a web page served by a small program on the same
 computer (`control/plate_viewer`), in its own process. It reads the files the acquisition saves and nothing
 else, so it does not slow a run, and closing or killing it does not affect a run.
 
@@ -9,11 +10,13 @@ else, so it does not slow a run, and closing or killing it does not affect a run
 
 **Settings > Preferences > Views > Plate Viewer > Open the plate viewer** (off by default, no restart needed).
 
-With it on, the viewer opens when a run starts that is all of:
+With it on, the viewer opens when a run starts that is both:
 
-- started from the wellplate tab with XY mode **Select Wells**,
 - saved as **Zarr** (Preferences > General > File Saving Format),
 - not run with saving skipped.
+
+Runs of the wellplate tab and of the flexible tab are shown. A run of selected wells is shown on the plate, any
+other run as a list of its regions (below).
 
 The first such run starts the viewer. A later run appears in the same window when that window is on screen;
 a window that is covered or minimised is replaced by a new one in front (below). The viewer ends when Squid closes. Its window
@@ -27,7 +30,7 @@ A run is shown image by image while it goes on only with the default Zarr settin
 
 ## Finished runs
 
-- **Gallery tab**: select a run; a plate run saved as Zarr has an **Open in plate viewer** button (also in the
+- **Gallery tab**: select a run; a run saved as Zarr has an **Open in plate viewer** button (also in the
   right-click menu). It works for a run that is still going on too. The run replaces the one shown in the
   viewer window; a run that starts later replaces it again. Without NDViewer and ndviewer_light, double-click
   and Enter on such a run open the plate viewer too (see [Gallery tab](gallery-tab.md)).
@@ -37,7 +40,7 @@ A run is shown image by image while it goes on only with the default Zarr settin
   python -m control.plate_viewer "D:\data\my_run_2026-12-22_10-00-00"
   ```
 
-  The folder is the run's own folder (the one that holds `acquisition.yaml` and `plate.ome.zarr`). Options:
+  The folder is the run's own folder (the one that holds `acquisition.yaml` and `plate.ome.zarr` or `zarr`). Options:
   `--port N` (default 5075; a free port is taken when it is in use), `--no-browser` (print the address only).
 
 The window is Microsoft Edge or Google Chrome without address bar when one is installed, else a tab of the
@@ -49,7 +52,7 @@ default browser. The address is `http://127.0.0.1:5075/` and is only reachable f
 |---|---|
 | Top line | Run name, state (Acquiring, Ended, ...), where the run is, planes saved of planes planned |
 | **Follow the run** | Shows each new image as it is saved. On at the start of a run. Picking a well, a FOV or a time point turns it off; the button (or `f`) turns it on again. Moving z while following keeps that z |
-| Wells | The plate with a small picture of every imaged well. Click a well. Amber border: the well being imaged. In a run with several time points the pictures of the later time points are loaded in the background (as many time points as fit in 200 MB), so the plate changes with the image when the time points are played For a run with z-stacks, **Max projection** / **Middle plane** above the plate (or `m`) chooses what the small pictures show: each FOV by its brightest values over all z planes, or by its middle z plane. A stack that is still being imaged is shown by its newest plane |
+| Wells (or Regions) | The plate with a small picture of every imaged well; for a run that is not a plate, the list of its regions (below). Click a well. Amber border: the well being imaged. In a run with several time points the pictures of the later time points are loaded in the background (as many time points as fit in 200 MB), so the plate changes with the image when the time points are played For a run with z-stacks, **Max projection** / **Middle plane** above the plate (or `m`) chooses what the small pictures show: each FOV by its brightest values over all z planes, or by its middle z plane. A stack that is still being imaged is shown by its newest plane |
 | FOVs | The selected well's FOVs, laid out as on the plate. Click one to select it |
 | **FOV / Whole well** | What the image shows: the selected FOV, or all the FOVs of the selected well in one picture (below) |
 | Channels | Tick to show, range in camera counts (drag the two lines on the histogram or type), **Auto** sets the range from the image on screen |
@@ -109,6 +112,15 @@ When a run starts, or is opened from the Gallery tab, the viewer's window is on 
 A browser tells a page whether it is on screen; Edge and Chrome on Windows and macOS count a fully covered
 window as not on screen. Where a browser does not (Linux), a covered window stays covered, as before.
 
+### A run that is not a plate
+
+A run whose regions are not wells has a list of regions where the plate is: one button per region, in the order
+they are imaged, with the region's small picture and its name. These are the runs of the flexible tab (R0, R1,
+...), and those of the wellplate tab with **Current Position**, **Manual**, or loaded coordinates under other
+names than wells. Everything else is as for a plate, with "region" for "well": the FOV tiles, **Whole region**,
+following the run. The arrow keys move through the list. A region none of whose FOVs is inside the stage's
+travel is not imaged and not listed.
+
 ## Try it without a microscope
 
 ```
@@ -121,8 +133,8 @@ The first command writes a run folder with made-up images through Squid's own Za
 
 ## Limits
 
-- Plate runs only (Select Wells of the wellplate tab). Runs of the flexible tab, and runs saved as TIFF, are
-  not shown.
+- Runs saved as Zarr, one array per FOV. Not shown: runs saved as TIFF, and runs saved with the 6D option
+  (`ZARR_USE_6D_FOV_DIMENSION`, one array per region), which Squid applies to every run but one of selected wells.
 - Monochrome 8 or 16 bit images.
 - One run at a time: the window shows the run it was given last.
 - One window per viewer is the rule for windows that are not looked at: a window that is covered, minimised or
@@ -135,9 +147,14 @@ The first command writes a run folder with made-up images through Squid's own Za
 
 ## How it works
 
-- `run_reader.py` reads the plan (wells, FOVs, channels, z, time) from `acquisition.yaml` and single planes
-  from `plate.ome.zarr`: the full planes for the image of a FOV, the previews (`<fov>/preview_middle`,
-  `<fov>/preview_mip`) for the plate.
+- `run_reader.py` reads the plan (wells or regions, FOVs, channels, z, time) from `acquisition.yaml` and single
+  planes from the run's arrays: the full planes for the image of a FOV, the previews (`<fov>/preview_middle`,
+  `<fov>/preview_mip`) for the plate. A run is shown as a plate when it comes from the wellplate tab and every
+  region is named like a well of a plate up to 1536 wells; else as a list of regions.
+- Where the arrays are is read from the disk, not from the scan mode. Squid saves a run of selected wells in
+  `plate.ome.zarr/<row>/<column>/<fov>`, and any other run in `zarr/<region>/fov_<n>.ome.zarr`. The flexible tab
+  does not set the scan mode, so its run made after one of selected wells is saved in the plate's folders, a
+  region's name split into letters and the rest (`R0` in `plate.ome.zarr/R/0`). The viewer reads both.
 - `progress.py` finds what has been saved by looking for the plane files, which appear whole (they are written
   under another name and renamed). The run's `.done` file marks the end.
 - `server.py` answers the page on 127.0.0.1 only, GET only, and refuses requests that name another host. It

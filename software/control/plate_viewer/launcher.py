@@ -20,18 +20,18 @@ LOG_FILE_NAME = "plate_viewer.log"
 _log = squid.logging.get_logger(__name__)
 
 
-def wants_plate_viewer(saves_zarr: bool, is_plate_run: bool, skip_saving: bool, enabled: bool) -> bool:
+def wants_plate_viewer(saves_zarr: bool, one_array_per_fov: bool, skip_saving: bool, enabled: bool) -> bool:
     """Whether a run that is starting should be shown in the plate viewer: the preference is on and the run
-    writes a Zarr plate."""
-    return bool(enabled and saves_zarr and is_plate_run and not skip_saving)
+    is saved as Zarr, one array per FOV."""
+    return bool(enabled and saves_zarr and one_array_per_fov and not skip_saving)
 
 
-def plate_run_folder(parameters, widget_type: str) -> Optional[str]:
+def plate_run_folder(parameters) -> Optional[str]:
     """The folder of a run that is starting, when the plate viewer should show it; else None.
 
-    parameters is the run's AcquisitionParameters; widget_type is the tab that started it ("wellplate" or
-    "flexible"). Only the wellplate tab sets the scan mode and writes the plate section of acquisition.yaml,
-    so a run of the flexible tab is never shown, whatever scan mode was left over.
+    parameters is the run's AcquisitionParameters. Runs of both tabs are shown: selected wells on the plate, any
+    other run as a list of its regions. Not shown is a run saved as one array per region (the 6D option), which
+    Squid does for every run but one with the scan mode Select Wells (MultiPointWorker: is_hcs).
     """
     import control._def
 
@@ -39,7 +39,7 @@ def plate_run_folder(parameters, widget_type: str) -> Optional[str]:
         return None
     if not wants_plate_viewer(
         saves_zarr=control._def.FILE_SAVING_OPTION == control._def.FileSavingOption.ZARR_V3,
-        is_plate_run=widget_type == "wellplate" and parameters.xy_mode == "Select Wells",
+        one_array_per_fov=parameters.xy_mode == "Select Wells" or not control._def.ZARR_USE_6D_FOV_DIMENSION,
         skip_saving=parameters.skip_saving,
         enabled=control._def.OPEN_PLATE_VIEWER,
     ):

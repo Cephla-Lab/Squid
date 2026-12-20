@@ -342,7 +342,7 @@ class QtMultiPointController(MultiPointController, QObject):
         self.signal_acquisition_save_target.emit(save_target)
         # The history id is read now, on the starting thread: a short run clears it before a queued slot runs.
         self.signal_history_run_started.emit(self.history_entry_id, save_target)
-        plate_viewer_folder = plate_run_folder(parameters, self.widget_type)
+        plate_viewer_folder = plate_run_folder(parameters)
         if plate_viewer_folder is not None:
             self.signal_plate_viewer_run.emit(plate_viewer_folder)
 
@@ -694,7 +694,7 @@ class HighContentScreeningGui(QMainWindow):
         self._panel_lock_unsupported_logged = False
         # A transient status-bar message for startup, shown once the window first appears (showEvent)
         self._startup_status_message: Optional[str] = None
-        # The plate viewer's process (control/plate_viewer): made when the first plate run is shown
+        # The plate viewer's process (control/plate_viewer): made when the first run is shown
         self._plate_viewer_launcher: Optional[PlateViewerLauncher] = None
 
         self.microscope: control.microscope.Microscope = microscope
@@ -2101,7 +2101,7 @@ class HighContentScreeningGui(QMainWindow):
         print(f"Performance mode {'enabled' if self.performance_mode else 'disabled'}")
 
     def _on_plate_viewer_run(self, folder: str):
-        """Show a starting plate run in the plate viewer (a separate process; started on its first run)."""
+        """Show a starting run in the plate viewer (a separate process; started on its first run)."""
         if self._plate_viewer_launcher is None:
             self._plate_viewer_launcher = PlateViewerLauncher()
         self._plate_viewer_launcher.show_run(folder)

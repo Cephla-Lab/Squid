@@ -141,3 +141,34 @@ def test_a_run_saved_in_shards_is_shown_only_after_its_end(monkeypatch, run_fold
         np.testing.assert_array_equal(follower.read[key], image, err_msg=str(key))
     end = follower.progress.snapshot(0)
     assert (end["state"], end["live"], end["planes_found"]) == ("ended", False, 48)
+
+
+@pytest.mark.parametrize(
+    "scan_mode_left_over, saved_in",
+    [("Current Position", ("zarr", "R1", "fov_1.ome.zarr")), ("Select Wells", ("plate.ome.zarr", "R", "1", "1"))],
+)
+def test_a_run_of_the_flexible_tab_is_followed_as_a_list_of_regions(
+    monkeypatch, run_folder, scan_mode_left_over, saved_in
+):
+    """The flexible tab does not set the scan mode: its run is saved in the regions' folders, or in the plate's
+    ones when the wellplate tab was last at Select Wells. The viewer reads either."""
+    with Follower(run_folder) as follower:
+        run = run_plate(
+            monkeypatch,
+            wells=("R0", "R1", "R2"),
+            places=((0, 0), (0, 1), (1, 0)),
+            nt=1,
+            xy_mode=scan_mode_left_over,
+            widget_type="flexible",
+        )
+        follower.wait_for_the_end()
+
+    assert (run_folder.joinpath(*saved_in) / "0" / "zarr.json").is_file()
+    plan = follower.progress._plan
+    assert plan.kind == "regions" and [w.name for w in plan.wells] == ["R0", "R1", "R2"]
+    assert follower.found_before_the_end > 0, "nothing was seen while the run went on"
+    assert len(run.acquired) == 24 and sorted(follower.read) == sorted(run.acquired)
+    for key, image in run.acquired.items():
+        np.testing.assert_array_equal(follower.read[key], image, err_msg=str(key))
+    end = follower.progress.snapshot(0)
+    assert (end["state"], end["live"], end["planes_found"], end["planes_planned"]) == ("ended", True, 24, 24)

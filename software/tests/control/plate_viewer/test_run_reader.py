@@ -169,6 +169,146 @@ class TestWellPlaces:
         assert to_scale is True and places == [(0, 0), (450, 0), (900, 0)]
 
 
+class TestRegionRuns:
+    """A run whose regions are not the wells of a plate: the flexible tab's positions, and the wellplate tab's
+    regions under other names than wells. It is shown as a list of regions."""
+
+    def test_a_run_of_the_flexible_tab(self, tmp_path):
+        run = tmp_path / "r"
+        regions = {"R0": helpers.square_fovs(20.0, 16.0), "R1": [(31.0, 16.0)]}
+        helpers.write_run_yaml(run, regions, scan_section="flexible_scan", xy_mode="Current Position")
+
+        plan = run_reader.load_plan(str(run))
+
+        assert plan.kind == "regions"
+        assert [(w.name, w.row, w.col, w.grid, len(w.fovs)) for w in plan.wells] == [
+            ("R0", None, None, (2, 2), 4),
+            ("R1", None, None, (1, 1), 1),
+        ]
+        assert plan.fov_index == ((0, 0), (0, 1), (0, 2), (0, 3), (1, 0))
+        as_json = plan.to_json()
+        assert as_json["kind"] == "regions" and as_json["plate"] is None
+        assert [(w["name"], w["row"], w["col"]) for w in as_json["wells"]] == [("R0", None, None), ("R1", None, None)]
+
+    def test_a_plate_run_says_that_it_is_one(self, tmp_path):
+        plan = run_reader.load_plan(str(three_wells(tmp_path)))
+
+        assert plan.kind == "plate"
+        assert plan.to_json()["kind"] == "plate" and plan.to_json()["plate"] == {"rows": 8, "cols": 12}
+
+    def test_positions_of_the_flexible_tab_named_like_wells_are_regions_all_the_same(self, tmp_path):
+        """With R0 deleted the flexible tab's list reads R1, R2: no plate has them as wells of its row R."""
+        run = tmp_path / "r"
+        helpers.write_run_yaml(run, {"R1": [(1.0, 1.0)], "R2": [(2.0, 1.0)]}, scan_section="flexible_scan")
+
+        assert run_reader.load_plan(str(run)).kind == "regions"
+
+    @pytest.mark.parametrize(
+        "names",
+        [
+            ("current",),  # Current Position
+            ("manual0", "manual1"),  # Manual
+            ("A1", "tumour"),  # loaded coordinates under the user's own names
+            ("A0",),  # no plate has a column 0
+            ("A49",),  # nor a column 49: the largest plate is 32 x 48
+            ("AG1",),  # nor a row 33
+        ],
+    )
+    def test_regions_of_the_wellplate_tab_that_are_not_wells(self, tmp_path, names):
+        run = tmp_path / "r"
+        helpers.write_run_yaml(run, {name: [(1.0 + i, 1.0)] for i, name in enumerate(names)}, xy_mode="Manual")
+
+        plan = run_reader.load_plan(str(run))
+
+        assert plan.kind == "regions" and [w.name for w in plan.wells] == list(names)
+        assert (plan.rows, plan.cols) == (0, 0)
+
+    def test_planes_and_previews_are_read_from_the_regions_folders(self, tmp_path):
+        """zarr/<region>/fov_<n>.ome.zarr: where Squid saves a run that is not one of selected wells."""
+        run = tmp_path / "r"
+        helpers.write_run_yaml(
+            run,
+            {"R0": helpers.square_fovs(20.0, 16.0), "R1": [(31.0, 16.0)]},
+            nz=3,
+            nt=1,
+            scan_section="flexible_scan",
+            xy_mode="Current Position",
+        )
+        plan = run_reader.load_plan(str(run))
+        writer = helpers.PlateWriter(plan, previews=True, by_region=True)
+        images = {(w, f, z): writer.write(w, f, 0, 1, z) for w, f in ((0, 3), (1, 0)) for z in range(3)}
+        writer.close()
+        reader = run_reader.PlaneReader(plan)
+        try:
+            layout = reader.layout()
+
+            assert layout.by_region and layout.preview_step == 8 and layout.preview_mip
+            assert run_reader.plane_file(plan, layout, 0, 3, 0, 1, 2) == os.path.join(
+                str(run), "zarr", "R0", "fov_3.ome.zarr", "0", "c", "0", "1", "2", "0", "0"
+            )
+            for (w, f, z), image in images.items():
+                np.testing.assert_array_equal(reader.read(w, f, 0, 1, z), image)
+            assert reader.read(0, 0, 0, 1, 0) is None  # not imaged
+            middle, mip = (
+                reader.read_previews(name, [(1, 0, 0, 1)])[0]
+                for name in (run_reader.PREVIEW_MIDDLE, run_reader.PREVIEW_MIP)
+            )
+            np.testing.assert_array_equal(middle, run_reader.bin_mean(images[(1, 0, 1)], 8))
+            assert mip.shape == middle.shape and (mip >= middle).all()
+        finally:
+            reader.close()
+
+    def test_regions_that_squid_saved_in_the_plates_folders_are_read_too(self, tmp_path):
+        """The flexible tab leaves the scan mode as the wellplate tab set it. With Select Wells left over, Squid
+        saves the flexible tab's run as a plate, a region's name split into letters and the rest: R0 is in
+        plate.ome.zarr/R/0."""
+        run = tmp_path / "r"
+        helpers.write_run_yaml(
+            run,
+            {"R0": [(20.0, 16.0)], "R1": [(31.0, 16.0), (31.9, 16.0)]},
+            nz=1,
+            nt=1,
+            scan_section="flexible_scan",
+            xy_mode="Select Wells",
+        )
+        plan = run_reader.load_plan(str(run))
+        writer = helpers.PlateWriter(plan)
+        image = writer.write(1, 1, 0, 0, 0)
+        writer.close()
+        reader = run_reader.PlaneReader(plan)
+        try:
+            layout = reader.layout()
+
+            assert plan.kind == "regions" and not layout.by_region
+            assert run_reader.plane_file(plan, layout, 1, 1, 0, 0, 0).startswith(
+                os.path.join(str(run), "plate.ome.zarr", "R", "1", "1", "0", "c")
+            )
+            np.testing.assert_array_equal(reader.read(1, 1, 0, 0, 0), image)
+        finally:
+            reader.close()
+
+    def test_a_region_without_fovs_is_left_out(self, tmp_path):
+        """Squid lists a region whose every FOV lies outside the stage's travel, with no FOV: nothing is imaged
+        there. The other regions are shown."""
+        run = tmp_path / "r"
+        path = helpers.write_run_yaml(run, {"R0": [(1.0, 1.0)], "R1": [(2.0, 1.0)]}, scan_section="flexible_scan")
+        text = open(path, encoding="utf-8").read()
+        start = text.index("    fovs:")
+        end = text.index("  - name: R1")
+        open(path, "w", encoding="utf-8").write(text[:start] + "    fovs: []\n" + text[end:])
+
+        plan = run_reader.load_plan(str(run))
+
+        assert [w.name for w in plan.wells] == ["R1"] and plan.fov_index == ((0, 0),)
+
+    def test_no_layout_before_the_first_image(self, tmp_path):
+        run = tmp_path / "r"
+        helpers.write_run_yaml(run, {"R0": [(1.0, 1.0)]}, scan_section="flexible_scan")
+        reader = run_reader.PlaneReader(run_reader.load_plan(str(run)))
+
+        assert reader.layout() is None and reader.read(0, 0, 0, 0, 0) is None
+
+
 class TestPlanProblems:
     def test_no_yaml_yet(self, tmp_path):
         with pytest.raises(run_reader.PlanNotReady):
@@ -178,18 +318,29 @@ class TestPlanProblems:
         with pytest.raises(run_reader.PlanNotReady):
             run_reader.load_plan(str(tmp_path / "nothing_here"))
 
-    def test_a_run_that_is_not_a_plate_run(self, tmp_path):
+    def test_a_yaml_that_lists_nothing_to_image(self, tmp_path):
         run = tmp_path / "r"
-        helpers.write_run_yaml(run, {"A1": [(1.0, 1.0)]}, scan_section="flexible_scan")
+        helpers.write_run_yaml(run, {})
 
-        with pytest.raises(run_reader.PlanError, match="not a plate run"):
+        with pytest.raises(run_reader.PlanError, match="lists no well or region"):
             run_reader.load_plan(str(run))
 
-    def test_a_region_that_is_not_a_well(self, tmp_path):
+    @pytest.mark.parametrize("name", ["../elsewhere", "a/b", "a\\b", "..", ".", ""])
+    def test_a_region_whose_name_cannot_be_a_folder(self, tmp_path, name):
+        """The name is a folder name on disk: one that would lead out of the run's folder is refused."""
         run = tmp_path / "r"
-        helpers.write_run_yaml(run, {"region_1": [(1.0, 1.0)]})
+        helpers.write_run_yaml(run, {"R0": [(1.0, 1.0)], name: [(2.0, 1.0)]}, scan_section="flexible_scan")
 
-        with pytest.raises(run_reader.PlanError, match="region_1"):
+        with pytest.raises(run_reader.PlanError, match="cannot be a folder"):
+            run_reader.load_plan(str(run))
+
+    def test_a_run_saved_as_one_array_per_region(self, tmp_path):
+        """Squid's 6D option (off by default): zarr/<region>/acquisition.zarr holds every FOV of the region."""
+        run = tmp_path / "r"
+        helpers.write_run_yaml(run, {"R0": [(1.0, 1.0)]}, scan_section="flexible_scan")
+        (run / "zarr" / "R0" / "acquisition.zarr").mkdir(parents=True)
+
+        with pytest.raises(run_reader.PlanError, match="one array per region"):
             run_reader.load_plan(str(run))
 
     def test_a_well_without_fovs(self, tmp_path):
