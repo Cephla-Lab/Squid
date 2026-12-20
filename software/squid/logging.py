@@ -393,9 +393,9 @@ class GcPauseLogger:
     """Writes a log line for each Python garbage collection that stopped the process for threshold_s or longer.
 
     A collection of the oldest generation walks every container object the process holds, and no thread runs while
-    it does. In a process that has piled up millions of objects that takes seconds: an acquisition 8 days in lost a
-    stage move to a pause of 4.2 s, and all the log showed of it was a gap. With this the log names the pause, and
-    pauses that get longer over a run show that something is piling up.
+    it does. In a process that has piled up millions of objects that takes seconds, long enough for a hardware wait
+    to time out, and all the log showed of it was a gap. With this the log names the pause, and pauses that get
+    longer over a run show that something is piling up.
 
     The collector calls _on_gc() in whichever thread set the collection off, wherever that thread happens to be:
     possibly inside a logging handler that holds its lock (BufferingHandler's queue). Logging from there could
@@ -403,13 +403,11 @@ class GcPauseLogger:
     """
 
     MAX_PENDING = 100  # pauses noted and not yet logged; beyond this the oldest are dropped
+    POLL_INTERVAL_S = 1.0  # how often the logging thread looks for noted pauses
 
-    def __init__(
-        self, threshold_s: float = 0.2, poll_interval_s: float = 1.0, clock: Callable[[], float] = time.perf_counter
-    ):
+    def __init__(self, threshold_s: float = 0.2, clock: Callable[[], float] = time.perf_counter):
         self._log = get_logger(self.__class__.__name__)
         self._threshold_s = threshold_s
-        self._poll_interval_s = poll_interval_s
         self._clock = clock
         self._collection_started: Optional[float] = None
         self._pending = collections.deque(maxlen=self.MAX_PENDING)
@@ -435,7 +433,7 @@ class GcPauseLogger:
         self.log_pending()
 
     def _log_until_stopped(self) -> None:
-        while not self._stop_requested.wait(self._poll_interval_s):
+        while not self._stop_requested.wait(self.POLL_INTERVAL_S):
             self.log_pending()
 
     def _on_gc(self, phase: str, info: dict) -> None:

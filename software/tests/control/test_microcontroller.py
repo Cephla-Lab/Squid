@@ -432,8 +432,8 @@ def test_a_quiet_controller_is_not_this_process_falling_behind():
 
         assert micro._host_stall_evidence(woke_late_s=0.0) is None
         assert "late" in micro._host_stall_evidence(woke_late_s=1.2)
-        with pytest.raises(TimeoutError, match=r"timed out after 0.15 \[s\]"):
-            micro.wait_till_operation_is_completed(0.15)
+        with pytest.raises(TimeoutError, match=r"timed out after 0.02 \[s\]"):
+            micro.wait_till_operation_is_completed(0.02)
     finally:
         micro.close()
 
@@ -461,8 +461,8 @@ def test_a_port_that_cannot_say_what_is_unread_still_times_out(answer):
         serial.bytes_available = bytes_available
 
         assert micro._host_stall_evidence(woke_late_s=0.0) is None
-        with pytest.raises(TimeoutError, match=r"timed out after 0.15 \[s\]"):
-            micro.wait_till_operation_is_completed(0.15)
+        with pytest.raises(TimeoutError, match=r"timed out after 0.02 \[s\]"):
+            micro.wait_till_operation_is_completed(0.02)
     finally:
         micro.close()
 

@@ -275,9 +275,7 @@ class TestGcPauseLogger:
         assert not _gc_messages(caplog)
 
     def test_the_collector_callback_does_not_log(self, caplog):
-        """The collector runs its callbacks in whichever thread set the collection off, wherever that thread is:
-        possibly inside a logging handler that holds its lock (BufferingHandler's queue). Logging from there could
-        deadlock, so the callback only notes the pause and log_pending() writes the line later."""
+        """The callback only notes the pause; log_pending() writes the line (why: see GcPauseLogger's docstring)."""
         clock = _Clock()
         gc_pause_logger = squid.logging.GcPauseLogger(threshold_s=0.2, clock=clock)
 

@@ -702,9 +702,7 @@ class TimingManager:
     class Timer:
         # How many of its most recent intervals a Timer keeps, for the median in its report. The report's count,
         # total, mean, min and max come from running totals, so what a Timer holds does not grow with the length of
-        # a run. A Timer used to keep an object per interval: an acquisition that ran for 8 days held 4.5 million
-        # of them, and every full garbage collection walked them all with every thread stopped - in the end for
-        # long enough to time out a stage move.
+        # a run. It must not: a full garbage collection walks everything that is kept, with every thread stopped.
         MAX_KEPT_INTERVALS = 1000
 
         def __init__(self, name):
@@ -713,8 +711,8 @@ class TimingManager:
             self._recent_intervals = collections.deque(maxlen=self.MAX_KEPT_INTERVALS)
             self._count = 0
             self._total = 0.0
-            self._min: Optional[float] = None
-            self._max: Optional[float] = None
+            self._min = float("inf")
+            self._max = float("-inf")
             self._last_start: Optional[float] = None
 
         def __enter__(self):
@@ -736,8 +734,8 @@ class TimingManager:
             elapsed = time.perf_counter() - self._last_start
             self._count += 1
             self._total += elapsed
-            self._min = elapsed if self._min is None else min(self._min, elapsed)
-            self._max = elapsed if self._max is None else max(self._max, elapsed)
+            self._min = min(self._min, elapsed)
+            self._max = max(self._max, elapsed)
             self._recent_intervals.append(elapsed)
             self._log.debug(f"Stopping name={self._name} with elapsed={elapsed} [s]")
             self._last_start = None

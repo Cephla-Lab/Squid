@@ -430,60 +430,58 @@ def _record_intervals(timer, clock, durations):
         timer.stop()
 
 
-def test_timer_keeps_a_bounded_number_of_intervals(monkeypatch):
+_KEPT = 10  # the Timers below keep this many intervals, so that a few dozen are enough to pass the limit
+
+
+@pytest.fixture
+def timer_and_clock(monkeypatch):
+    """A Timer that keeps _KEPT intervals, and the clock it reads: a test moves the clock by hand."""
+    clock = _FakeClock()
+    monkeypatch.setattr(control.utils, "time", clock)
+    monkeypatch.setattr(control.utils.TimingManager.Timer, "MAX_KEPT_INTERVALS", _KEPT)
+    return control.utils.TimingManager("t").get_timer("per image"), clock
+
+
+def test_timer_keeps_a_bounded_number_of_intervals(timer_and_clock):
     """A multi-day acquisition stops its timers millions of times. A Timer that keeps something for every interval
     grows without limit, and every full garbage collection then has to walk all of it with every thread stopped:
     after 8 days that pause was long enough to time out a stage move. So a Timer keeps a fixed number of them."""
-    clock = _FakeClock()
-    monkeypatch.setattr(control.utils, "time", clock)
-    timer = control.utils.TimingManager("t").get_timer("per image")
-    recorded = 5000
+    timer, clock = timer_and_clock
 
-    _record_intervals(timer, clock, [0.5] * recorded)
+    _record_intervals(timer, clock, [0.5] * (5 * _KEPT))
 
-    assert len(timer.get_intervals()) < recorded
-    assert len(timer.get_intervals()) == control.utils.TimingManager.Timer.MAX_KEPT_INTERVALS
+    assert len(timer.get_intervals()) == _KEPT
 
 
-def test_timer_keeps_the_most_recent_intervals(monkeypatch):
-    clock = _FakeClock()
-    monkeypatch.setattr(control.utils, "time", clock)
-    timer = control.utils.TimingManager("t").get_timer("per image")
-    kept = control.utils.TimingManager.Timer.MAX_KEPT_INTERVALS
-    durations = [1.0 + i for i in range(kept + 3)]
+def test_timer_keeps_the_most_recent_intervals(timer_and_clock):
+    timer, clock = timer_and_clock
+    durations = [1.0 + i for i in range(_KEPT + 3)]
 
     _record_intervals(timer, clock, durations)
 
     assert timer.get_intervals() == pytest.approx(durations[3:])
 
 
-def test_timer_report_covers_intervals_it_no_longer_keeps(monkeypatch):
+def test_timer_report_covers_intervals_it_no_longer_keeps(timer_and_clock):
     """The count, total, mean, min and max in the report are for every interval of the run, including the ones
     dropped to stay bounded: the longest and the shortest here are both among the dropped ones."""
-    clock = _FakeClock()
-    monkeypatch.setattr(control.utils, "time", clock)
-    timer = control.utils.TimingManager("t").get_timer("per image")
-    kept = control.utils.TimingManager.Timer.MAX_KEPT_INTERVALS
-    durations = [8.0, 0.25] + [1.0] * (kept + 6)
+    timer, clock = timer_and_clock
+    durations = [8.0, 0.25] + [1.0] * (_KEPT + 6)
 
     _record_intervals(timer, clock, durations)
 
-    n = kept + 8
-    total = 8.0 + 0.25 + kept + 6
+    n, total = len(durations), sum(durations)
     report = timer.get_report()
     assert f"(N={n}, total={total:.4f} [s])" in report
     assert f"mean={total / n:.4f} [s]" in report
     assert "min/max=0.2500/8.0000 [s]" in report
 
 
-def test_timer_report_says_when_its_median_is_of_recent_intervals_only(monkeypatch):
-    clock = _FakeClock()
-    monkeypatch.setattr(control.utils, "time", clock)
-    timer = control.utils.TimingManager("t").get_timer("per image")
-    kept = control.utils.TimingManager.Timer.MAX_KEPT_INTERVALS
+def test_timer_report_says_when_its_median_is_of_recent_intervals_only(timer_and_clock):
+    timer, clock = timer_and_clock
 
-    _record_intervals(timer, clock, [3.0] * kept)
+    _record_intervals(timer, clock, [3.0] * _KEPT)
     assert "median=3.0000 [s]" in timer.get_report()  # every interval is still kept: the median is of all of them
 
-    _record_intervals(timer, clock, [1.0] * kept)
-    assert f"median (last {kept})=1.0000 [s]" in timer.get_report()
+    _record_intervals(timer, clock, [1.0] * _KEPT)
+    assert f"median (last {_KEPT})=1.0000 [s]" in timer.get_report()
