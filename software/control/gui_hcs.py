@@ -342,7 +342,7 @@ class QtMultiPointController(MultiPointController, QObject):
         self.signal_acquisition_save_target.emit(save_target)
         # The history id is read now, on the starting thread: a short run clears it before a queued slot runs.
         self.signal_history_run_started.emit(self.history_entry_id, save_target)
-        plate_viewer_folder = plate_run_folder(parameters, self.widget_type)
+        plate_viewer_folder = plate_run_folder(parameters, self.widget_type, snap=self.run_acquisition_current_fov)
         if plate_viewer_folder is not None:
             self.signal_plate_viewer_run.emit(plate_viewer_folder)
 

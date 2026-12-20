@@ -26,16 +26,17 @@ def wants_plate_viewer(saves_zarr: bool, is_plate_run: bool, skip_saving: bool, 
     return bool(enabled and saves_zarr and is_plate_run and not skip_saving)
 
 
-def plate_run_folder(parameters, widget_type: str) -> Optional[str]:
+def plate_run_folder(parameters, widget_type: str, snap: bool = False) -> Optional[str]:
     """The folder of a run that is starting, when the plate viewer should show it; else None.
 
     parameters is the run's AcquisitionParameters; widget_type is the tab that started it ("wellplate" or
     "flexible"). Only the wellplate tab sets the scan mode and writes the plate section of acquisition.yaml,
-    so a run of the flexible tab is never shown, whatever scan mode was left over.
+    so a run of the flexible tab is never shown, whatever scan mode was left over. Nor is a snap (Snap Images:
+    the FOV under the objective, saved as a run of its own): it would take the place of the run on screen.
     """
     import control._def
 
-    if not (parameters.base_path and parameters.experiment_ID):
+    if snap or not (parameters.base_path and parameters.experiment_ID):
         return None
     if not wants_plate_viewer(
         saves_zarr=control._def.FILE_SAVING_OPTION == control._def.FileSavingOption.ZARR_V3,
