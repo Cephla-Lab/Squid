@@ -865,7 +865,9 @@ document.addEventListener('keydown', e => {
   e.preventDefault();
 });
 
-new ResizeObserver(() => { resizeCanvas(); if (S.plan) { layoutPlate(); drawPlate(); S.ch.forEach(drawHist); } }).observe(document.body);
+// The image's place changes size without the window doing so: a slider row that is left out, a title that wraps.
+const resized = new ResizeObserver(() => { resizeCanvas(); if (S.plan) { layoutPlate(); drawPlate(); S.ch.forEach(drawHist); } });
+resized.observe(document.body); resized.observe($('stage'));
 try { initGl(); } catch (err) { $('empty').textContent = 'The image cannot be drawn: ' + err.message; }
 resizeCanvas();
 start();
