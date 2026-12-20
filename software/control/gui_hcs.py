@@ -1,4 +1,5 @@
 # set QT_API environment variable
+import dataclasses
 import os
 import subprocess
 import sys
@@ -48,6 +49,7 @@ from control.NL5Widget import NL5Widget
 from control.core.contrast_manager import ContrastManager
 from control.core.live_controller import LiveController
 from control.core.multi_point_controller import MultiPointController
+from control.core.mosaic_ingest import TIMEPOINT_MARKER
 from control.core.mosaic_utils import parse_well_id
 from control.core.multi_point_utils import (
     MultiPointControllerFunctions,
@@ -228,9 +230,6 @@ class QtMultiPointController(MultiPointController, QObject):
     signal_acquisition_progress = Signal(int, int, int)
     signal_region_progress = Signal(int, int)
     signal_coordinates = Signal(float, float, float, int)  # x, y, z, region
-    plate_view_init = Signal(object)  # PlateViewInit
-    # Unified mosaic/plate view: single signal carrying full per-tile metadata.
-    mosaic_tile_update = Signal(object)  # MosaicTileUpdate
     timepoint_finished = Signal(int)  # time_point index that just completed
     # Slack notification signals (allows main thread to capture screenshot and maintain ordering)
     signal_slack_timepoint = Signal(object)  # TimepointStats
@@ -295,8 +294,14 @@ class QtMultiPointController(MultiPointController, QObject):
         # call doesn't repeat across thousands of FOVs in a scan.
         self._well_id_index_cache: Dict[str, Tuple[int, int]] = {}
         # Per-well top-left origin (mm) populated on acquisition start so
-        # mosaic_tile_update can carry a stable anchor independent of scan order.
+        # a mosaic tile can carry a stable anchor independent of scan order.
         self._well_origins_mm: Dict[str, Tuple[float, float]] = {}
+        # The unified mosaic/plate view's ingestion (a MosaicIngest), or None without that view. Frames,
+        # the plate layout and the end of each time point go to it straight from the acquisition's threads,
+        # in the order they happen: it has its own thread and bounded backlog, so none of this waits for,
+        # or piles up behind, the GUI.
+        self.mosaic_ingest = None
+        self._mosaic_save_target: Optional[str] = None
         # NDViewer push-based API state
         self._ndviewer_fov_labels: list = []  # ["A1:0", "A1:1", "A2:0", ...]
         self._ndviewer_region_fov_offset: dict = {}  # {"A1": 0, "A2": 5, ...} for flat FOV index
@@ -337,6 +342,7 @@ class QtMultiPointController(MultiPointController, QObject):
         base = parameters.base_path
         exp_id = parameters.experiment_ID
         save_target = os.path.join(base, exp_id) if (base and exp_id) else None
+        self._mosaic_save_target = save_target
         self.signal_acquisition_save_target.emit(save_target)
         # The history id is read now, on the starting thread: a short run clears it before a queued slot runs.
         self.signal_history_run_started.emit(self.history_entry_id, save_target)
@@ -461,20 +467,27 @@ class QtMultiPointController(MultiPointController, QObject):
             except (ValueError, TypeError):
                 well_row, well_col = 0, 0
             self._well_id_index_cache[region_id] = (well_row, well_col)
-        self.mosaic_tile_update.emit(
-            MosaicTileUpdate(
-                image=frame.frame,
-                x_mm=info.position.x_mm,
-                y_mm=info.position.y_mm,
-                channel_name=napri_layer_name,
-                well_id=region_id,
-                well_row=well_row,
-                well_col=well_col,
-                well_origin_mm=self._well_origins_mm.get(region_id),
-                z_index=info.z_index,
-                time_point=info.time_point or 0,
-            )
-        )
+        mosaic_ingest = self.mosaic_ingest
+        if mosaic_ingest is not None:
+            try:
+                mosaic_ingest.submit_tile(
+                    MosaicTileUpdate(
+                        image=frame.frame,
+                        x_mm=info.position.x_mm,
+                        y_mm=info.position.y_mm,
+                        channel_name=napri_layer_name,
+                        well_id=region_id,
+                        well_row=well_row,
+                        well_col=well_col,
+                        well_origin_mm=self._well_origins_mm.get(region_id),
+                        z_index=info.z_index,
+                        time_point=info.time_point or 0,
+                    ),
+                    # As the frame was taken: by the time the mosaic gets to it the objective may have changed.
+                    self.objectiveStore.get_pixel_size_factor() * self.camera.get_pixel_size_binned_um(),
+                )
+            except Exception:
+                self.log.exception("Could not hand a frame to the mosaic view.")
 
         # NDViewer push-based API: register image
         # Compute flat FOV index from region and fov within region
@@ -516,9 +529,18 @@ class QtMultiPointController(MultiPointController, QObject):
         self.signal_region_progress.emit(region_progress.current_fov, region_progress.region_fovs)
 
     def _signal_plate_view_init_fn(self, plate_view_init: PlateViewInit):
-        self.plate_view_init.emit(plate_view_init)
+        # Where each well is scanned, as the tiles will say: the view can then tell a rerun of the same
+        # wells from one on a moved or recalibrated plate before any tile arrives.
+        if self._well_origins_mm:
+            plate_view_init = dataclasses.replace(plate_view_init, well_origins_mm=dict(self._well_origins_mm))
+        if self.mosaic_ingest is not None:
+            self.mosaic_ingest.submit_plate_layout(plate_view_init)
 
     def _signal_timepoint_finished_fn(self, time_point: int):
+        if self.mosaic_ingest is not None:
+            # Behind this time point's last frame and ahead of the next one's first: the mosaic is saved
+            # as it is exactly here, whenever the GUI gets to it.
+            self.mosaic_ingest.submit_marker((TIMEPOINT_MARKER, time_point, self._mosaic_save_target))
         self.timepoint_finished.emit(time_point)
 
     def _signal_slack_timepoint_notification_fn(self, stats: TimepointStats):
@@ -1731,20 +1753,16 @@ class HighContentScreeningGui(QMainWindow):
         self.multipointController.signal_set_display_tabs.connect(self.setAcquisitionDisplayTabs)
 
         # Unified mosaic widget: save hooks and its data feed. The feed is not part of
-        # napari_connections because performance mode keeps it connected: the canvas still
+        # napari_connections because performance mode keeps it: the mosaic still
         # builds during the run and only its redraw is deferred, by keeping the tab hidden
         # until the run finishes (UnifiedMosaicWidget.showEvent, toggleAcquisitionStart).
         self.multipointController.signal_acquisition_save_target.connect(self._on_acquisition_save_target)
-        self.multipointController.timepoint_finished.connect(self._on_timepoint_finished)
         if self.unifiedMosaicWidget is not None:
-            self.multipointController.mosaic_tile_update.connect(self.unifiedMosaicWidget.updateTile)
+            # Frames, the plate layout and the end of each time point do not come through Qt signals:
+            # the controller hands them to the widget's ingestion thread directly.
+            self.multipointController.mosaic_ingest = self.unifiedMosaicWidget.ingest
             self.unifiedMosaicWidget.signal_coordinates_clicked.connect(self.move_from_click_mm)
             self.unifiedMosaicWidget.signal_clear_viewer.connect(self.navigationViewer.clear_slide)
-            # plate_view_init can be emitted from the acquisition worker thread; the slot
-            # needs to run on the main thread.
-            self.multipointController.plate_view_init.connect(
-                self.unifiedMosaicWidget.setPlateLayout, Qt.QueuedConnection
-            )
             if ENABLE_WELLPLATE_MULTIPOINT:  # ROI shape drawing in mosaic mode
                 self.wellplateMultiPointWidget.signal_manual_shape_mode.connect(
                     self.unifiedMosaicWidget.enable_shape_drawing
@@ -2097,10 +2115,6 @@ class HighContentScreeningGui(QMainWindow):
         """Route the controller's per-run save dir to the unified widget."""
         if self.unifiedMosaicWidget is not None:
             self.unifiedMosaicWidget.set_acquisition_save_target(save_target)
-
-    def _on_timepoint_finished(self, time_point: int):
-        if self.unifiedMosaicWidget is not None:
-            self.unifiedMosaicWidget.save_for_timepoint(time_point)
 
     def _on_live_controller_warning(self, message: str) -> None:
         """Non-modal warning from LiveController. 5s rate-limit; one popup max."""
@@ -4065,6 +4079,13 @@ class HighContentScreeningGui(QMainWindow):
             widget = getattr(self, widget_name, None)
             if widget is None or not hasattr(widget, "viewer"):
                 continue
+            if hasattr(widget, "shutdown"):
+                # Closing the embedded viewer does not close the widget around it: its closeEvent, which
+                # waits for a mosaic save in flight, would never run before the process exits.
+                try:
+                    widget.shutdown()
+                except Exception:
+                    self.log.exception(f"Error shutting down {widget_name} during {context}")
             try:
                 widget.viewer.close()
             except Exception:

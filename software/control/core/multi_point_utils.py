@@ -173,9 +173,14 @@ class PlateViewInit:
 
     num_rows: int
     num_cols: int
-    well_slot_shape: Tuple[int, int]
+    well_slot_shape: Tuple[int, int]  # (height, width) in mosaic pixels, at the target pixel size
     fov_grid_shape: Tuple[int, int]
     well_ids: List[str]  # wells scanned this acquisition; used to detect coverage changes
+    # (height, width) in mm of the largest well's scan, tiles included. The widget sizes the slots from
+    # this at its own pixel size and adds a margin; ``well_slot_shape`` is used when it is not given.
+    well_slot_size_mm: Optional[Tuple[float, float]] = None
+    # Well id -> (x, y) in mm of the top-left corner of the well's scan, when known before the first tile.
+    well_origins_mm: Optional[Dict[str, Tuple[float, float]]] = None
 
 
 @dataclass

@@ -1,7 +1,14 @@
 """Unified mosaic/plate view widget.
 
-Replaces NapariMosaicDisplayWidget and NapariPlateViewWidget with a single
-widget that supports two display modes sharing one canvas per channel.
+One widget, two views of the same images. Tiles are kept in a sparse image pyramid per channel
+(control.core.mosaic_tile_store), on one pixel grid fixed to the stage. Full View shows a window of that grid,
+Plate View shows each well's window packed into a grid of slots, and napari is given each as a pyramid whose
+levels are read on demand: it uploads the part on screen at the level that matches the zoom, whatever the size
+of the scanned area.
+
+The pyramids are filled on a thread of their own (control.core.mosaic_ingest), which an acquisition feeds
+directly. This widget is the view: it is told when there is something new, takes the latest state, and
+redraws at its own pace.
 """
 
 import enum
@@ -10,13 +17,13 @@ import os
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
-from typing import List, Optional, Tuple
+from typing import Dict, Optional, Tuple
 
 import numpy as np
 import tifffile
 import yaml
 
-from qtpy.QtCore import Signal
+from qtpy.QtCore import Qt, QTimer, Signal
 from qtpy.QtWidgets import (
     QButtonGroup,
     QFileDialog,
@@ -34,7 +41,17 @@ from napari.utils.colormaps import AVAILABLE_COLORMAPS
 
 import control._def
 from control._def import CHANNEL_COLORS_MAP, FILE_ID_PADDING
-from control.core.mosaic_utils import downsample_tile, format_well_id, parse_well_id, resample_tile_to_pixel_size
+from control.core.mosaic_ingest import (
+    PLATE_SLOT_MARGIN_UM,  # noqa: F401 (part of this module's interface)
+    TIMEPOINT_MARKER,
+    ChannelSource,
+    MosaicIngest,
+    MosaicState,
+    PlateConfig,
+    plate_slot,
+)
+from control.core.mosaic_tile_store import EmptyLayout, FullLayout, LazyLevel, PlateLayout, patch_top
+from control.core.mosaic_utils import format_well_id, parse_well_id
 from control.utils import ensure_directory_exists, serialize_for_yaml
 from control.utils_channel import extract_wavelength_from_config_name
 import squid.logging
@@ -44,6 +61,12 @@ PLATE_VIEW_MAX_ZOOM_FACTOR = 50.0
 PLATE_BOUNDARIES_LAYER = "_plate_boundaries"
 MANUAL_ROI_LAYER = "Manual ROI"
 NON_IMAGE_LAYERS = (PLATE_BOUNDARIES_LAYER, MANUAL_ROI_LAYER)
+# The napari layers are brought up to date with the stores at most this often, however fast tiles arrive.
+DISPLAY_REFRESH_INTERVAL_MS = 33
+# A saved overview larger than this is written from a coarser pyramid level instead (twice the pixel size per level).
+# The file covers the bounding box of everything imaged, which for a few wells far apart is mostly empty.
+SAVE_OVERVIEW_MAX_BYTES = 8 * 1024**3
+SAVE_STRIP_BYTES = 16 * 1024**2
 # Same cache/ YAML pattern other widget state uses (see e.g. cache/multipoint_widget_config.yaml).
 LAST_VIEW_MODE_CACHE = "cache/last_view_mode.yaml"
 
@@ -83,48 +106,45 @@ DISPLAY_MODE_LABELS = {
 }
 
 
-def blit_tiles_to_canvas(
-    canvas: np.ndarray,
-    tiles: List[Tuple[np.ndarray, int, int]],
-    combine: str = "replace",
-) -> None:
-    """Blit tiles into canvas at given positions. Clips both negative and
-    out-of-bounds offsets so a misplaced tile is dropped, never wrapped via
-    NumPy negative slicing. ``combine`` is "replace" (assign) or "max" (keep the
-    per-pixel maximum of canvas and tile)."""
-    if combine not in ("replace", "max"):
-        raise ValueError(f"Invalid combine mode: {combine!r}. Expected 'replace' or 'max'.")
-    canvas_h, canvas_w = canvas.shape[:2]
-    for tile, y_px, x_px in tiles:
-        tile_h, tile_w = tile.shape[:2]
-        dst_y_start = max(y_px, 0)
-        dst_x_start = max(x_px, 0)
-        dst_y_end = min(y_px + tile_h, canvas_h)
-        dst_x_end = min(x_px + tile_w, canvas_w)
-        if dst_y_start >= dst_y_end or dst_x_start >= dst_x_end:
-            continue
-        src_y_start = max(-y_px, 0)
-        src_x_start = max(-x_px, 0)
-        src_y_end = src_y_start + (dst_y_end - dst_y_start)
-        src_x_end = src_x_start + (dst_x_end - dst_x_start)
-        src = tile[src_y_start:src_y_end, src_x_start:src_x_end]
-        dst = canvas[dst_y_start:dst_y_end, dst_x_start:dst_x_end]
-        if combine == "max":
-            np.maximum(dst, src, out=dst)
-        else:
-            dst[...] = src
+class _MosaicImage(napari.layers.Image):
+    """A pyramid image layer that always picks its level from what is on screen.
+
+    napari's layer controls let the user pin a layer to one level. A pinned layer is read whole at that level:
+    for the finest level of a plate that is tens of gigabytes, and a canvas wider than one texture goes down
+    napari's tiled path, which draws every additive channel but the bottom one twice.
+    """
+
+    @property
+    def _type_string(self) -> str:
+        return "image"
+
+    @property
+    def locked_data_level(self):
+        return None
+
+    @locked_data_level.setter
+    def locked_data_level(self, level):
+        # Not taken. The event sends the layer controls' selector back to "Auto".
+        self.events.locked_data_level()
 
 
 class UnifiedMosaicWidget(QWidget):
     """Single widget for mosaic and plate view display.
 
     Replaces NapariMosaicDisplayWidget and NapariPlateViewWidget.
-    One canvas per channel, two display modes.
+    One tile store per channel, two display modes over it. The stores belong to ``self.ingest``
+    (a MosaicIngest, on its own thread); this widget shows the latest state it published.
 
-    Mosaic mode places tiles at stage coordinates with physical spacing.
-    Plate mode places tiles in a compact grid with well boundary lines.
-    Toggling between modes clears the canvas; new tiles fill in at new positions.
+    Mosaic mode ("Full View") shows tiles at stage coordinates with physical spacing.
+    Plate mode shows each well's part of the stage in a compact grid with well boundary lines.
+    Both read the same stores on the same pixel grid, so toggling between them keeps the image.
     Napari layers use scale=(um, um) so world coordinates are in micrometers.
+
+    An acquisition hands its frames to ``self.ingest`` from its own threads and never waits for this
+    widget. The widget takes the new state in _apply_state when told there is one, and the napari layers
+    follow in _sync_display, at most once per DISPLAY_REFRESH_INTERVAL_MS and never while the tab is hidden,
+    so a burst of tiles costs one redraw. updateTile, setPlateLayout and clearAllLayers are the same thing
+    done at once, for a caller on the GUI thread.
     """
 
     signal_coordinates_clicked = Signal(float, float)  # x_mm, y_mm (mosaic mode)
@@ -134,6 +154,7 @@ class UnifiedMosaicWidget(QWidget):
     signal_layers_initialized = Signal()
     signal_shape_drawn = Signal(list)
     signal_mode_changed = Signal(object)  # DisplayMode
+    _signal_state_ready = Signal()  # from the ingestion thread: there is something to take
 
     def __init__(self, objectiveStore, camera, contrastManager, parent=None):
         super().__init__(parent)
@@ -144,31 +165,54 @@ class UnifiedMosaicWidget(QWidget):
 
         self.mode = _load_last_view_mode()
         self.layers_initialized = False
-        self._pending_refresh = False  # a redraw was skipped while hidden; see _refresh_or_defer
-        self._pending_view_reset = False  # a canvas (re)allocation's view reset was skipped while hidden
         self.mosaic_dtype = None
-        self.viewer_pixel_size_mm = None
+        self.viewer_pixel_size_mm = None  # the target pixel size, fixed at the first tile
 
-        # Plate View only: cached after the first plate tile so its hot-path doesn't
-        # repeat objective/camera lookups. Full View renders at the exact target pixel
-        # size and does not read these (see updateTile's MOSAIC branch).
-        self._pixel_size_um: float = 0.0
-        self._downsample_factor: int = 1
+        # Where the images are kept and brought in. Frames go to it from any thread; this widget reads
+        # the states it publishes.
+        self.ingest = MosaicIngest()
+        self._state: Optional[MosaicState] = None  # the latest one taken
+        self._layers_epoch = 0
+        self._data_epoch = 0
+        self._plate_epoch = 0
+        self._clear_token = 0  # of this widget's latest Clear: states from before it are not shown
+        self._shut_down = False
+        # The images as this widget reads them: channel name -> the latest snapshot of its sparse pyramid,
+        # on the stage's pixel grid.
+        self._stores: Dict[str, ChannelSource] = {}
+        # Each channel's napari layer. Not looked up by name: the user can rename a layer in napari.
+        self._channel_layers: Dict[str, object] = {}
+        # What the napari layers show now: a FullLayout or PlateLayout, and each layer's dense top level.
+        self._layout = None
+        self._tops: Dict[str, np.ndarray] = {}
+        self._dirty_layers: set = set()  # channels whose pixels changed since the last redraw
+        # The top levels miss something the stores have (a tile that came while the layout on screen was not
+        # the one called for, or a clear): the next redraw reads them again, same layout or not.
+        self._rebuild_needed = False
+        self._pending_view_reset = False  # the canvas changed size: fit the view at the next redraw
+        self._display_timer = QTimer(self)
+        self._display_timer.setSingleShot(True)
+        self._display_timer.setInterval(DISPLAY_REFRESH_INTERVAL_MS)
+        self._display_timer.timeout.connect(self._on_display_timer)
 
-        self.viewer_extents = None  # [min_y, max_y, min_x, max_x] in mm
-        self.top_left_coordinate = None  # [y_mm, x_mm] of canvas origin
+        self.viewer_extents = None  # [min_y, max_y, min_x, max_x] in mm: the bounding box of every tile
+        self.top_left_coordinate = None  # [y_mm, x_mm] of the Full View canvas origin
+        self._full_window: Optional[FullLayout] = None  # the Full View canvas: an aligned window around the tiles
 
         self.num_rows = 0
         self.num_cols = 0
         self.well_slot_shape: Tuple[int, int] = (0, 0)
         self.fov_grid_shape: Tuple[int, int] = (1, 1)
-        # Well coverage from the most recent setPlateLayout. Used to detect when
-        # a new acquisition scans a different set of wells, in which case the
-        # plate canvas is wiped so old tiles don't linger at the wrong slots.
+        # The plate of the most recent plate layout, from the state.
+        self._plate: Optional[PlateConfig] = None
         self._plate_well_ids: frozenset = frozenset()
-        # Per-well origin map (well_id → (x_mm, y_mm)) captured from incoming
-        # MosaicTileUpdates so per-well saves can record stage coords for each well.
+        self._plate_margin_px = 0
+        # Per-well origin (well_id → (x_mm, y_mm)) and grid cell (well_id → (row, col)), from the state.
         self._plate_well_origins_mm: dict = {}
+        self._plate_well_cells: dict = {}
+        self._plate_layout_cache: Optional[PlateLayout] = None
+        # Whether the latest tile belongs to a well slot: what the running acquisition's saves are laid out as.
+        self._latest_tile_in_plate = False
 
         # Save state. Saves go through a single worker thread so multi-GB writes
         # never block the GUI. Acquisition path is set at acquisition start.
@@ -178,6 +222,8 @@ class UnifiedMosaicWidget(QWidget):
         self.shapes_mm: list = []
         self.shape_layer = None
         self.is_drawing_shape = False
+        # Manual ROIs set aside while Plate View is shown: (shapes in mm, napari shape types).
+        self._parked_shapes: Optional[Tuple[list, list]] = None
 
         self.min_zoom = 0.1
         self.max_zoom = None
@@ -243,24 +289,34 @@ class UnifiedMosaicWidget(QWidget):
         layout.addLayout(button_layout)
         self.setLayout(layout)
 
+        # Last: from here on the ingestion thread can reach this widget.
+        self._signal_state_ready.connect(self._apply_state, Qt.QueuedConnection)
+        self.ingest.set_listener(self._signal_state_ready.emit)
+        ingest = self.ingest
+        self.destroyed.connect(lambda *_: ingest.stop(timeout=0))
+
     # --- Plate layout setup ---
 
     def setPlateLayout(self, plate_view_init):
-        """Configure plate layout for plate mode. Called at the start of every
-        plate-based acquisition with a ``PlateViewInit`` payload.
+        """Configure plate layout for plate mode, from a ``PlateViewInit`` payload, and wait for it to show.
 
-        Existing channel canvases are wiped whenever any of the following
-        changed vs. the previous run: slot dimensions, well coverage, or the
-        per-well FOV grid shape. The last is needed because two scans with
-        the same total extent but a different grid (e.g. 2×3 vs 3×2) place
-        FOV centers at different slot pixels, so old tiles can leave residue
-        outside the new tile footprints.
+        An acquisition hands its plate to ``self.ingest`` itself, ahead of its frames (see
+        MosaicModel.set_plate_layout for when that empties the stores). This is the same for a caller on
+        the GUI thread.
         """
-        old_fov_grid_shape = self.fov_grid_shape
-        self.num_rows = plate_view_init.num_rows
-        self.num_cols = plate_view_init.num_cols
-        self.well_slot_shape = tuple(plate_view_init.well_slot_shape)
-        self.fov_grid_shape = tuple(plate_view_init.fov_grid_shape) if plate_view_init.fov_grid_shape else (1, 1)
+        self.ingest.submit_plate_layout(plate_view_init)
+        self._catch_up()
+
+    def _apply_plate(self, plate: Optional[PlateConfig]):
+        """Take the plate of a new state: its size, and the zoom limits that go with it."""
+        self._plate = plate
+        if plate is None:
+            return
+        self.num_rows = plate.num_rows
+        self.num_cols = plate.num_cols
+        self.fov_grid_shape = plate.fov_grid_shape
+        self._plate_well_ids = plate.well_ids
+        self._update_plate_slot_shape()
         plate_height = self.num_rows * self.well_slot_shape[0]
         plate_width = self.num_cols * self.well_slot_shape[1]
         if plate_height > 0 and plate_width > 0:
@@ -276,69 +332,134 @@ class UnifiedMosaicWidget(QWidget):
             # of showing the full plate.
             self.min_zoom = max(0.0001, 150.0 / max_plate_dim)
 
-        if plate_height <= 0 or plate_width <= 0:
-            return
-        target_dims = (plate_height, plate_width)
-        new_well_ids = frozenset(plate_view_init.well_ids) if plate_view_init.well_ids else frozenset()
-        coverage_changed = new_well_ids != self._plate_well_ids
-        grid_changed = self.fov_grid_shape != old_fov_grid_shape
-        self._plate_well_ids = new_well_ids
-        canvas_changed = False
-        for layer in self._image_layers():
-            dims_changed = layer.data.shape[:2] != target_dims
-            if dims_changed or coverage_changed or grid_changed:
-                layer.data = np.zeros(target_dims + layer.data.shape[2:], dtype=layer.data.dtype)
-                canvas_changed = True
-        # Boundaries depend on slot dims — drop so they get redrawn on the next tile.
-        if PLATE_BOUNDARIES_LAYER in self.viewer.layers:
-            self.viewer.layers.remove(self.viewer.layers[PLATE_BOUNDARIES_LAYER])
-        if canvas_changed and self.mode == DisplayMode.PLATE:
-            self._reset_view_or_defer(self._fit_view_to_plate)
+    def _update_plate_slot_shape(self):
+        """Slot size in pixels at the current pixel size (the default target until the first tile)."""
+        pixel_size_mm = self.viewer_pixel_size_mm or float(control._def.MOSAIC_VIEW_TARGET_PIXEL_SIZE_UM) / 1000
+        slot_shape, margin = plate_slot(self._plate, pixel_size_mm)
+        if (slot_shape, margin) != (self.well_slot_shape, self._plate_margin_px):
+            self.well_slot_shape = slot_shape
+            self._plate_margin_px = margin
+            self._plate_layout_cache = None
 
     def _image_layers(self):
         """Iterate napari image layers, skipping shape/boundary overlays."""
         return [lyr for lyr in self.viewer.layers if lyr.name not in NON_IMAGE_LAYERS and hasattr(lyr, "data")]
 
-    def _refresh_or_defer(self, gl_call):
-        """Run a GL-touching call now, or once the tab is next shown.
+    def _layer_of(self, channel_name):
+        """The channel's layer, or None if there is none (or the user removed it from the viewer)."""
+        layer = self._channel_layers.get(channel_name)
+        return layer if layer is not None and layer in self.viewer.layers else None
 
-        Painting this napari/vispy canvas while its tab is hidden fails on PyQt6: the
-        hidden QOpenGLWidget has no valid framebuffer, which corrupts the shared GL
-        program and cascades into "Cannot SIZE object N" on later frames. Tile data is
-        written to the layers regardless (so saves stay correct); only the redraw waits
-        for showEvent, which replays every kind of deferred redraw at once.
+    def _channel_of(self, layer) -> Optional[str]:
+        return next((name for name, lyr in self._channel_layers.items() if lyr is layer), None)
+
+    # --- Stores -> napari layers ---
+
+    def _data_bounds(self):
+        """Level-0 rectangle (row0, row1, col0, col1) around every tile of every channel, or None."""
+        return self._state.bounds if self._state is not None else None
+
+    def _has_plate_layout(self) -> bool:
+        return self.num_rows > 0 and self.num_cols > 0 and self.well_slot_shape[0] > 0 and self.well_slot_shape[1] > 0
+
+    def _plate_layout(self) -> Optional[PlateLayout]:
+        if self._plate_layout_cache is None and self._state is not None:
+            self._plate_layout_cache = self._state.plate_layout()
+        return self._plate_layout_cache
+
+    def _target_layout(self):
+        """The layout the current mode and data call for. The napari layers show ``self._layout``, which
+        _sync_display brings up to this."""
+        if self.mode == DisplayMode.PLATE:
+            # No plate layout yet: nothing to show in Plate View.
+            return (self._plate_layout() if self._has_plate_layout() else None) or EmptyLayout()
+        return self._full_window or FullLayout.covering(None)
+
+    def _build_levels(self, channel_name, layout):
+        """The pyramid napari reads for one channel: levels read on demand, and a real array at the top.
+
+        napari keeps one array of the top level (it makes thumbnails from it) and shows that array whenever the
+        whole canvas is in view, so the top level has to be an array that is kept up to date in place.
         """
+        store = self._stores[channel_name]
+        height, width = layout.level_shape(layout.top_level)
+        top = layout.read(store, layout.top_level, 0, height, 0, width)
+        self._tops[channel_name] = top
+        return [LazyLevel(layout, store, level) for level in range(layout.top_level)] + [top]
+
+    @staticmethod
+    def _set_layer_levels(layer, levels):
+        # Point the layer at the whole (small) top level first. napari slices the new data with the corners it
+        # had for the old: if they lie outside the new canvas the slice is empty, and uploading an empty texture
+        # is a GL error.
+        corners = np.zeros((2, layer.ndim), dtype=int)
+        corners[1] = [levels[-1].shape[0] - 1, levels[-1].shape[1] - 1]
+        layer.corner_pixels = corners
+        layer.data = levels
+        if not layer.visible:
+            # napari drops a layer's cached extent in refresh(), which does nothing for a hidden layer: the
+            # viewer would go on fitting the view to the old canvas.
+            layer._clear_extent()
+
+    def _schedule_display(self):
+        """Ask for a redraw. Hidden, nothing is scheduled: showEvent redraws."""
+        if self.isVisible() and not self._display_timer.isActive():
+            # Not restarted while it runs: a steady stream of tiles would otherwise push the redraw back forever.
+            self._display_timer.start()
+
+    def _on_display_timer(self):
+        # Painting this napari/vispy canvas while its tab is hidden fails on PyQt6: the hidden QOpenGLWidget
+        # has no valid framebuffer, which corrupts the shared GL program and cascades into "Cannot SIZE
+        # object N" on later frames. The stores have every tile regardless (so saves stay correct); only the
+        # layers wait for showEvent.
         if self.isVisible():
-            gl_call()
+            self._sync_display()
+
+    def _sync_display(self):
+        """Bring the napari layers up to date with the stores and the current mode."""
+        target = self._target_layout()
+        if target != self._layout or self._rebuild_needed:
+            self._layout = target
+            self._rebuild_needed = False
+            for name in self._stores:
+                layer = self._layer_of(name)
+                if layer is not None:
+                    self._set_layer_levels(layer, self._build_levels(name, target))
         else:
-            self._pending_refresh = True
+            for name in self._dirty_layers:
+                layer = self._layer_of(name)
+                if layer is not None:
+                    layer.refresh(extent=False, highlight=False)
+        self._dirty_layers.clear()
 
-    def _reset_view_or_defer(self, reset_call):
-        """Reset the camera now, or once the tab is next shown.
+        if isinstance(self._layout, PlateLayout) and self._image_layers():
+            self._draw_plate_boundaries()
+        elif PLATE_BOUNDARIES_LAYER in self.viewer.layers:
+            self.viewer.layers.remove(self.viewer.layers[PLATE_BOUNDARIES_LAYER])
 
-        Only a canvas (re)allocation resets the view; ordinary tile redraws keep the user's pan/zoom, so
-        showEvent resets the view only when one of these was deferred, not after every deferred redraw.
-        """
-        if self.isVisible():
-            reset_call()
-        else:
-            self._pending_refresh = True
-            self._pending_view_reset = True
-
-    def showEvent(self, event):
-        super().showEvent(event)
-        if self._pending_refresh:
-            self._pending_refresh = False
-            for lyr in self._image_layers():
-                lyr.refresh()
-            if self.mode == DisplayMode.PLATE:
-                self._draw_plate_boundaries()
         if self._pending_view_reset:
             self._pending_view_reset = False
             if self.mode == DisplayMode.PLATE:
                 self._fit_view_to_plate()  # not resetView(): bypasses the plate zoom clamp
             else:
                 self.resetView()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._sync_display()
+
+    def canvas_array(self, channel_name: str) -> np.ndarray:
+        """One channel of the current view as a dense array at full resolution: the tiles' bounding box in
+        Full View, the grid of well slots in Plate View. This is what Save View writes. It can be large."""
+        store = self._stores[channel_name]
+        layout = self._target_layout()
+        if isinstance(layout, PlateLayout):
+            height, width = layout.exact_shape
+            return layout.read(store, 0, 0, height, 0, width)
+        bounds = self._data_bounds()
+        if bounds is None:
+            return np.zeros((0, 0) + store.trailing_shape, store.dtype)
+        return store.read(0, *bounds)
 
     def enable_shape_drawing(self, enable):
         """Set Manual-ROI drawing on/off. Idempotent: the upstream signal
@@ -411,6 +532,7 @@ class UnifiedMosaicWidget(QWidget):
             self._log.warning(f"Failed to reposition shape layer after canvas shift: {e}")
 
     def _clear_shape(self):
+        self._parked_shapes = None
         if self.shape_layer is not None:
             try:
                 self.viewer.layers.remove(self.shape_layer)
@@ -420,6 +542,44 @@ class UnifiedMosaicWidget(QWidget):
             self.is_drawing_shape = False
             self.signal_shape_drawn.emit([])
 
+    def _park_roi_layer(self):
+        """Entering Plate View: take the Manual ROI layer out of the viewer and keep its shapes.
+
+        ROIs are in stage coordinates and mean nothing on the plate grid. Left in the viewer, even hidden, the
+        layer would count toward the fit of the plate view and could become the active layer.
+        """
+        if self.shape_layer is None or MANUAL_ROI_LAYER not in self.viewer.layers:
+            return
+        if self.shapes_mm:
+            self._parked_shapes = (list(self.shapes_mm), list(self.shape_layer.shape_type))
+        self.viewer.layers.remove(self.shape_layer)
+        self.shape_layer = None
+        self.is_drawing_shape = False
+
+    def _restore_roi_layer(self):
+        """Back in Full View: put the ROIs set aside by _park_roi_layer back where they were on the stage."""
+        parked = self._parked_shapes
+        if not parked:
+            return
+        if MANUAL_ROI_LAYER in self.viewer.layers:
+            self._parked_shapes = None
+            return
+        if self.top_left_coordinate is None:
+            return  # the view was cleared: they are put back when the first tile gives it coordinates again
+        self._parked_shapes = None
+        shapes_mm, shape_types = parked
+        self.shapes_mm = shapes_mm
+        self.shape_layer = self.viewer.add_shapes(
+            self._convert_mm_to_viewer_shapes(shapes_mm),
+            shape_type=shape_types,
+            name=MANUAL_ROI_LAYER,
+            edge_width=40,
+            edge_color="red",
+            face_color="transparent",
+        )
+        self.shape_layer.mode = "pan_zoom"
+        self.shape_layer.events.data.connect(self._on_shape_change)
+
     # --- Mode toggle ---
 
     def _sync_mode_buttons(self):
@@ -428,13 +588,12 @@ class UnifiedMosaicWidget(QWidget):
         self.plate_view_button.setChecked(self.mode == DisplayMode.PLATE)
 
     def maybe_switch_to_full_view(self, scan_label: str = "") -> None:
-        """If currently in Plate View, prompt the user to switch to Full View
-        and clear the canvas. Intended for acquisitions that don't produce a
-        plate layout (everything except Select Wells).
+        """If currently in Plate View, offer to switch to Full View. Intended for
+        acquisitions that don't produce a plate layout (everything except Select Wells).
 
-        No-op when the widget is already in Full View. If the user declines,
-        Plate View stays as-is and won't update during this acquisition — see
-        the dialog body for the wording shown to the user.
+        No-op when the widget is already in Full View. If the user declines, Plate View stays up. The
+        tiles are kept all the same and show when the user switches to Full View; in Plate View they show
+        only where they fall on a well that an earlier plate scan laid out.
         """
         if self.mode != DisplayMode.PLATE:
             return
@@ -443,222 +602,189 @@ class UnifiedMosaicWidget(QWidget):
             self,
             "Switch to Full View?",
             (
-                f"Plate View only updates for Select Wells acquisitions. "
-                f"This acquisition{label_suffix} won't be shown in Plate View.\n\n"
-                "Switch to Full View now and clear the current canvas?\n"
-                "(Choose No to keep the existing Plate View; it will not update.)"
+                f"Plate View only lays out Select Wells acquisitions. "
+                f"This acquisition{label_suffix} has no place of its own in Plate View.\n\n"
+                "Switch to Full View now?\n"
+                "(Choose No to stay in Plate View; you can switch at any time and nothing is lost.)"
             ),
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.Yes,
         )
         if reply != QMessageBox.Yes:
             return
-        self.mode = DisplayMode.MOSAIC
-        _save_last_view_mode(self.mode)
-        self._sync_mode_buttons()
-        self._clear_shape()
-        self.clearAllLayers()
-        self.signal_mode_changed.emit(self.mode)
+        self._set_mode(DisplayMode.MOSAIC)
 
     def _switch_mode(self, target: DisplayMode):
-        """Set the active display mode in response to a segmented-button click.
-        Clears the canvas and ROI shapes — confirms with the user first when
-        there's something on screen to lose. If the user declines, the
-        button checked-state is reverted to match ``self.mode`` (the
-        QButtonGroup pre-emptively flipped it on click).
-        """
+        """Set the active display mode in response to a segmented-button click."""
         if self.mode == target:
             self._sync_mode_buttons()
             return
-        target_label = DISPLAY_MODE_LABELS[target]
-        if self.layers_initialized:
-            reply = QMessageBox.question(
-                self,
-                f"Switch to {target_label}",
-                f"Switching to {target_label} clears the current view. Continue?",
-                QMessageBox.Yes | QMessageBox.No,
-                QMessageBox.No,
-            )
-            if reply != QMessageBox.Yes:
-                self._sync_mode_buttons()
-                return
+        self._set_mode(target)
 
+    def _set_mode(self, target: DisplayMode):
+        """Show the other view of the same stores. Nothing is cleared: the layers get the other layout."""
         self.mode = target
         _save_last_view_mode(self.mode)
         self._sync_mode_buttons()
-        # ROI shapes are stage-coord-based and only meaningful in MOSAIC mode.
-        self._clear_shape()
-        self.clearAllLayers()
+        if target == DisplayMode.PLATE:
+            self._park_roi_layer()
+        else:
+            self._restore_roi_layer()
+        self._pending_view_reset = True
+        self._schedule_display()
         self.signal_mode_changed.emit(self.mode)
 
     # --- Tile ingestion ---
 
     def updateTile(self, update):
-        """Receive a new FOV image, downsample, and display.
+        """Bring one FOV image (a ``MosaicTileUpdate``) into the mosaic and wait until it shows.
 
-        ``update`` is a ``MosaicTileUpdate`` (control.core.multi_point_utils).
-        Single-arg signature so the widget receives a ``Signal(object)`` payload.
-        Position is computed inline for the active mode only.
+        For a caller on the GUI thread. An acquisition hands its frames to ``self.ingest`` from its own
+        threads and does not wait: see MosaicIngest.submit_tile. Either way the tile goes into its
+        channel's store at its stage position whichever view is shown; the views differ only in which
+        part of the stores they show where.
         """
-        image = update.image
-        x_mm = update.x_mm
-        y_mm = update.y_mm
-        channel_name = update.channel_name
-        # The first z-plane of a FOV always replaces, so a new timepoint starts fresh.
-        combine = (
-            "max"
-            if control._def.MOSAIC_Z_PROJECTION is control._def.ZProjectionMode.MIP and update.z_index > 0
-            else "replace"
-        )
-
-        # Pixel size drives every tile coordinate on the canvas, so all tiles
-        # on one canvas must agree on it. The two modes reach that agreement
-        # differently (see each branch).
-        target_pixel_size_um = float(control._def.MOSAIC_VIEW_TARGET_PIXEL_SIZE_UM)
         live_pixel_size_um = self.objectiveStore.get_pixel_size_factor() * self.camera.get_pixel_size_binned_um()
+        self.ingest.submit_tile(update, live_pixel_size_um)
+        self._catch_up()
 
-        if self.mode == DisplayMode.MOSAIC:
-            # Full View renders every tile at EXACTLY the target pixel size, so tiles
-            # from any magnification share one grid and coexist. Only a change to the
-            # target itself (Preferences) forces a clear — objective/binning never do.
-            if self.layers_initialized and not math.isclose(self.viewer_pixel_size_mm, target_pixel_size_um / 1000):
-                self._log.info("Mosaic target pixel size changed; clearing canvas.")
-                self.clearAllLayers()
-            image = resample_tile_to_pixel_size(image, live_pixel_size_um, target_pixel_size_um)
-            image_pixel_size_mm = target_pixel_size_um / 1000
-        else:
-            # Plate View keeps the integer-factor downsample: the slot geometry in
-            # multi_point_worker._emit_plate_layout is sized to match int(round(target/source)),
-            # so the rendered effective pixel size must use the same integer factor.
-            live_downsample = max(1, int(round(target_pixel_size_um / live_pixel_size_um)))
-            if self._pixel_size_um > 0.0 and (
-                not math.isclose(live_pixel_size_um, self._pixel_size_um) or live_downsample != self._downsample_factor
-            ):
-                self._log.info("Pixel size changed since last tile; clearing canvas to keep tile positions consistent.")
-                self.clearAllLayers()
-            if self._pixel_size_um == 0.0:
-                self._pixel_size_um = live_pixel_size_um
-                self._downsample_factor = live_downsample
-            image = downsample_tile(image, self._pixel_size_um, target_pixel_size_um)
-            image_pixel_size_mm = (self._pixel_size_um * self._downsample_factor) / 1000
+    def _catch_up(self):
+        """Wait for everything handed to the ingestion so far, and show it."""
+        self.ingest.flush()
+        self._apply_state()
 
-        tl_x_mm = x_mm - (image.shape[1] * image_pixel_size_mm) / 2
-        tl_y_mm = y_mm - (image.shape[0] * image_pixel_size_mm) / 2
+    def _apply_state(self):
+        """Take what the ingestion has published since the last look: the state to show, and any marker
+        (the end of a time point) with the state as it was at that marker."""
+        if self._shut_down:
+            return
+        state, dirty, markers = self.ingest.take()
+        if state is not None and state.clear_token < self._clear_token:
+            pass  # from before the Clear that was asked for here: the one with the clear in it follows
+        elif state is not None and (self._state is None or state.revision != self._state.revision):
+            self._show_state(state, dirty)
+        for payload, marker_state in markers:
+            self._on_marker(payload, marker_state)
 
-        if not self.layers_initialized:
-            self.layers_initialized = True
-            self.viewer_pixel_size_mm = image_pixel_size_mm
-            self.mosaic_dtype = image.dtype
-            self.signal_layers_initialized.emit()
-            self.viewer_extents = [
-                tl_y_mm,
-                tl_y_mm + image.shape[0] * image_pixel_size_mm,
-                tl_x_mm,
-                tl_x_mm + image.shape[1] * image_pixel_size_mm,
-            ]
-            self.top_left_coordinate = [tl_y_mm, tl_x_mm]
-            # Manual ROI survives clearAllLayers but its pixel-coord data is
-            # stale relative to the freshly-initialized coordinate system.
-            self._update_shape_layer_position()
-        else:
-            image = self._convert_image_dtype(image, self.mosaic_dtype)
+    def _on_marker(self, payload, state: MosaicState):
+        if isinstance(payload, tuple) and payload and payload[0] == TIMEPOINT_MARKER:
+            _, time_point, save_dir = payload
+            self.save_for_timepoint(time_point, state=state, save_dir=save_dir)
 
-        if channel_name not in self.viewer.layers:
-            self._create_channel_layer(channel_name, image)
+    def _show_state(self, state: MosaicState, dirty: dict):
+        """Make this widget's picture of the mosaic the one in ``state``. ``dirty`` says where pixels changed
+        since the state shown before: per channel, level-0 rectangles, or None for the whole channel.
 
-        if self.mode == DisplayMode.MOSAIC:
-            prev_top_left = self.top_left_coordinate.copy()
-            self.viewer_extents[0] = min(self.viewer_extents[0], tl_y_mm)
-            self.viewer_extents[1] = max(self.viewer_extents[1], tl_y_mm + image.shape[0] * self.viewer_pixel_size_mm)
-            self.viewer_extents[2] = min(self.viewer_extents[2], tl_x_mm)
-            self.viewer_extents[3] = max(self.viewer_extents[3], tl_x_mm + image.shape[1] * self.viewer_pixel_size_mm)
-            self.top_left_coordinate = [self.viewer_extents[0], self.viewer_extents[2]]
-            self._update_mosaic_layer(self.viewer.layers[channel_name], image, tl_x_mm, tl_y_mm, prev_top_left, combine)
-        else:
-            # well_origin_mm is None when the source acquisition isn't a plate
-            # scan (anything other than Select Wells). We can't position the
-            # tile in plate-grid space without an origin, so skip the blit
-            # entirely — the user was already warned via the prompt at
-            # acquisition start that Plate View won't update.
-            if update.well_origin_mm is None:
-                return
-            slot_h, slot_w = self.well_slot_shape
-            origin_x, origin_y = update.well_origin_mm
-            # First-tile-of-well sets the origin; identical writes from later tiles are noise.
-            self._plate_well_origins_mm.setdefault(update.well_id, (origin_x, origin_y))
-            fov_offset_x = int(round((tl_x_mm - origin_x) / self.viewer_pixel_size_mm))
-            fov_offset_y = int(round((tl_y_mm - origin_y) / self.viewer_pixel_size_mm))
-            y_px = update.well_row * slot_h + fov_offset_y
-            x_px = update.well_col * slot_w + fov_offset_x
-
-            layer = self.viewer.layers[channel_name]
-            blit_tiles_to_canvas(layer.data, [(image, y_px, x_px)], combine)
-            self._refresh_or_defer(layer.refresh)
-            self._refresh_or_defer(self._draw_plate_boundaries)
-            # The fit-the-whole-plate camera reset only fires when the canvas
-            # is (re)allocated — in setPlateLayout when slot dims/coverage
-            # change and in _create_channel_layer when a layer is created.
-            # That way the user keeps any pan/zoom they've made during the run.
-
-        # Contrast is per-monochrome-channel; RGB layers display the colour
-        # image directly and don't go through the channel ContrastManager.
-        # Skip the no-op-guarded update for them.
-        if image.ndim != 3 or image.shape[2] != 3:
-            new_limits = self.contrastManager.get_scaled_limits(channel_name, self.mosaic_dtype)
-            layer = self.viewer.layers[channel_name]
-            if tuple(layer.contrast_limits) != tuple(new_limits):
-                layer.contrast_limits = new_limits
-
-    def _update_mosaic_layer(self, layer, image, tl_x_mm, tl_y_mm, prev_top_left, combine="replace"):
-        """Place tile on the mosaic canvas, expanding and shifting if extents grew."""
-        mosaic_height = int(math.ceil((self.viewer_extents[1] - self.viewer_extents[0]) / self.viewer_pixel_size_mm))
-        mosaic_width = int(math.ceil((self.viewer_extents[3] - self.viewer_extents[2]) / self.viewer_pixel_size_mm))
-
-        if layer.data.shape[:2] != (mosaic_height, mosaic_width):
-            y_offset = int(math.floor((prev_top_left[0] - self.top_left_coordinate[0]) / self.viewer_pixel_size_mm))
-            x_offset = int(math.floor((prev_top_left[1] - self.top_left_coordinate[1]) / self.viewer_pixel_size_mm))
-            for lyr in self._image_layers():
-                # Preserve trailing dims (RGB layers carry shape (H, W, 3)).
-                new_shape = (mosaic_height, mosaic_width) + lyr.data.shape[2:]
-                new_data = np.zeros(new_shape, dtype=lyr.data.dtype)
-                y_end = min(y_offset + lyr.data.shape[0], new_data.shape[0])
-                x_end = min(x_offset + lyr.data.shape[1], new_data.shape[1])
-                new_data[y_offset:y_end, x_offset:x_end] = lyr.data[: y_end - y_offset, : x_end - x_offset]
-                lyr.data = new_data
-            # Keep ROI vertices anchored to their stage-coordinate positions after the shift.
-            self._update_shape_layer_position()
-            self._reset_view_or_defer(self.resetView)
-
-        y_pos = int(math.floor((tl_y_mm - self.top_left_coordinate[0]) / self.viewer_pixel_size_mm))
-        x_pos = int(math.floor((tl_x_mm - self.top_left_coordinate[1]) / self.viewer_pixel_size_mm))
-        blit_tiles_to_canvas(layer.data, [(image, y_pos, x_pos)], combine)
-        self._refresh_or_defer(layer.refresh)
-
-    def _create_channel_layer(self, channel_name, reference_image):
-        """Create a new napari image layer for a channel.
-
-        In plate mode the canvas is pre-allocated to the full plate dimensions
-        — known up front from setPlateLayout — so no per-tile resizing is needed.
-        Mosaic mode starts at one tile and grows as canvas extents expand.
-
-        RGB tiles (e.g. from MultiPointWorker.construct_rgb_image) get a
-        ``(H, W, 3)`` canvas and ``rgb=True`` on the napari layer so it renders
-        the colour image directly instead of running a colormap over channel-0.
+        The work here is the same however many tiles the state gathers: no pixels are resampled or stored,
+        only the layers' small top levels are patched from the stores.
         """
-        is_rgb = reference_image.ndim == 3 and reference_image.shape[2] == 3
-        if self.mode == DisplayMode.PLATE and self.num_rows > 0 and self.num_cols > 0:
-            slot_h, slot_w = self.well_slot_shape
-            shape = (self.num_rows * slot_h, self.num_cols * slot_w)
-            if is_rgb:
-                shape = shape + (3,)
-            initial_data = np.zeros(shape, dtype=reference_image.dtype)
+        self._state = state
+        if state.layers_epoch != self._layers_epoch:
+            # Everything was cleared in between: the layers on screen are of channels that are gone.
+            self._layers_epoch = state.layers_epoch
+            self._data_epoch = state.data_epoch
+            if self._stores or self._channel_layers or self.layers_initialized:
+                self._drop_layers()  # not after Clear here: that emptied the widget when it was asked for
+        if state.plate is not self._plate:
+            self._apply_plate(state.plate)
+        if state.plate_epoch != self._plate_epoch:
+            self._plate_epoch = state.plate_epoch
+            # Boundaries depend on slot dims — drop so they get redrawn with the next redraw.
+            if PLATE_BOUNDARIES_LAYER in self.viewer.layers:
+                self.viewer.layers.remove(self.viewer.layers[PLATE_BOUNDARIES_LAYER])
+            if self.mode == DisplayMode.PLATE:
+                self._pending_view_reset = True
+        if state.data_epoch != self._data_epoch:
+            # The stores were emptied in between. The top levels the layers hold are copies: read them
+            # again, whatever layout comes next.
+            self._data_epoch = state.data_epoch
+            self._rebuild_needed = True
+        if state.well_origins_mm is not self._plate_well_origins_mm:
+            self._plate_well_origins_mm = state.well_origins_mm
+            self._plate_well_cells = state.well_cells
+            self._plate_layout_cache = None
+        self._latest_tile_in_plate = state.latest_tile_in_plate
+
+        for name, snapshot in state.channels.items():
+            source = self._stores.get(name)
+            if source is None:
+                self._stores[name] = ChannelSource(snapshot)
+            else:
+                source.snapshot = snapshot
+        if state.channels and not self.layers_initialized:
+            self.layers_initialized = True
+            self.viewer_pixel_size_mm = state.pixel_size_mm
+            self.mosaic_dtype = state.dtype
+            self._update_plate_slot_shape()
+            self.signal_layers_initialized.emit()
+
+        pixel_size_mm = self.viewer_pixel_size_mm
+        bounds = state.bounds
+        if bounds is None:
+            self.viewer_extents = None
+            self.top_left_coordinate = None
+            self._full_window = None
         else:
-            initial_data = np.zeros_like(reference_image)
+            self.viewer_extents = [b * pixel_size_mm for b in bounds]
+            window = FullLayout.covering(bounds)
+            if window != self._full_window:
+                # The Full View canvas grew. No pixel moves: the layers are given a larger window on the stores.
+                self._full_window = window
+                self.top_left_coordinate = [window.origin[0] * pixel_size_mm, window.origin[1] * pixel_size_mm]
+                # Keep ROI vertices anchored to their stage-coordinate positions after the shift.
+                self._update_shape_layer_position()
+                if self.mode == DisplayMode.MOSAIC:
+                    self._pending_view_reset = True
+                    self._restore_roi_layer()  # ROIs that waited for the view to have coordinates again
+
+        for name, rects in dirty.items():
+            source = self._stores.get(name)
+            if source is None or name not in state.channels:
+                continue
+            layer = self._layer_of(name)
+            if layer is None:
+                layer = self._create_channel_layer(name)
+            elif not self._rebuild_needed and self._layout is not None and self._layout == self._target_layout():
+                # Same canvas as on screen: patch the top level in place.
+                top = self._tops[name]
+                if rects is None:
+                    top[...] = self._layout.read(source, self._layout.top_level, 0, top.shape[0], 0, top.shape[1])
+                else:
+                    for rect in rects:
+                        for canvas_rect in self._layout.canvas_rects(rect):
+                            patch_top(self._layout, source, top, canvas_rect)
+                self._dirty_layers.add(name)
+            else:
+                # Another canvas is called for. These tiles are not in the top levels on screen, and the
+                # layout may be back to the one on screen by the next redraw: remember to read them again.
+                self._rebuild_needed = True
+            # Contrast is per-monochrome-channel; RGB layers display the colour image directly and don't
+            # go through the channel ContrastManager.
+            if source.trailing_shape != (3,):
+                new_limits = self.contrastManager.get_scaled_limits(name, self.mosaic_dtype)
+                if tuple(layer.contrast_limits) != tuple(new_limits):
+                    layer.contrast_limits = new_limits
+        self._schedule_display()
+
+    def _create_channel_layer(self, channel_name):
+        """Create the napari image layer for a channel, on the layout the other layers show.
+
+        RGB tiles (e.g. from MultiPointWorker.construct_rgb_image) get ``rgb=True`` on the napari layer so
+        it renders the colour image directly instead of running a colormap over channel-0.
+        """
+        store = self._stores[channel_name]
+        if not self._image_layers():
+            # Fit the view when the first layer is created so the user immediately sees the whole canvas;
+            # subsequent tiles preserve any pan/zoom they've made since, unless the canvas grows.
+            self._pending_view_reset = True
+        if self._layout is None:
+            self._layout = self._target_layout()
+        levels = self._build_levels(channel_name, self._layout)
 
         scale_um = self.viewer_pixel_size_mm * 1000
-        layer_kwargs = dict(name=channel_name, visible=True, scale=(scale_um, scale_um))
-        if is_rgb:
-            layer = self.viewer.add_image(initial_data, rgb=True, **layer_kwargs)
+        layer_kwargs = dict(name=channel_name, visible=True, scale=(scale_um, scale_um), multiscale=True)
+        if store.trailing_shape == (3,):
+            layer = _MosaicImage(levels, rgb=True, **layer_kwargs)
         else:
             wavelength = extract_wavelength_from_config_name(channel_name)
             channel_info = CHANNEL_COLORS_MAP.get(wavelength, {"hex": 0xFFFFFF, "name": "gray"})
@@ -666,32 +792,18 @@ class UnifiedMosaicWidget(QWidget):
                 color = AVAILABLE_COLORMAPS[channel_info["name"]]
             else:
                 color = self._generate_colormap(channel_info)
-            layer = self.viewer.add_image(initial_data, colormap=color, blending="additive", **layer_kwargs)
+            layer = _MosaicImage(
+                levels,
+                colormap=color,
+                blending="additive",
+                contrast_limits=self.contrastManager.get_scaled_limits(channel_name, self.mosaic_dtype),
+                **layer_kwargs,
+            )
             layer.events.contrast_limits.connect(self._on_contrast_change)
+        self.viewer.add_layer(layer)
         layer.mouse_double_click_callbacks.append(self._on_double_click)
-        # Fit the view when the first plate-sized canvas is created so the user
-        # immediately sees the full plate; subsequent tiles preserve any
-        # pan/zoom they've made since.
-        if self.mode == DisplayMode.PLATE and self.num_rows > 0 and self.num_cols > 0:
-            self._reset_view_or_defer(self._fit_view_to_plate)
-
-    def _convert_image_dtype(self, image, target_dtype):
-        """Convert image to target dtype with range scaling."""
-        if image.dtype == target_dtype:
-            return image
-        if np.issubdtype(image.dtype, np.integer):
-            info = np.iinfo(image.dtype)
-            in_min, in_max = info.min, info.max
-        else:
-            in_min, in_max = float(np.min(image)), float(np.max(image))
-        if np.issubdtype(target_dtype, np.integer):
-            info = np.iinfo(target_dtype)
-            out_min, out_max = info.min, info.max
-        else:
-            out_min, out_max = 0.0, 1.0
-        normalized = (image.astype(np.float32) - in_min) / max(in_max - in_min, 1)
-        scaled = normalized * (out_max - out_min) + out_min
-        return scaled.astype(target_dtype)
+        self._channel_layers[channel_name] = layer
+        return layer
 
     def _generate_colormap(self, channel_info):
         c0 = (0, 0, 0)
@@ -707,30 +819,43 @@ class UnifiedMosaicWidget(QWidget):
     def _on_double_click(self, layer, event):
         """Handle double-click for navigation."""
         coords = layer.world_to_data(event.position)
-        if coords is None:
+        layout = self._layout
+        if coords is None or layout is None:
             return
-        y, x = int(coords[-2]), int(coords[-1])
+        # On a pyramid layer these are level-0 pixels of the canvas, whatever level is on screen.
+        y, x = int(math.floor(coords[-2])), int(math.floor(coords[-1]))
 
-        if self.mode == DisplayMode.MOSAIC:
-            if self.viewer_pixel_size_mm and self.top_left_coordinate:
-                x_mm = self.top_left_coordinate[1] + x * self.viewer_pixel_size_mm
-                y_mm = self.top_left_coordinate[0] + y * self.viewer_pixel_size_mm
-                self.signal_coordinates_clicked.emit(x_mm, y_mm)
+        if isinstance(layout, FullLayout):
+            if self.mode != DisplayMode.MOSAIC:
+                return  # Plate View was asked for: a click is not a stage position
+            row, col = layout.origin[0] + y, layout.origin[1] + x
+            bounds = self._data_bounds()
+            # The canvas is padded past the tiles to an aligned size: a click there is not a stage position
+            # anyone imaged, and must not move the stage.
+            if bounds is None or not (bounds[0] <= row < bounds[1] and bounds[2] <= col < bounds[3]):
+                return
+            self.signal_coordinates_clicked.emit(col * self.viewer_pixel_size_mm, row * self.viewer_pixel_size_mm)
+            return
+        if not isinstance(layout, PlateLayout):
             return
 
-        if self.well_slot_shape[0] == 0 or self.well_slot_shape[1] == 0:
+        slot_h, slot_w = layout.slot_shape
+        if slot_h == 0 or slot_w == 0 or y < 0 or x < 0:
             return
-        well_row = y // self.well_slot_shape[0]
-        well_col = x // self.well_slot_shape[1]
-        if well_row < 0 or well_row >= self.num_rows or well_col < 0 or well_col >= self.num_cols:
+        well_row = y // slot_h
+        well_col = x // slot_w
+        if well_row >= layout.num_rows or well_col >= layout.num_cols:
             return
         well_id = format_well_id(well_row, well_col)
-        y_in_well = y % self.well_slot_shape[0]
-        x_in_well = x % self.well_slot_shape[1]
+        # The scan sits inside the slot's margin.
+        margin = self._plate_margin_px
+        scan_h, scan_w = slot_h - 2 * margin, slot_w - 2 * margin
+        y_in_well = min(max(y % slot_h - margin, 0), scan_h - 1)
+        x_in_well = min(max(x % slot_w - margin, 0), scan_w - 1)
         fov_ny, fov_nx = self.fov_grid_shape
         if fov_ny > 0 and fov_nx > 0:
-            fov_height = self.well_slot_shape[0] // fov_ny
-            fov_width = self.well_slot_shape[1] // fov_nx
+            fov_height = scan_h // fov_ny
+            fov_width = scan_w // fov_nx
             if fov_height > 0 and fov_width > 0:
                 fov_row = min(y_in_well // fov_height, fov_ny - 1)
                 fov_col = min(x_in_well // fov_width, fov_nx - 1)
@@ -744,7 +869,7 @@ class UnifiedMosaicWidget(QWidget):
     def _on_contrast_change(self, event):
         layer = event.source
         min_val, max_val = layer.contrast_limits
-        self.contrastManager.update_limits(layer.name, min_val, max_val)
+        self.contrastManager.update_limits(self._channel_of(layer) or layer.name, min_val, max_val)
 
     # --- Zoom limits (active in plate mode) ---
 
@@ -850,16 +975,33 @@ class UnifiedMosaicWidget(QWidget):
                 break
 
     def clearAllLayers(self):
-        """Clear all layers and reset state. Preserves the Manual ROI layer."""
-        for layer in [lyr for lyr in self.viewer.layers if lyr.name != MANUAL_ROI_LAYER]:
-            self.viewer.layers.remove(layer)
+        """Clear all layers and reset state. Preserves the Manual ROI layer.
+
+        The widget is emptied here and now. The stores are emptied on their own thread when it gets to it,
+        behind the frames handed in before; nothing of those is shown in the meantime.
+        """
+        self._clear_token = self.ingest.submit_clear()
+        self._state = None
         self.viewer_extents = None
         self.top_left_coordinate = None
+        self._full_window = None
+        self._plate_well_origins_mm = {}
+        self._plate_well_cells = {}
+        self._drop_layers()
+
+    def _drop_layers(self):
+        """This widget's half of a clear: the layers, and everything remembered about them."""
+        for layer in [lyr for lyr in self.viewer.layers if lyr.name != MANUAL_ROI_LAYER]:
+            self.viewer.layers.remove(layer)
+        self._stores.clear()
+        self._channel_layers.clear()
+        self._tops.clear()
+        self._dirty_layers.clear()
+        self._layout = None
+        self._rebuild_needed = False
+        self._plate_layout_cache = None
         self.layers_initialized = False
         self.mosaic_dtype = None
-        self._pixel_size_um = 0.0
-        self._downsample_factor = 1
-        self._plate_well_origins_mm.clear()
         self.signal_clear_viewer.emit()
 
     # --- Save (downsampled view) ---
@@ -869,19 +1011,32 @@ class UnifiedMosaicWidget(QWidget):
         Cleared (None) on acquisitions without a known path."""
         self._acquisition_save_dir = experiment_path
 
-    def save_for_timepoint(self, time_point: int) -> None:
-        """Save the canvas under the worker's per-timepoint folder. The
-        canvas is left intact: subsequent timepoints overwrite the same
-        positions, and the final view stays on screen after acquisition."""
+    def save_for_timepoint(
+        self, time_point: int, state: Optional[MosaicState] = None, save_dir: Optional[str] = None
+    ) -> None:
+        """Save the view under the worker's per-timepoint folder. The stores
+        are left intact: subsequent timepoints overwrite the same
+        positions, and the final view stays on screen after acquisition.
+
+        An acquisition marks the end of each time point in what it hands to the ingestion; the save is then
+        made here from ``state``, the mosaic exactly as it was at that mark, into ``save_dir``. Called
+        without them, on the GUI thread, it saves everything handed in so far.
+        """
         if not (control._def.SAVE_DOWNSAMPLED_OVERVIEW or control._def.SAVE_DOWNSAMPLED_WELL_IMAGES):
             return
-        if not self.layers_initialized:
+        if state is None:
+            self._catch_up()
+            state = self._state
+        if not self.layers_initialized or state is None:
             return
-        if not self._acquisition_save_dir:
+        save_dir = save_dir or self._acquisition_save_dir
+        if not save_dir:
             self._log.warning("Per-timepoint save requested but no acquisition save dir is set; skipping.")
             return
-        timepoint_dir = os.path.join(self._acquisition_save_dir, f"{time_point:0{FILE_ID_PADDING}}")
-        self._dispatch_save(os.path.join(timepoint_dir, "mosaic_view"))
+        timepoint_dir = os.path.join(save_dir, f"{time_point:0{FILE_ID_PADDING}}")
+        # Laid out as the plate only if this acquisition's tiles go in well slots. With Plate View left up
+        # for another kind of scan, the plate on screen is an earlier run's: this one is saved as Full View.
+        self._dispatch_save(os.path.join(timepoint_dir, "mosaic_view"), plate=state.latest_tile_in_plate, state=state)
 
     def _on_save_clicked(self) -> None:
         """Manual Save View button: always prompt for a save directory.
@@ -903,34 +1058,48 @@ class UnifiedMosaicWidget(QWidget):
         target_dir = os.path.join(picked, f"mosaic_view_{int(time.time())}")
         self._dispatch_save(target_dir)
 
-    def _dispatch_save(self, target_dir: str) -> None:
-        """Snapshot the current canvases + metadata on the GUI thread, then hand
-        off the actual disk writes to the save executor."""
-        snapshot = self._snapshot_for_save()
+    def _dispatch_save(self, target_dir: str, plate: bool = True, state: Optional[MosaicState] = None) -> None:
+        """Bundle a state of the mosaic (the one shown, unless given) + metadata on the GUI thread, then
+        hand off the actual disk writes to the save executor. ``plate=False`` saves the
+        Full View whichever view is shown."""
+        snapshot = self._snapshot_for_save(plate=plate, state=state)
         if snapshot is None:
             return
         self._log.info(f"Dispatching mosaic-view save → {target_dir}")
         self._save_executor.submit(self._write_save_snapshot, target_dir, snapshot)
 
-    def _snapshot_for_save(self) -> Optional[dict]:
-        """Bundle everything the worker thread needs. Copies the layer arrays
-        so subsequent acquisition tiles don't race with the writer."""
-        resolution_um = self.viewer_pixel_size_mm * 1000 if self.viewer_pixel_size_mm else None
-        if resolution_um is None:
-            self._log.warning("Save skipped: viewer_pixel_size_mm is unset.")
+    def _snapshot_for_save(self, plate: bool = True, state: Optional[MosaicState] = None) -> Optional[dict]:
+        """Bundle everything the worker thread needs, from one state of the mosaic (the one shown, unless
+        given). A state's stores are snapshots: they share the pixel blocks with the live stores, and a block
+        that a later tile writes is copied then, so the writer never races with acquisition and the GUI
+        thread copies nothing here."""
+        state = state if state is not None else self._state
+        resolution_um = state.pixel_size_mm * 1000 if state is not None and state.pixel_size_mm else None
+        if resolution_um is None or not state.channels:
+            self._log.warning("Save skipped: there is nothing in the mosaic.")
             return None
         channels = []
         for layer in self._image_layers():
-            if layer.data.ndim == 3 and layer.data.shape[2] == 3:
+            # By the layer, not its name: the user may have renamed it, and the file takes the new name.
+            store = state.channels.get(self._channel_of(layer))
+            if store is None:
+                continue
+            if store.trailing_shape:
                 # Defer RGB save support — see plan R7.
                 self._log.warning(f"Skipping RGB layer '{layer.name}' from save (not supported yet).")
                 continue
-            channels.append((layer.name, np.array(layer.data, copy=True)))
+            channels.append((layer.name, store))
         if not channels:
             self._log.warning("Save skipped: no monochrome image layers present.")
             return None
+        layout = state.plate_layout() if plate and self.mode == DisplayMode.PLATE else None
+        bounds = state.bounds
+        if layout is None and bounds is None:
+            self._log.warning("Save skipped: no tiles in the view.")
+            return None
         snapshot = {
-            "mode": self.mode.value,
+            # Named for what is written: Plate View with no plate layout has only the full view to save.
+            "mode": (DisplayMode.PLATE if layout is not None else DisplayMode.MOSAIC).value,
             "resolution_um": resolution_um,
             "channels": channels,
             "saved_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
@@ -939,62 +1108,152 @@ class UnifiedMosaicWidget(QWidget):
             # actual files describing another.
             "save_overview": bool(control._def.SAVE_DOWNSAMPLED_OVERVIEW),
             "save_per_well": bool(control._def.SAVE_DOWNSAMPLED_WELL_IMAGES),
+            "max_overview_bytes": SAVE_OVERVIEW_MAX_BYTES,
         }
-        if self.mode == DisplayMode.PLATE:
+        if layout is not None:
+            plate_config = state.plate
+            slot_shape, margin = plate_slot(plate_config, state.pixel_size_mm)
+            snapshot["layout"] = layout
             snapshot["plate"] = {
-                "num_rows": self.num_rows,
-                "num_cols": self.num_cols,
-                "well_slot_shape_px": list(self.well_slot_shape),
-                "fov_grid_shape": list(self.fov_grid_shape),
-                "well_ids": sorted(self._plate_well_ids),
-                "well_origins_mm": {k: list(v) for k, v in self._plate_well_origins_mm.items()},
+                "num_rows": plate_config.num_rows,
+                "num_cols": plate_config.num_cols,
+                "well_slot_shape_px": list(slot_shape),
+                # The first pixel of a well's slot is this far up and left of its origin.
+                "well_slot_margin_px": margin,
+                "fov_grid_shape": list(plate_config.fov_grid_shape),
+                "well_ids": sorted(plate_config.well_ids),
+                "well_origins_mm": {k: list(v) for k, v in state.well_origins_mm.items()},
             }
         else:
+            snapshot["bounds"] = bounds
+            pixel_size_mm = state.pixel_size_mm
             snapshot["full"] = {
-                "top_left_mm": list(self.top_left_coordinate) if self.top_left_coordinate else None,
-                "extents_mm": list(self.viewer_extents) if self.viewer_extents else None,
+                # Of the saved image's first pixel, and of the tiles' bounding box.
+                "top_left_mm": [bounds[0] * pixel_size_mm, bounds[2] * pixel_size_mm],
+                "extents_mm": [b * pixel_size_mm for b in bounds],
             }
         return snapshot
+
+    @staticmethod
+    def _overview_reader(snapshot: dict, level: int):
+        """(height, width, read) for the overview at a pyramid level; ``read(source, y0, y1)`` gives full-width
+        rows of one channel."""
+        layout = snapshot.get("layout")
+        if layout is not None:
+            height, width = layout.exact_shape[0] >> level, layout.exact_shape[1] >> level
+            return height, width, lambda source, y0, y1: layout.read(source, level, y0, y1, 0, width)
+        r0, r1, c0, c1 = snapshot["bounds"]
+        row, col = r0 >> level, c0 >> level
+        height, width = -(-r1 >> level) - row, -(-c1 >> level) - col
+        return height, width, lambda source, y0, y1: source.read(level, row + y0, row + y1, col, col + width)
+
+    @staticmethod
+    def _resolution_tag(resolution_um: float) -> str:
+        """'2um', '0.5um': the pixel size as it appears in the saved file names."""
+        return f"{resolution_um:g}um"
+
+    @staticmethod
+    def _write_tiff_strips(
+        path: str, sources, height: int, width: int, read, dtype, resolution_um: float, names, ome=None, extra=None
+    ) -> int:
+        """Write a (channel, y, x) TIFF a strip at a time, each strip read when it is needed: the file is the
+        size of the canvas, and this way memory is not. ``read(source, y0, y1)`` gives full-width rows of one
+        channel. The file appears under its name only once it is complete."""
+        nbytes = len(sources) * height * width * dtype.itemsize
+        rows_per_strip = int(max(1, min(height, SAVE_STRIP_BYTES // max(1, width * dtype.itemsize))))
+
+        def strips():
+            for source in sources:
+                for y in range(0, height, rows_per_strip):
+                    yield read(source, y, min(height, y + rows_per_strip))
+
+        partial = path + ".partial"
+        tifffile.imwrite(
+            partial,
+            strips(),
+            shape=(len(sources), height, width),
+            dtype=dtype,
+            rowsperstrip=rows_per_strip,
+            photometric="minisblack",
+            metadata={
+                "axes": "CYX",
+                "PhysicalSizeX": resolution_um,
+                "PhysicalSizeXUnit": "µm",
+                "PhysicalSizeY": resolution_um,
+                "PhysicalSizeYUnit": "µm",
+                "Channel": {"Name": list(names)},
+                **(extra or {}),
+            },
+            bigtiff=nbytes > 2_000_000_000,
+            ome=ome,
+        )
+        os.replace(partial, path)
+        return nbytes
 
     def _write_save_snapshot(self, target_dir: str, snapshot: dict) -> None:
         """Worker-thread entrypoint. Writes whichever outputs are enabled by
         SAVE_DOWNSAMPLED_OVERVIEW / SAVE_DOWNSAMPLED_WELL_IMAGES. Always writes
-        the JSON sidecar so consumers know what (if anything) was produced."""
+        the YAML sidecar so consumers know what (if anything) was produced."""
         try:
             ensure_directory_exists(target_dir)
             mode = snapshot["mode"]
-            resolution_um = snapshot["resolution_um"]
-            res_tag = f"{int(round(resolution_um))}um"
             channels = snapshot["channels"]
             channel_names = [name for name, _ in channels]
-            sidecar = {k: v for k, v in snapshot.items() if k != "channels"}
+            sources = [source for _, source in channels]
+            dtype = sources[0].dtype
+            sidecar = {
+                k: v for k, v in snapshot.items() if k not in ("channels", "layout", "bounds", "max_overview_bytes")
+            }
             sidecar["channel_names"] = channel_names
 
             save_overview = snapshot["save_overview"]
             save_per_well = snapshot["save_per_well"] and mode == DisplayMode.PLATE.value
+            # ``resolution_um`` in the sidecar is the mosaic's own pixel size: plate geometry given in pixels
+            # and the per-well files are at it. The overview has its own, below.
+            base_um = snapshot["resolution_um"]
+            res_tag = self._resolution_tag(base_um)
 
             if save_overview:
-                stack = np.stack([data for _, data in channels], axis=0)  # (C, H, W)
+                # The overview is the whole canvas, empty parts included. Too large, it is written from a
+                # coarser level of the pyramid.
+                level = 0
+                height, width, read = self._overview_reader(snapshot, level)
+                while (
+                    len(channels) * height * width * dtype.itemsize > snapshot["max_overview_bytes"]
+                    and level < sources[0].num_levels - 1
+                    and min(height, width) > 1
+                ):
+                    level += 1
+                    height, width, read = self._overview_reader(snapshot, level)
+                overview_um = base_um * (1 << level)
+                res_tag = self._resolution_tag(overview_um)
                 whole_path = os.path.join(target_dir, f"mosaic_{mode}_{res_tag}.ome.tiff")
-                tifffile.imwrite(
-                    whole_path,
-                    stack,
-                    photometric="minisblack",
-                    metadata={
-                        "axes": "CYX",
-                        "PhysicalSizeX": resolution_um,
-                        "PhysicalSizeXUnit": "µm",
-                        "PhysicalSizeY": resolution_um,
-                        "PhysicalSizeYUnit": "µm",
-                        "Channel": {"Name": channel_names},
-                    },
-                    bigtiff=stack.nbytes > 2_000_000_000,
+                nbytes = self._write_tiff_strips(
+                    whole_path, sources, height, width, read, dtype, overview_um, channel_names, ome=True
                 )
                 sidecar["whole_view_file"] = os.path.basename(whole_path)
-                self._log.info(f"Saved whole view: {whole_path} ({stack.shape}, {stack.nbytes/1e6:.1f} MB)")
+                sidecar["overview"] = {
+                    "resolution_um": overview_um,
+                    # Pixel (y, x) of the overview is the mean of the 2**level square of mosaic pixels at
+                    # (y, x) << level. In a plate overview, slot (row, col) starts at
+                    # (row * slot height) >> level, (col * slot width) >> level.
+                    "pyramid_level": level,
+                    "shape_px": [height, width],
+                }
+                if "bounds" in snapshot:
+                    bounds = snapshot["bounds"]
+                    sidecar["overview"]["top_left_mm"] = [
+                        ((bounds[0] >> level) << level) * base_um / 1000,
+                        ((bounds[2] >> level) << level) * base_um / 1000,
+                    ]
+                self._log.info(
+                    f"Saved whole view: {whole_path} ({(len(channels), height, width)}, {nbytes/1e6:.1f} MB"
+                    + (f", pyramid level {level}" if level else "")
+                    + ")"
+                )
 
             if save_per_well:
-                self._write_per_well_tiffs(target_dir, snapshot, res_tag)
+                self._write_per_well_tiffs(target_dir, snapshot)
                 sidecar["per_well_dir"] = "wells"
 
             with open(os.path.join(target_dir, f"mosaic_{mode}_{res_tag}.yaml"), "w") as f:
@@ -1004,55 +1263,68 @@ class UnifiedMosaicWidget(QWidget):
         finally:
             self.signal_view_saved.emit(target_dir)
 
-    def _write_per_well_tiffs(self, target_dir: str, snapshot: dict, res_tag: str) -> None:
-        """Plate-mode helper: crop each well's slot from the channel stack and
-        write one multi-channel TIFF per well."""
+    def _write_per_well_tiffs(self, target_dir: str, snapshot: dict) -> None:
+        """Plate-mode helper: read each well's slot from every channel and
+        write one multi-channel TIFF per well, at full resolution."""
         plate = snapshot.get("plate") or {}
-        slot_h, slot_w = plate.get("well_slot_shape_px", (0, 0))
+        layout = snapshot["layout"]
+        slot_h, slot_w = layout.slot_shape
         if slot_h == 0 or slot_w == 0:
             return
+        res_tag = self._resolution_tag(snapshot["resolution_um"])
         wells_dir = os.path.join(target_dir, "wells")
         ensure_directory_exists(wells_dir)
+        channel_names = [name for name, _ in snapshot["channels"]]
+        sources = [source for _, source in snapshot["channels"]]
+        written = 0
         for well_id in plate.get("well_ids", []):
             try:
                 row, col = parse_well_id(well_id)
             except (ValueError, TypeError):
                 self._log.warning(f"Skipping per-well save for unparseable well_id '{well_id}'")
                 continue
-            crops = []
-            for _, data in snapshot["channels"]:
-                y_start = row * slot_h
-                x_start = col * slot_w
-                crop = data[y_start : y_start + slot_h, x_start : x_start + slot_w]
-                if crop.size == 0:
-                    crop = None
-                    break
-                crops.append(crop)
-            if not crops or any(c is None for c in crops):
+            if not (0 <= row < layout.num_rows and 0 <= col < layout.num_cols):
                 continue
-            stack = np.stack(crops, axis=0)
-            path = os.path.join(wells_dir, f"{well_id}_{res_tag}.tiff")
-            tifffile.imwrite(
-                path,
-                stack,
-                photometric="minisblack",
-                metadata={
-                    "axes": "CYX",
-                    "PhysicalSizeX": snapshot["resolution_um"],
-                    "PhysicalSizeXUnit": "µm",
-                    "PhysicalSizeY": snapshot["resolution_um"],
-                    "PhysicalSizeYUnit": "µm",
-                    "Channel": {"Name": [name for name, _ in snapshot["channels"]]},
-                    "well_id": well_id,
-                },
+            y_start = row * slot_h
+            x_start = col * slot_w
+
+            def read(source, y0, y1, y_start=y_start, x_start=x_start):
+                return layout.read(source, 0, y_start + y0, y_start + y1, x_start, x_start + slot_w)
+
+            self._write_tiff_strips(
+                os.path.join(wells_dir, f"{well_id}_{res_tag}.tiff"),
+                sources,
+                slot_h,
+                slot_w,
+                read,
+                sources[0].dtype,
+                snapshot["resolution_um"],
+                channel_names,
+                extra={"well_id": well_id},
             )
-        self._log.info(f"Saved {len(plate.get('well_ids', []))} per-well TIFFs → {wells_dir}")
+            written += 1
+        self._log.info(f"Saved {written} per-well TIFFs → {wells_dir}")
+
+    def shutdown(self) -> None:
+        """Stop redrawing, bring in what an acquisition handed over, and let the saves finish: the ones in
+        flight, and the one of a time point that ended just now. The application exits through os._exit,
+        which would cut a TIFF off mid-write. Safe to call more than once."""
+        self._display_timer.stop()
+        if not self._shut_down:
+            self.ingest.set_listener(None)
+            self.ingest.stop()
+            # A time point's end that the event loop had not delivered yet. Nothing is drawn any more.
+            _, _, markers = self.ingest.take()
+            for payload, marker_state in markers:
+                try:
+                    self._on_marker(payload, marker_state)
+                except Exception:
+                    self._log.exception("Could not save the mosaic of a time point at shutdown.")
+            self._shut_down = True
+        self._save_executor.shutdown(wait=True, cancel_futures=False)
 
     def closeEvent(self, event):  # noqa: N802 (Qt naming)
-        """Wait for in-flight saves before Qt destroys us — otherwise a TIFF
-        write that's mid-flush would be truncated when the app exits via
-        os._exit (see CLAUDE.md on shutdown order)."""
-        self._save_executor.shutdown(wait=True, cancel_futures=False)
+        self.shutdown()
         super().closeEvent(event)
 
     def resetView(self):
@@ -1061,6 +1333,8 @@ class UnifiedMosaicWidget(QWidget):
     def get_screenshot(self):
         """Return RGB screenshot of the current view."""
         try:
+            if self.isVisible():
+                self._sync_display()  # tiles that are still waiting for the next redraw
             return self.viewer.screenshot(canvas_only=True)
         except Exception as e:
             self._log.warning(f"Screenshot failed: {e}")

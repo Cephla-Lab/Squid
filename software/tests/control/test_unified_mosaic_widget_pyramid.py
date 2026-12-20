@@ -1,0 +1,952 @@
+"""The mosaic view as a pyramid over sparse tile stores: both views on one pixel grid, a redraw that costs the
+screen and not the scanned area, and saving from the stores."""
+
+import os
+import types
+
+import numpy as np
+import pytest
+import tifffile
+import yaml
+
+import control._def
+import control.widgets_mosaic as widgets_mosaic
+from control.core.mosaic_tile_store import TOP_LEVEL_MAX_PX, FullLayout, LazyLevel, PlateLayout
+from control.core.multi_point_utils import MosaicTileUpdate, PlateViewInit
+from control.widgets_mosaic import MANUAL_ROI_LAYER, PLATE_BOUNDARIES_LAYER, DisplayMode, UnifiedMosaicWidget
+
+PX_MM = 0.002  # the target pixel size in these tests
+TILE = 100  # tile side in pixels: 0.2 mm
+
+
+class _Objective:
+    def get_pixel_size_factor(self):
+        return 2.0  # with the camera below: 2 um per pixel, the target, so tiles are stored as they come
+
+
+class _Camera:
+    def get_pixel_size_binned_um(self):
+        return 1.0
+
+
+class _Contrast:
+    def get_scaled_limits(self, name, dtype):
+        return (0, 4000)
+
+    def update_limits(self, *args, **kwargs):
+        pass
+
+
+def _tile(value, shape=(TILE, TILE), dtype=np.uint16):
+    return np.full(shape, value, dtype=dtype)
+
+
+def _update(image, x_mm, y_mm, channel="BF", **extra):
+    return MosaicTileUpdate(image=image, x_mm=x_mm, y_mm=y_mm, channel_name=channel, **extra)
+
+
+@pytest.fixture
+def widget(qtbot, monkeypatch, tmp_path):
+    monkeypatch.setattr(control._def, "MOSAIC_VIEW_TARGET_PIXEL_SIZE_UM", 2.0)
+    monkeypatch.setattr(control._def, "SAVE_DOWNSAMPLED_OVERVIEW", True)
+    monkeypatch.setattr(control._def, "SAVE_DOWNSAMPLED_WELL_IMAGES", True)
+    monkeypatch.setattr(widgets_mosaic, "LAST_VIEW_MODE_CACHE", str(tmp_path / "last_view_mode.yaml"))
+    w = UnifiedMosaicWidget(_Objective(), _Camera(), _Contrast())
+    qtbot.addWidget(w)
+    w.mode = DisplayMode.MOSAIC
+    w._sync_mode_buttons()
+    return w
+
+
+# Two wells of a 2 x 3 plate, each scanned as 2 x 2 FOVs of 0.2 mm. A1's scan starts at (10, 10) mm, B3's at
+# (28, 19) mm.
+WELLS = {"A1": (0, 0, 10.0, 10.0), "B3": (1, 2, 28.0, 19.0)}
+SLOT = 200 + 2 * 5  # 0.4 mm at 2 um, plus the 10 um margin on each side
+
+
+def _plate_init(well_ids=("A1", "B3"), slot_mm=(0.4, 0.4), fov_grid=(2, 2), origins=None):
+    return PlateViewInit(
+        num_rows=2,
+        num_cols=3,
+        well_slot_shape=(200, 200),
+        fov_grid_shape=fov_grid,
+        well_ids=list(well_ids),
+        well_slot_size_mm=slot_mm,
+        well_origins_mm=origins,
+    )
+
+
+def _scan_wells(w, channel="BF", scale=1, shift_mm=0.0):
+    """Send the 2 x 2 FOVs of each well; every FOV has its own value. ``shift_mm`` moves the plate on the stage."""
+    value = 0
+    for well_id, (row, col, x0, y0) in WELLS.items():
+        x0, y0 = x0 + shift_mm, y0 + shift_mm
+        for fy in range(2):
+            for fx in range(2):
+                value += 100
+                w.updateTile(
+                    _update(
+                        _tile(value * scale),
+                        x0 + 0.1 + fx * 0.2,
+                        y0 + 0.1 + fy * 0.2,
+                        channel,
+                        well_id=well_id,
+                        well_row=row,
+                        well_col=col,
+                        well_origin_mm=(x0, y0),
+                    )
+                )
+
+
+def _top(widget, channel="BF"):
+    """The coarsest level the channel's layer holds: what is on screen with the whole canvas in view."""
+    return np.asarray(widget.viewer.layers[channel].data[-1])
+
+
+def _expected_plate_canvas(scale=1):
+    canvas = np.zeros((2 * SLOT, 3 * SLOT), np.uint16)
+    value = 0
+    for row, col, _, _ in WELLS.values():
+        for fy in range(2):
+            for fx in range(2):
+                value += 100
+                y, x = row * SLOT + 5 + fy * TILE, col * SLOT + 5 + fx * TILE
+                canvas[y : y + TILE, x : x + TILE] = value * scale
+    return canvas
+
+
+class TestOnePixelGridForBothViews:
+    def test_plate_view_packs_each_well_into_its_slot(self, widget):
+        widget.mode = DisplayMode.PLATE
+        widget.setPlateLayout(_plate_init())
+        _scan_wells(widget)
+        assert widget.well_slot_shape == (SLOT, SLOT)
+        np.testing.assert_array_equal(widget.canvas_array("BF"), _expected_plate_canvas())
+
+    def test_switching_views_keeps_the_image(self, widget, monkeypatch):
+        asked = []
+        monkeypatch.setattr(widgets_mosaic.QMessageBox, "question", lambda *a, **k: asked.append(a))
+        modes = []
+        widget.signal_mode_changed.connect(modes.append)
+        cleared = []
+        widget.signal_clear_viewer.connect(lambda: cleared.append(True))
+
+        widget.mode = DisplayMode.PLATE
+        widget.setPlateLayout(_plate_init())
+        _scan_wells(widget)
+        widget._sync_display()
+        plate = widget.canvas_array("BF")
+
+        widget._switch_mode(DisplayMode.MOSAIC)
+        widget._sync_display()
+        # Full View: the same tiles, now at their stage positions. A1 starts at (10, 10) mm, B3 at (28, 19) mm.
+        full = widget.canvas_array("BF")
+        assert full.shape == (int(9.4 / PX_MM), int(18.4 / PX_MM))
+        np.testing.assert_array_equal(full[:200, :200], plate[5:205, 5:205])
+        np.testing.assert_array_equal(full[-200:, -200:], plate[SLOT + 5 : SLOT + 205, 2 * SLOT + 5 : 2 * SLOT + 205])
+        assert np.count_nonzero(full) == np.count_nonzero(plate)
+        assert isinstance(widget._layout, FullLayout)
+        assert PLATE_BOUNDARIES_LAYER not in widget.viewer.layers
+
+        widget._switch_mode(DisplayMode.PLATE)
+        widget._sync_display()
+        np.testing.assert_array_equal(widget.canvas_array("BF"), plate)
+        assert isinstance(widget._layout, PlateLayout)
+        assert PLATE_BOUNDARIES_LAYER in widget.viewer.layers
+
+        assert asked == [] and cleared == []  # nothing is lost, so nothing to confirm
+        assert modes == [DisplayMode.MOSAIC, DisplayMode.PLATE]
+
+    def test_tiles_received_in_full_view_show_in_plate_view(self, widget):
+        widget.setPlateLayout(_plate_init())
+        _scan_wells(widget)  # in Full View
+        widget._switch_mode(DisplayMode.PLATE)
+        np.testing.assert_array_equal(widget.canvas_array("BF"), _expected_plate_canvas())
+
+    def test_a_tile_with_no_well_is_kept_for_full_view(self, widget):
+        widget.mode = DisplayMode.PLATE
+        widget.setPlateLayout(_plate_init())
+        widget.updateTile(_update(_tile(700), 5.0, 5.0))  # not a plate scan: no well origin
+        assert np.count_nonzero(widget.canvas_array("BF")) == 0  # no slot shows it
+        widget._switch_mode(DisplayMode.MOSAIC)
+        assert np.all(widget.canvas_array("BF") == 700)
+
+    def test_a_tile_read_back_a_few_microns_off_stays_whole_in_its_slot(self, widget):
+        widget.mode = DisplayMode.PLATE
+        widget.setPlateLayout(_plate_init())
+        row, col, x0, y0 = WELLS["A1"]
+        # The first FOV of the well, with the stage read back 6 um up and left of the planned position.
+        widget.updateTile(
+            _update(_tile(900), x0 + 0.1 - 0.006, y0 + 0.1 - 0.006, well_id="A1", well_origin_mm=(x0, y0))
+        )
+        assert np.count_nonzero(widget.canvas_array("BF")) == TILE * TILE
+
+    def test_a_new_plate_layout_clears_the_view_and_the_same_layout_keeps_it(self, widget):
+        widget.mode = DisplayMode.PLATE
+        widget.setPlateLayout(_plate_init())
+        _scan_wells(widget)
+        widget._sync_display()
+        layer = widget.viewer.layers["BF"]
+        layer.visible = False
+
+        widget.setPlateLayout(_plate_init())  # the same scan again
+        np.testing.assert_array_equal(widget.canvas_array("BF"), _expected_plate_canvas())
+
+        widget.setPlateLayout(_plate_init(well_ids=("A1",)))  # other wells
+        assert np.count_nonzero(widget.canvas_array("BF")) == 0
+        widget._sync_display()
+        assert widget.viewer.layers["BF"] is layer and layer.visible is False  # the layer and its settings stay
+        assert np.count_nonzero(np.asarray(layer.data[-1])) == 0
+        assert widget.layers_initialized
+
+        # The next run fills the view again.
+        _scan_wells(widget, scale=2)
+        np.testing.assert_array_equal(widget.canvas_array("BF"), _expected_plate_canvas(scale=2))
+
+    def test_a_rerun_of_the_same_well_on_a_new_layout_does_not_show_the_old_run(self, widget):
+        """Only the FOV grid differs, and the first tile of the new run arrives before a redraw: the layers then
+        go from one layout to an equal one, and must still lose the old run's pixels at every level."""
+        widget.mode = DisplayMode.PLATE
+        widget.setPlateLayout(_plate_init(well_ids=("A1",)))
+        row, col, x0, y0 = WELLS["A1"]
+        for fx, fy in ((0, 0), (1, 0), (0, 1), (1, 1)):
+            widget.updateTile(
+                _update(_tile(1000), x0 + 0.1 + fx * 0.2, y0 + 0.1 + fy * 0.2, well_id="A1", well_origin_mm=(x0, y0))
+            )
+        widget._sync_display()
+        layout = widget._layout
+        lit = np.count_nonzero(_top(widget))
+
+        widget.setPlateLayout(_plate_init(well_ids=("A1",), fov_grid=(1, 1)))
+        widget.updateTile(_update(_tile(2000), x0 + 0.1, y0 + 0.1, well_id="A1", well_origin_mm=(x0, y0)))
+        assert widget._target_layout() == layout  # the layout on screen is already the one called for
+        widget._sync_display()
+        top = _top(widget)
+        assert 0 < np.count_nonzero(top) < lit and set(np.unique(top)) == {0, 2000}
+        assert np.count_nonzero(widget.canvas_array("BF")) == TILE * TILE
+
+    def test_a_rerun_of_two_wells_between_two_redraws_shows_both(self, widget):
+        """The first well's tile arrives while the layout called for has only that well, the second brings it
+        back to the layout on screen: the first must not be lost from the level on screen."""
+        widget.mode = DisplayMode.PLATE
+        widget.setPlateLayout(_plate_init())
+        _scan_wells(widget)
+        widget._sync_display()
+        layout = widget._layout
+
+        widget.setPlateLayout(_plate_init(fov_grid=(1, 1)))  # same wells, same slots, another FOV grid
+        _scan_wells(widget, scale=10)
+        assert widget._target_layout() == layout
+        widget._sync_display()
+        top = _top(widget)
+        height, width = layout.level_shape(layout.top_level)
+        np.testing.assert_array_equal(top, layout.read(widget._stores["BF"], layout.top_level, 0, height, 0, width))
+        assert set(np.unique(top)) >= {1000, 8000} and 100 not in np.unique(top)
+
+    def test_a_tile_that_arrives_during_a_round_trip_through_the_other_view_shows(self, widget):
+        widget.setPlateLayout(_plate_init())
+        _scan_wells(widget)
+        widget._sync_display()
+        layout = widget._layout
+        widget._set_mode(DisplayMode.PLATE)
+        row, col, x0, y0 = WELLS["A1"]
+        widget.updateTile(_update(_tile(4000), x0 + 0.1, y0 + 0.1, well_id="A1", well_origin_mm=(x0, y0)))
+        widget._set_mode(DisplayMode.MOSAIC)
+        assert widget._target_layout() == layout
+        widget._sync_display()
+        assert 4000 in np.unique(_top(widget))
+
+    def test_wells_scanned_somewhere_else_on_the_stage_replace_the_earlier_scan(self, widget):
+        """The same wells, slots and FOV grid after the plate was recalibrated by 1 mm."""
+        origins = {well: (x0, y0) for well, (_, _, x0, y0) in WELLS.items()}
+        widget.mode = DisplayMode.PLATE
+        widget.setPlateLayout(_plate_init(origins=origins))
+        row, col, x0, y0 = WELLS["A1"]
+        widget.updateTile(_update(_tile(1), x0 + 0.1, y0 + 0.1, well_id="A1", well_origin_mm=(x0, y0)))
+        # With the first tile the whole plate is laid out, and it does not change as wells come in.
+        layout = widget._target_layout()
+        assert len(layout.wells) == 2
+        _scan_wells(widget)
+        assert widget._target_layout() == layout
+        widget._sync_display()
+        np.testing.assert_array_equal(widget.canvas_array("BF"), _expected_plate_canvas())
+        widget.setPlateLayout(_plate_init(origins=origins))  # the same plate again
+        np.testing.assert_array_equal(widget.canvas_array("BF"), _expected_plate_canvas())
+
+        moved = {well: (x0 + 1.0, y0 + 1.0) for well, (x0, y0) in origins.items()}
+        widget.setPlateLayout(_plate_init(origins=moved))
+        assert np.count_nonzero(widget.canvas_array("BF")) == 0  # before the first tile of the new run
+        _scan_wells(widget, scale=3, shift_mm=1.0)
+        widget._sync_display()
+        np.testing.assert_array_equal(widget.canvas_array("BF"), _expected_plate_canvas(scale=3))
+        assert widget._snapshot_for_save()["plate"]["well_origins_mm"] == {k: list(v) for k, v in moved.items()}
+        assert widget.viewer_extents == pytest.approx(
+            [11.0, 20.4, 11.0, 29.4]
+        )  # y and x: nothing left of the old place
+
+    def test_a_well_that_moved_with_no_plate_layout_to_say_so(self, widget):
+        widget.mode = DisplayMode.PLATE
+        widget.setPlateLayout(_plate_init())
+        _scan_wells(widget)
+        widget.setPlateLayout(_plate_init())
+        _scan_wells(widget, scale=3, shift_mm=1.0)
+        widget._sync_display()
+        np.testing.assert_array_equal(widget.canvas_array("BF"), _expected_plate_canvas(scale=3))
+        np.testing.assert_array_equal(_top(widget).max(), 2400)
+
+    def test_plate_view_with_no_plate_layout_shows_nothing_and_moves_nothing(self, widget):
+        widget.mode = DisplayMode.PLATE
+        widget.updateTile(_update(_tile(3000), 0.05, 0.05))  # over the stage's own origin
+        widget._sync_display()
+        assert not _top(widget).any()
+        clicks = []
+        widget.signal_coordinates_clicked.connect(lambda x, y: clicks.append((x, y)))
+        widget.signal_well_fov_clicked.connect(lambda well, fov: clicks.append((well, fov)))
+        layer = TestDoubleClick._Layer((0.5, 0.5))
+        widget._on_double_click(layer, types.SimpleNamespace(position=None))
+        assert clicks == []
+        widget._set_mode(DisplayMode.MOSAIC)
+        widget._sync_display()
+        assert _top(widget).any()  # the tile was kept for Full View
+
+    def test_odd_sized_tiles_one_tile_apart_meet_exactly(self, widget):
+        for i, x_mm in enumerate((0.200, 0.402, 0.604)):
+            widget.updateTile(_update(_tile(100 * (i + 1), shape=(101, 101)), x_mm, 0.2))
+        canvas = widget.canvas_array("BF")
+        assert canvas.shape == (101, 303)
+        np.testing.assert_array_equal(canvas[0], np.repeat([100, 200, 300], 101))
+
+    def test_the_slot_follows_the_pixel_size(self, widget, monkeypatch):
+        widget.setPlateLayout(_plate_init())
+        assert widget.well_slot_shape == (SLOT, SLOT)
+        monkeypatch.setattr(control._def, "MOSAIC_VIEW_TARGET_PIXEL_SIZE_UM", 4.0)
+        widget.updateTile(_update(_tile(100), 10.0, 10.0))
+        assert widget.viewer_pixel_size_mm == pytest.approx(0.004)
+        assert widget.well_slot_shape == (100 + 2 * 3, 100 + 2 * 3)
+
+
+class TestFullViewCanvas:
+    def test_growth_keeps_every_tile_where_it_is_on_the_stage(self, widget):
+        widget.updateTile(_update(_tile(100), 10.0, 10.0))
+        widget._sync_display()
+        first_origin = list(widget.top_left_coordinate)
+        widget.updateTile(_update(_tile(200), 6.0, 7.0))  # up and to the left: the origin moves
+        widget.updateTile(_update(_tile(300), 14.0, 12.0))
+        widget._sync_display()
+
+        canvas = widget.canvas_array("BF")
+        assert canvas.shape == (int(5.2 / PX_MM), int(8.2 / PX_MM))
+        assert np.all(canvas[1500:1600, 2000:2100] == 100)
+        assert np.all(canvas[:100, :100] == 200)
+        assert np.all(canvas[-100:, -100:] == 300)
+        assert np.count_nonzero(canvas) == 3 * TILE * TILE
+        assert widget.viewer_extents == pytest.approx([6.9, 12.1, 5.9, 14.1])
+        assert widget.top_left_coordinate != first_origin
+        assert widget.top_left_coordinate[0] <= 6.9 and widget.top_left_coordinate[1] <= 5.9
+
+    def test_layers_are_pyramids_read_on_demand(self, widget):
+        widget.updateTile(_update(_tile(100), 2.0, 2.0))
+        before = LazyLevel.pixels_read
+        # 90 x 60 mm apart: a 45 000 x 30 000 px canvas, wider than any single texture.
+        widget.updateTile(_update(_tile(200), 92.0, 62.0))
+        widget.updateTile(_update(_tile(300), 92.0, 62.0, channel="Fluorescence 488 nm Ex"))
+        widget._sync_display()
+
+        for name in ("BF", "Fluorescence 488 nm Ex"):
+            layer = widget.viewer.layers[name]
+            assert layer.multiscale
+            levels = layer.data
+            assert len(levels) == widget._layout.top_level + 1
+            assert tuple(levels[0].shape) == widget._layout.shape and max(levels[0].shape) > 45_000
+            # Each level is exactly half the one below, down to a small real array at the top.
+            for lower, upper in zip(levels[:-1], levels[1:]):
+                assert (lower.shape[0] // 2, lower.shape[1] // 2) == tuple(upper.shape)
+            assert isinstance(np.asarray(levels[-1]), np.ndarray) and max(levels[-1].shape) <= TOP_LEVEL_MAX_PX + 1
+            assert np.count_nonzero(np.asarray(levels[-1])) > 0
+        # Nothing read a fine level whole: that would be 1.35 gigapixels.
+        assert LazyLevel.pixels_read - before < 20e6
+        # And the stores hold the tiles, not the canvas.
+        assert sum(store.nbytes for store in widget._stores.values()) < 30e6
+
+    def test_a_hidden_channel_does_not_keep_the_view_fitted_to_the_old_canvas(self, widget):
+        widget.setPlateLayout(_plate_init())
+        _scan_wells(widget)
+        _scan_wells(widget, channel="Fluorescence 488 nm Ex")
+        widget._sync_display()
+        full = widget.viewer.layers.extent.world[1] - widget.viewer.layers.extent.world[0]
+        widget.viewer.layers["Fluorescence 488 nm Ex"].visible = False
+
+        widget._set_mode(DisplayMode.PLATE)
+        widget._sync_display()
+        world = widget.viewer.layers.extent.world
+        plate = np.array(widget._layout.shape) * PX_MM * 1000  # um
+        assert np.all(plate < full[-2:] / 5)
+        np.testing.assert_allclose((world[1] - world[0])[-2:], plate, rtol=0.02)
+
+    def test_a_renamed_layer_is_still_its_channel(self, widget, qtbot, tmp_path):
+        widget.updateTile(_update(_tile(100), 10.0, 10.0, channel="Fluorescence 488 nm Ex"))
+        widget._sync_display()
+        layer = widget.viewer.layers["Fluorescence 488 nm Ex"]
+        layer.name = "GFP"
+        widget.updateTile(_update(_tile(700), 10.0, 10.0, channel="Fluorescence 488 nm Ex"))
+        widget._sync_display()
+        assert [lyr.name for lyr in widget.viewer.layers] == ["GFP"]
+        assert np.asarray(layer.data[-1]).max() == 700
+
+        target = str(tmp_path / "view")
+        with qtbot.waitSignal(widget.signal_view_saved, timeout=20000):
+            widget._dispatch_save(target)
+        with tifffile.TiffFile(os.path.join(target, "mosaic_mosaic_2um.ome.tiff")) as tif:
+            assert 'Name="GFP"' in tif.ome_metadata
+            assert tif.asarray().max() == 700
+
+    def test_a_layer_the_user_removed_comes_back_with_the_next_tile(self, widget):
+        widget.updateTile(_update(_tile(100), 10.0, 10.0))
+        widget._sync_display()
+        widget.viewer.layers.remove(widget.viewer.layers["BF"])
+        widget.updateTile(_update(_tile(700), 10.2, 10.0))
+        widget._sync_display()
+        assert set(np.unique(_top(widget))) >= {100, 700}
+
+    def test_the_resolution_level_cannot_be_pinned(self, widget):
+        widget.updateTile(_update(_tile(100), 2.0, 2.0))
+        widget.updateTile(_update(_tile(200), 92.0, 62.0))
+        widget._sync_display()
+        layer = widget.viewer.layers["BF"]
+        before = LazyLevel.pixels_read
+        layer.locked_data_level = 0  # what the layer controls' resolution box does
+        assert layer.locked_data_level is None
+        assert LazyLevel.pixels_read == before
+
+    def test_the_top_level_follows_each_tile(self, widget):
+        widget.updateTile(_update(_tile(100), 2.0, 2.0))
+        widget.updateTile(_update(_tile(100), 22.0, 12.0))
+        widget._sync_display()
+        layout = widget._layout
+        top = np.asarray(widget.viewer.layers["BF"].data[-1])
+        lit = np.count_nonzero(top)
+        widget.updateTile(_update(_tile(3000), 12.0, 7.0))  # inside the canvas: no new layout
+        assert widget._layout is layout and widget._dirty_layers == {"BF"}
+        assert np.count_nonzero(top) > lit and top.max() == 3000  # the very array napari holds
+        widget._sync_display()
+        assert widget._dirty_layers == set()
+
+    def test_rgb_tiles(self, widget):
+        image = np.zeros((TILE, TILE, 3), np.uint8)
+        image[..., 0], image[..., 1], image[..., 2] = 200, 100, 50
+        widget.updateTile(_update(image, 10.0, 10.0, channel="BF LED matrix full_RGB"))
+        widget.updateTile(_update(image, 10.4, 10.0, channel="BF LED matrix full_RGB"))
+        widget._sync_display()
+        layer = widget.viewer.layers["BF LED matrix full_RGB"]
+        assert layer.rgb and layer.multiscale
+        canvas = widget.canvas_array("BF LED matrix full_RGB")
+        assert canvas.shape == (TILE, 3 * TILE, 3)
+        np.testing.assert_array_equal(canvas[50, 50], [200, 100, 50])
+        np.testing.assert_array_equal(canvas[50, 150], [0, 0, 0])
+
+    def test_later_tiles_are_converted_to_the_first_dtype(self, widget):
+        widget.updateTile(_update(_tile(100, dtype=np.uint16), 10.0, 10.0))
+        widget.updateTile(_update(_tile(255, dtype=np.uint8), 10.4, 10.0))
+        canvas = widget.canvas_array("BF")
+        assert canvas.dtype == np.uint16 and canvas[50, 250] == 65535
+
+    def test_clear_drops_everything(self, widget):
+        widget.updateTile(_update(_tile(100), 10.0, 10.0))
+        widget._sync_display()
+        widget.clearAllLayers()
+        assert widget._stores == {} and widget._layout is None and not widget.layers_initialized
+        assert len(widget.viewer.layers) == 0
+        widget.updateTile(_update(_tile(100), 3.0, 3.0))
+        assert widget.canvas_array("BF").shape == (TILE, TILE)
+
+
+class TestDoubleClick:
+    class _Layer:
+        def __init__(self, coords):
+            self._coords = coords
+
+        def world_to_data(self, position):
+            return self._coords
+
+    def test_full_view_gives_the_stage_position_and_ignores_the_padding(self, widget):
+        widget.updateTile(_update(_tile(100), 10.0, 10.0))
+        widget.updateTile(_update(_tile(100), 12.05, 11.03))  # an odd size: the canvas is padded to an even one
+        widget._sync_display()
+        clicks = []
+        widget.signal_coordinates_clicked.connect(lambda x, y: clicks.append((x, y)))
+        origin = widget._layout.origin
+
+        y, x = 4950 + 20 - origin[0], 4950 + 30 - origin[1]  # 20 px down, 30 px right of the first tile's corner
+        widget._on_double_click(self._Layer((y + 0.4, x + 0.6)), types.SimpleNamespace(position=None))
+        assert clicks == [pytest.approx((4980 * PX_MM, 4970 * PX_MM))]
+
+        bounds = widget._data_bounds()
+        padded = (widget._layout.shape[0] - 1, widget._layout.shape[1] - 1)
+        assert origin[0] + padded[0] >= bounds[1] or origin[1] + padded[1] >= bounds[3]
+        widget._on_double_click(self._Layer(padded), types.SimpleNamespace(position=None))
+        widget._on_double_click(self._Layer((-3, -3)), types.SimpleNamespace(position=None))
+        assert len(clicks) == 1
+
+    def test_plate_view_gives_the_well_and_fov(self, widget):
+        widget.mode = DisplayMode.PLATE
+        widget.setPlateLayout(_plate_init())
+        _scan_wells(widget)
+        widget._sync_display()
+        clicks = []
+        widget.signal_well_fov_clicked.connect(lambda well, fov: clicks.append((well, fov)))
+        event = types.SimpleNamespace(position=None)
+        widget._on_double_click(self._Layer((SLOT + 5 + 150, 2 * SLOT + 5 + 50)), event)  # B3, lower-left FOV
+        widget._on_double_click(self._Layer((2, 2)), event)  # in A1's margin: its first FOV
+        widget._on_double_click(self._Layer((5 * SLOT, 10)), event)  # below the plate
+        assert clicks == [("B3", 2), ("A1", 0)]
+
+
+class TestManualRoi:
+    def _draw_roi(self, widget):
+        widget.updateTile(_update(_tile(100), 10.0, 10.0))
+        widget.updateTile(_update(_tile(100), 12.0, 12.0))
+        widget._sync_display()
+        widget.enable_shape_drawing(True)
+        scale = PX_MM * 1000
+        widget.shape_layer.add(np.array([[100, 100], [100, 600], [700, 600], [700, 100]]) * scale, shape_type="polygon")
+        return [np.array(shape) for shape in widget.shapes_mm]
+
+    def test_rois_stay_on_the_stage_when_the_canvas_grows(self, widget):
+        before = self._draw_roi(widget)
+        assert len(before) == 1
+        widget.updateTile(_update(_tile(100), 4.0, 5.0))  # the canvas origin moves up and left
+        widget._sync_display()
+        widget._on_shape_change()
+        np.testing.assert_allclose(widget.shapes_mm[0], before[0], atol=1e-9)
+
+    def test_rois_survive_a_round_trip_through_plate_view(self, widget):
+        widget.setPlateLayout(_plate_init())
+        before = self._draw_roi(widget)
+        emitted = []
+        widget.signal_shape_drawn.connect(emitted.append)
+
+        widget._switch_mode(DisplayMode.PLATE)
+        widget._sync_display()
+        assert MANUAL_ROI_LAYER not in widget.viewer.layers and widget.shape_layer is None
+        assert emitted == []  # the ROIs are set aside, not deleted
+
+        widget._switch_mode(DisplayMode.MOSAIC)
+        widget._sync_display()
+        assert MANUAL_ROI_LAYER in widget.viewer.layers
+        widget.enable_shape_drawing(True)
+        assert len(emitted[-1]) == 1
+        np.testing.assert_allclose(emitted[-1][0], before[0], atol=1e-9)
+
+    def test_rois_survive_a_clear_while_plate_view_is_up(self, widget):
+        widget.setPlateLayout(_plate_init())
+        before = self._draw_roi(widget)
+        widget._switch_mode(DisplayMode.PLATE)
+        widget.clearAllLayers()
+        widget._switch_mode(DisplayMode.MOSAIC)  # nothing imaged: no coordinates to draw them in yet
+        widget._sync_display()
+        assert MANUAL_ROI_LAYER not in widget.viewer.layers
+
+        widget.updateTile(_update(_tile(100), 11.0, 11.0))
+        widget._sync_display()
+        assert MANUAL_ROI_LAYER in widget.viewer.layers
+        widget.enable_shape_drawing(True)
+        assert len(widget.shapes_mm) == 1
+        np.testing.assert_allclose(widget.shapes_mm[0], before[0], atol=1e-9)
+
+
+class TestSave:
+    def _save(self, widget, qtbot, tmp_path, name="view"):
+        target = str(tmp_path / name)
+        with qtbot.waitSignal(widget.signal_view_saved, timeout=20000) as blocker:
+            widget._dispatch_save(target)
+        assert blocker.args == [target]
+        return target
+
+    def test_full_view(self, widget, qtbot, tmp_path):
+        widget.updateTile(_update(_tile(100), 10.0, 10.0))
+        widget.updateTile(_update(_tile(200), 12.05, 11.03))
+        widget.updateTile(_update(_tile(300), 12.05, 11.03, channel="Fluorescence 488 nm Ex"))
+        target = self._save(widget, qtbot, tmp_path)
+
+        assert sorted(os.listdir(target)) == ["mosaic_mosaic_2um.ome.tiff", "mosaic_mosaic_2um.yaml"]
+        saved = tifffile.imread(os.path.join(target, "mosaic_mosaic_2um.ome.tiff"))
+        assert saved.shape == (2, 615, 1125) and saved.dtype == np.uint16  # the tiles' bounding box, no padding
+        np.testing.assert_array_equal(saved[0], widget.canvas_array("BF"))
+        np.testing.assert_array_equal(saved[1], widget.canvas_array("Fluorescence 488 nm Ex"))
+        with tifffile.TiffFile(os.path.join(target, "mosaic_mosaic_2um.ome.tiff")) as tif:
+            assert tif.is_ome and tif.series[0].axes == "CYX"
+            assert "BF" in tif.ome_metadata and 'PhysicalSizeX="2.0"' in tif.ome_metadata
+        with open(os.path.join(target, "mosaic_mosaic_2um.yaml")) as f:
+            sidecar = yaml.safe_load(f)
+        assert sidecar["mode"] == "mosaic" and sidecar["resolution_um"] == 2.0
+        assert sidecar["channel_names"] == ["BF", "Fluorescence 488 nm Ex"]
+        assert sidecar["whole_view_file"] == "mosaic_mosaic_2um.ome.tiff"
+        # Where the file's first pixel is on the stage.
+        assert sidecar["full"]["top_left_mm"] == pytest.approx([9.9, 9.9])
+        assert sidecar["full"]["extents_mm"] == pytest.approx([9.9, 11.13, 9.9, 12.15])
+
+    def test_plate_view_and_its_wells(self, widget, qtbot, tmp_path):
+        widget.mode = DisplayMode.PLATE
+        widget.setPlateLayout(_plate_init())
+        _scan_wells(widget)
+        target = self._save(widget, qtbot, tmp_path)
+
+        saved = tifffile.imread(os.path.join(target, "mosaic_plate_2um.ome.tiff"))  # one channel: read as 2D
+        assert saved.shape == (2 * SLOT, 3 * SLOT)  # the slots, with no padding
+        np.testing.assert_array_equal(saved, _expected_plate_canvas())
+        assert sorted(os.listdir(os.path.join(target, "wells"))) == ["A1_2um.tiff", "B3_2um.tiff"]
+        b3 = tifffile.imread(os.path.join(target, "wells", "B3_2um.tiff"))
+        np.testing.assert_array_equal(b3.squeeze(), _expected_plate_canvas()[SLOT:, 2 * SLOT :])
+        with open(os.path.join(target, "mosaic_plate_2um.yaml")) as f:
+            sidecar = yaml.safe_load(f)
+        assert sidecar["plate"]["well_slot_shape_px"] == [SLOT, SLOT]
+        assert sidecar["plate"]["well_slot_margin_px"] == 5
+        assert sidecar["plate"]["well_origins_mm"] == {"A1": [10.0, 10.0], "B3": [28.0, 19.0]}
+        assert sidecar["per_well_dir"] == "wells"
+
+    def test_the_overview_is_written_in_strips(self, widget, qtbot, tmp_path, monkeypatch):
+        monkeypatch.setattr(widgets_mosaic, "SAVE_STRIP_BYTES", 40_000)  # many strips, the last one short
+        rng = np.random.default_rng(0)
+        for x_mm in (10.0, 10.2, 10.4):
+            for y_mm in (10.0, 10.2, 10.4, 10.55):
+                widget.updateTile(_update(rng.integers(1, 4000, (TILE, TILE), dtype=np.uint16), x_mm, y_mm))
+        target = self._save(widget, qtbot, tmp_path)
+        path = os.path.join(target, "mosaic_mosaic_2um.ome.tiff")
+        np.testing.assert_array_equal(tifffile.imread(path).squeeze(), widget.canvas_array("BF"))
+        with tifffile.TiffFile(path) as tif:
+            assert len(tif.pages[0].dataoffsets) > 5
+        np.testing.assert_array_equal(tifffile.memmap(path).squeeze(), widget.canvas_array("BF"))  # still mappable
+
+    def test_an_overview_too_large_is_saved_coarser(self, widget, qtbot, tmp_path, monkeypatch):
+        monkeypatch.setattr(widgets_mosaic, "SAVE_OVERVIEW_MAX_BYTES", 200_000)
+        widget.updateTile(_update(_tile(1000), 10.0, 10.0))
+        widget.updateTile(_update(_tile(1000), 12.0, 11.0))  # 600 x 1100 px, 1.3 MB at full resolution
+        target = self._save(widget, qtbot, tmp_path)
+        # Two levels up: 8 um per pixel. The bounding box, 4950 to 5550 by 4950 to 6050, on the 4-pixel grid.
+        assert sorted(os.listdir(target)) == ["mosaic_mosaic_8um.ome.tiff", "mosaic_mosaic_8um.yaml"]
+        saved = tifffile.imread(os.path.join(target, "mosaic_mosaic_8um.ome.tiff")).squeeze()
+        assert saved.shape == (151, 276)
+        assert np.all(saved[1:24, 1:24] == 1000) and np.all(saved[-24:-1, -24:-1] == 1000)
+        with open(os.path.join(target, "mosaic_mosaic_8um.yaml")) as f:
+            sidecar = yaml.safe_load(f)
+        assert sidecar["resolution_um"] == 2.0  # the mosaic's own pixel size
+        assert sidecar["overview"] == {
+            "resolution_um": 8.0,
+            "pyramid_level": 2,
+            "shape_px": [151, 276],
+            "top_left_mm": pytest.approx([9.896, 9.896]),  # of the coarse file's first pixel
+        }
+        assert sidecar["full"]["top_left_mm"] == pytest.approx([9.9, 9.9])  # of the first pixel imaged
+
+    def test_a_plate_overview_saved_coarser_and_its_wells_at_full_resolution(
+        self, widget, qtbot, tmp_path, monkeypatch
+    ):
+        monkeypatch.setattr(widgets_mosaic, "SAVE_OVERVIEW_MAX_BYTES", 40_000)
+        widget.mode = DisplayMode.PLATE
+        widget.setPlateLayout(_plate_init())
+        _scan_wells(widget)
+        target = self._save(widget, qtbot, tmp_path)
+
+        assert sorted(os.listdir(target)) == ["mosaic_plate_8um.ome.tiff", "mosaic_plate_8um.yaml", "wells"]
+        saved = tifffile.imread(os.path.join(target, "mosaic_plate_8um.ome.tiff"))
+        assert saved.shape == (2 * SLOT // 4, 3 * SLOT // 4)  # 210 px slots do not divide by 4
+        assert sorted(os.listdir(os.path.join(target, "wells"))) == ["A1_2um.tiff", "B3_2um.tiff"]
+        b3 = tifffile.imread(os.path.join(target, "wells", "B3_2um.tiff")).squeeze()
+        np.testing.assert_array_equal(b3, _expected_plate_canvas()[SLOT:, 2 * SLOT :])
+        with tifffile.TiffFile(os.path.join(target, "wells", "B3_2um.tiff")) as tif:
+            assert tif.series[0].shape == (1, SLOT, SLOT)
+        with open(os.path.join(target, "mosaic_plate_8um.yaml")) as f:
+            sidecar = yaml.safe_load(f)
+        # The plate geometry and the wells are at the mosaic's pixel size; the overview says its own.
+        assert sidecar["resolution_um"] == 2.0 and sidecar["plate"]["well_slot_shape_px"] == [SLOT, SLOT]
+        assert sidecar["overview"] == {"resolution_um": 8.0, "pyramid_level": 2, "shape_px": [105, 157]}
+        # Slot (1, 2) starts where the sidecar says it does.
+        y, x = (1 * SLOT) >> 2, (2 * SLOT) >> 2
+        assert saved[y + 3, x + 3] == 500 and saved[y - 3, x + 3] == 0
+
+    def test_wells_alone_are_not_named_for_an_overview_that_was_not_written(self, widget, qtbot, tmp_path, monkeypatch):
+        monkeypatch.setattr(widgets_mosaic, "SAVE_OVERVIEW_MAX_BYTES", 40_000)
+        monkeypatch.setattr(control._def, "SAVE_DOWNSAMPLED_OVERVIEW", False)
+        widget.mode = DisplayMode.PLATE
+        widget.setPlateLayout(_plate_init())
+        _scan_wells(widget)
+        target = self._save(widget, qtbot, tmp_path)
+        assert sorted(os.listdir(target)) == ["mosaic_plate_2um.yaml", "wells"]
+        with open(os.path.join(target, "mosaic_plate_2um.yaml")) as f:
+            sidecar = yaml.safe_load(f)
+        assert sidecar["resolution_um"] == 2.0 and "overview" not in sidecar and "whole_view_file" not in sidecar
+
+    def test_a_scan_with_no_wells_is_saved_as_full_view_though_plate_view_is_up(self, widget, qtbot, tmp_path):
+        """Plate View left up for a Current Position scan still shows an earlier plate: the scan's own
+        overview must not be that plate."""
+        widget.mode = DisplayMode.PLATE
+        widget.setPlateLayout(_plate_init())
+        _scan_wells(widget)
+        widget.set_acquisition_save_target(str(tmp_path / "plate_run"))
+        with qtbot.waitSignal(widget.signal_view_saved, timeout=20000):
+            widget.save_for_timepoint(0)
+        assert "mosaic_plate_2um.ome.tiff" in os.listdir(tmp_path / "plate_run" / "0" / "mosaic_view")
+
+        widget.set_acquisition_save_target(str(tmp_path / "position_run"))
+        widget.updateTile(_update(_tile(4000), 15.0, 15.0))
+        with qtbot.waitSignal(widget.signal_view_saved, timeout=20000):
+            widget.save_for_timepoint(0)
+        saved = sorted(os.listdir(tmp_path / "position_run" / "0" / "mosaic_view"))
+        assert saved == ["mosaic_mosaic_2um.ome.tiff", "mosaic_mosaic_2um.yaml"]
+        # Save View still saves the view that is up.
+        assert "mosaic_plate_2um.ome.tiff" in os.listdir(self._save(widget, qtbot, tmp_path))
+
+    def test_file_names_keep_a_pixel_size_below_one_micron(self, widget):
+        assert [widget._resolution_tag(um) for um in (0.5, 2.0, 2.5, 16.0)] == ["0.5um", "2um", "2.5um", "16um"]
+
+    def test_shutdown_waits_for_a_save_in_flight(self, widget, tmp_path):
+        widget.updateTile(_update(_tile(100), 10.0, 10.0))
+        widget._dispatch_save(str(tmp_path / "v"))
+        widget.shutdown()
+        assert sorted(os.listdir(tmp_path / "v")) == ["mosaic_mosaic_2um.ome.tiff", "mosaic_mosaic_2um.yaml"]
+        widget.shutdown()  # the application's cleanup and the widget's own close both call it
+
+    def test_tiles_that_arrive_after_the_snapshot_are_not_in_the_file(self, widget, tmp_path):
+        widget.updateTile(_update(_tile(100), 10.0, 10.0))
+        snapshot = widget._snapshot_for_save()
+        widget.updateTile(_update(_tile(999), 10.0, 10.0))  # the next time point writes the same place
+        widget.updateTile(_update(_tile(999), 14.0, 14.0))
+        saved_dirs = []
+        widget.signal_view_saved.connect(saved_dirs.append)
+        widget._write_save_snapshot(str(tmp_path / "v"), snapshot)
+        saved = tifffile.imread(str(tmp_path / "v" / "mosaic_mosaic_2um.ome.tiff")).squeeze()
+        assert saved.shape == (TILE, TILE) and np.all(saved == 100)
+        assert saved_dirs == [str(tmp_path / "v")]
+
+    def test_nothing_to_save(self, widget, tmp_path):
+        widget.setPlateLayout(_plate_init())
+        widget.updateTile(_update(_tile(100), 10.0, 10.0))
+        widget.setPlateLayout(_plate_init(well_ids=("A1",)))  # a new layout emptied the stores
+        assert widget._snapshot_for_save() is None
+
+
+def _look_at(widget, x_mm, y_mm, zoom):
+    """Centre the view on a stage position. The layers' world coordinates are um from the canvas origin."""
+    top, left = widget.top_left_coordinate
+    widget.viewer.camera.center = (0, (y_mm - top) * 1000, (x_mm - left) * 1000)
+    widget.viewer.camera.zoom = zoom
+
+
+@pytest.fixture
+def shown(widget, qtbot):
+    """The widget on screen, with a canvas that really paints (skipped where it does not)."""
+    widget.resize(1200, 800)
+    widget.show()
+    qtbot.waitExposed(widget)
+    # Whether OpenGL works here is settled with an ordinary napari image, not with the mosaic's own layers:
+    # a mosaic that stops painting must fail these tests, not skip them.
+    probe = widget.viewer.add_image(np.full((64, 64), 4000, np.uint16), name="probe", contrast_limits=(0, 4000))
+    qtbot.wait(200)
+    try:
+        shot = widget.viewer.screenshot(canvas_only=True, flash=False)
+    except Exception as e:  # no usable OpenGL
+        pytest.skip(f"the napari canvas does not paint here: {e}")
+    if shot[..., :3].max() < 100:
+        pytest.skip("the napari canvas does not paint here")
+    widget.viewer.layers.remove(probe)
+    return widget
+
+
+class TestOnScreen:
+    def test_tiles_between_two_frames_cost_one_redraw(self, shown, qtbot, monkeypatch):
+        widget = shown
+        widget.updateTile(_update(_tile(1000), 2.0, 2.0))
+        widget.updateTile(_update(_tile(1000), 30.0, 20.0))
+        qtbot.wait(150)
+        syncs = []
+        real = widget._sync_display
+        monkeypatch.setattr(widget, "_sync_display", lambda: (syncs.append(1), real())[1])
+        for i in range(20):
+            widget.updateTile(_update(_tile(2000), 4.0 + i * 0.2, 4.0))  # inside the canvas
+        assert syncs == []  # nothing drawn inside updateTile
+        qtbot.waitUntil(lambda: len(syncs) >= 1, timeout=2000)
+        qtbot.wait(150)
+        assert len(syncs) == 1
+
+    def test_a_tile_costs_the_screen_not_the_canvas(self, shown, qtbot):
+        """On a canvas wider than any texture, at every zoom: what is read for a tile is bounded by the viewport."""
+        widget = shown
+        channels = ["Fluorescence 405 nm Ex", "Fluorescence 488 nm Ex", "Fluorescence 561 nm Ex"]
+        for channel in channels:
+            widget.updateTile(_update(_tile(1000), 2.0, 2.0, channel))
+            widget.updateTile(_update(_tile(1000), 92.0, 62.0, channel))  # 45 000 x 30 000 px
+        qtbot.wait(300)
+        assert max(widget._layout.shape) > 45_000
+        canvas_size = widget.viewer.window._qt_viewer.canvas.size
+        viewport = int(canvas_size[0]) * int(canvas_size[1])
+
+        def cost_of_a_fov(x_mm, y_mm):
+            qtbot.wait(100)
+            before = LazyLevel.pixels_read
+            for channel in channels:
+                widget.updateTile(_update(_tile(3000), x_mm, y_mm, channel))
+            qtbot.wait(200)
+            return (LazyLevel.pixels_read - before) / len(channels)
+
+        whole = cost_of_a_fov(40.0, 30.0)
+        _look_at(widget, 40.0, 30.0, zoom=0.5)  # on the tile; one screen pixel = one mosaic pixel
+        full_resolution = cost_of_a_fov(40.0, 30.0)
+        assert widget.viewer.layers[channels[0]].data_level == 0
+        widget.viewer.camera.zoom = 0.05
+        between = cost_of_a_fov(40.0, 30.0)
+
+        # napari reads the visible part at a level no finer than the screen, with some margin around it.
+        for cost in (whole, full_resolution, between):
+            assert cost < 6 * viewport, (whole, full_resolution, between, viewport)
+
+    def test_equal_channels_show_at_equal_brightness_on_a_canvas_wider_than_one_texture(self, shown, qtbot):
+        """napari draws a canvas wider than one texture as tiles, and draws each twice: with additive blending
+        every channel but the bottom one came out twice as bright. Pyramid layers never take that path."""
+        widget = shown
+        red, green = "Fluorescence 638 nm Ex", "Fluorescence 488 nm Ex"
+        for channel in (red, green):
+            widget.updateTile(_update(_tile(2000, (500, 500)), 2.0, 2.0, channel))
+            widget.updateTile(_update(_tile(2000, (500, 500)), 92.0, 2.0, channel))  # 45 000 px wide
+        qtbot.wait(200)
+        for zoom in (0.5, 0.02):
+            _look_at(widget, 2.0, 2.0, zoom)
+            qtbot.wait(300)
+            shot = widget.viewer.screenshot(canvas_only=True, flash=False)[..., :3].astype(int)
+            lit = shot[shot.sum(axis=2) > 60]
+            assert len(lit) > 50
+            r, g, b = np.median(lit, axis=0)
+            # 2000 of 4000 in both channels: half red plus half green.
+            assert abs(r - g) <= 12 and 100 <= r <= 160 and b <= 30, (zoom, r, g, b)
+
+    def test_switching_to_a_smaller_canvas_while_zoomed_into_a_far_corner(self, shown, qtbot):
+        """The plate canvas is much smaller than the full view here, and the camera sits far outside it."""
+        widget = shown
+        widget.setPlateLayout(_plate_init())
+        _scan_wells(widget)
+        widget.updateTile(_update(_tile(1500), 95.0, 65.0))  # a far tile: Full View is about 43 000 px wide
+        qtbot.wait(200)
+        assert max(widget._layout.shape) > 40_000
+        _look_at(widget, 95.0, 65.0, zoom=0.5)
+        qtbot.wait(200)
+        assert widget.viewer.layers["BF"].data_level == 0
+
+        widget.plate_view_button.click()
+        qtbot.wait(300)
+        assert widget.mode == DisplayMode.PLATE and isinstance(widget._layout, PlateLayout)
+        shot = widget.viewer.screenshot(canvas_only=True, flash=False)[..., :3]
+        assert (shot.max(axis=2) > 20).mean() > 0.05  # the plate, fitted to the view
+
+        widget.full_view_button.click()
+        qtbot.wait(300)
+        shot = widget.viewer.screenshot(canvas_only=True, flash=False)[..., :3]
+        assert isinstance(widget._layout, FullLayout) and shot.max() > 20
+
+    def test_tiles_that_arrive_while_hidden_show_when_the_tab_comes_back(self, shown, qtbot):
+        widget = shown
+        widget.updateTile(_update(_tile(3000), 2.0, 2.0))
+        qtbot.wait(150)
+        widget.hide()
+        widget.updateTile(_update(_tile(3000), 8.0, 6.0))  # grows the canvas while hidden
+        qtbot.wait(100)
+        assert not widget._display_timer.isActive()
+        widget.show()
+        qtbot.waitExposed(widget)
+        qtbot.wait(300)
+        assert widget._layout == widget._target_layout()
+        shot = widget.viewer.screenshot(canvas_only=True, flash=False)[..., :3]
+        lit_columns = np.flatnonzero((shot.max(axis=2) > 60).any(axis=0))
+        assert lit_columns.max() - lit_columns.min() > shot.shape[1] * 0.4  # both tiles, far apart
+
+
+class TestFedFromOtherThreads:
+    """An acquisition hands its frames to the widget's ingestion from its own threads. The widget is told
+    there is something new and catches up when the event loop gets to it."""
+
+    @staticmethod
+    def _from_another_thread(work):
+        import threading
+
+        thread = threading.Thread(target=work)
+        thread.start()
+        thread.join()
+
+    def test_frames_show_without_the_widget_being_called(self, widget, qtbot):
+        self._from_another_thread(
+            lambda: [widget.ingest.submit_tile(_update(_tile(100 + n), 10.0 + 0.2 * n, 10.0), 2.0) for n in range(3)]
+        )
+        assert widget._stores == {} and len(widget.viewer.layers) == 0, "nothing yet: the event loop has not run"
+        qtbot.waitUntil(lambda: "BF" in widget._stores and widget._data_bounds() == (4950, 5050, 4950, 5250))
+        assert widget.layers_initialized and "BF" in widget.viewer.layers
+        canvas = widget.canvas_array("BF")
+        assert [int(canvas[50, 50 + 100 * n]) for n in range(3)] == [100, 101, 102]
+        widget._sync_display()  # the redraw, which the hidden widget leaves for when it is shown
+        np.testing.assert_array_equal(_top(widget)[:50, :150], canvas[::2, ::2])
+
+    def test_the_widget_looks_once_for_a_burst_of_frames(self, widget, qtbot, monkeypatch):
+        """Its work does not grow with how many frames came while it was busy."""
+        shown = []
+        show_state = widget._show_state
+        monkeypatch.setattr(
+            widget, "_show_state", lambda state, dirty: (shown.append(state.revision), show_state(state, dirty))
+        )
+        self._from_another_thread(
+            lambda: [
+                widget.ingest.submit_tile(_update(_tile(100), 10.0 + 0.2 * (n % 40), 10.0 + 0.2 * (n // 40)), 2.0)
+                for n in range(200)
+            ]
+        )
+        widget.ingest.flush()
+        qtbot.waitUntil(lambda: widget._data_bounds() == (4950, 5450, 4950, 8950))
+        assert 1 <= len(shown) <= 3
+        assert np.all(widget.canvas_array("BF") == 100)
+
+    def test_a_time_point_is_saved_as_it_was_when_it_ended(self, widget, qtbot, tmp_path):
+        """The next time point's frames are already handed in when the widget gets to the save."""
+
+        def acquire():
+            widget.ingest.submit_tile(_update(_tile(100), 10.0, 10.0), 2.0)
+            widget.ingest.submit_marker((widgets_mosaic.TIMEPOINT_MARKER, 0, str(tmp_path / "run")))
+            widget.ingest.submit_tile(_update(_tile(999), 10.0, 10.0), 2.0)  # time point 1, same place
+            widget.ingest.submit_tile(_update(_tile(999), 14.0, 14.0), 2.0)
+            widget.ingest.flush()
+
+        with qtbot.waitSignal(widget.signal_view_saved, timeout=20000):
+            self._from_another_thread(acquire)
+        saved = tifffile.imread(str(tmp_path / "run" / "0" / "mosaic_view" / "mosaic_mosaic_2um.ome.tiff")).squeeze()
+        assert saved.shape == (TILE, TILE) and np.all(saved == 100)
+        assert widget.canvas_array("BF").shape == (2100, 2100), "and the widget shows time point 1"
+
+    def test_closing_saves_a_time_point_that_has_just_ended(self, widget, tmp_path):
+        """The mark is handed in, and Squid is closed before the event loop delivers it."""
+        widget.updateTile(_update(_tile(100), 10.0, 10.0))
+        widget.ingest.submit_tile(_update(_tile(300), 10.2, 10.0), 2.0)
+        widget.ingest.submit_marker((widgets_mosaic.TIMEPOINT_MARKER, 2, str(tmp_path / "run")))
+        widget.shutdown()
+        saved = tifffile.imread(str(tmp_path / "run" / "2" / "mosaic_view" / "mosaic_mosaic_2um.ome.tiff")).squeeze()
+        assert saved.shape == (TILE, 2 * TILE) and np.all(saved[:, :TILE] == 100) and np.all(saved[:, TILE:] == 300)
+
+    def test_frames_after_closing_are_ignored(self, widget):
+        widget.updateTile(_update(_tile(100), 10.0, 10.0))
+        widget.shutdown()
+        assert not widget.ingest.submit_tile(_update(_tile(200), 10.0, 10.0), 2.0)
+        widget.updateTile(_update(_tile(200), 10.0, 10.0))  # no error, nothing drawn
+        assert np.all(widget.canvas_array("BF") == 100)
+
+    def test_clear_while_frames_come_in_keeps_only_what_came_after(self, widget, qtbot):
+        self._from_another_thread(
+            lambda: [
+                widget.ingest.submit_tile(_update(_tile(100), 10.0 + 0.2 * n, 10.0, "old"), 2.0) for n in range(20)
+            ]
+        )
+        widget.clearAllLayers()
+        assert widget._stores == {} and not widget.layers_initialized
+        widget.updateTile(_update(_tile(200), 12.0, 12.0, "new"))
+        assert list(widget._stores) == ["new"] and [lyr.name for lyr in widget.viewer.layers] == ["new"]
+        assert widget.canvas_array("new").shape == (TILE, TILE)
+
+    def test_the_frame_is_placed_by_the_pixel_size_it_was_taken_at(self, widget, qtbot):
+        """Handed in at 4 um per pixel: twice the size on the 2 um grid, whatever objective is in by the time
+        the widget looks."""
+        self._from_another_thread(lambda: widget.ingest.submit_tile(_update(_tile(100), 10.0, 10.0), 4.0))
+        qtbot.waitUntil(lambda: "BF" in widget._stores)
+        assert widget.canvas_array("BF").shape == (2 * TILE, 2 * TILE)

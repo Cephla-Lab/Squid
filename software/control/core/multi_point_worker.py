@@ -704,6 +704,23 @@ class MultiPointWorker:
         self._ready_for_next_trigger.set()
         self._image_callback_idle.set()
 
+    def _wait_for_time_point_images(self):
+        """Wait until the frame callback has handed on the last image of the time point.
+
+        Unlike _wait_for_outstanding_callback_images this forces no flag: the next time point still relies on
+        them. Both waits share one deadline. An abort ends the wait for a frame that may never come at once;
+        a callback already in flight is still waited for, so that its image is not cut off.
+        """
+        deadline = time.monotonic() + self._frame_wait_timeout_s()
+        while not self._ready_for_next_trigger.wait(0.05):
+            if self.abort_requested_fn():
+                break
+            if time.monotonic() >= deadline:
+                self._log.warning("Timed out waiting for the last frame of the time point.")
+                return
+        if not self._image_callback_idle.wait(max(0.0, deadline - time.monotonic())):
+            self._log.warning("Timed out waiting for the last image of the time point to process.")
+
     def _finish_jobs(self, timeout_s=10):
         # Drain and summarize all currently available job results before waiting for completion
         self._summarize_runner_outputs(drain_all=True)
@@ -811,6 +828,11 @@ class MultiPointWorker:
 
             # finished region scan
             self.coordinates_pd.to_csv(os.path.join(current_path, "coordinates.csv"), index=False, header=True)
+
+            # The last frame can still be in the camera callback. Let it finish, so that every image of this
+            # time point has gone out before the time point is reported finished: the mosaic overview is
+            # saved on that report.
+            self._wait_for_time_point_images()
 
             # Send Slack timepoint notification via callback (allows main thread to capture screenshot)
             if self._slack_notifier is not None:
@@ -1059,13 +1081,9 @@ class MultiPointWorker:
     def _emit_plate_layout(self, image: np.ndarray) -> None:
         """Emit plate_view_init for the unified mosaic widget on the first image.
 
-        Slot dimensions must match what UnifiedMosaicWidget actually renders:
-          - effective µm/px is ``pixel_size_um * int(target_um / pixel_size_um)``
-            (integer downsample factor, can be smaller than target_um)
-          - tile dims are full (the widget does not crop overlap; adjacent tiles
-            simply overlap on the canvas)
-        Mismatching either of these can under-size slots and cause tiles to spill
-        into neighboring wells.
+        A well's slot covers the largest well scan, full tiles included (the widget does not crop
+        overlap; adjacent tiles simply overlap). The size goes out in mm: the widget turns it into
+        pixels at the pixel size it renders at, which is exactly the target, and adds its own margin.
 
         Only fires on plate-based scans, only once per run.
         """
@@ -1077,17 +1095,12 @@ class MultiPointWorker:
         height, width = image.shape[:2]
         pixel_size_um = self._pixel_size_um or 1.0
         target_um = float(control._def.MOSAIC_VIEW_TARGET_PIXEL_SIZE_UM)
-        # Must match downsample_tile's `int(round(...))` so the slot pixel
-        # space exactly equals what the widget renders (any disagreement under-
-        # or over-sizes slots and tiles spill into neighbors).
-        downsample_factor = max(1, int(round(target_um / pixel_size_um)))
-        effective_um_per_px = pixel_size_um * downsample_factor
 
         tile_w_mm = width * pixel_size_um / 1000.0
         tile_h_mm = height * pixel_size_um / 1000.0
 
-        well_extent_x_mm = 0.0
-        well_extent_y_mm = 0.0
+        well_extent_x_mm = tile_w_mm
+        well_extent_y_mm = tile_h_mm
         for coords in self.scan_region_fov_coords_mm.values():
             if not coords:
                 continue
@@ -1096,12 +1109,8 @@ class MultiPointWorker:
             well_extent_x_mm = max(well_extent_x_mm, max(x_coords) - min(x_coords) + tile_w_mm)
             well_extent_y_mm = max(well_extent_y_mm, max(y_coords) - min(y_coords) + tile_h_mm)
 
-        well_slot_w = int(round(well_extent_x_mm * 1000.0 / effective_um_per_px))
-        well_slot_h = int(round(well_extent_y_mm * 1000.0 / effective_um_per_px))
-        min_slot_w = int(round(tile_w_mm * 1000.0 / effective_um_per_px))
-        min_slot_h = int(round(tile_h_mm * 1000.0 / effective_um_per_px))
-        well_slot_w = max(well_slot_w, min_slot_w)
-        well_slot_h = max(well_slot_h, min_slot_h)
+        well_slot_w = int(math.ceil(well_extent_x_mm * 1000.0 / target_um))
+        well_slot_h = int(math.ceil(well_extent_y_mm * 1000.0 / target_um))
 
         fov_grid_shape: Tuple[int, int] = (1, 1)
         for coords in self.scan_region_fov_coords_mm.values():
@@ -1120,12 +1129,13 @@ class MultiPointWorker:
                 well_slot_shape=(well_slot_h, well_slot_w),
                 fov_grid_shape=fov_grid_shape,
                 well_ids=well_ids,
+                well_slot_size_mm=(well_extent_y_mm, well_extent_x_mm),
             )
         )
         self._plate_layout_emitted = True
         self._log.info(
             f"Emitted plate layout: {self._plate_num_rows}x{self._plate_num_cols} wells, "
-            f"slot shape ({well_slot_h}, {well_slot_w}) px @ {effective_um_per_px:.3f}µm/px, "
+            f"slot shape ({well_slot_h}, {well_slot_w}) px @ {target_um:.3f}µm/px, "
             f"well extent ({well_extent_x_mm:.2f}x{well_extent_y_mm:.2f} mm)"
         )
 

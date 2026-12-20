@@ -1,0 +1,301 @@
+"""The thread that brings frames into the mosaic: it never holds up whoever hands a frame in, it deals with
+what it is given in order, and what it publishes can be read from another thread while it goes on writing."""
+
+import threading
+import time
+
+import numpy as np
+import pytest
+
+import control._def
+from control.core.mosaic_ingest import ChannelSource, MosaicIngest, MosaicModel, TileInput
+from control.core.multi_point_utils import MosaicTileUpdate, PlateViewInit
+
+TILE = 100  # tile side in pixels; at the 2 um target that is 0.2 mm
+
+
+def _update(value, x_mm=10.0, y_mm=10.0, channel="BF", shape=(TILE, TILE), **extra):
+    return MosaicTileUpdate(image=np.full(shape, value, np.uint16), x_mm=x_mm, y_mm=y_mm, channel_name=channel, **extra)
+
+
+def _region(source, channel="BF", x_mm=10.0, y_mm=10.0, level=0):
+    """The pixels of one tile-sized square, centred where ``_update`` puts its tile: of a state's channel, or
+    of anything with ``read``. On a coarser level, only the pixels that lie wholly inside the square."""
+    if hasattr(source, "channels"):
+        source = source.channels[channel]
+    row, col = int(y_mm / 0.002) - TILE // 2, int(x_mm / 0.002) - TILE // 2
+    step = 1 << level
+    return source.read(level, -(-row // step), (row + TILE) // step, -(-col // step), (col + TILE) // step)
+
+
+@pytest.fixture(autouse=True)
+def _two_micron_target(monkeypatch):
+    monkeypatch.setattr(control._def, "MOSAIC_VIEW_TARGET_PIXEL_SIZE_UM", 2.0)
+
+
+@pytest.fixture
+def ingest():
+    ingest = MosaicIngest()
+    yield ingest
+    ingest.stop()
+
+
+class _Gate:
+    """Holds the ingestion thread at its next tile until opened."""
+
+    def __init__(self, ingest, monkeypatch):
+        self.open = threading.Event()
+        self.reached = threading.Event()
+        add_tile = ingest._model.add_tile
+
+        def gated(tile):
+            self.reached.set()
+            assert self.open.wait(30)
+            return add_tile(tile)
+
+        monkeypatch.setattr(ingest._model, "add_tile", gated)
+
+
+class TestOrder:
+    def test_a_tile_is_there_after_a_flush(self, ingest):
+        assert ingest.submit_tile(_update(700), 2.0)
+        assert ingest.flush()
+        state, dirty, markers = ingest.take()
+        assert np.all(_region(state) == 700)
+        assert state.pixel_size_mm == pytest.approx(0.002) and state.dtype == np.uint16
+        assert dirty == {"BF": [(4950, 5050, 4950, 5050)]} and markers == []
+        assert ingest.backlog() == (0, 0)
+
+    def test_what_is_handed_in_is_dealt_with_in_the_order_it_came(self, ingest):
+        ingest.submit_tile(_update(100, channel="before"), 2.0)
+        ingest.submit_clear()
+        ingest.submit_tile(_update(200, channel="after"), 2.0)
+        ingest.flush()
+        state, _, _ = ingest.take()
+        assert list(state.channels) == ["after"] and state.layers_epoch == 1
+
+    def test_a_marker_gets_the_mosaic_exactly_as_it_was_at_its_place(self, ingest, monkeypatch):
+        gate = _Gate(ingest, monkeypatch)  # so that everything is handed in before anything is dealt with
+        ingest.submit_tile(_update(100), 2.0)
+        ingest.submit_marker(("timepoint", 0, "run"))
+        ingest.submit_tile(_update(200), 2.0)  # the next time point writes the same place
+        ingest.submit_tile(_update(200, x_mm=11.0), 2.0)
+        gate.open.set()
+        ingest.flush()
+        state, _, markers = ingest.take()
+        assert [payload for payload, _ in markers] == [("timepoint", 0, "run")]
+        at_marker = markers[0][1]
+        assert np.all(_region(at_marker) == 100) and not _region(at_marker, x_mm=11.0).any()
+        assert np.all(_region(at_marker, level=3) == 100), "every level is of the same moment"
+        assert np.all(_region(state) == 200) and np.all(_region(state, x_mm=11.0) == 200)
+
+    def test_a_plate_layout_ahead_of_the_tiles_lays_the_wells_out(self, ingest):
+        init = PlateViewInit(
+            num_rows=2,
+            num_cols=3,
+            well_slot_shape=(200, 200),
+            fov_grid_shape=(2, 2),
+            well_ids=["A1"],
+            well_slot_size_mm=(0.4, 0.4),
+            well_origins_mm={"A1": (10.0, 10.0)},
+        )
+        ingest.submit_plate_layout(init)
+        ingest.submit_tile(
+            _update(300, 10.1, 10.1, well_id="A1", well_row=0, well_col=0, well_origin_mm=(10.0, 10.0)), 2.0
+        )
+        ingest.flush()
+        state, _, _ = ingest.take()
+        layout = state.plate_layout()
+        assert layout.slot_shape == (210, 210) and state.latest_tile_in_plate
+        assert np.all(layout.read(state.channels["BF"], 0, 5, 105, 5, 105) == 300)
+
+        # The same plate again keeps the tiles; one that scans other wells empties them.
+        ingest.submit_plate_layout(init)
+        ingest.flush()
+        assert _region(ingest.take()[0], x_mm=10.1, y_mm=10.1).any()
+        ingest.submit_plate_layout(
+            PlateViewInit(num_rows=2, num_cols=3, well_slot_shape=(200, 200), fov_grid_shape=(2, 2), well_ids=["B2"])
+        )
+        ingest.flush()
+        state, dirty, _ = ingest.take()
+        assert not _region(state, x_mm=10.1, y_mm=10.1).any() and dirty == {"BF": None}
+
+
+class TestNeverInTheWay:
+    def test_handing_a_frame_in_does_not_wait_for_the_mosaic(self, ingest, monkeypatch):
+        gate = _Gate(ingest, monkeypatch)
+        frame = _update(100, shape=(3000, 3000))
+        started = time.perf_counter()
+        for _ in range(5):
+            assert ingest.submit_tile(frame, 0.376)
+        assert time.perf_counter() - started < 0.5, "five frames handed in while the mosaic is stuck"
+        assert gate.reached.wait(5)
+        gate.open.set()
+
+    def test_the_frames_that_wait_are_bounded_in_memory(self, monkeypatch):
+        frame_bytes = 3000 * 3000 * 2
+        # Room for three full frames, then for four shrunk to the 2 um grid (564 px a side).
+        ingest = MosaicIngest(raw_backlog_bytes=3 * frame_bytes, reduced_backlog_bytes=4 * 564 * 564 * 2)
+        try:
+            gate = _Gate(ingest, monkeypatch)
+            accepted = [
+                ingest.submit_tile(_update(100 + n, x_mm=10.0 + 1.2 * n, shape=(3000, 3000)), 0.376) for n in range(12)
+            ]
+            raw_bytes, reduced_bytes = ingest.backlog()
+            assert raw_bytes <= 3 * frame_bytes and reduced_bytes <= 4 * 564 * 564 * 2
+            # Three wait whole, four shrunk by the thread that handed them in, the rest are left out.
+            assert accepted == [True] * 7 + [False] * 5
+            assert (ingest.tiles_received, ingest.tiles_reduced_by_sender, ingest.tiles_dropped) == (12, 4, 5)
+
+            gate.open.set()
+            ingest.flush()
+            state, _, _ = ingest.take()
+            store = state.channels["BF"]
+            centres = [int(store.read(0, 5000, 5001, 5000 + 600 * n, 5001 + 600 * n)[0, 0]) for n in range(12)]
+            assert centres == [100 + n for n in range(7)] + [0] * 5
+            assert ingest.backlog() == (0, 0)
+            assert ingest.submit_tile(_update(999, x_mm=40.0, shape=(3000, 3000)), 0.376), "caught up: frames fit again"
+        finally:
+            ingest.stop()
+
+    def test_one_frame_that_cannot_be_brought_in_does_not_end_the_mosaic(self, ingest, monkeypatch):
+        add_tile = ingest._model.add_tile
+        monkeypatch.setattr(
+            ingest._model,
+            "add_tile",
+            lambda tile: (
+                (_ for _ in ()).throw(RuntimeError("bad frame")) if tile.channel_name == "bad" else add_tile(tile)
+            ),
+        )
+        ingest.submit_tile(_update(100, channel="bad"), 2.0)
+        ingest.submit_tile(_update(200), 2.0)
+        assert ingest.flush()
+        state, _, _ = ingest.take()
+        assert list(state.channels) == ["BF"] and np.all(_region(state) == 200)
+        assert ingest.backlog() == (0, 0)
+
+
+class TestTheView:
+    def test_the_view_is_told_once_however_much_comes_in_until_it_looks(self, ingest):
+        told = []
+        ingest.set_listener(lambda: told.append(threading.current_thread().name))
+        for n in range(20):
+            ingest.submit_tile(_update(100 + n, x_mm=10.0 + 0.2 * n), 2.0)
+            ingest.flush()
+        assert told == ["MosaicIngest"]
+        _, dirty, _ = ingest.take()
+        assert len(dirty["BF"]) == 20
+        ingest.submit_tile(_update(500), 2.0)
+        ingest.flush()
+        assert len(told) == 2
+
+    def test_too_many_changes_to_list_become_the_whole_channel(self, ingest):
+        for n in range(80):
+            ingest.submit_tile(_update(100, x_mm=10.0 + 0.2 * n), 2.0)
+        ingest.flush()
+        assert ingest.take()[1] == {"BF": None}
+
+    def test_a_listener_that_fails_does_not_end_the_mosaic(self, ingest):
+        ingest.set_listener(lambda: (_ for _ in ()).throw(RuntimeError("the view is gone")))
+        ingest.submit_tile(_update(100), 2.0)
+        assert ingest.flush()
+        assert np.all(_region(ingest.take()[0]) == 100)
+
+    def test_a_state_can_be_read_while_tiles_go_on_being_written(self, ingest):
+        """Two values written over and over on the same place: a reader sees one or the other, on every
+        level, and never a mixture."""
+        stop = threading.Event()
+
+        def write():
+            n = 0
+            while not stop.is_set():
+                ingest.submit_tile(_update(1000 if n % 2 else 3000), 2.0)
+                n += 1
+                if n % 8 == 0:
+                    ingest.flush()
+
+        writer = threading.Thread(target=write)
+        writer.start()
+        try:
+            seen = set()
+            deadline = time.perf_counter() + 1.0
+            while time.perf_counter() < deadline:
+                state, _, _ = ingest.take()
+                if state is None or "BF" not in state.channels:
+                    continue
+                source = ChannelSource(state.channels["BF"])
+                for level in (0, 1, 4):
+                    pixels = np.unique(_region(source, level=level))
+                    assert len(pixels) == 1 and pixels[0] in (1000, 3000)
+                    seen.add(int(pixels[0]))
+        finally:
+            stop.set()
+            writer.join()
+        assert seen == {1000, 3000}
+
+
+class TestStopping:
+    def test_stop_deals_with_what_was_handed_in_and_refuses_what_comes_after(self, ingest):
+        ingest.submit_tile(_update(100), 2.0)
+        ingest.submit_marker("end")
+        ingest.stop()
+        state, _, markers = ingest.take()
+        assert np.all(_region(state) == 100) and [payload for payload, _ in markers] == ["end"]
+        assert not ingest.submit_tile(_update(200), 2.0)
+        assert ingest.flush(timeout=1), "nothing to wait for"
+        ingest.stop()  # twice is fine
+
+
+class TestModel:
+    def test_the_z_projection_keeps_the_brightest_plane(self):
+        model = MosaicModel()
+
+        def plane(value, combine):
+            model.add_tile(
+                TileInput(
+                    image=np.full((TILE, TILE), value, np.uint16),
+                    x_mm=10.0,
+                    y_mm=10.0,
+                    channel_name="BF",
+                    source_pixel_size_um=2.0,
+                    target_pixel_size_um=2.0,
+                    combine=combine,
+                )
+            )
+
+        plane(500, "replace")
+        plane(900, "max")
+        plane(300, "max")
+        state, _ = model.publish()
+        assert np.all(_region(state) == 900)
+        plane(200, "replace")  # the first plane of the next time point
+        assert np.all(_region(model.publish()[0]) == 200)
+
+    def test_a_channel_not_written_keeps_its_snapshot(self):
+        model = MosaicModel()
+        for channel in ("A", "B"):
+            model.add_tile(
+                TileInput(
+                    image=np.full((TILE, TILE), 100, np.uint16),
+                    x_mm=10.0,
+                    y_mm=10.0,
+                    channel_name=channel,
+                    source_pixel_size_um=2.0,
+                    target_pixel_size_um=2.0,
+                )
+            )
+        first, _ = model.publish()
+        model.add_tile(
+            TileInput(
+                image=np.full((TILE, TILE), 200, np.uint16),
+                x_mm=10.0,
+                y_mm=10.0,
+                channel_name="B",
+                source_pixel_size_um=2.0,
+                target_pixel_size_um=2.0,
+            )
+        )
+        second, rects = model.publish()
+        assert second.channels["A"] is first.channels["A"] and second.channels["B"] is not first.channels["B"]
+        assert list(rects) == ["B"] and second.revision == first.revision + 1
+        assert np.all(_region(first, "B") == 100) and np.all(_region(second, "B") == 200)

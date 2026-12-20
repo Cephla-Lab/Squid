@@ -1,6 +1,5 @@
 import dataclasses
 import json
-import math
 import os
 import pathlib
 import tempfile
@@ -17,6 +16,7 @@ import pandas as pd
 from control import utils, utils_acquisition
 import control._def
 from control.core.auto_focus_controller import AutoFocusController
+from control.core.mosaic_tile_store import BLOCK, count_blocks, tile_origin
 from control.core.multi_point_utils import (
     MultiPointControllerFunctions,
     ScanPositionInformation,
@@ -738,15 +738,11 @@ class MultiPointController:
         """
         Estimate the RAM (in bytes) required to hold the mosaic view in memory.
 
-        The estimate is based on:
-
-        * The mosaic scan bounds in stage space (mm) derived from ``self.scanCoordinates``.
-        * The effective camera pixel size at the sample, computed from the objective
-          magnification factor and the binned camera pixel size in microns.
-        * A downsampling factor chosen so that the effective mosaic pixel size is at
-          least ``control._def.MOSAIC_VIEW_TARGET_PIXEL_SIZE_UM`` (in µm). The scan
-          extents are divided by this downsampled pixel size to obtain the mosaic width
-          and height in pixels.
+        The mosaic view keeps each channel as a sparse image pyramid (control.core.mosaic_tile_store): memory
+        is taken in blocks where tiles land, plus the coarser levels above them. So the estimate follows the
+        area that is imaged, not the bounding box of the scan: a few wells far apart cost the wells, not the
+        plate. It counts the blocks the planned FOVs touch, at the mosaic's pixel size
+        (``control._def.MOSAIC_VIEW_TARGET_PIXEL_SIZE_UM``).
 
         Assumptions:
 
@@ -763,22 +759,24 @@ class MultiPointController:
         if not self.scanCoordinates or not self.scanCoordinates.has_regions():
             return 0
 
-        bounds = self.scanCoordinates.get_scan_bounds()
-        if not bounds:
-            return 0
-
-        # Calculate scan extents in mm
-        width_mm = bounds["x"][1] - bounds["x"][0]
-        height_mm = bounds["y"][1] - bounds["y"][0]
-
-        # Get effective pixel size (with downsampling)
+        # Tile size on the mosaic's pixel grid, as the mosaic widget resamples it.
         pixel_size_um = self.objectiveStore.get_pixel_size_factor() * self.camera.get_pixel_size_binned_um()
-        downsample_factor = max(1, int(control._def.MOSAIC_VIEW_TARGET_PIXEL_SIZE_UM / pixel_size_um))
-        viewer_pixel_size_mm = (pixel_size_um * downsample_factor) / 1000
+        target_pixel_size_um = float(control._def.MOSAIC_VIEW_TARGET_PIXEL_SIZE_UM)
+        crop_width, crop_height = self.camera.get_crop_size()
+        if crop_width is None or crop_height is None:
+            crop_width, crop_height = self.camera.get_resolution()
+        tile_width = max(1, int(round(crop_width * pixel_size_um / target_pixel_size_um)))
+        tile_height = max(1, int(round(crop_height * pixel_size_um / target_pixel_size_um)))
 
-        # Calculate mosaic dimensions in pixels
-        mosaic_width = int(math.ceil(width_mm / viewer_pixel_size_mm))
-        mosaic_height = int(math.ceil(height_mm / viewer_pixel_size_mm))
+        tile_rects = []
+        for coords in self.scanCoordinates.region_fov_coordinates.values():
+            for coord in coords:
+                row = tile_origin(coord[1], tile_height, target_pixel_size_um / 1000)
+                col = tile_origin(coord[0], tile_width, target_pixel_size_um / 1000)
+                tile_rects.append((row, row + tile_height, col, col + tile_width))
+        if not tile_rects:
+            return 0
+        mosaic_pixels = count_blocks(tile_rects) * BLOCK * BLOCK
 
         # Assume 2 bytes per pixel component (uint16), adjust for color and multiply by number of channels
         bytes_per_pixel = 2
@@ -805,7 +803,7 @@ class MultiPointController:
             )
             return 0
 
-        return mosaic_width * mosaic_height * bytes_per_pixel * num_channels
+        return mosaic_pixels * bytes_per_pixel * num_channels
 
     _MCU_IDLE_WAIT_S = 15  # a wedged MCU clears a few seconds after live triggers stop
 

@@ -1455,7 +1455,7 @@ def _preview_timing_gui(qtbot, monkeypatch, tmp_path):
     mosaic = win.unifiedMosaicWidget
     assert mosaic is not None
     monkeypatch.setattr(mosaic, "layers_initialized", True)
-    monkeypatch.setattr(mosaic, "save_for_timepoint", lambda time_point: None)  # the saves are emitted by hand
+    monkeypatch.setattr(mosaic, "save_for_timepoint", lambda *args, **kwargs: None)  # the saves are emitted by hand
     monkeypatch.setattr(type(win.multipointController), "history_entry_id", property(lambda self: None))
     return win, calls
 
@@ -1634,11 +1634,11 @@ def test_performance_mode_keeps_mosaic_fed_and_shows_it_at_completion(qtbot, mon
     assert mosaic is not None, "mosaic widget should be created when USE_NAPARI_FOR_MOSAIC_DISPLAY is on"
     mosaic_idx = win.imageDisplayTabs.indexOf(mosaic)
     controller = win.multipointController
-    assert controller.receivers(controller.mosaic_tile_update) == 1
+    assert controller.mosaic_ingest is mosaic.ingest
 
     win.performanceModeToggle.click()
     assert win.performance_mode is True
-    assert controller.receivers(controller.mosaic_tile_update) == 1, "mosaic feed must stay connected"
+    assert controller.mosaic_ingest is mosaic.ingest, "the mosaic must still be fed"
 
     win.toggleAcquisitionStart(True)
     assert not win.imageDisplayTabs.isTabEnabled(mosaic_idx)
@@ -1646,3 +1646,99 @@ def test_performance_mode_keeps_mosaic_fed_and_shows_it_at_completion(qtbot, mon
     win.toggleAcquisitionStart(False)
     assert win.imageDisplayTabs.isTabEnabled(mosaic_idx)
     assert win.imageDisplayTabs.currentWidget() is mosaic
+
+
+def test_a_region_progress_update_does_not_paint_the_mosaic_view_synchronously(qtbot, monkeypatch, confirm_exit_yes):
+    """The multipoint tabs set their progress bar once per FOV. QProgressBar.setValue repaints synchronously, and
+    that painted the mosaic view's GL canvas too, after the FOV's tiles: once per FOV, outside the event loop's
+    coalescing of paints. The canvas is painted by the event loop instead."""
+    from control.core.multi_point_utils import MosaicTileUpdate
+
+    monkeypatch.setattr(control.gui_hcs, "USE_NAPARI_FOR_MOSAIC_DISPLAY", True)
+    win = _gui(qtbot)
+    win.resize(1600, 1000)
+    win.show()
+    qtbot.waitExposed(win)
+    win.contrastManager.acquisition_dtype = np.dtype(np.uint16)  # set by an acquisition's first image
+    mosaic = win.unifiedMosaicWidget
+    win.imageDisplayTabs.setCurrentWidget(mosaic)
+    widget = win.wellplateMultiPointWidget
+    win.recordTabWidget.setCurrentWidget(widget)
+    widget.progress_bar.setVisible(True)
+    qtbot.waitUntil(lambda: mosaic.isVisible() and widget.progress_bar.isVisible())
+
+    draws = []
+    mosaic.viewer.window._qt_viewer.canvas._scene_canvas.events.draw.connect(lambda event: draws.append(event))
+    tile = np.full((200, 200), 1000, dtype=np.uint16)
+    widget.update_region_progress(0, 21)
+    qtbot.wait(100)
+
+    sync_draws = []
+    for fov in range(1, 9):
+        mosaic.updateTile(MosaicTileUpdate(image=tile, x_mm=10 + fov * 0.5, y_mm=10, channel_name="BF"))
+        mosaic._sync_display()  # the canvas now waits for a paint
+        draws.clear()
+        widget.update_region_progress(fov, 21)
+        sync_draws.append(len(draws))
+        assert widget.progress_bar.value() == fov
+        qtbot.waitUntil(lambda: len(draws) > 0)  # the event loop paints the canvas
+    assert sync_draws == [0] * 8, "the progress bar painted the mosaic canvas"
+
+
+def test_the_plate_layout_reaches_the_mosaic_view_with_where_each_well_is_scanned(qtbot, monkeypatch, confirm_exit_yes):
+    """The view tells a rerun of the same wells from one on a recalibrated plate by these positions, and a mosaic
+    save still being written when Squid closes is finished first."""
+    from control.core.multi_point_utils import PlateViewInit
+
+    monkeypatch.setattr(control.gui_hcs, "USE_NAPARI_FOR_MOSAIC_DISPLAY", True)
+    scope = control.microscope.Microscope.build_from_global_config(True)
+    # Not handed to qtbot: the test closes the window itself, and a second close would run the cleanup again.
+    win = control.gui_hcs.HighContentScreeningGui(microscope=scope, is_simulation=True)
+    controller = win.multipointController
+    mosaic = win.unifiedMosaicWidget
+    received = []
+    submit_plate_layout = mosaic.ingest.submit_plate_layout
+    monkeypatch.setattr(
+        mosaic.ingest, "submit_plate_layout", lambda init: (received.append(init), submit_plate_layout(init))[1]
+    )
+    init = PlateViewInit(
+        num_rows=8, num_cols=12, well_slot_shape=(500, 500), fov_grid_shape=(2, 2), well_ids=["B2", "C3"]
+    )
+
+    controller._well_origins_mm = {"B2": (21.9, 18.9), "C3": (30.9, 27.9)}
+    controller._signal_plate_view_init_fn(init)
+    # Straight to the mosaic's own thread, ahead of the frames that follow: not through the GUI's event queue.
+    assert len(received) == 1 and received[0].well_origins_mm == {"B2": (21.9, 18.9), "C3": (30.9, 27.9)}
+    assert received[0].well_ids == ["B2", "C3"]
+    qtbot.waitUntil(
+        lambda: mosaic.num_rows == 8 and mosaic._plate_well_origins_mm == {"B2": (21.9, 18.9), "C3": (30.9, 27.9)}
+    )
+    controller._well_origins_mm = {}  # a plate scan from loaded coordinates has none
+    controller._signal_plate_view_init_fn(init)
+    assert received[1].well_origins_mm is None
+
+    # The end of a time point goes the same way, behind that time point's frames, with the run's folder: the
+    # mosaic is saved as it is at that place. Other listeners still get the signal.
+    marked, finished = [], []
+    submit_marker = mosaic.ingest.submit_marker
+    monkeypatch.setattr(mosaic.ingest, "submit_marker", lambda mark: (marked.append(mark), submit_marker(mark))[1])
+    controller.timepoint_finished.connect(finished.append)
+    controller._mosaic_save_target = "run_folder"
+    controller._signal_timepoint_finished_fn(3)
+    assert marked == [("timepoint", 3, "run_folder")]
+    qtbot.waitUntil(lambda: finished == [3])
+
+    viewer_class = type(mosaic.viewer)
+    shutdown, close_viewer, order = mosaic.shutdown, viewer_class.close, []
+
+    def close(viewer):
+        if viewer is mosaic.viewer:
+            order.append("viewer closed")
+        return close_viewer(viewer)
+
+    monkeypatch.setattr(mosaic, "shutdown", lambda: (order.append("mosaic saves finished"), shutdown())[1])
+    monkeypatch.setattr(viewer_class, "close", close)
+    win.close()
+    win.deleteLater()
+    QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+    assert order == ["mosaic saves finished", "viewer closed"]

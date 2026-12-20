@@ -2,9 +2,9 @@
 
 - ``calculate_overlap_pixels``: derive per-edge crop pixels from FOV step size,
   used by the worker when building a plate-view layout.
-- ``downsample_tile`` / ``_pyrdown_chain``: tile downsampling at the widget's
-  display resolution; ``downsample_tile`` is the public entrypoint used by the
-  unified mosaic widget on every received tile.
+- ``resample_tile_to_pixel_size`` / ``_pyrdown_chain``: resampling a tile to the
+  mosaic's pixel size; the unified mosaic widget calls it on every received tile,
+  in both of its views. ``downsample_tile`` is the older integer-factor variant.
 - ``parse_well_id`` / ``format_well_id``: well-ID ↔ (row, col) conversions
   used by the widget's plate-mode positioning math and by the controller's
   per-tile metadata derivation.

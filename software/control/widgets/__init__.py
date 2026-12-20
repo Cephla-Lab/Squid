@@ -106,6 +106,7 @@ from control._def import *
 from control.lighting import LightSourceType
 import control.theme as theme
 from control.widgets.focus_map import FocusMapWidget as FocusMapWidget  # still offered as widgets.FocusMapWidget
+from control.widgets.progress_bar import DeferredRepaintProgressBar
 from control.widgets_homing import confirm_nosepiece_lowered
 from PIL import Image, ImageDraw, ImageFont
 
@@ -7805,7 +7806,8 @@ class FlexibleMultiPointWidget(AcquisitionYAMLDropMixin, _ApplyChannelOffsetMixi
         self.btn_snap_images.setChecked(False)
 
         self.progress_label = QLabel("Region -/-")
-        self.progress_bar = QProgressBar()
+        # Set once per FOV: its paint must not paint the mosaic view's GL canvas synchronously (see the class).
+        self.progress_bar = DeferredRepaintProgressBar()
         self.eta_label = QLabel("--:--:--")
         self.progress_bar.setVisible(False)
         self.progress_label.setVisible(False)
@@ -9216,7 +9218,8 @@ class WellplateMultiPointWidget(
         # self.btn_startAcquisition.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
 
         self.progress_label = QLabel("Region -/-")
-        self.progress_bar = QProgressBar()
+        # Set once per FOV: its paint must not paint the mosaic view's GL canvas synchronously (see the class).
+        self.progress_bar = DeferredRepaintProgressBar()
         self.eta_label = QLabel("--:--:--")
         self.progress_bar.setVisible(False)
         self.progress_label.setVisible(False)
