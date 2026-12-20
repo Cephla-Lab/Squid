@@ -1557,9 +1557,10 @@ class MultiPointWorker:
         except NotImplementedError:
             pass
         filter_config = next((config for config in configs if config.filter_position), configs[0])
-        if not self.liveController.apply_emission_filter(filter_config):
+        if self.liveController.apply_emission_filter(filter_config) is False:
             # A channel switch of the software path tries again at the next switch; a burst has none. Nothing is
             # run through the filter that was left in place: the user is told, which ends the run before the burst.
+            # (Only an explicit False: a stand-in for the live controller that gives no answer has not refused.)
             unit = self.liveController.emission_filter_unit()
             self._ask_user_to_intervene(
                 f"Hardware-sequenced acquisition stopped: the {unit.name if unit else 'emission filter unit'} could "
