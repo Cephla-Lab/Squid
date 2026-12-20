@@ -244,7 +244,10 @@ class StackPlan:
         return piezo_step_lsb(z_offset_um, self.piezo_range_um, self.piezo_flip)
 
     def _piezo_dz_um(self, dz_um: float) -> float:
-        """The step a PIEZO stack takes per layer, signed: dz_lsb() back in um, whichever way the DAC counts."""
+        """The step a PIEZO stack takes per layer, signed: dz_lsb() back in um, whichever way the DAC counts.
+        0 for any other plan: its program does not move the piezo, and a flat one may have no piezo range."""
+        if not self.drives_piezo:
+            return 0.0
         counts = -self.dz_lsb(dz_um) if self.piezo_flip else self.dz_lsb(dz_um)
         return counts * self.piezo_range_um / 65535
 

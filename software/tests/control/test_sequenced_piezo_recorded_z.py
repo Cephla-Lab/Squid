@@ -48,6 +48,16 @@ def test_a_piezo_plane_is_whole_dac_counts_from_where_the_stack_started():
     assert piezo_plan().piezo_plane_z_um(0.0, 99, 0.1) == pytest.approx(9.9 - 0.383, abs=0.001)
 
 
+def test_a_flat_program_records_the_piezo_where_it_is_also_without_a_piezo_range():
+    """A one-plane acquisition started without the piezo has a plan without a piezo range, and the piezo can be
+    switched on while it runs (set_use_piezo reaches the running worker). Its frames are then recorded with the
+    piezo where it is: the program does not move it."""
+    flat = StackPlan.for_acquisition(nz=1, stack_axis=None, piezo_range_um=None, piezo_flip=False)
+
+    assert flat.piezo_plane_z_um(20.0, 0, REQUESTED_UM) == 20.0
+    assert flat.piezo_step_um(REQUESTED_UM) == 0.0
+
+
 def test_a_piezo_stack_is_recorded_at_the_truncated_step(sequencing_setup, monkeypatch):  # noqa: F811
     """In each frame's z, in the coordinates table and in the saved files' z spacing; the request stays in the
     parameters file. One run, as the stepper's two (planes and table; OME spacing) between them."""
