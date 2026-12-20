@@ -1937,7 +1937,9 @@ ZARR_CHUNK_MODE = ZarrChunkMode.FULL_FRAME
 ZARR_COMPRESSION = ZarrCompression.FAST  # Safe for 10-20 fps, ~1000 MB/s encode
 # Also write previews of every FOV, time point and channel: its middle z plane and its max over z, 8 times
 # smaller (<fov>/preview_middle and <fov>/preview_mip), so that a viewer of the whole plate need not read the full
-# planes. A few ms per plane and two small files per z-stack; per-FOV (5D) datasets only.
+# planes. Per plane: its 8 x 8 averages (about 4 ms for 2084 x 2084, 17 ms for 5472 x 3648, in the save process).
+# Per z-stack: two small files (one for a run without z-stacks), written without a disk flush. Per-FOV (5D)
+# datasets only.
 # Turn off in the .ini with `zarr_previews = False` under [GENERAL].
 ZARR_PREVIEWS = True
 
