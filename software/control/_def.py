@@ -1259,11 +1259,21 @@ MOSAIC_Z_PROJECTION = ZProjectionMode.MIP
 # output of the unified mosaic widget's save path:
 #   SAVE_DOWNSAMPLED_OVERVIEW    → mosaic_view/mosaic_<mode>_<N>um.ome.tiff
 #   SAVE_DOWNSAMPLED_WELL_IMAGES → mosaic_view/wells/<well_id>_<N>um.tiff (plate mode only)
-# Both gate auto-save on acquisition end AND the manual Save View button, so
-# the checkboxes are the single source of truth for what gets written.
+# They gate the automatic save at the end of each time point. Off by default: an acquisition's mosaic is kept
+# in its mosaic record (SAVE_MOSAIC_RECORD), which is what Squid and the Gallery read; the TIFFs are an export
+# for other programs. The Save View button always writes the overview, and the per-well images when
+# SAVE_DOWNSAMPLED_WELL_IMAGES is on.
 # The save resolution is coupled with the on-screen target (MOSAIC_VIEW_TARGET_PIXEL_SIZE_UM).
-SAVE_DOWNSAMPLED_OVERVIEW = True
-SAVE_DOWNSAMPLED_WELL_IMAGES = True
+SAVE_DOWNSAMPLED_OVERVIEW = False
+SAVE_DOWNSAMPLED_WELL_IMAGES = False
+
+# Keep each acquisition's mosaic on disk as it is acquired (control.core.mosaic_record): on this computer, in
+# Squid's history folder, and per time point in the acquisition's folder (<time point>/mosaic_view/
+# mosaic_record.sqlite). It is made whether or not the Mosaic View is shown.
+SAVE_MOSAIC_RECORD = True
+# What the mosaic records may take on this computer. Over it, the oldest are rewritten at 8 um per pixel; none
+# is deleted. The copies in the acquisitions' folders are not counted and not touched.
+MOSAIC_RECORD_BUDGET_GB = 5.0
 
 # Plate view zoom limits
 # MIN_VISIBLE_PIXELS: At maximum zoom, ensure at least this many pixels are visible
@@ -2226,6 +2236,13 @@ if CACHED_CONFIG_FILE_PATH and os.path.exists(CACHED_CONFIG_FILE_PATH):
                 SAVE_DOWNSAMPLED_WELL_IMAGES = _views_config.get(
                     "VIEWS", "generate_downsampled_well_images"
                 ).lower() in ("true", "1", "yes")
+            if _views_config.has_option("VIEWS", "save_mosaic_record"):
+                SAVE_MOSAIC_RECORD = _views_config.get("VIEWS", "save_mosaic_record").lower() in ("true", "1", "yes")
+            if _views_config.has_option("VIEWS", "mosaic_record_budget_gb"):
+                try:
+                    MOSAIC_RECORD_BUDGET_GB = max(0.1, _views_config.getfloat("VIEWS", "mosaic_record_budget_gb"))
+                except ValueError:
+                    pass
             if _views_config.has_option("VIEWS", "mosaic_view_target_pixel_size_um"):
                 try:
                     MOSAIC_VIEW_TARGET_PIXEL_SIZE_UM = _views_config.getfloat(

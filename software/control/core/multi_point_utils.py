@@ -165,6 +165,13 @@ class MosaicTileUpdate:
     well_origin_mm: Optional[Tuple[float, float]] = None
     z_index: int = 0
     time_point: int = 0
+    # Which field of view the frame is a plane of, and where its raw image is saved: what the acquisition's
+    # mosaic record keeps with each tile. Left out by callers that only feed the view.
+    region: str = ""
+    fov: Optional[int] = None
+    capture_time: float = 0.0
+    save_directory: str = ""
+    file_id: str = ""
 
 
 @dataclass

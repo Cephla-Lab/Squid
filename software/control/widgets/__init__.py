@@ -2083,6 +2083,30 @@ class PreferencesDialog(QDialog):
         )
         mosaic_layout.addRow("Save Downsampled Overview:", self.save_downsampled_overview_checkbox)
 
+        # Mosaic record: what Squid and the Gallery read an acquisition's mosaic from
+        self.save_mosaic_record_checkbox = QCheckBox()
+        self.save_mosaic_record_checkbox.setChecked(control._def.SAVE_MOSAIC_RECORD)
+        self.save_mosaic_record_checkbox.setToolTip(
+            "Keep each acquisition's mosaic as it is acquired: on this computer, where the Gallery shows it "
+            "even when the acquisition's folder is gone, and per time point in the acquisition's folder "
+            "(<time point>/mosaic_view/mosaic_record.sqlite). The overview and well TIFFs above are exports "
+            "for other programs."
+        )
+        mosaic_layout.addRow("Keep Mosaic Record:", self.save_mosaic_record_checkbox)
+
+        self.mosaic_record_budget_spinbox = QDoubleSpinBox()
+        self.mosaic_record_budget_spinbox.setRange(0.5, 2000.0)
+        self.mosaic_record_budget_spinbox.setDecimals(1)
+        self.mosaic_record_budget_spinbox.setSingleStep(1.0)
+        self.mosaic_record_budget_spinbox.setValue(control._def.MOSAIC_RECORD_BUDGET_GB)
+        self.mosaic_record_budget_spinbox.setSuffix(" GB")
+        self.mosaic_record_budget_spinbox.setToolTip(
+            "What mosaic records may take on this computer. Over it, the oldest are kept at 8 μm per pixel "
+            "instead of the target pixel size. None is deleted, and the copies in the acquisitions' folders "
+            "are not touched."
+        )
+        mosaic_layout.addRow("Mosaic Records on This Computer:", self.mosaic_record_budget_spinbox)
+
         # Save Downsampled Per-Well Images (Plate View only)
         self.save_downsampled_checkbox = QCheckBox()
         self.save_downsampled_checkbox.setChecked(control._def.SAVE_DOWNSAMPLED_WELL_IMAGES)
@@ -2622,6 +2646,10 @@ class PreferencesDialog(QDialog):
         )
         self.config.set("VIEWS", "mosaic_view_target_pixel_size_um", str(self.mosaic_pixel_size_spinbox.value()))
         self.config.set(
+            "VIEWS", "save_mosaic_record", "true" if self.save_mosaic_record_checkbox.isChecked() else "false"
+        )
+        self.config.set("VIEWS", "mosaic_record_budget_gb", str(self.mosaic_record_budget_spinbox.value()))
+        self.config.set(
             "VIEWS",
             "enable_ndviewer",
             "true" if self.enable_ndviewer_checkbox.isChecked() else "false",
@@ -2768,6 +2796,8 @@ class PreferencesDialog(QDialog):
         control._def.SAVE_DOWNSAMPLED_WELL_IMAGES = self.save_downsampled_checkbox.isChecked()
         control._def.USE_NAPARI_FOR_MOSAIC_DISPLAY = self.display_mosaic_view_checkbox.isChecked()
         control._def.MOSAIC_VIEW_TARGET_PIXEL_SIZE_UM = self.mosaic_pixel_size_spinbox.value()
+        control._def.SAVE_MOSAIC_RECORD = self.save_mosaic_record_checkbox.isChecked()
+        control._def.MOSAIC_RECORD_BUDGET_GB = self.mosaic_record_budget_spinbox.value()
         control._def.ENABLE_NDVIEWER = self.enable_ndviewer_checkbox.isChecked()
         control._def.MOSAIC_Z_PROJECTION = control._def.ZProjectionMode.convert_to_enum(
             self.mosaic_z_projection_combo.currentData()
@@ -3175,6 +3205,16 @@ class PreferencesDialog(QDialog):
         new_val = self.mosaic_pixel_size_spinbox.value()
         if not self._floats_equal(old_val, new_val):
             changes.append(("Mosaic Target Pixel Size", f"{old_val} μm", f"{new_val} μm", False))
+
+        old_val = control._def.SAVE_MOSAIC_RECORD
+        new_val = self.save_mosaic_record_checkbox.isChecked()
+        if old_val != new_val:
+            changes.append(("Keep Mosaic Record", str(old_val), str(new_val), False))
+
+        old_val = control._def.MOSAIC_RECORD_BUDGET_GB
+        new_val = self.mosaic_record_budget_spinbox.value()
+        if not self._floats_equal(old_val, new_val):
+            changes.append(("Mosaic Records on This Computer", f"{old_val} GB", f"{new_val} GB", False))
 
         old_val = control._def.ENABLE_NDVIEWER
         new_val = self.enable_ndviewer_checkbox.isChecked()

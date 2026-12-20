@@ -1460,6 +1460,96 @@ def _preview_timing_gui(qtbot, monkeypatch, tmp_path):
     return win, calls
 
 
+def test_the_gallery_shows_a_past_acquisition_in_the_mosaic_view(qtbot, confirm_exit_yes, monkeypatch, tmp_path):
+    """From the mosaic record the acquisition left on this computer, with its folder gone."""
+    import numpy as np
+
+    from control.core.mosaic_record import MosaicRecorder, RecordTile, RunInfo
+    from squid.acquisition_history import entry_id_for
+
+    monkeypatch.setenv("SQUID_ACQUISITION_HISTORY_DIR", str(tmp_path / "history"))
+    monkeypatch.setattr(control.gui_hcs, "USE_NAPARI_FOR_MOSAIC_DISPLAY", True)
+    monkeypatch.setattr(control._def, "MOSAIC_VIEW_TARGET_PIXEL_SIZE_UM", 2.0)
+    folder = str(tmp_path / "data" / "run_1")  # never made: uploaded and removed
+    recorder = MosaicRecorder(tmp_path / "history")
+    recorder.begin(RunInfo(entry_id=entry_id_for(folder), folder=None, target_pixel_size_um=2.0))
+    for fov in range(2):
+        tile = dict(time_point=0, region="A1", fov=fov, x_mm=10.0 + fov, y_mm=10.0, pixel_size_um=2.0)
+        recorder.add(RecordTile(channel="20x DAPI", image=np.full((100, 100), 500 + fov, np.uint16), **tile))
+    recorder.end_time_point(0)
+    recorder.end()
+    recorder.stop()
+
+    scope = control.microscope.Microscope.build_from_global_config(True)
+    win = control.gui_hcs.HighContentScreeningGui(microscope=scope, is_simulation=True)
+    qtbot.add_widget(win)
+    mosaic = win.unifiedMosaicWidget
+    win.acquisitionGalleryWidget.signal_open_mosaic.emit(folder, entry_id_for(folder))
+    qtbot.waitUntil(lambda: "20x DAPI" in mosaic._stores and mosaic._data_bounds() is not None, timeout=10000)
+    qtbot.waitUntil(lambda: set(np.unique(mosaic.canvas_array("20x DAPI"))) == {0, 500, 501}, timeout=10000)
+    assert win.imageDisplayTabs.currentWidget() is mosaic
+
+    shown = []
+    monkeypatch.setattr(QMessageBox, "information", lambda *args, **kwargs: shown.append(args[1]))
+    win.acquisitionGalleryWidget.signal_open_mosaic.emit(str(tmp_path / "data" / "other"), "")
+    assert shown == ["No mosaic to show"]
+
+
+def test_preview_waits_for_the_mosaic_record(qtbot, confirm_exit_yes, monkeypatch, tmp_path):
+    """With a mosaic record the preview is made from it, once the recorder says the run's last tiles are written:
+    whether that is after the acquisition ended or before, and after a timeout if it never says."""
+    from squid.acquisition_history import entry_id_for
+
+    win, calls = _preview_timing_gui(qtbot, monkeypatch, tmp_path)
+    monkeypatch.setattr(control._def, "SAVE_DOWNSAMPLED_OVERVIEW", False)
+    assert win.mosaicRecorder is not None and win.multipointController.mosaic_ingest is win.mosaicIngest
+    mpc = win.multipointController
+
+    def folder(entry_id):
+        return str(tmp_path / f"run_{entry_id}")
+
+    def start(entry_id):
+        mpc.mosaic_record_folder = folder(entry_id)  # as the controller sets it when it begins the run's record
+        mpc.signal_acquisition_start.emit()
+        mpc.signal_history_run_started.emit(entry_id, folder(entry_id))
+
+    def record_written(entry_id):
+        win.signal_mosaic_record_event.emit("ended", {"entry_id": entry_id_for(folder(entry_id))})
+
+    start("r1")
+    mpc.timepoint_finished.emit(0)
+    mpc.acquisition_finished.emit()
+    assert calls == []
+    record_written("other")
+    assert calls == []
+    record_written("r1")
+    assert calls == [("r1", folder("r1"), False)]
+
+    calls.clear()
+    start("r2")  # the recorder is done before the window hears that the acquisition ended
+    record_written("r2")
+    assert calls == []
+    mpc.acquisition_finished.emit()
+    assert calls == [("r2", folder("r2"), False)]
+
+    calls.clear()
+    start("r3")  # the recorder never says: the preview is made from what there is
+    mpc.acquisition_finished.emit()
+    qtbot.waitUntil(lambda: calls == [("r3", folder("r3"), False)], timeout=1000)
+    record_written("r3")
+    assert calls == [("r3", folder("r3"), False), ("r3", folder("r3"), True)]
+    # A run with no mosaic record (a snap, or records turned off) does not wait for one.
+    calls.clear()
+    mpc.mosaic_record_folder = None
+    mpc.signal_acquisition_start.emit()
+    mpc.signal_history_run_started.emit("r4", folder("r4"))
+    monkeypatch.setattr(win.unifiedMosaicWidget, "layers_initialized", False)  # nor for an overview TIFF
+    mpc.acquisition_finished.emit()
+    assert calls == [("r4", folder("r4"), False)]
+    win.signal_mosaic_record_event.emit("low_disk", {})
+    assert "Disk nearly full" in win.statusBar().currentMessage()
+
+
 def test_preview_waits_for_the_final_overview_save(qtbot, confirm_exit_yes, monkeypatch, tmp_path):
     """The preview is made from the last timepoint's mosaic overview once it is written, or after a timeout (then
     remade when the overview lands); without an overview to wait for it is made when the acquisition ends."""
@@ -1720,13 +1810,20 @@ def test_the_plate_layout_reaches_the_mosaic_view_with_where_each_well_is_scanne
     # The end of a time point goes the same way, behind that time point's frames, with the run's folder: the
     # mosaic is saved as it is at that place. Other listeners still get the signal.
     marked, finished = [], []
-    submit_marker = mosaic.ingest.submit_marker
-    monkeypatch.setattr(mosaic.ingest, "submit_marker", lambda mark: (marked.append(mark), submit_marker(mark))[1])
+    submit_end = mosaic.ingest.submit_timepoint_end
+    monkeypatch.setattr(
+        mosaic.ingest,
+        "submit_timepoint_end",
+        lambda *args, **kwargs: (marked.append((args, kwargs)), submit_end(*args, **kwargs))[1],
+    )
     controller.timepoint_finished.connect(finished.append)
     controller._mosaic_save_target = "run_folder"
     controller._signal_timepoint_finished_fn(3)
-    assert marked == [("timepoint", 3, "run_folder")]
-    qtbot.waitUntil(lambda: finished == [3])
+    controller.abort_acqusition_requested = True  # a time point that ends because the run is stopped
+    controller._signal_timepoint_finished_fn(4)
+    controller.abort_acqusition_requested = False
+    assert marked == [((3, "run_folder"), {"complete": True}), ((4, "run_folder"), {"complete": False})]
+    qtbot.waitUntil(lambda: finished == [3, 4])
 
     viewer_class = type(mosaic.viewer)
     shutdown, close_viewer, order = mosaic.shutdown, viewer_class.close, []

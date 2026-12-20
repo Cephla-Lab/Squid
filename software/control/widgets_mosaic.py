@@ -11,6 +11,7 @@ directly. This widget is the view: it is told when there is something new, takes
 redraws at its own pace.
 """
 
+import dataclasses
 import enum
 import math
 import os
@@ -156,7 +157,7 @@ class UnifiedMosaicWidget(QWidget):
     signal_mode_changed = Signal(object)  # DisplayMode
     _signal_state_ready = Signal()  # from the ingestion thread: there is something to take
 
-    def __init__(self, objectiveStore, camera, contrastManager, parent=None):
+    def __init__(self, objectiveStore, camera, contrastManager, parent=None, ingest: Optional[MosaicIngest] = None):
         super().__init__(parent)
         self._log = squid.logging.get_logger(self.__class__.__name__)
         self.objectiveStore = objectiveStore
@@ -170,7 +171,7 @@ class UnifiedMosaicWidget(QWidget):
 
         # Where the images are kept and brought in. Frames go to it from any thread; this widget reads
         # the states it publishes.
-        self.ingest = MosaicIngest()
+        self.ingest = ingest if ingest is not None else MosaicIngest()
         self._state: Optional[MosaicState] = None  # the latest one taken
         self._layers_epoch = 0
         self._data_epoch = 0
@@ -761,10 +762,19 @@ class UnifiedMosaicWidget(QWidget):
             # Contrast is per-monochrome-channel; RGB layers display the colour image directly and don't
             # go through the channel ContrastManager.
             if source.trailing_shape != (3,):
-                new_limits = self.contrastManager.get_scaled_limits(name, self.mosaic_dtype)
+                new_limits = self._contrast_limits(name)
                 if tuple(layer.contrast_limits) != tuple(new_limits):
                     layer.contrast_limits = new_limits
         self._schedule_display()
+
+    def _contrast_limits(self, channel_name):
+        """A channel's contrast limits, on the scale of the mosaic's pixels."""
+        dtype = np.dtype(self.mosaic_dtype)
+        if getattr(self.contrastManager, "acquisition_dtype", dtype) is None:
+            # Frames come here straight from the acquisition, and can be shown before the image display
+            # has seen one and told the contrast manager what type the camera's pixels are.
+            return self.contrastManager.get_limits(channel_name, dtype)
+        return self.contrastManager.get_scaled_limits(channel_name, dtype)
 
     def _create_channel_layer(self, channel_name):
         """Create the napari image layer for a channel, on the layout the other layers show.
@@ -796,7 +806,7 @@ class UnifiedMosaicWidget(QWidget):
                 levels,
                 colormap=color,
                 blending="additive",
-                contrast_limits=self.contrastManager.get_scaled_limits(channel_name, self.mosaic_dtype),
+                contrast_limits=self._contrast_limits(channel_name),
                 **layer_kwargs,
             )
             layer.events.contrast_limits.connect(self._on_contrast_change)
@@ -847,11 +857,16 @@ class UnifiedMosaicWidget(QWidget):
         if well_row >= layout.num_rows or well_col >= layout.num_cols:
             return
         well_id = format_well_id(well_row, well_col)
-        # The scan sits inside the slot's margin.
+        # The latest acquisition's scan of the well sits in the middle of the slot: inside the margin, and
+        # inside whatever more the slot shows of a larger, earlier scan.
         margin = self._plate_margin_px
         scan_h, scan_w = slot_h - 2 * margin, slot_w - 2 * margin
-        y_in_well = min(max(y % slot_h - margin, 0), scan_h - 1)
-        x_in_well = min(max(x % slot_w - margin, 0), scan_w - 1)
+        scan_size_mm = self._plate.scan_size_mm if self._plate is not None else None
+        if scan_size_mm and self.viewer_pixel_size_mm:
+            scan_h = max(1, min(scan_h, int(math.ceil(scan_size_mm[0] / self.viewer_pixel_size_mm))))
+            scan_w = max(1, min(scan_w, int(math.ceil(scan_size_mm[1] / self.viewer_pixel_size_mm))))
+        y_in_well = min(max(y % slot_h - (slot_h - scan_h) // 2, 0), scan_h - 1)
+        x_in_well = min(max(x % slot_w - (slot_w - scan_w) // 2, 0), scan_w - 1)
         fov_ny, fov_nx = self.fov_grid_shape
         if fov_ny > 0 and fov_nx > 0:
             fov_height = scan_h // fov_ny
@@ -1036,39 +1051,47 @@ class UnifiedMosaicWidget(QWidget):
         timepoint_dir = os.path.join(save_dir, f"{time_point:0{FILE_ID_PADDING}}")
         # Laid out as the plate only if this acquisition's tiles go in well slots. With Plate View left up
         # for another kind of scan, the plate on screen is an earlier run's: this one is saved as Full View.
-        self._dispatch_save(os.path.join(timepoint_dir, "mosaic_view"), plate=state.latest_tile_in_plate, state=state)
+        self._dispatch_save(
+            os.path.join(timepoint_dir, "mosaic_view"), plate=state.latest_tile_in_plate, state=state, run_only=True
+        )
 
     def _on_save_clicked(self) -> None:
-        """Manual Save View button: always prompt for a save directory.
-        Honors SAVE_DOWNSAMPLED_OVERVIEW / SAVE_DOWNSAMPLED_WELL_IMAGES so the
-        Preferences checkboxes drive both auto and manual paths."""
+        """Manual Save View button: always prompt for a save directory, and always write the overview. The
+        Preferences checkboxes are for the automatic save of each time point; of them only the per-well
+        images are also followed here."""
         if not self.layers_initialized:
             QMessageBox.information(self, "Nothing to save", "No tiles have been received yet.")
-            return
-        if not (control._def.SAVE_DOWNSAMPLED_OVERVIEW or control._def.SAVE_DOWNSAMPLED_WELL_IMAGES):
-            QMessageBox.information(
-                self,
-                "Nothing to save",
-                "Both overview and per-well saves are disabled in Preferences → Views.",
-            )
             return
         picked = QFileDialog.getExistingDirectory(self, "Choose save directory")
         if not picked:
             return
         target_dir = os.path.join(picked, f"mosaic_view_{int(time.time())}")
-        self._dispatch_save(target_dir)
+        self._dispatch_save(target_dir, manual=True)
 
-    def _dispatch_save(self, target_dir: str, plate: bool = True, state: Optional[MosaicState] = None) -> None:
+    def _dispatch_save(
+        self,
+        target_dir: str,
+        plate: bool = True,
+        state: Optional[MosaicState] = None,
+        run_only: bool = False,
+        manual: bool = False,
+    ) -> None:
         """Bundle a state of the mosaic (the one shown, unless given) + metadata on the GUI thread, then
         hand off the actual disk writes to the save executor. ``plate=False`` saves the
-        Full View whichever view is shown."""
-        snapshot = self._snapshot_for_save(plate=plate, state=state)
+        Full View whichever view is shown. ``run_only`` leaves out of a plate the wells that the latest
+        acquisition did not scan. ``manual``: asked for by the user, so the overview is written whatever
+        the automatic save is set to."""
+        snapshot = self._snapshot_for_save(plate=plate, state=state, run_only=run_only)
+        if snapshot is not None and manual:
+            snapshot["save_overview"] = True
         if snapshot is None:
             return
         self._log.info(f"Dispatching mosaic-view save → {target_dir}")
         self._save_executor.submit(self._write_save_snapshot, target_dir, snapshot)
 
-    def _snapshot_for_save(self, plate: bool = True, state: Optional[MosaicState] = None) -> Optional[dict]:
+    def _snapshot_for_save(
+        self, plate: bool = True, state: Optional[MosaicState] = None, run_only: bool = False
+    ) -> Optional[dict]:
         """Bundle everything the worker thread needs, from one state of the mosaic (the one shown, unless
         given). A state's stores are snapshots: they share the pixel blocks with the live stores, and a block
         that a later tile writes is copied then, so the writer never races with acquisition and the GUI
@@ -1093,6 +1116,12 @@ class UnifiedMosaicWidget(QWidget):
             self._log.warning("Save skipped: no monochrome image layers present.")
             return None
         layout = state.plate_layout() if plate and self.mode == DisplayMode.PLATE else None
+        well_origins_mm = state.well_origins_mm
+        if layout is not None and run_only and state.plate.well_ids:
+            # An acquisition's own overview: wells an earlier one scanned are in the view, not in its file.
+            well_origins_mm = {k: v for k, v in well_origins_mm.items() if k in state.plate.well_ids}
+            cells = {state.well_cells[k] for k in well_origins_mm}
+            layout = dataclasses.replace(layout, wells=tuple(w for w in layout.wells if (w[0], w[1]) in cells))
         bounds = state.bounds
         if layout is None and bounds is None:
             self._log.warning("Save skipped: no tiles in the view.")
@@ -1122,7 +1151,8 @@ class UnifiedMosaicWidget(QWidget):
                 "well_slot_margin_px": margin,
                 "fov_grid_shape": list(plate_config.fov_grid_shape),
                 "well_ids": sorted(plate_config.well_ids),
-                "well_origins_mm": {k: list(v) for k, v in state.well_origins_mm.items()},
+                # Where each well's slot starts, before the margin.
+                "well_origins_mm": {k: list(v) for k, v in well_origins_mm.items()},
             }
         else:
             snapshot["bounds"] = bounds

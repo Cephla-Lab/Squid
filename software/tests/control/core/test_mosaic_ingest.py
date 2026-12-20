@@ -109,16 +109,43 @@ class TestOrder:
         assert layout.slot_shape == (210, 210) and state.latest_tile_in_plate
         assert np.all(layout.read(state.channels["BF"], 0, 5, 105, 5, 105) == 300)
 
-        # The same plate again keeps the tiles; one that scans other wells empties them.
+        # The same plate again keeps the tiles, and so does a scan of other wells of it.
         ingest.submit_plate_layout(init)
         ingest.flush()
         assert _region(ingest.take()[0], x_mm=10.1, y_mm=10.1).any()
         ingest.submit_plate_layout(
-            PlateViewInit(num_rows=2, num_cols=3, well_slot_shape=(200, 200), fov_grid_shape=(2, 2), well_ids=["B2"])
+            PlateViewInit(
+                num_rows=2,
+                num_cols=3,
+                well_slot_shape=(200, 200),
+                fov_grid_shape=(1, 1),
+                well_ids=["B2"],
+                well_slot_size_mm=(0.2, 0.2),
+                well_origins_mm={"B2": (19.0, 19.0)},
+            )
         )
+        ingest.flush()
+        state, _, _ = ingest.take()
+        assert _region(state, x_mm=10.1, y_mm=10.1).any()
+        assert state.plate.slot_size_mm == (0.4, 0.4) and state.plate.scan_size_mm == (0.2, 0.2)
+        # B2's slot is centred on its scan: it starts 0.1 mm before the scan does.
+        assert state.well_origins_mm == {"A1": (10.0, 10.0), "B2": pytest.approx((18.9, 18.9))}
+
+        # A1 scanned 1 mm from where it was: the plate has moved, and what is stored is of other places.
+        moved = PlateViewInit(
+            num_rows=2,
+            num_cols=3,
+            well_slot_shape=(200, 200),
+            fov_grid_shape=(2, 2),
+            well_ids=["A1"],
+            well_slot_size_mm=(0.4, 0.4),
+            well_origins_mm={"A1": (11.0, 10.0)},
+        )
+        ingest.submit_plate_layout(moved)
         ingest.flush()
         state, dirty, _ = ingest.take()
         assert not _region(state, x_mm=10.1, y_mm=10.1).any() and dirty == {"BF": None}
+        assert state.well_origins_mm == {"A1": (11.0, 10.0)}
 
 
 class TestNeverInTheWay:

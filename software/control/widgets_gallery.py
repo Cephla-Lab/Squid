@@ -441,6 +441,7 @@ class AcquisitionGalleryWidget(QWidget):
 
     signal_open_in_squid = Signal(str)  # an acquisition folder to show in Squid's viewer tab
     signal_open_in_window = Signal(str)  # an acquisition folder to show in a standalone viewer window
+    signal_open_mosaic = Signal(str, str)  # an acquisition's folder and history id, to show its mosaic in Squid
     signal_load_settings = Signal(str)  # an acquisition folder whose acquisition.yaml to load
     signal_shown = Signal()
 
@@ -1185,6 +1186,23 @@ class AcquisitionGalleryWidget(QWidget):
         if entry is not None:
             self._open_folder(self.signal_open_in_squid, open_target(entry).folder)
 
+    def set_open_mosaic(self, available: bool) -> None:
+        """Whether Squid has a Mosaic View to show an acquisition's mosaic in."""
+        self._mosaic_available = bool(available)
+
+    def open_selected_mosaic(self) -> None:
+        """Show the selected acquisition's mosaic in the Mosaic View, from the mosaic record it left on this
+        computer: also when its folder is offline or gone."""
+        entry = self.selected_entry()
+        if entry is None:
+            return
+        if self._acquiring:
+            self.status_label.setText("Wait for the running acquisition to finish")
+            return
+        target = open_target(entry)
+        self.status_label.setText(f"Showing the mosaic of {target.name}")
+        self.signal_open_mosaic.emit(target.folder or "", target.id)
+
     def open_selected_in_window(self) -> None:
         entry = self._allowed("open_in_window")
         if entry is not None:
@@ -1272,6 +1290,7 @@ class AcquisitionGalleryWidget(QWidget):
         entries = [
             ("Open in Squid", self.open_selected_in_squid, "open_in_squid"),
             ("Open in window", self.open_selected_in_window, "open_in_window"),
+            ("Show mosaic", self.open_selected_mosaic, None),
             ("Show folder", self.show_selected_in_file_browser, "show_folder"),
             ("Load settings", self.load_selected_settings, "load_settings"),
             None,
@@ -1285,6 +1304,10 @@ class AcquisitionGalleryWidget(QWidget):
                 continue
             text, slot, action = spec
             if action == "open_in_squid" and self._squid_hidden:
+                continue
+            if action is None:  # the mosaic: there with or without the folder
+                if getattr(self, "_mosaic_available", False):
+                    menu.addAction(text, slot).setEnabled(not self._acquiring)
                 continue
             state = self._action_states.get(action, NO_SELECTION[action])
             menu_action = menu.addAction(text, slot)

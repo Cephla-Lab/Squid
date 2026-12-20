@@ -3,6 +3,7 @@ import dataclasses
 import os
 import subprocess
 import sys
+import threading
 from configparser import ConfigParser
 
 from control.core.auto_focus_controller import AutoFocusController
@@ -49,7 +50,8 @@ from control.NL5Widget import NL5Widget
 from control.core.contrast_manager import ContrastManager
 from control.core.live_controller import LiveController
 from control.core.multi_point_controller import MultiPointController
-from control.core.mosaic_ingest import TIMEPOINT_MARKER
+from control.core.mosaic_ingest import MosaicIngest, replay_record
+from control.core.mosaic_record import MosaicRecord, MosaicRecorder, RunInfo, record_for_folder
 from control.core.mosaic_utils import parse_well_id
 from control.core.multi_point_utils import (
     MultiPointControllerFunctions,
@@ -131,7 +133,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from control.acquisition_history_recorder import AcquisitionHistoryRecorder
 from control.ndviewer_launcher import default_log_path, launch_ndviewer_light, read_log_tail, resolve_ndviewer_light
-from squid.acquisition_history import HistoryStore, history_dir, normalize_folder
+from squid.acquisition_history import HistoryStore, entry_id_for, history_dir, normalize_folder
 from squid.version import software_version
 
 
@@ -302,6 +304,10 @@ class QtMultiPointController(MultiPointController, QObject):
         # or piles up behind, the GUI.
         self.mosaic_ingest = None
         self._mosaic_save_target: Optional[str] = None
+        self._mosaic_recording = False
+        # The folder of the latest acquisition that a mosaic record was begun for; None when it has none
+        # (a snap, nothing to save to, records turned off).
+        self.mosaic_record_folder: Optional[str] = None
         # NDViewer push-based API state
         self._ndviewer_fov_labels: list = []  # ["A1:0", "A1:1", "A2:0", ...]
         self._ndviewer_region_fov_offset: dict = {}  # {"A1": 0, "A2": 5, ...} for flat FOV index
@@ -344,6 +350,7 @@ class QtMultiPointController(MultiPointController, QObject):
         save_target = os.path.join(base, exp_id) if (base and exp_id) else None
         self._mosaic_save_target = save_target
         self.signal_acquisition_save_target.emit(save_target)
+        self._begin_mosaic_record(parameters, save_target)
         # The history id is read now, on the starting thread: a short run clears it before a queued slot runs.
         self.signal_history_run_started.emit(self.history_entry_id, save_target)
 
@@ -420,7 +427,45 @@ class QtMultiPointController(MultiPointController, QObject):
             self._ndviewer_mode = NDViewerMode.TIFF
             self.ndviewer_start_acquisition.emit(channels, num_z, height, width, self._ndviewer_fov_labels)
 
+    def _begin_mosaic_record(self, parameters: AcquisitionParameters, save_target: Optional[str]) -> None:
+        """Tell the mosaic that an acquisition starts: its tiles go to the acquisition's mosaic record from
+        here on. The record is named as the history names the acquisition, by its folder."""
+        self._mosaic_recording = False
+        self.mosaic_record_folder = None
+        if self.mosaic_ingest is None or not save_target or not control._def.SAVE_MOSAIC_RECORD:
+            return
+        if self.run_acquisition_current_fov:
+            return  # a snap: one field of view, shown in the mosaic and not worth a record
+        try:
+            fovs = sum(len(c) for c in parameters.scan_position_information.scan_region_fov_coords_mm.values())
+            self.mosaic_ingest.submit_begin(
+                RunInfo(
+                    entry_id=entry_id_for(save_target),
+                    # With nothing saved there is no folder to put each time point's copy in.
+                    folder=None if parameters.skip_saving else save_target,
+                    started_at=time.time(),
+                    target_pixel_size_um=float(control._def.MOSAIC_VIEW_TARGET_PIXEL_SIZE_UM),
+                    z_projection=control._def.MOSAIC_Z_PROJECTION.name,
+                    tiles_per_time_point=fovs * len(parameters.selected_configurations) if fovs else None,
+                    planes_per_tile=int(parameters.NZ),
+                    time_points=int(parameters.Nt),
+                    objective=str(self.objectiveStore.current_objective),
+                    time_point_padding=int(FILE_ID_PADDING),
+                )
+            )
+            self._mosaic_recording = True
+            self.mosaic_record_folder = save_target
+        except Exception:
+            self.log.exception("Could not start the acquisition's mosaic record.")
+
     def _signal_acquisition_finished_fn(self):
+        if self.mosaic_ingest is not None and self._mosaic_recording:
+            self._mosaic_recording = False
+            try:
+                aborted = getattr(self, "abort_acqusition_requested", False)
+                self.mosaic_ingest.submit_end("aborted" if aborted else "finished")
+            except Exception:
+                self.log.exception("Could not end the acquisition's mosaic record.")
         # End zarr acquisition if active (before general acquisition_finished)
         if self._ndviewer_mode in (NDViewerMode.ZARR_5D, NDViewerMode.ZARR_6D):
             self.ndviewer_end_zarr_acquisition.emit()
@@ -482,6 +527,11 @@ class QtMultiPointController(MultiPointController, QObject):
                         well_origin_mm=self._well_origins_mm.get(region_id),
                         z_index=info.z_index,
                         time_point=info.time_point or 0,
+                        region=str(info.region_id),
+                        fov=info.fov,
+                        capture_time=info.capture_time,
+                        save_directory=info.save_directory or "",
+                        file_id=info.file_id or "",
                     ),
                     # As the frame was taken: by the time the mosaic gets to it the objective may have changed.
                     self.objectiveStore.get_pixel_size_factor() * self.camera.get_pixel_size_binned_um(),
@@ -539,8 +589,11 @@ class QtMultiPointController(MultiPointController, QObject):
     def _signal_timepoint_finished_fn(self, time_point: int):
         if self.mosaic_ingest is not None:
             # Behind this time point's last frame and ahead of the next one's first: the mosaic is saved
-            # as it is exactly here, whenever the GUI gets to it.
-            self.mosaic_ingest.submit_marker((TIMEPOINT_MARKER, time_point, self._mosaic_save_target))
+            # as it is exactly here, whenever the GUI gets to it, and the mosaic record closes the time
+            # point (as incomplete when the acquisition is being stopped).
+            self.mosaic_ingest.submit_timepoint_end(
+                time_point, self._mosaic_save_target, complete=not getattr(self, "abort_acqusition_requested", False)
+            )
         self.timepoint_finished.emit(time_point)
 
     def _signal_slack_timepoint_notification_fn(self, stats: TimepointStats):
@@ -675,6 +728,7 @@ class _HistoryRun:
     preview_made: bool = False
     finished: bool = False
     timer: Optional[QTimer] = None  # the wait for awaited_save
+    record_expected: bool = False  # the run writes a mosaic record: its preview is drawn from that
 
 
 class HighContentScreeningGui(QMainWindow):
@@ -686,6 +740,8 @@ class HighContentScreeningGui(QMainWindow):
     signal_performance_mode_changed = Signal(bool)
     # (success, error message) of a Home stage run in its worker thread, delivered on the GUI thread
     signal_home_stage_finished = Signal(bool, str)
+    # (event, details) from the mosaic recorder's threads, delivered on the GUI thread
+    signal_mosaic_record_event = Signal(str, object)
 
     def __init__(
         self,
@@ -1374,9 +1430,25 @@ class HighContentScreeningGui(QMainWindow):
 
             from control.widgets_mosaic import UnifiedMosaicWidget
 
+            # The mosaic is brought in, and each acquisition's mosaic record written, on threads of their
+            # own that belong to this window: with no Mosaic View to show it in, the record is still made.
+            self.mosaicRecorder = None
+            try:
+                self.signal_mosaic_record_event.connect(self._on_mosaic_record_event)
+                self.mosaicRecorder = MosaicRecorder(
+                    history_dir(),
+                    listener=self.signal_mosaic_record_event.emit,
+                    budget_bytes=lambda: int(control._def.MOSAIC_RECORD_BUDGET_GB * 1024**3),
+                )
+                self.mosaicRecorder.check_budget()  # records left over the budget by an earlier Squid
+            except Exception:
+                self.log.exception("Mosaic records will not be written.")
+            self.mosaicIngest = MosaicIngest(recorder=self.mosaicRecorder, keep_stores=USE_NAPARI_FOR_MOSAIC_DISPLAY)
             self.unifiedMosaicWidget = None
             if USE_NAPARI_FOR_MOSAIC_DISPLAY:
-                self.unifiedMosaicWidget = UnifiedMosaicWidget(self.objectiveStore, self.camera, self.contrastManager)
+                self.unifiedMosaicWidget = UnifiedMosaicWidget(
+                    self.objectiveStore, self.camera, self.contrastManager, ingest=self.mosaicIngest
+                )
                 self.imageDisplayTabs.addTab(self.unifiedMosaicWidget, "Mosaic View")
 
             # Embedded NDViewer (lightweight) - initialized AFTER napari widgets because
@@ -1757,10 +1829,10 @@ class HighContentScreeningGui(QMainWindow):
         # builds during the run and only its redraw is deferred, by keeping the tab hidden
         # until the run finishes (UnifiedMosaicWidget.showEvent, toggleAcquisitionStart).
         self.multipointController.signal_acquisition_save_target.connect(self._on_acquisition_save_target)
+        # Frames, the plate layout and the start and end of acquisitions and time points do not come
+        # through Qt signals: the controller hands them to the mosaic's ingestion thread directly.
+        self.multipointController.mosaic_ingest = getattr(self, "mosaicIngest", None)
         if self.unifiedMosaicWidget is not None:
-            # Frames, the plate layout and the end of each time point do not come through Qt signals:
-            # the controller hands them to the widget's ingestion thread directly.
-            self.multipointController.mosaic_ingest = self.unifiedMosaicWidget.ingest
             self.unifiedMosaicWidget.signal_coordinates_clicked.connect(self.move_from_click_mm)
             self.unifiedMosaicWidget.signal_clear_viewer.connect(self.navigationViewer.clear_slide)
             if ENABLE_WELLPLATE_MULTIPOINT:  # ROI shape drawing in mosaic mode
@@ -1822,6 +1894,8 @@ class HighContentScreeningGui(QMainWindow):
             gallery = self.acquisitionGalleryWidget
             gallery.signal_open_in_squid.connect(self._open_acquisition_in_ndviewer)
             gallery.signal_open_in_window.connect(self._open_acquisition_in_window)
+            gallery.signal_open_mosaic.connect(self._open_mosaic_record)
+            gallery.set_open_mosaic(self.unifiedMosaicWidget is not None)
             gallery.signal_load_settings.connect(self._load_acquisition_settings_from_folder)
             gallery.signal_shown.connect(self._refresh_ndviewer_launcher)
             self.multipointController.signal_acquisition_start.connect(self._on_gallery_acquisition_start)
@@ -3677,6 +3751,9 @@ class HighContentScreeningGui(QMainWindow):
         it, so a short TCP-started run that is over before this slot runs still gets its preview. A run still waiting
         for its overview save keeps waiting: it is in _history_waiting with its own timer."""
         self._history_run = _HistoryRun(entry_id, save_target)
+        # Whether its preview will come from a mosaic record: as the controller began the run.
+        record_folder = getattr(self.multipointController, "mosaic_record_folder", None)
+        self._history_run.record_expected = bool(save_target) and record_folder == save_target
 
     def _on_history_timepoint_finished(self, time_point: int) -> None:
         run = self._history_run
@@ -3717,12 +3794,16 @@ class HighContentScreeningGui(QMainWindow):
         run.finished = True
         if run.entry_id is None or not run.folder:
             return
-        if not self._overview_save_expected(run):
+        if self._mosaic_record_expected(run):
+            # The preview is drawn from the run's mosaic record, once its last tiles are written.
+            awaited = self._mosaic_record_token(entry_id_for(run.folder))
+        elif not self._overview_save_expected(run):
             self._make_history_preview(run, replace=False)
             return
-        awaited = normalize_folder(
-            os.path.join(run.folder, f"{run.last_timepoint:0{control._def.FILE_ID_PADDING}}", "mosaic_view")
-        )
+        else:
+            awaited = normalize_folder(
+                os.path.join(run.folder, f"{run.last_timepoint:0{control._def.FILE_ID_PADDING}}", "mosaic_view")
+            )
         if awaited in run.saved_paths:
             self._make_history_preview(run, replace=False)
             return
@@ -3735,7 +3816,35 @@ class HighContentScreeningGui(QMainWindow):
 
     def _on_history_view_saved(self, path: str) -> None:
         """A mosaic overview save finished (queued from the save executor's thread)."""
-        saved = normalize_folder(path)
+        self._on_history_save_reported(normalize_folder(path))
+
+    def _mosaic_record_expected(self, run: _HistoryRun) -> bool:
+        return getattr(self, "mosaicRecorder", None) is not None and run.record_expected and bool(run.folder)
+
+    @staticmethod
+    def _mosaic_record_token(entry_id: Optional[str]) -> str:
+        return f"mosaic record of {entry_id}"
+
+    def _on_mosaic_record_event(self, event: str, details: dict) -> None:
+        """Something the mosaic recorder reports (queued from its threads)."""
+        try:
+            if event == "ended":
+                self._on_history_save_reported(self._mosaic_record_token(details.get("entry_id")))
+            elif event == "budget" and details.get("over"):
+                self.statusBar().showMessage(
+                    f"Mosaic records take {details['total'] / 1024**3:.1f} GB on this computer, more than the "
+                    f"{details['budget'] / 1024**3:.1f} GB set in Preferences > Views. None is removed.",
+                    30000,
+                )
+            elif event == "low_disk":
+                self.statusBar().showMessage(
+                    "Disk nearly full: the mosaic is no longer recorded. The acquisition is not affected.", 30000
+                )
+        except Exception:
+            self.log.exception(f"Could not handle the mosaic recorder's '{event}'")
+
+    def _on_history_save_reported(self, saved: str) -> None:
+        """What a run's preview may be waiting for is there: an overview save, or its mosaic record."""
         run = self._history_run
         if run is not None and not run.finished:
             run.saved_paths.add(saved)
@@ -3807,7 +3916,46 @@ class HighContentScreeningGui(QMainWindow):
             available, reason = has_viewer, "The NDViewer tab is off (Settings > Preferences > Views)"
         self.acquisitionGalleryWidget.set_open_in_squid(available, reason, hidden=not has_viewer)
 
+    def _open_mosaic_record(self, folder: str, entry_id: str) -> None:
+        """Show a past acquisition's mosaic in the Mosaic View, from the mosaic record it left: the one on this
+        computer, or the copy in its folder. It joins what the view already shows, as a new scan would."""
+        if self.unifiedMosaicWidget is None:
+            return
+        path = record_for_folder(folder or None, entry_id or None)
+        if path is None:
+            QMessageBox.information(
+                self,
+                "No mosaic to show",
+                "This acquisition left no mosaic record. Records are made by Squid from this version on, with "
+                "the mosaic record turned on.",
+            )
+            return
+        self._stop_mosaic_replay()
+        stop = self._mosaic_replay_stop = threading.Event()
+        ingest = self.mosaicIngest
+        target_pixel_size_um = float(control._def.MOSAIC_VIEW_TARGET_PIXEL_SIZE_UM)
+
+        def replay():
+            try:
+                with MosaicRecord(path) as record:
+                    time_point = record.best_time_point()
+                    if time_point is not None:
+                        replay_record(record, time_point, ingest, target_pixel_size_um, stop.is_set)
+            except Exception:
+                self.log.exception(f"Could not show the mosaic record {path}")
+
+        threading.Thread(target=replay, name="MosaicReplay", daemon=True).start()
+        self.imageDisplayTabs.setCurrentWidget(self.unifiedMosaicWidget)
+
+    def _stop_mosaic_replay(self) -> None:
+        """A record being brought into the Mosaic View stops there: an acquisition starts, or another record
+        is asked for."""
+        stop = getattr(self, "_mosaic_replay_stop", None)
+        if stop is not None:
+            stop.set()
+
     def _on_gallery_acquisition_start(self) -> None:
+        self._stop_mosaic_replay()
         self._gallery_acquisition_progress = None
         self._gallery_region_progress = None
         self.acquisitionGalleryWidget.set_running_progress(None)
@@ -4039,6 +4187,16 @@ class HighContentScreeningGui(QMainWindow):
                 self.multipointController.close()
             except Exception:
                 self.log.exception(f"Error closing multipoint controller during {context}")
+
+        # The mosaic's threads: what the acquisition handed in is brought in, and the mosaic record of
+        # an acquisition that was still running is closed as interrupted.
+        for name in ("mosaicIngest", "mosaicRecorder"):
+            worker = getattr(self, name, None)
+            if worker is not None:
+                try:
+                    worker.stop()
+                except Exception:
+                    self.log.exception(f"Error stopping {name} during {context}")
 
         # Stop the Slack notifier's worker thread. It is a plain daemon thread, so
         # without this it outlives the window (and, in the test suite, the test).

@@ -181,49 +181,94 @@ class TestOnePixelGridForBothViews:
         )
         assert np.count_nonzero(widget.canvas_array("BF")) == TILE * TILE
 
-    def test_a_new_plate_layout_clears_the_view_and_the_same_layout_keeps_it(self, widget):
+    def test_a_plate_scan_of_other_wells_keeps_what_earlier_scans_left(self, widget):
         widget.mode = DisplayMode.PLATE
         widget.setPlateLayout(_plate_init())
         _scan_wells(widget)
         widget._sync_display()
         layer = widget.viewer.layers["BF"]
-        layer.visible = False
+        layout = widget._layout
 
         widget.setPlateLayout(_plate_init())  # the same scan again
         np.testing.assert_array_equal(widget.canvas_array("BF"), _expected_plate_canvas())
 
-        widget.setPlateLayout(_plate_init(well_ids=("A1",)))  # other wells
-        assert np.count_nonzero(widget.canvas_array("BF")) == 0
-        widget._sync_display()
-        assert widget.viewer.layers["BF"] is layer and layer.visible is False  # the layer and its settings stay
-        assert np.count_nonzero(np.asarray(layer.data[-1])) == 0
-        assert widget.layers_initialized
+        widget.setPlateLayout(_plate_init(well_ids=("A1",), fov_grid=(1, 1)))  # other wells, another FOV grid
+        np.testing.assert_array_equal(widget.canvas_array("BF"), _expected_plate_canvas())
+        assert widget._target_layout() == layout and widget.viewer.layers["BF"] is layer
 
-        # The next run fills the view again.
-        _scan_wells(widget, scale=2)
-        np.testing.assert_array_equal(widget.canvas_array("BF"), _expected_plate_canvas(scale=2))
-
-    def test_a_rerun_of_the_same_well_on_a_new_layout_does_not_show_the_old_run(self, widget):
-        """Only the FOV grid differs, and the first tile of the new run arrives before a redraw: the layers then
-        go from one layout to an equal one, and must still lose the old run's pixels at every level."""
-        widget.mode = DisplayMode.PLATE
-        widget.setPlateLayout(_plate_init(well_ids=("A1",)))
+        # The new run writes over what was there, where it scans.
         row, col, x0, y0 = WELLS["A1"]
-        for fx, fy in ((0, 0), (1, 0), (0, 1), (1, 1)):
-            widget.updateTile(
-                _update(_tile(1000), x0 + 0.1 + fx * 0.2, y0 + 0.1 + fy * 0.2, well_id="A1", well_origin_mm=(x0, y0))
-            )
+        widget.updateTile(_update(_tile(5000), x0 + 0.1, y0 + 0.1, well_id="A1", well_origin_mm=(x0, y0)))
         widget._sync_display()
-        layout = widget._layout
-        lit = np.count_nonzero(_top(widget))
+        expected = _expected_plate_canvas()
+        expected[5 : 5 + TILE, 5 : 5 + TILE] = 5000
+        np.testing.assert_array_equal(widget.canvas_array("BF"), expected)
+        assert {5000, 200, 800} <= set(np.unique(_top(widget)))
 
-        widget.setPlateLayout(_plate_init(well_ids=("A1",), fov_grid=(1, 1)))
-        widget.updateTile(_update(_tile(2000), x0 + 0.1, y0 + 0.1, well_id="A1", well_origin_mm=(x0, y0)))
-        assert widget._target_layout() == layout  # the layout on screen is already the one called for
+    def test_a_scan_at_a_higher_magnification_shows_inside_the_earlier_one(self, widget):
+        """Another objective: a smaller scan around the same well centres. The slots stay the size of the
+        larger scan, and nothing of it is lost in either view."""
+        widget.mode = DisplayMode.PLATE
+        widget.setPlateLayout(_plate_init())
+        _scan_wells(widget)
+        # 0.2 mm around each well's centre: it starts 0.1 mm in from where the 0.4 mm scan started.
+        origins = {well: (x0 + 0.1, y0 + 0.1) for well, (_, _, x0, y0) in WELLS.items()}
+        widget.setPlateLayout(_plate_init(slot_mm=(0.2, 0.2), fov_grid=(1, 1), origins=origins))
+        assert widget.well_slot_shape == (SLOT, SLOT)
+        np.testing.assert_array_equal(widget.canvas_array("BF"), _expected_plate_canvas())
+
+        row, col, x0, y0 = WELLS["B3"]
+        widget.updateTile(
+            _update(
+                _tile(5000), x0 + 0.2, y0 + 0.2, well_id="B3", well_row=row, well_col=col, well_origin_mm=origins["B3"]
+            )
+        )
         widget._sync_display()
-        top = _top(widget)
-        assert 0 < np.count_nonzero(top) < lit and set(np.unique(top)) == {0, 2000}
-        assert np.count_nonzero(widget.canvas_array("BF")) == TILE * TILE
+        expected = _expected_plate_canvas()
+        expected[SLOT + 55 : SLOT + 155, 2 * SLOT + 55 : 2 * SLOT + 155] = 5000
+        np.testing.assert_array_equal(widget.canvas_array("BF"), expected)
+        widget._set_mode(DisplayMode.MOSAIC)
+        assert np.count_nonzero(widget.canvas_array("BF")) == 8 * TILE * TILE
+
+        # Clear: the slots go back to the size of the scan that is running.
+        widget.clearAllLayers()
+        widget.updateTile(
+            _update(
+                _tile(5000), x0 + 0.2, y0 + 0.2, well_id="B3", well_row=row, well_col=col, well_origin_mm=origins["B3"]
+            )
+        )
+        assert widget.well_slot_shape == (TILE + 10, TILE + 10)
+
+    def test_a_larger_scan_after_a_smaller_one_grows_the_slots_around_it(self, widget):
+        widget.mode = DisplayMode.PLATE
+        row, col, x0, y0 = WELLS["A1"]
+        widget.setPlateLayout(_plate_init(well_ids=("A1",), slot_mm=(0.2, 0.2), fov_grid=(1, 1)))
+        widget.updateTile(_update(_tile(5000), x0 + 0.2, y0 + 0.2, well_id="A1", well_origin_mm=(x0 + 0.1, y0 + 0.1)))
+        assert widget.well_slot_shape == (TILE + 10, TILE + 10)
+        widget.setPlateLayout(_plate_init(well_ids=("A1",)))
+        widget.updateTile(_update(_tile(100), x0 + 0.1, y0 + 0.1, well_id="A1", well_origin_mm=(x0, y0)))
+        widget._sync_display()
+        assert widget.well_slot_shape == (SLOT, SLOT)
+        slot = widget.canvas_array("BF")[:SLOT, :SLOT]
+        # The new tile over the top-left quarter of the scan, and around it what is left of the earlier one.
+        assert np.all(slot[5:105, 5:105] == 100)
+        assert np.all(slot[105:155, 55:155] == 5000) and np.all(slot[55:105, 105:155] == 5000)
+        assert not slot[155:, :].any() and not slot[105:, :55].any()
+
+    def test_the_first_plate_scan_keeps_scans_that_were_not_of_wells(self, widget):
+        widget.updateTile(_update(_tile(3000), 5.0, 5.0))
+        widget.setPlateLayout(_plate_init())
+        _scan_wells(widget)
+        assert np.count_nonzero(widget.canvas_array("BF")) == 9 * TILE * TILE
+
+    def test_another_plate_format_empties_the_view(self, widget):
+        widget.mode = DisplayMode.PLATE
+        widget.setPlateLayout(_plate_init())
+        _scan_wells(widget)
+        other = _plate_init()
+        other.num_rows, other.num_cols = 4, 6
+        widget.setPlateLayout(other)
+        assert np.count_nonzero(widget.canvas_array("BF")) == 0 and widget.layers_initialized
 
     def test_a_rerun_of_two_wells_between_two_redraws_shows_both(self, widget):
         """The first well's tile arrives while the layout called for has only that well, the second brings it
@@ -500,6 +545,23 @@ class TestDoubleClick:
         widget._on_double_click(self._Layer((5 * SLOT, 10)), event)  # below the plate
         assert clicks == [("B3", 2), ("A1", 0)]
 
+    def test_plate_view_counts_fovs_in_the_latest_scan_not_in_the_larger_slot(self, widget):
+        """A 4 x 4 scan of 0.2 mm in the middle of slots that an earlier 0.4 mm scan made larger."""
+        widget.mode = DisplayMode.PLATE
+        widget.setPlateLayout(_plate_init())
+        _scan_wells(widget)
+        origins = {well: (x0 + 0.1, y0 + 0.1) for well, (_, _, x0, y0) in WELLS.items()}
+        widget.setPlateLayout(_plate_init(slot_mm=(0.2, 0.2), fov_grid=(4, 4), origins=origins))
+        widget._sync_display()
+        clicks = []
+        widget.signal_well_fov_clicked.connect(lambda well, fov: clicks.append((well, fov)))
+        event = types.SimpleNamespace(position=None)
+        # The scan is 100 px in a 210 px slot: it starts 55 px in, and each FOV is 25 px.
+        widget._on_double_click(self._Layer((55 + 30, 55 + 5)), event)  # second row, first column
+        widget._on_double_click(self._Layer((55 + 99, 55 + 99)), event)  # the last FOV
+        widget._on_double_click(self._Layer((20, 200)), event)  # outside the scan: the nearest FOV
+        assert clicks == [("A1", 4), ("A1", 15), ("A1", 3)]
+
 
 class TestManualRoi:
     def _draw_roi(self, widget):
@@ -718,11 +780,56 @@ class TestSave:
         assert saved.shape == (TILE, TILE) and np.all(saved == 100)
         assert saved_dirs == [str(tmp_path / "v")]
 
-    def test_nothing_to_save(self, widget, tmp_path):
+    def test_save_view_writes_the_overview_when_the_automatic_save_is_off(self, widget, qtbot, tmp_path, monkeypatch):
+        """The TIFFs are an export: off by default at the end of a time point, always there on request."""
+        monkeypatch.setattr(control._def, "SAVE_DOWNSAMPLED_OVERVIEW", False)
+        monkeypatch.setattr(control._def, "SAVE_DOWNSAMPLED_WELL_IMAGES", False)
+        widget.mode = DisplayMode.PLATE
         widget.setPlateLayout(_plate_init())
-        widget.updateTile(_update(_tile(100), 10.0, 10.0))
-        widget.setPlateLayout(_plate_init(well_ids=("A1",)))  # a new layout emptied the stores
+        _scan_wells(widget)
+        widget.set_acquisition_save_target(str(tmp_path / "run"))
+        widget.save_for_timepoint(0)
+        widget._save_executor.submit(lambda: None).result(timeout=20)
+        assert not (tmp_path / "run").exists()
+
+        monkeypatch.setattr(
+            widgets_mosaic.QFileDialog, "getExistingDirectory", lambda *a, **k: str(tmp_path / "picked")
+        )
+        with qtbot.waitSignal(widget.signal_view_saved, timeout=20000) as blocker:
+            widget._on_save_clicked()
+        saved = blocker.args[0]
+        assert tifffile.imread(os.path.join(saved, "mosaic_plate_2um.ome.tiff")).shape == (2 * SLOT, 3 * SLOT)
+        assert not os.path.exists(os.path.join(saved, "wells")), "the per-well images follow their own setting"
+
+    def test_nothing_to_save(self, widget, tmp_path):
+        origins = {well: (x0, y0) for well, (_, _, x0, y0) in WELLS.items()}
+        widget.setPlateLayout(_plate_init(origins=origins))
+        _scan_wells(widget)
+        # The plate was moved: the new layout emptied the stores.
+        widget.setPlateLayout(_plate_init(origins={well: (x + 1.0, y + 1.0) for well, (x, y) in origins.items()}))
         assert widget._snapshot_for_save() is None
+
+    def test_a_time_point_is_saved_without_the_wells_of_earlier_acquisitions(self, widget, qtbot, tmp_path):
+        """They stay in the view. The file is of the acquisition that wrote it."""
+        widget.mode = DisplayMode.PLATE
+        widget.setPlateLayout(_plate_init())
+        _scan_wells(widget)
+        widget.setPlateLayout(_plate_init(well_ids=("A1",)))
+        row, col, x0, y0 = WELLS["A1"]
+        widget.updateTile(_update(_tile(5000), x0 + 0.1, y0 + 0.1, well_id="A1", well_origin_mm=(x0, y0)))
+        widget.set_acquisition_save_target(str(tmp_path / "run"))
+        with qtbot.waitSignal(widget.signal_view_saved, timeout=20000):
+            widget.save_for_timepoint(0)
+        folder = tmp_path / "run" / "0" / "mosaic_view"
+        saved = tifffile.imread(str(folder / "mosaic_plate_2um.ome.tiff")).squeeze()
+        assert saved.shape == (2 * SLOT, 3 * SLOT) and np.all(saved[5:105, 5:105] == 5000)
+        assert not saved[SLOT:, :].any(), "B3 was scanned by the earlier acquisition"
+        assert os.listdir(folder / "wells") == ["A1_2um.tiff"]
+        with open(folder / "mosaic_plate_2um.yaml") as f:
+            assert list(yaml.safe_load(f)["plate"]["well_origins_mm"]) == ["A1"]
+        # Save View saves the view, with both.
+        shown = tifffile.imread(os.path.join(self._save(widget, qtbot, tmp_path), "mosaic_plate_2um.ome.tiff"))
+        assert shown.squeeze()[SLOT:, :].any()
 
 
 def _look_at(widget, x_mm, y_mm, zoom):
@@ -856,6 +963,17 @@ class TestOnScreen:
         shot = widget.viewer.screenshot(canvas_only=True, flash=False)[..., :3]
         lit_columns = np.flatnonzero((shot.max(axis=2) > 60).any(axis=0))
         assert lit_columns.max() - lit_columns.min() > shot.shape[1] * 0.4  # both tiles, far apart
+
+
+def test_a_frame_shown_before_the_image_display_has_seen_one(qtbot, widget):
+    """The contrast manager learns the camera's pixel type from the image display. The mosaic gets its frames
+    straight from the acquisition, and can be first."""
+    from control.core.contrast_manager import ContrastManager
+
+    widget.contrastManager = ContrastManager()
+    widget.updateTile(_update(_tile(100), 10.0, 10.0))
+    assert tuple(widget.viewer.layers["BF"].contrast_limits) == (0, 65535)
+    assert widget.contrastManager.acquisition_dtype == np.uint16
 
 
 class TestFedFromOtherThreads:

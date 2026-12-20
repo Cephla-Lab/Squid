@@ -107,8 +107,10 @@ def _child(work_dir: str, seconds: float, seed: int) -> None:
 
     import control._def
     import control.widgets_mosaic as widgets_mosaic
+    from control.core.mosaic_ingest import MosaicIngest
+    from control.core.mosaic_record import MosaicRecord, MosaicRecorder, RunInfo
     from control.core.multi_point_utils import MosaicTileUpdate, PlateViewInit
-    from control.widgets_mosaic import TIMEPOINT_MARKER, DisplayMode, UnifiedMosaicWidget
+    from control.widgets_mosaic import DisplayMode, UnifiedMosaicWidget
     import squid.logging
 
     problems = []
@@ -162,7 +164,10 @@ def _child(work_dir: str, seconds: float, seed: int) -> None:
     widgets_mosaic._save_last_view_mode = lambda mode: None
     widgets_mosaic.LAST_VIEW_MODE_CACHE = os.path.join(work_dir, "last_view_mode.yaml")
 
-    widget = UnifiedMosaicWidget(_Objective(), _Camera(), _Contrast())
+    # Every acquisition also writes its mosaic record, with its time points copied into folders that are at
+    # times taken away the moment the time point ends (as an uploader would).
+    recorder = MosaicRecorder(os.path.join(work_dir, "history"))
+    widget = UnifiedMosaicWidget(_Objective(), _Camera(), _Contrast(), ingest=MosaicIngest(recorder=recorder))
     widget.resize(1200, 800)
     widget.show()
     for _ in range(50):
@@ -253,13 +258,31 @@ def _child(work_dir: str, seconds: float, seed: int) -> None:
             else:
                 x0, y0 = float(rng.uniform(5, 100)), float(rng.uniform(5, 70))
                 places = [("", (x0, y0))]
-            for time_point in range(int(rng.integers(1, 4))):
-                for well_id, (x0, y0) in places:
+            time_points = int(rng.integers(1, 4))
+            # Where the record's copies go: not where the view saves its TIFFs, so that taking a folder
+            # away tests the record alone.
+            copies_dir = os.path.join(work_dir, "copies", f"run{counts['acquisitions'] % 3}")
+            for time_point in range(time_points):
+                os.makedirs(os.path.join(copies_dir, str(time_point)), exist_ok=True)
+            widget.ingest.submit_begin(
+                RunInfo(
+                    entry_id=f"acquisition_{counts['acquisitions']}",
+                    folder=copies_dir,
+                    started_at=time.time(),
+                    target_pixel_size_um=float(control._def.MOSAIC_VIEW_TARGET_PIXEL_SIZE_UM),
+                    tiles_per_time_point=len(places) * grid * grid * len(used),
+                    planes_per_tile=num_z,
+                    time_points=time_points,
+                )
+            )
+            for time_point in range(time_points):
+                for place, (well_id, (x0, y0)) in enumerate(places):
                     for i in range(grid):
                         for j in range(grid):
                             for z in range(num_z):
                                 for channel in used:
                                     if stop.is_set():
+                                        widget.ingest.submit_end("aborted")
                                         return
                                     widget.ingest.submit_tile(
                                         MosaicTileUpdate(
@@ -273,13 +296,18 @@ def _child(work_dir: str, seconds: float, seed: int) -> None:
                                             well_origin_mm=(x0, y0) if well_id else None,
                                             z_index=z,
                                             time_point=time_point,
+                                            region=well_id or f"region{place}",
+                                            fov=i * grid + j,
                                         ),
                                         pixel_size_um,
                                     )
                                     counts["frames"] += 1
                             time.sleep(float(rng.choice([0.0, 0.002, 0.02])))
-                widget.ingest.submit_marker((TIMEPOINT_MARKER, time_point, run_dir))
+                widget.ingest.submit_timepoint_end(time_point, run_dir, complete=rng.random() < 0.9)
+                if rng.random() < 0.2:
+                    shutil.rmtree(os.path.join(copies_dir, str(time_point)), ignore_errors=True)
                 counts["time_points"] += 1
+            widget.ingest.submit_end()
 
     rng = np.random.default_rng(seed + 1)
 
@@ -402,7 +430,43 @@ def _child(work_dir: str, seconds: float, seed: int) -> None:
         if raw or reduced:
             note(f"frames still counted as waiting after catching up: {raw} + {reduced} bytes")
         widget.viewer.screenshot(canvas_only=True, flash=False)
+        print("soak: closing the view", flush=True)
         widget.shutdown()
+        beat()
+        print("soak: closing the records", flush=True)
+        recorder.stop()
+        beat()
+        print("soak: reading the records back", flush=True)
+        # Every record opens and reads back, and what the recorder says it wrote is in them.
+        records_dir = os.path.join(work_dir, "history", "mosaics")
+        names = sorted(os.listdir(records_dir)) if os.path.isdir(records_dir) else []
+        leftovers = [name for name in names if not name.endswith(".mosaic.sqlite")]
+        if leftovers:
+            note(f"files left beside the closed records: {leftovers[:4]}")
+        in_records = 0
+        for index, name in enumerate(name for name in names if name.endswith(".mosaic.sqlite")):
+            beat()  # thousands of records after a long soak: this is not the view hanging
+            with MosaicRecord(os.path.join(records_dir, name)) as record:
+                if record.meta.get("finished") is not True:
+                    note(f"{name} was not closed as finished")
+                for info in record.time_points():
+                    in_records += info.recorded + info.missing
+                    if info.status not in ("complete", "partial"):
+                        note(f"{name}: time point {info.time_point} is left as {info.status}")
+                    if info.kept:
+                        # Every tile is listed; the pixels are read back for one record in twenty.
+                        count = sum(1 for _ in record.tiles(info.time_point, pixels=index % 20 == 0))
+                        if count != info.recorded + info.missing:
+                            note(f"{name}: time point {info.time_point} holds {count} tiles, says otherwise")
+        written = recorder.tiles_written + recorder.tiles_without_pixels
+        if recorder.tiles_lost or in_records > written:
+            note(f"the records hold {in_records} tiles, the recorder wrote {written} and lost {recorder.tiles_lost}")
+        counts.update(
+            records=len(names) - len(leftovers),
+            tiles_recorded=recorder.tiles_written,
+            tiles_recorded_without_pixels=recorder.tiles_without_pixels,
+            copies_not_made=recorder.exports_failed,
+        )
     except Exception as error:
         note(f"the final check raised {type(error).__name__}: {error}")
     counts["lag_max_ms"] = round(counts["lag_max_ms"])
