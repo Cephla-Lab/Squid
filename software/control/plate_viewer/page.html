@@ -115,7 +115,7 @@ select:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 #play { padding: 0; display: inline-flex; align-items: center; justify-content: center; }
 #play svg { width: 12px; height: 12px; fill: currentColor; }
 #play[aria-pressed=true] { background: var(--accent); border-color: var(--accent); color: #0b1a2a; }
-#play:disabled { opacity: 0.4; cursor: default; }
+#play:disabled, #zoomIn:disabled { opacity: 0.4; cursor: default; }
 #message { position: fixed; inset: 0; display: none; align-items: center; justify-content: center; padding: 40px;
   background: var(--bg); color: var(--muted); text-align: center; font-size: 15px; z-index: 5; white-space: pre-line; }
 kbd { font: 12px ui-monospace, Consolas, monospace; background: var(--raised); border: 1px solid var(--line);
@@ -682,16 +682,30 @@ function fitView() {
   Object.assign(V(), { scale: fitScale(), cx: f.width / 2, cy: f.height / 2, fit: true });
   viewChanged();
 }
+// How far a view zooms in, in page pixels per pixel of its picture. An FOV goes far: its planes are all there is to
+// see. The whole well stops at the size of its picture, or at the fitted size where that is larger (a well of few
+// FOVs): its picture is a reduced one (8 x 8 frame pixels or more in one of its pixels), so further in there is
+// nothing more to see, and a double click opens the FOV itself.
+const ZOOM_MAX = 40, WELL_ZOOM_MAX = 1;
+function maxScale() { const d = devicePixelRatio || 1; return S.wellView ? Math.max(fitScale(), WELL_ZOOM_MAX * d) : ZOOM_MAX * d; }
 function clampView() {
   const v = V(), f = extent(); if (!f) return;
-  v.scale = Math.max(fitScale() * 0.5, Math.min(40 * (devicePixelRatio || 1), v.scale));
+  v.scale = Math.max(fitScale() * 0.5, Math.min(maxScale(), v.scale));
   v.cx = Math.max(0, Math.min(f.width, v.cx)); v.cy = Math.max(0, Math.min(f.height, v.cy));
 }
+function showZoomLimit() {                      // + is off where the view goes no further in, and says what does
+  const b = $('zoomIn'), atMax = !!extent() && V().scale >= maxScale() * (1 - 1e-9);
+  b.disabled = atMax;
+  b.title = !atMax ? '' : S.wellView ? 'The whole well is at its full size. Double-click an FOV to open it at full resolution.'
+    : 'The image zooms in no further.';
+}
 let levelTimer = 0;
-function viewChanged() { clampView(); draw(); clearTimeout(levelTimer); levelTimer = setTimeout(requestPlanes, 150); }
+function viewChanged() { clampView(); showZoomLimit(); draw(); clearTimeout(levelTimer); levelTimer = setTimeout(requestPlanes, 150); }
 function zoomAt(factor, px, py) {               // px, py: device pixels in the canvas
-  const v = V(), ix = v.cx + (px - canvas.width / 2) / v.scale, iy = v.cy + (py - canvas.height / 2) / v.scale;
-  v.scale *= factor; v.fit = false; clampView();
+  const v = V(), ix = v.cx + (px - canvas.width / 2) / v.scale, iy = v.cy + (py - canvas.height / 2) / v.scale, was = v.scale;
+  v.scale *= factor; clampView();
+  if (v.scale === was) return;                  // at a limit: nothing moves, and a fitted view stays fitted
+  v.fit = false;
   v.cx = ix - (px - canvas.width / 2) / v.scale; v.cy = iy - (py - canvas.height / 2) / v.scale;
   viewChanged();
 }
