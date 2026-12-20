@@ -166,6 +166,23 @@ def _well(region: dict) -> Well:
     )
 
 
+def well_places(well: Well, pixel_size_um: float, height: int, width: int) -> Tuple[List[Tuple[int, int]], bool]:
+    """Where each FOV's top left corner goes in one picture of the whole well, as (x, y) in frame pixels, and
+    whether that is to scale. To scale means by the stage positions, so that FOVs that overlap do so in the
+    picture. It is used when it gives a tiling: FOVs that lie between half a frame and a frame apart, along x and
+    along y. FOVs with room between them, and a pixel size that is missing or wrong, are put side by side in
+    their grid places instead, where a picture to scale would be mostly empty or a pile."""
+    side_by_side = [(f.gx * width, f.gy * height) for f in well.fovs]
+    if pixel_size_um > 0:
+        x0, y0 = min(f.x_mm for f in well.fovs), min(f.y_mm for f in well.fovs)
+        per_mm = 1000.0 / pixel_size_um
+        to_scale = [(round((f.x_mm - x0) * per_mm), round((f.y_mm - y0) * per_mm)) for f in well.fovs]
+        spans = [(max(p[i] for p in to_scale), max(p[i] for p in side_by_side)) for i in (0, 1)]
+        if all(0.5 * apart <= span <= 1.05 * apart for span, apart in spans):
+            return to_scale, True
+    return side_by_side, False
+
+
 def _whole(value, least: int, what: str) -> int:
     try:
         n = int(value)

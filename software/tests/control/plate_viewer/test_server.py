@@ -556,6 +556,179 @@ class TestThumbsFromPreviews:
         assert client.framed("/api/thumbs?run=1&well=0&t=0&mip=2")[0] == 400
 
 
+class TestWellPicture:
+    """All the FOVs of a well in one picture per channel, each in its place: what the page shows as the whole
+    well. Made from the previews where the run has them, else from the planes."""
+
+    H, W = 512, 640  # frames whose previews are 64 x 80
+
+    def imaged(self, server, client, run, monkeypatch, height=H, width=W, previews=True):
+        return TestThumbsFromPreviews().imaged(
+            server, client, run, monkeypatch, height=height, width=width, previews=previews
+        )
+
+    def test_the_previews_of_fovs_far_apart_are_put_side_by_side(self, server, client, run, monkeypatch):
+        images, full, previews = self.imaged(server, client, run, monkeypatch)  # FOVs 0.7 mm apart, frames 0.24 mm
+
+        status, header, pixels = client.framed("/api/well?run=1&well=0&t=0")
+
+        assert status == 200 and full == [] and previews == [("preview_middle", 8)]
+        assert (header["height"], header["width"], header["channels"], header["step"]) == (128, 160, 2, 8)
+        assert header["fov"] == [64, 80] and header["places"] == [[0, 0], [80, 0], [0, 64], [80, 64]]
+        assert header["to_scale"] is False
+        assert header["z"] == [[1, 1]] * 4 and header["mip"] == [[False, False]] * 4
+        picture = pixels.reshape(2, 128, 160)
+        for fov, (x, y) in enumerate(header["places"]):
+            for c in range(2):
+                np.testing.assert_array_equal(picture[c, y : y + 64, x : x + 80], small(images[(fov, c, 1)]))
+
+    def test_the_max_projections_when_those_are_asked_for(self, server, client, run, monkeypatch):
+        images, full, previews = self.imaged(server, client, run, monkeypatch)
+
+        status, header, pixels = client.framed("/api/well?run=1&well=0&t=0&mip=1")
+
+        assert status == 200 and full == [] and previews == [("preview_mip", 8)]
+        assert header["mip"] == [[True, True]] * 4 and header["mip_available"] is True
+        picture = pixels.reshape(2, 128, 160)
+        for fov, (x, y) in enumerate(header["places"]):
+            for c in range(2):
+                np.testing.assert_array_equal(
+                    picture[c, y : y + 64, x : x + 80],
+                    np.maximum(small(images[(fov, c, 0)]), small(images[(fov, c, 1)])),
+                )
+
+    def test_fovs_that_overlap_are_placed_by_their_stage_positions(self, server, client, tmp_path, monkeypatch):
+        run = tmp_path / "run_overlap"
+        helpers.write_run_yaml(run, WELLS, nz=2, nt=2, pixel_size_um=700 / 448)  # 0.7 mm between FOVs is 448 px
+        images, _, _ = self.imaged(server, client, run, monkeypatch, height=512, width=512)
+
+        status, header, pixels = client.framed("/api/well?run=1&well=0&t=0")
+
+        assert status == 200 and header["to_scale"] is True
+        assert header["fov"] == [64, 64] and header["places"] == [[0, 0], [56, 0], [0, 56], [56, 56]]
+        assert (header["height"], header["width"]) == (120, 120)
+        picture = pixels.reshape(2, 120, 120)
+        for c in range(2):
+            np.testing.assert_array_equal(picture[c, 56:, 56:], small(images[(3, c, 1)]))  # the last FOV, whole
+            np.testing.assert_array_equal(picture[c, :56, :56], small(images[(0, c, 1)])[:56, :56])
+            np.testing.assert_array_equal(picture[c, :56, 64:], small(images[(1, c, 1)])[:56, 8:])
+
+    def test_a_run_without_previews_is_shown_by_its_planes(self, server, client, run, monkeypatch):
+        images, full, previews = self.imaged(server, client, run, monkeypatch, previews=False)
+
+        status, header, pixels = client.framed("/api/well?run=1&well=0&t=0&mip=1")
+
+        assert status == 200 and previews == [] and sum(len(group) for group in full) == 8  # the middle planes
+        assert (header["height"], header["width"], header["step"]) == (1024, 1280, 1)
+        assert header["mip"] == [[False, False]] * 4 and header["mip_available"] is False
+        picture = pixels.reshape(2, 1024, 1280)
+        for fov, (x, y) in enumerate(header["places"]):
+            for c in range(2):
+                np.testing.assert_array_equal(picture[c, y : y + 512, x : x + 640], images[(fov, c, 1)])
+
+    @pytest.mark.parametrize("limit", ["WELL_BYTES", "WELL_SIDE"])
+    def test_a_picture_too_large_is_averaged_down(self, server, client, run, monkeypatch, limit):
+        images, _, _ = self.imaged(server, client, run, monkeypatch, previews=False)
+        # Whole it is 1280 across and 2 x 1024 x 1280 x 2 bytes: the limit allows half of that across.
+        monkeypatch.setattr(viewer_server, limit, {"WELL_BYTES": 1024 * 1280 * 4 // 4, "WELL_SIDE": 700}[limit])
+
+        status, header, pixels = client.framed("/api/well?run=1&well=0&t=0")
+
+        assert status == 200 and (header["height"], header["width"], header["step"]) == (512, 640, 2)
+        assert header["fov"] == [256, 320] and header["places"] == [[0, 0], [320, 0], [0, 256], [320, 256]]
+        np.testing.assert_array_equal(
+            pixels.reshape(2, 512, 640)[1, 256:, 320:], run_reader.bin_mean(images[(3, 1, 1)], 2)
+        )
+
+    def test_previews_too_large_together_are_averaged_down(self, server, client, run, monkeypatch):
+        images, full, _ = self.imaged(server, client, run, monkeypatch)
+        monkeypatch.setattr(viewer_server, "WELL_BYTES", 128 * 160 * 4 // 4)
+
+        status, header, pixels = client.framed("/api/well?run=1&well=0&t=0")
+
+        assert status == 200 and full == [] and (header["height"], header["width"], header["step"]) == (64, 80, 16)
+        np.testing.assert_array_equal(
+            pixels.reshape(2, 64, 80)[0, :32, 40:], run_reader.bin_mean(small(images[(1, 0, 1)]), 2)
+        )
+
+    def test_a_stack_without_a_preview_is_shown_by_its_plane(self, server, client, run, monkeypatch):
+        images, full, _ = self.imaged(server, client, run, monkeypatch)
+        previews_of = TestThumbsFromPreviews().preview_file
+        os.remove(previews_of(server, "preview_mip", 1, 0))  # FOV 1, channel 0: no max projection
+        os.remove(previews_of(server, "preview_mip", 2, 1))  # FOV 2, channel 1: neither preview
+        os.remove(previews_of(server, "preview_middle", 2, 1))
+
+        status, header, pixels = client.framed("/api/well?run=1&well=0&t=0&mip=1")
+
+        assert status == 200
+        assert header["mip"] == [[True, True], [False, True], [True, False], [True, True]]
+        assert header["z"] == [[1, 1]] * 4
+        assert full == [[(0, 2, 0, 1, 1)]]  # one full plane is read
+        picture = pixels.reshape(2, 128, 160)
+        np.testing.assert_array_equal(picture[0, :64, 80:], small(images[(1, 0, 1)]))
+        np.testing.assert_array_equal(picture[1, 64:, :80], small(images[(2, 1, 1)]))
+
+    def test_fovs_not_imaged_yet_are_left_empty(self, server, client, run, writer):
+        (run / "0").mkdir()
+        (run / "1").mkdir()  # the run is at its second time point
+        server.open_run(str(run))
+        writer.write(0, 2, t=1, c=0, z=0)
+        mid = writer.write(0, 2, t=1, c=0, z=1)
+        low = writer.write(0, 2, t=1, c=1, z=0)  # channel 1 has only z 0 so far
+        found(client, 3)
+
+        status, header, pixels = client.framed("/api/well?run=1&well=0&t=1")
+
+        assert status == 200 and (header["height"], header["width"], header["step"]) == (64, 80, 1)
+        assert header["z"] == [[-1, -1], [-1, -1], [1, 0], [-1, -1]]
+        picture = pixels.reshape(2, 64, 80).copy()
+        np.testing.assert_array_equal(picture[0, 32:, :40], mid)
+        np.testing.assert_array_equal(picture[1, 32:, :40], low)
+        picture[:, 32:, :40] = 0
+        assert not picture.any()
+
+    def test_the_picture_is_not_kept_by_the_server(self, server, client, run, monkeypatch):
+        """It is large (a well of 13 FOVs and 5 channels: 14 MB): the page keeps what it shows."""
+        self.imaged(server, client, run, monkeypatch)
+
+        assert client.framed("/api/well?run=1&well=0&t=0")[0] == 200
+
+        assert len(server.session._thumbs) == 0
+
+    def test_the_plates_small_pictures_are_as_before(self, server, client, run, monkeypatch):
+        images, _, _ = self.imaged(server, client, run, monkeypatch)
+        assert client.framed("/api/well?run=1&well=0&t=0")[0] == 200
+
+        status, header, pixels = client.framed("/api/thumbs?run=1&well=0&t=0")
+
+        assert status == 200 and (header["height"], header["width"]) == (32, 40)  # 64 x 80 halved to fit 64
+        np.testing.assert_array_equal(
+            pixels.reshape(4, 2, 32, 40)[3, 1], run_reader.thumbnail(small(images[(3, 1, 1)]), 64)
+        )
+
+    @pytest.mark.parametrize("query", ["well=99&t=0", "well=0&t=2", "well=0", "well=0&t=0&mip=2", "well=x&t=0"])
+    def test_a_request_outside_the_plan_is_refused(self, server, client, run, writer, query):
+        server.open_run(str(run))
+        writer.write(0, 0, t=0, c=0, z=0)
+
+        status, answer = client.json("/api/well?run=1&" + query)
+
+        assert status == 400 and answer["error"]
+
+    def test_a_request_for_another_run_is_refused(self, server, client, run, writer):
+        server.open_run(str(run))
+        writer.write(0, 0, t=0, c=0, z=0)
+
+        assert client.json("/api/well?run=7&well=0&t=0")[0] == 409
+
+    def test_a_well_of_a_run_with_nothing_imaged_is_not_there(self, server, client, run):
+        server.open_run(str(run))
+
+        status, answer = client.json("/api/well?run=1&well=0&t=0")
+
+        assert status == 404 and answer["error"] == "nothing imaged yet"
+
+
 class TestRefusals:
     def test_a_host_that_is_not_this_server(self, server, client, run):
         server.open_run(str(run))
