@@ -1378,8 +1378,12 @@ class MultiPointWorker:
         # laser af characterization mode
         if self.laser_auto_focus_controller and self.laser_auto_focus_controller.characterization_mode:
             image = self.laser_auto_focus_controller.get_image()
-            saving_path = os.path.join(current_path, file_ID + "_laser af camera" + ".bmp")
-            iio.imwrite(saving_path, image)
+            if image is None:
+                # get_image() has logged why. The image is diagnostic: the z level is acquired without it.
+                self._log.warning(f"Laser AF characterization: no focus-camera frame for {file_ID}, no image saved.")
+            else:
+                saving_path = os.path.join(current_path, file_ID + "_laser af camera" + ".bmp")
+                iio.imwrite(saving_path, image)
 
         return acquire_pos
 
