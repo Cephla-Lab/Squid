@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
+import control
 import control._def
 from control.plate_viewer import launcher
 
@@ -61,6 +62,28 @@ class TestPlateRunFolder:
     def test_none_for_a_run_of_the_flexible_tab_even_with_select_wells_left_over(self):
         """The flexible tab does not set the scan mode, and its run file has no plate section."""
         assert launcher.plate_run_folder(parameters(), "flexible") is None
+
+    def test_none_for_a_snap(self):
+        """Snap Images saves the FOV under the objective as a run of its own, with one region that is not a
+        well. Handed over, it would take the place of the run on screen with a message."""
+        assert launcher.plate_run_folder(parameters(), "wellplate", snap=True) is None
+        assert launcher.plate_run_folder(parameters(), "wellplate", snap=False) == os.path.join("/data", "run_1")
+
+    def test_squid_says_whether_the_run_is_a_snap(self):
+        """The call in Squid's window: a snap is known to the controller alone (run_acquisition_current_fov)."""
+        import ast
+
+        source = open(os.path.join(os.path.dirname(control.__file__), "gui_hcs.py"), encoding="utf-8").read()
+        calls = [
+            node
+            for node in ast.walk(ast.parse(source))
+            if isinstance(node, ast.Call) and getattr(node.func, "id", "") == "plate_run_folder"
+        ]
+
+        assert len(calls) == 1
+        assert [ast.unparse(k.value) for k in calls[0].keywords if k.arg == "snap"] == [
+            "self.run_acquisition_current_fov"
+        ]
 
     def test_none_when_saving_is_skipped(self):
         assert launcher.plate_run_folder(parameters(skip_saving=True), "wellplate") is None

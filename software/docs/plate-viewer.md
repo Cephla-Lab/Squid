@@ -15,6 +15,8 @@ With it on, the viewer opens when a run starts that is all of:
 - saved as **Zarr** (Preferences > General > File Saving Format),
 - not run with saving skipped.
 
+**Snap Images** is not handed to the viewer: the run on screen stays.
+
 The first such run starts the viewer. A later run appears in the same window when that window is on screen;
 a window that is covered or minimised is replaced by a new one in front (below). The viewer ends when Squid closes. Its window
 stays open and then says **Viewer stopped**: what was already loaded can still be looked at, anything else shows
