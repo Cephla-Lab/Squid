@@ -89,10 +89,6 @@ the same channels, contrast, zoom and time slider. It follows a run: the picture
 well is imaged. The selected FOV has an outline. A click on an FOV selects it, a double click opens it (back to
 **FOV**).
 
-Zooming in on the whole well stops at the full size of its picture (one of its pixels on one pixel of the page),
-or at the fitted size for a well of few FOVs: further in there is nothing more to see. **+** is greyed out there.
-For the full resolution, double-click the FOV.
-
 - The FOVs are placed by their stage positions, so FOVs that overlap do so in the picture (the later one lies
   on top; nothing is blended or aligned). FOVs with room between them are put side by side instead; the line
   above the picture then says "not to scale" and there is no scale bar.
