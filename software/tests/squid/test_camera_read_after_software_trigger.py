@@ -33,8 +33,12 @@ _GX = types.SimpleNamespace(
 class _Clock:
     def __init__(self):
         self.now = 1000.0
+        self.during_next_time_call = None  # one shot: what another thread does while the caller reads the clock
 
     def time(self):
+        other_thread, self.during_next_time_call = self.during_next_time_call, None
+        if other_thread is not None:
+            other_thread()
         return self.now
 
     def sleep(self, seconds):
@@ -120,6 +124,20 @@ def test_a_reader_later_than_the_time_it_would_have_waited_gets_a_timeout(clock)
     clock.sleep(0.003)
     _deliver_frame(cam, clock, frame_id=1)
     clock.sleep(0.300)  # the read timeout of this camera is 195 ms
+
+    assert cam.read_camera_frame() is None
+
+
+def test_a_trigger_sent_during_a_read_does_not_bring_an_earlier_frame_back_within_reach(clock):
+    """Another thread sends a second trigger while a read that came too late for the first trigger's frame is under
+    way. The read judges that frame by the trigger it had seen: the second trigger's later time must not make the
+    frame count as just triggered."""
+    cam = _camera(CameraAcquisitionMode.SOFTWARE_TRIGGER)
+    cam.send_trigger()
+    clock.sleep(0.003)
+    _deliver_frame(cam, clock, frame_id=1)
+    clock.sleep(0.300)  # too late for this frame: the read timeout of this camera is 195 ms
+    clock.during_next_time_call = cam.send_trigger  # inside the read, after it has compared frame and trigger times
 
     assert cam.read_camera_frame() is None
 

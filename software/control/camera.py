@@ -393,15 +393,19 @@ class DefaultCamera(AbstractCamera):
         # for the timeout, we add a flat 100 ms to account for that.
         timeout_period_s = (4 * total_exposure_time_ms + 100) / 1000.0
 
+        # One view of the last trigger for the whole read, the flag before the time. send_trigger() writes the time
+        # first, so a trigger sent from another thread meanwhile can only rule the cached frame out: its later
+        # time never makes an earlier frame count as just triggered.
         first_read_after_software_trigger = self._software_trigger_unread
         self._software_trigger_unread = False
+        last_trigger_timestamp = self._last_trigger_timestamp
 
         # Reuse the cached frame only if it was captured at or after the most recent trigger: a
         # pre-trigger frame breaks trigger->read workflows (e.g. the laser-AF measure -> piezo move
         # -> verify loop, where a stale pre-move frame reverts a correct focus move). In continuous
         # mode no per-read trigger is sent, so every frame passes.
         cached_frame = self._current_frame
-        if cached_frame and cached_frame.timestamp >= self._last_trigger_timestamp:
+        if cached_frame and cached_frame.timestamp >= last_trigger_timestamp:
             now = time.time()
             if now - cached_frame.timestamp <= total_exposure_time_ms / 1000.0:
                 return cached_frame
@@ -412,7 +416,7 @@ class DefaultCamera(AbstractCamera):
             # after the trigger only, and only within the time that read would have waited for it.
             # Hardware triggers also reach the camera straight from the microcontroller (contrast AF), unseen
             # here, so in that mode a frame that is no longer fresh cannot be told from an earlier trigger's.
-            if first_read_after_software_trigger and now - self._last_trigger_timestamp <= timeout_period_s:
+            if first_read_after_software_trigger and now - last_trigger_timestamp <= timeout_period_s:
                 return cached_frame
 
         timeout_time_s = time.time() + timeout_period_s
