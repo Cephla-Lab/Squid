@@ -1782,36 +1782,45 @@ class MultiPointWorker:
         while len(collected) < fired and time.monotonic() < deadline:
             time.sleep(0.005)
 
+    # Since when the save jobs have neither made room nor finished a job; None while they do either.
+    _save_stopped_since: Optional[float] = None
+
     def _dispatch_burst(self, burst) -> None:
         """Runs on the burst dispatcher's thread: one validated burst into the save / display pipeline.
 
         The save jobs' backpressure paces it. A frame they made no room for within the backpressure timeout is
-        handed over anyway, as in the software path - until they have made none for the frame timeout + 60 s.
+        handed over anyway, as in the software path - until, for the frame timeout + 60 s, they have neither made
+        room nor finished a job (a save slower than the hand-over makes no room again, but still finishes jobs).
         Then the save has stopped, not slowed: the user is told what was not handed over and the hand-over
-        fails, which discards the bursts behind it and ends the run (BurstDispatcher)."""
+        fails, which discards the bursts behind it and ends the run (BurstDispatcher). That time runs on from
+        one burst to the next: a burst of one or two frames is over before it has passed."""
         frames, first_index = burst
-        no_room_since = None
         for index, (camera_frame, info) in enumerate(frames):
             if self._backpressure.should_throttle():
                 waiting_since = time.monotonic()
-                if self._backpressure.wait_for_capacity():
-                    no_room_since = None
-                else:
+                jobs_before = self._backpressure.get_pending_jobs()
+                made_room = self._backpressure.wait_for_capacity()
+                if not made_room:
                     self._log.error(
                         f"Backpressure timeout - disk I/O cannot keep up. Stats: {self._backpressure.get_stats()}"
                     )
-                    no_room_since = waiting_since if no_room_since is None else no_room_since
-                    stalled_s = time.monotonic() - no_room_since
-                    if stalled_s >= self._frame_wait_timeout_s() + 60:
+                if made_room or self._backpressure.get_pending_jobs() < jobs_before:
+                    self._save_stopped_since = None
+                else:
+                    if self._save_stopped_since is None:
+                        self._save_stopped_since = waiting_since
+                    stopped_s = time.monotonic() - self._save_stopped_since
+                    if stopped_s >= self._frame_wait_timeout_s() + 60:
                         self._ask_user_to_intervene(
-                            f"Hardware-sequenced acquisition stopped: the save jobs made no room for another frame "
-                            f"for {stalled_s:.0f} s. Of the validated image burst of region {info.region_id} FOV "
-                            f"{info.fov}, {index} of {len(frames)} frames were handed over; the rest of it and every "
-                            "burst after it were not. Check the disk and its free space, then restart the acquisition."
+                            f"Hardware-sequenced acquisition stopped: for {stopped_s:.0f} s the save jobs neither "
+                            f"made room for another frame nor finished one. Of the validated image burst of region "
+                            f"{info.region_id} FOV {info.fov}, {index} of {len(frames)} frames were handed over; the "
+                            "rest of it and every burst after it were not. Check the disk and its free space, then "
+                            "restart the acquisition."
                         )
                         raise RuntimeError("the save jobs stopped taking frames")
             else:
-                no_room_since = None
+                self._save_stopped_since = None
             self._dispatch_frame(camera_frame, info)
             self.callbacks.signal_region_progress(
                 RegionProgressUpdate(current_fov=first_index + index + 1, region_fovs=self.total_scans)
