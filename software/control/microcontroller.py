@@ -2525,69 +2525,43 @@ class Microcontroller:
     def set_callback(self, function):
         self.new_packet_callback_external = function
 
-    # When a wait for a command runs out, wait_till_operation_is_completed() takes either of these as a sign that this
-    # process, not the controller, is behind: the wait itself returned this much later than asked (every thread was
-    # stopped for a while), or this many bytes of the controller's status stream wait unread (two packets: one is
-    # often in flight).
-    HOST_STALL_WAKE_LATE_S = 0.1
-    HOST_STALL_UNREAD_BYTES = 2 * MicrocontrollerDef.MSG_LENGTH
-    # How long the wait then goes on, for the reader thread to catch up, before the command counts as timed out.
-    HOST_STALL_CATCH_UP_S = 1.0
+    # How long wait_till_operation_is_completed() goes on once a command's time limit has run out, before it raises.
+    # The limit is for the controller, but the clock also runs while every thread of this process is stopped (a long
+    # garbage collection, memory being paged back in), and the packet that says the command is done may then be
+    # waiting unread. This time starts when the waiting thread runs again, so the reader thread gets it to catch up
+    # however long the stop was. It stays well under LAST_COMMAND_ACK_TIMEOUT: the reader thread gives up on an
+    # unacknowledged command on that schedule (at about 3.5 s), and a wait carried that far past a stage move's 3 s
+    # limit would raise CommandAborted where callers expect TimeoutError.
+    READER_CATCH_UP_S = 0.25
 
     def wait_till_operation_is_completed(self, timeout_limit_s=5):
         """
         Wait for the current command to complete.  If the wait times out, the current command isn't touched.  To
         abort it, you should call the abort_current_command(...) method.
 
-        The time limit is for the controller, not for this process. When every thread of this process is stopped for
-        a while (a long garbage collection, memory being paged back in), the limit passes with the controller's status
-        packets unread, and this wait can wake before the reader thread has read the one that says the command is
-        done. So if this process is behind when the limit passes (_host_stall_evidence), the wait goes on for up to
-        HOST_STALL_CATCH_UP_S, and the command is done if the packets read in that time say so.
+        A command still unfinished after timeout_limit_s gets READER_CATCH_UP_S more before TimeoutError is raised.
         """
         with self._received_packet_cv:
 
             def still_busy():
                 return self.is_busy() and self.last_command_aborted_error is None
 
-            wait_started = time.monotonic()
             self._received_packet_cv.wait_for(lambda: not still_busy(), timeout=timeout_limit_s)
 
             if still_busy():
-                evidence = self._host_stall_evidence(time.monotonic() - wait_started - timeout_limit_s)
-                if evidence is not None:
-                    self._received_packet_cv.wait_for(lambda: not still_busy(), timeout=self.HOST_STALL_CATCH_UP_S)
-                    if not self.is_busy() and self.last_command_aborted_error is None:
-                        self.log.warning(
-                            f"This process fell behind on the mcu's status packets ({evidence}) during a"
-                            f" {timeout_limit_s} [s] wait for cmd {self._cmd_id} ({self._last_command_name()})."
-                            f" The command was done once they were read, {time.monotonic() - wait_started:.1f} [s]"
-                            " after the wait began, so this is not a timeout."
-                        )
+                self._received_packet_cv.wait_for(lambda: not still_busy(), timeout=self.READER_CATCH_UP_S)
+                if not self.is_busy() and self.last_command_aborted_error is None:
+                    self.log.warning(
+                        f"Cmd {self._cmd_id} ({self._last_command_name()}) was done only after its {timeout_limit_s}"
+                        f" [s] limit ran out, within the {self.READER_CATCH_UP_S} [s] the wait then gives this"
+                        " process to catch up on the mcu's status packets. Not counted as a timeout."
+                    )
 
             if still_busy():
                 raise TimeoutError(f"Current mcu operation timed out after {timeout_limit_s} [s]. {self._mcu_state()}")
 
             if self.last_command_aborted_error is not None:
                 raise self.last_command_aborted_error
-
-    def _host_stall_evidence(self, woke_late_s: float) -> Optional[str]:
-        """Why this process, rather than the controller, looks to be behind as a wait runs out; None if it does not.
-
-        woke_late_s is how much later than asked the wait returned. A controller that is not answering shows neither
-        sign: the wait wakes on time, and nothing waits unread.
-        """
-        if woke_late_s > self.HOST_STALL_WAKE_LATE_S:
-            return f"the wait returned {woke_late_s:.1f} [s] late"
-        # A port that is closing or gone may raise, or answer None (AbstractCephlaMicroSerial.bytes_available):
-        # either way there is no sign of a backlog, and the timeout stands.
-        try:
-            unread = self._serial.bytes_available()
-        except Exception:
-            return None
-        if unread is not None and unread >= self.HOST_STALL_UNREAD_BYTES:
-            return f"{unread} bytes of them unread"
-        return None
 
     def _last_command_name(self) -> str:
         cmd_type = self.last_command[1] if self.last_command is not None else -1

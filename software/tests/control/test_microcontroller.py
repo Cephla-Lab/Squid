@@ -344,7 +344,8 @@ def test_wait_survives_a_pause_of_the_whole_process():
     """On 2026-12-18 an 8-day acquisition was aborted by "Current mcu operation timed out after 3 [s] ... The mcu
     has gone quiet", although the stage had finished its move. A garbage collection had stopped every thread of
     the process for 4.2 s: the wait's time ran out meanwhile, and the wait woke before the reader thread had read
-    the packet that said the move was done. A wait that wakes late now gives the reader time to catch up."""
+    the packet that said the move was done. A wait whose time has run out now gives the reader time to catch up
+    before it decides."""
     micro = get_test_micro()
     try:
         serial = micro._serial
@@ -387,12 +388,11 @@ def _hold_up_reader(micro):
 
 def test_wait_does_not_time_out_while_the_packet_that_ends_it_sits_unread(caplog):
     """The same pause as above with the other outcome of the race: the wait runs out on time, but the reader
-    thread is behind and the packet that says the move is done is among those it has not read yet."""
+    thread is behind and has not yet read the one packet that says the move is done."""
     micro = get_test_micro()
     reader_may_read = _hold_up_reader(micro)
     try:
         micro.move_x_to_usteps(1000)  # the simulator answers "done" at once, in a packet the reader cannot get to
-        micro._serial.send_status_packet()  # ... and, like the controller every 10 ms, sends the next one behind it
         threading.Timer(0.3, reader_may_read.set).start()
 
         with caplog.at_level(logging.WARNING):
@@ -400,76 +400,65 @@ def test_wait_does_not_time_out_while_the_packet_that_ends_it_sits_unread(caplog
 
         assert not micro.is_busy()
         warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
-        assert any("fell behind" in w and "MOVETO_X" in w for w in warnings), warnings
+        assert any("limit ran out" in w and "MOVETO_X" in w for w in warnings), warnings
     finally:
         reader_may_read.set()
         micro.close()
 
 
-def test_one_unread_packet_is_not_this_process_falling_behind():
-    """A packet arrives every 10 ms, so one is often waiting when a wait runs out: that is the reader working
-    normally. Two or more waiting means it is behind."""
-    micro = get_test_micro()
-    reader_may_read = _hold_up_reader(micro)
-    try:
-        micro._serial.send_status_packet()
-        assert micro._host_stall_evidence(woke_late_s=0.0) is None
-
-        micro._serial.send_status_packet()
-        assert "unread" in micro._host_stall_evidence(woke_late_s=0.0)
-    finally:
-        reader_may_read.set()
-        micro.close()
-
-
-def test_a_quiet_controller_is_not_this_process_falling_behind():
-    """Nothing unread and a wait that woke on time: the controller really is not answering (a pulled cable; the
-    simulator sends nothing unprompted either), so the timeout stands and is raised without waiting any longer."""
+def test_a_controller_that_does_not_answer_times_out_after_the_catch_up_time(monkeypatch):
+    """Nothing arrives at all (a pulled cable; the simulator sends nothing unprompted either). The wait cannot tell
+    that from this process being behind, so the reader gets its catch-up time, once, and then the same TimeoutError
+    is raised as before."""
+    monkeypatch.setattr(Microcontroller, "READER_CATCH_UP_S", 0.1, raising=False)
     micro = get_test_micro()
     try:
         micro._serial.drop_responses = True
         micro.move_x_to_usteps(1000)
 
-        assert micro._host_stall_evidence(woke_late_s=0.0) is None
-        assert "late" in micro._host_stall_evidence(woke_late_s=1.2)
-        with pytest.raises(TimeoutError, match=r"timed out after 0.02 \[s\]"):
-            micro.wait_till_operation_is_completed(0.02)
+        started = time.monotonic()
+        with pytest.raises(TimeoutError, match=r"timed out after 0.05 \[s\]"):
+            micro.wait_till_operation_is_completed(0.05)
+        waited_s = time.monotonic() - started
+
+        assert 0.15 <= waited_s < 1.0, waited_s  # the limit, then the catch-up time, and no longer
     finally:
         micro.close()
 
 
-@pytest.mark.parametrize("answer", [None, OSError("the port is gone")])
-def test_a_port_that_cannot_say_what_is_unread_still_times_out(answer):
-    """A port that is no longer connected may answer None, or raise, when asked how much is waiting unread
-    (AbstractCephlaMicroSerial.bytes_available). Neither is a sign of a backlog: the wait raises its TimeoutError,
-    which callers catch, and nothing else."""
+def test_a_command_never_acknowledged_still_times_out_at_a_stage_moves_limit():
+    """The reader thread gives up on a command the controller never acknowledges after about 3.5 s (a resend every
+    LAST_COMMAND_ACK_TIMEOUT, MAX_RETRY_COUNT times), and a wait still going on then raises CommandAborted, which
+    is not a TimeoutError. A stage move's limit is 3 s at least, and its callers catch the TimeoutError raised at
+    that limit (an acquisition ends in an orderly way on it). So the catch-up time has to end before the reader
+    gives up: with one of 1 s, this wait raised CommandAborted."""
+    from squid.stage.cephla import CephlaStage
+
     micro = get_test_micro()
+    stop_sending = threading.Event()
     try:
         serial = micro._serial
-        serial.drop_responses = True
+        serial.write = lambda data, reconnect_tries=0: len(data)  # commands no longer reach the controller ...
+
+        def send_status_packets():  # ... which goes on reporting the command before, every 10 ms
+            while not stop_sending.wait(0.01):
+                serial.send_status_packet()
+
+        threading.Thread(target=send_status_packets, daemon=True).start()
         micro.move_x_to_usteps(1000)
-        real_bytes_available = serial.bytes_available
-        this_thread = threading.get_ident()
+        shortest_move_limit_s = CephlaStage._calc_move_timeout(distance=0, max_speed=1)
 
-        def bytes_available():  # the reader thread keeps its working port
-            if threading.get_ident() != this_thread:
-                return real_bytes_available()
-            if isinstance(answer, Exception):
-                raise answer
-            return answer
-
-        serial.bytes_available = bytes_available
-
-        assert micro._host_stall_evidence(woke_late_s=0.0) is None
-        with pytest.raises(TimeoutError, match=r"timed out after 0.02 \[s\]"):
-            micro.wait_till_operation_is_completed(0.02)
+        with pytest.raises(TimeoutError, match=r"timed out after 3 \[s\]"):
+            micro.wait_till_operation_is_completed(shortest_move_limit_s)
     finally:
+        stop_sending.set()
         micro.close()
 
 
-def test_a_move_the_controller_never_finishes_still_times_out():
+def test_a_move_the_controller_never_finishes_still_times_out(monkeypatch):
     """Catching up on unread packets must not turn a stuck move into a finished one: here the controller keeps
     sending packets, and every one of them says the move is still in progress."""
+    monkeypatch.setattr(Microcontroller, "READER_CATCH_UP_S", 0.2, raising=False)
     micro = get_test_micro()
     stop_sending = threading.Event()
     try:
