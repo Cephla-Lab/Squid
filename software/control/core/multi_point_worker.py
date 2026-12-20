@@ -36,6 +36,7 @@ import squid.stage.utils
 from control.rcm_scan_trigger import ConfocalScanFailedError
 import squid.logging
 import control.core.job_processing
+from control.sequencer_program import SeqError
 from control.core.pending_captures import PendingCaptures
 from control.core.burst_dispatcher import BurstDispatcher
 from control.core.sequenced_acquisition import (
@@ -52,7 +53,7 @@ from control.core.sequenced_acquisition import (
     outcome_after_failed_burst,
     piezo_um_to_dac,
 )
-from control.sequencer_program import SeqError, SequencerProgram
+from control.sequencer_program import SequencerProgram
 from control.core.job_processing import ZarrWriteResult
 from control.core.job_processing import (
     CaptureInfo,
@@ -1715,7 +1716,13 @@ class MultiPointWorker:
         if reason is None and run_error is not None:
             reason = f"the controller reported an error: {run_error}"
         if reason is not None:
-            cancelled_by_abort = self.abort_requested_fn() and status is not None and status.error == SeqError.CANCELED
+            # A cancel the host sent to end an overrun or a failed link (run_error) is not the abort's.
+            cancelled_by_abort = (
+                run_error is None
+                and self.abort_requested_fn()
+                and status is not None
+                and status.error == SeqError.CANCELED
+            )
             return self._discard_failed_burst(reason, cancelled_by_abort=cancelled_by_abort)
         return collected, None
 

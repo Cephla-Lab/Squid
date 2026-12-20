@@ -241,6 +241,25 @@ def test_a_burst_that_fails_for_another_reason_during_an_abort_is_still_logged_a
     assert [call for call in w._log.warning.call_args_list if "failed and was discarded" in str(call)]
 
 
+def test_a_burst_the_host_gave_up_on_is_logged_as_a_failure_also_during_an_abort():
+    """The cancel that ends an overrun (or a failed link) is the recovery's, not the abort's: with the abort flag
+    set as well, the burst is still logged as the failure it is."""
+    w = _bare_worker()
+    _abort_while_the_burst_runs(w, SequencerStatus(SeqState.DONE, SeqError.CANCELED, 0, 1))
+
+    def overrun(timeout):
+        raise TimeoutError("no word from the controller")
+
+    w._wait_for_sequence = overrun
+    w._stop_unresolved_sequence = lambda why: True  # the controller reported the run over after the cancel
+
+    frames, reason = w._run_sequenced_burst(_captures(3), 1000, None)
+
+    assert frames is None
+    assert [call for call in w._log.warning.call_args_list if "failed and was discarded" in str(call)]
+    assert not [call for call in w._log.info.call_args_list if "cancelled by the abort" in str(call)]
+
+
 def test_a_finished_burst_is_held_by_its_caller_alone():
     """A burst is hundreds of full frames. Once _run_sequenced_burst has returned it, nothing in the worker may
     still hold it: the caller hands it to the dispatcher and drops it, and that has to free the frames.
