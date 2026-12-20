@@ -36,9 +36,9 @@ def test_classic_literals_are_pinned():
     assert s["status-ok"] == "color: green;"
     assert s["status-bad"] == "color: red;"
     assert s["status-idle"] == "color: gray;"
-    assert s["status-neutral"] == "color: black;"
-    assert s["status-info"] == "color: blue;"
-    assert s["status-warn"] == "color: orange;"
+    assert s["status-neutral"] == "color: palette(window-text);"
+    assert s["status-info"] == "color: palette(link);"
+    assert s["status-warn"] == "color: #c06000;"
     assert s["mono-note"] == "font-family: monospace; color: gray;"
     assert s["alert-badge"] == (
         "background-color: #FFB0B0; color: #000000; border: 1px solid #A00; padding: 2px 6px; font-weight: bold;"
@@ -242,6 +242,24 @@ def test_indicator_class_palettes_follow_the_application_palette(qapp):
     finally:
         m.apply("classic")
         qapp.setStyle(original_style)
+
+
+# The window colour Classic status text sits on: Fusion's light palette, and Windows dark mode's.
+CLASSIC_WINDOWS = ("#f0f0f0", "#1e1e1e")
+
+
+def test_classic_status_warn_reads_on_light_and_dark_windows():
+    for window in CLASSIC_WINDOWS:
+        assert theme.contrast_ratio(theme._STATUS_WARN, window) >= 3.5, window
+
+
+def test_classic_status_neutral_and_info_follow_the_palette(qapp):
+    theme.install(qapp, "classic")
+    label = QLabel("Ready")
+    theme.set_role(label, "status-neutral")
+    assert "palette(window-text)" in label.styleSheet() and "black" not in label.styleSheet()
+    theme.set_role(label, "status-info")
+    assert "palette(link)" in label.styleSheet() and "blue" not in label.styleSheet()
 
 
 def test_style_group_classic_and_dark(qapp):

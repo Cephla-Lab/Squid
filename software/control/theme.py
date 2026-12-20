@@ -867,6 +867,12 @@ def _light_fill(background: str, extra: str = "") -> str:
 
 _LAVENDER = _light_fill("#C2C2FF")
 
+# Classic status text sits on the palette's window colour, which is light (#f0f0f0) or, on a dark OS colour scheme,
+# dark (#1e1e1e). No colour reaches 4.5:1 on both, so neutral and info text come from the palette (Link follows the
+# system accent on Windows: 8.3:1 light, 10.8:1 dark here). No palette role is an orange, so warning text is one
+# orange set midway, about 3.8:1 on both; the old "orange" was 1.7:1 on the light window.
+_STATUS_WARN = "#c06000"
+
 # role (or "role:state") -> the literal stylesheet the call sites use today. Several roles may share a literal.
 CLASSIC_STYLES = {
     "primary": _LAVENDER,
@@ -890,9 +896,9 @@ CLASSIC_STYLES = {
     "status-ok": "color: green;",
     "status-bad": "color: red;",
     "status-idle": "color: gray;",
-    "status-neutral": "color: black;",
-    "status-info": "color: blue;",
-    "status-warn": "color: orange;",
+    "status-neutral": "color: palette(window-text);",
+    "status-info": "color: palette(link);",
+    "status-warn": f"color: {_STATUS_WARN};",
     "mono-note": "font-family: monospace; color: gray;",
     "alert-badge": (
         "background-color: #FFB0B0; color: #000000; border: 1px solid #A00; padding: 2px 6px; font-weight: bold;"
