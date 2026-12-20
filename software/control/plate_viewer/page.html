@@ -94,6 +94,10 @@ aside section { display: flex; flex-direction: column; gap: 8px; }
 #sliders .srow > input { flex: 1 1 0; }
 #sliders .srow > .note { flex: 0 0 170px; text-align: right; color: var(--muted); white-space: nowrap; }
 #sliders .srow > .side { flex: 0 0 32px; height: 26px; }
+#sliders .srow > .rate { flex: 0 0 64px; height: 26px; }
+select { font: inherit; font-size: 12.5px; color: var(--text); background: var(--raised); border: 1px solid var(--line);
+  border-radius: 4px; padding: 0 4px; cursor: pointer; }
+select:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 #play { padding: 0; display: inline-flex; align-items: center; justify-content: center; }
 #play svg { width: 12px; height: 12px; fill: currentColor; }
 #play[aria-pressed=true] { background: var(--accent); border-color: var(--accent); color: #0b1a2a; }
@@ -162,9 +166,12 @@ kbd { font: 12px ui-monospace, Consolas, monospace; background: var(--raised); b
     </div>
     <div id="sliders">
       <div class="srow" id="zRow"><label for="zSlider">z</label><span class="side"></span>
-        <input id="zSlider" type="range" min="1" max="1" value="1"><span class="note" id="zText"></span></div>
+        <input id="zSlider" type="range" min="1" max="1" value="1"><span class="note" id="zText"></span><span class="rate"></span></div>
       <div class="srow" id="tRow"><label for="tSlider">Time</label><button id="play" class="side" aria-pressed="false"></button>
-        <input id="tSlider" type="range" min="1" max="1" value="1"><span class="note" id="tText"></span></div>
+        <input id="tSlider" type="range" min="1" max="1" value="1"><span class="note" id="tText"></span>
+        <select id="rate" class="rate" title="Time points per second while playing" aria-label="Time points per second while playing">
+          <option value="1">1 /s</option><option value="2">2 /s</option><option value="5" selected>5 /s</option>
+          <option value="10">10 /s</option><option value="20">20 /s</option></select></div>
     </div>
   </section>
 </main>
@@ -453,11 +460,13 @@ function wantedStep() {
 function visibleChannels() { return S.solo >= 0 ? [S.solo] : S.ch.map((c, i) => c.on ? i : -1).filter(i => i >= 0); }
 function requestPlanes() {
   if (!S.plan || !S.frame) return;
-  const s = { ...S.sel }, step = wantedStep(), visit = visitOf(s.t, flatOf(s.well, s.fov)), count = S.counts[visit];
-  const wanted = new Set(visibleChannels().map(c => keyOf(s, c, step)));
+  const step = wantedStep(), channels = visibleChannels(), sels = [{ ...S.sel }];
+  // While the time points play, the planes of the coming ones are asked for too: they are here when their turn comes.
+  if (S.playing) for (let i = 0, t = S.sel.t; i < PLAY_AHEAD; i++) { t = nextImagedTime(t); if (sels.some(x => x.t === t)) break; sels.push({ ...S.sel, t }); }
+  const wanted = new Set(sels.flatMap(s => channels.map(c => keyOf(s, c, step))));
   for (const e of cache.values()) if (e.status === 'loading' && !wanted.has(e.key)) { e.ctl.abort(); cache.delete(e.key); }
-  for (const c of visibleChannels()) {
-    const key = keyOf(s, c, step); let e = cache.get(key);
+  for (const s of sels) for (const c of channels) {
+    const key = keyOf(s, c, step), count = S.counts[visitOf(s.t, flatOf(s.well, s.fov))]; let e = cache.get(key);
     if (e && e.status === 'none' && e.seenCount !== count) { cache.delete(key); e = null; }   // new planes arrived: ask again
     if (e) { touch(e); continue; }
     if (!count) { cache.set(key, { key, status: 'none', seenCount: 0 }); continue; }
@@ -488,7 +497,9 @@ function settle() {                             // put the selection on screen o
     }
     if (e.status === 'ok') list.push({ c, e });
   }
+  const fresh = !(S.shownSel && sameSel(S.shownSel, s));
   S.shown = list; S.shownSel = { ...s };
+  if (S.playing && fresh) armPlay(Math.max(0, playDue - performance.now()));   // the next time point when this one has had its time
   let widened = false;
   for (const { c, e } of list) {
     const ch = S.ch[c]; ch.hist = e.hist; ch.bin = e.bin;
@@ -812,17 +823,21 @@ function renderAll() {
 $('zSlider').oninput = e => { S.zPinned = true; pick({ z: +e.target.value - 1 }, true); };
 $('tSlider').oninput = e => { setPlaying(false); pick({ t: +e.target.value - 1 }); };
 
-const PLAY_MS = 500;                            // between two time points, once the image of the first is on screen
+const PLAY_AHEAD = 2;                           // while playing, the planes of this many coming time points are loaded too
 const ICON_PLAY = '<svg viewBox="0 0 12 12" aria-hidden="true"><path d="M2 1l9 5-9 5z"/></svg>';
 const ICON_PAUSE = '<svg viewBox="0 0 12 12" aria-hidden="true"><path d="M2 1h3v10H2zM7 1h3v10H7z"/></svg>';
-let playTimer = 0;
+let playTimer = 0, playDue = 0;                 // playDue: when the time point on screen has had its time
+const playMs = () => 1000 / (+$('rate').value || 5);
+function armPlay(ms) { clearTimeout(playTimer); playTimer = setTimeout(playStep, ms); }
 function setPlaying(on) {
+  const was = S.playing;
   S.playing = !!on && !!S.plan && S.plan.nt > 1;
   clearTimeout(playTimer);
   const b = $('play'), text = S.playing ? 'Pause' : 'Play the time points (key: p)';
   b.setAttribute('aria-pressed', S.playing ? 'true' : 'false'); b.innerHTML = S.playing ? ICON_PAUSE : ICON_PLAY;
   b.title = text; b.setAttribute('aria-label', text);
-  if (S.playing) { S.follow = false; renderHeader(); playTimer = setTimeout(playStep, PLAY_MS); }
+  if (S.playing) { S.follow = false; playDue = performance.now() + playMs(); renderHeader(); requestPlanes(); armPlay(playMs()); }
+  else if (was) requestPlanes();                // the loads of the coming time points are dropped
 }
 function nextImagedTime(t) {                    // the next time point with an image of this FOV, going round
   const flat = flatOf(S.sel.well, S.sel.fov);
@@ -830,13 +845,21 @@ function nextImagedTime(t) {                    // the next time point with an i
   return t;
 }
 function playStep() {
+  // Runs when the time point on screen has had its time, and when a later one's image has come on screen (settle()).
+  // A time point is left only once its image is shown: playing is as fast as chosen, or as fast as the images load.
   if (!S.playing) return;
-  if (S.shownSel && sameSel(S.shownSel, S.sel)) {   // the image of this time point is on screen: go on
+  const onScreen = () => S.shownSel && sameSel(S.shownSel, S.sel), now = performance.now();
+  if (onScreen() && now >= playDue) {
+    playDue = now + playMs();
     const next = nextImagedTime(S.sel.t);
     if (next !== S.sel.t) { S.sel.t = next; renderAll(); }
   }
-  playTimer = setTimeout(playStep, PLAY_MS);
+  armPlay(onScreen() ? Math.max(0, playDue - performance.now()) : 100);   // a late image is looked for again shortly
 }
+$('rate').onchange = e => {
+  if (S.playing) { playDue = performance.now() + playMs(); armPlay(playMs()); }
+  e.target.blur();                              // the keys (p, the brackets) work again at once
+};
 $('play').onclick = () => setPlaying(!S.playing);
 $('follow').onclick = () => {
   S.follow = !S.follow; S.zPinned = false;
