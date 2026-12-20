@@ -307,3 +307,48 @@ class TestGcPauseLogger:
 
         gc_pause_logger.stop()
         assert gc.callbacks == callbacks_before
+
+    def test_main_hcs_writes_out_a_pause_noted_just_before_it_exits(self):
+        """main_hcs.py leaves through os._exit(), which runs no clean-up, and the logger's thread writes only once a
+        second: a pause noted in the last second would never reach the log. So main_hcs.py stops the logger, which
+        writes out what it has noted, before it shuts logging down."""
+        import os
+        import subprocess
+        import sys
+        from pathlib import Path
+
+        software_dir = Path(__file__).resolve().parents[2]
+        result = subprocess.run(
+            [sys.executable, "-c", _main_hcs_closing_after_a_long_collection(), "off"],
+            cwd=software_dir,
+            env={**os.environ, "QT_API": "pyqt6", "QT_QPA_PLATFORM": "offscreen", "PYTHONPATH": str(software_dir)},
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+
+        output = result.stdout + result.stderr
+        assert "Python garbage collection (generation 2) stopped every thread" in output, output
+
+
+def _main_hcs_closing_after_a_long_collection() -> str:
+    """The script that runs main_hcs.py with a bare window (test_mcp_python_exec_persistence.RUN_MAIN), changed so
+    that the window closes at once, just after a collection of 0.3 s."""
+    from tests.control.test_mcp_python_exec_persistence import RUN_MAIN
+
+    exec_after_a_long_collection = """
+def exec_after_a_long_collection(*args):
+    import gc, time
+    (on_gc,) = [c for c in gc.callbacks if type(getattr(c, "__self__", None)).__name__ == "GcPauseLogger"]
+    gc.disable()  # so that no real collection ends the one below
+    on_gc("start", {"generation": 2})
+    time.sleep(0.3)
+    on_gc("stop", {"generation": 2})
+    gc.enable()
+    return 0
+"""
+    window_never_shown = "QApplication.exec_ = lambda *a: 0"
+    assert window_never_shown in RUN_MAIN
+    return exec_after_a_long_collection + RUN_MAIN.replace(
+        window_never_shown, "QApplication.exec_ = exec_after_a_long_collection"
+    )
