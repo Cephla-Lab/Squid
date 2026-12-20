@@ -14,7 +14,7 @@ from dataclasses import dataclass, fields, replace
 from pathlib import Path
 from typing import Optional
 
-from qtpy.QtCore import QObject, Qt
+from qtpy.QtCore import QEvent, QObject, Qt
 from qtpy.QtGui import QBrush, QColor, QFont, QFontDatabase, QPalette
 from qtpy.QtWidgets import QApplication, QWidget
 
@@ -702,6 +702,28 @@ def _install_dock_theme(tokens: Optional[Tokens]) -> None:
                 pass
 
 
+# Check boxes and radio buttons, whose Fusion indicator is filled with the palette's Base colour.
+_INDICATOR_CLASSES = ("QCheckBox", "QRadioButton")
+# Styles the platform's per-class indicator palettes are made for; under any other style they are reset.
+_NATIVE_WINDOWS_STYLES = ("windows11", "windowsvista")
+
+
+def _match_indicator_palettes(app: QApplication) -> None:
+    """Give check boxes and radio buttons the application palette when the platform hands them their own.
+
+    In Windows dark mode Qt 6's Windows platform theme gives QCheckBox and QRadioButton a class palette whose Base
+    is the accent colour, for the windows11 style that fills a checked box with it. Fusion fills every indicator
+    with Base, so under Fusion each box is a solid accent square whether it is checked or not. Light mode, macOS and
+    Linux give no such palette and are left untouched.
+    """
+    if app.style() is None or app.style().name().lower() in _NATIVE_WINDOWS_STYLES:
+        return
+    palette = app.palette()
+    for cls in _INDICATOR_CLASSES:
+        if QApplication.palette(cls) != palette:
+            app.setPalette(palette, cls)
+
+
 class ThemeManager(QObject):
     """Applies Dark or Classic to the application. The GUI picks one at startup; a change needs a restart."""
 
@@ -712,6 +734,13 @@ class ThemeManager(QObject):
         self._default_palette = QPalette(app.palette())
         self._current = "classic"
         self._skinned_applied = False
+        # The platform reloads its per-class palettes when the OS colour scheme changes; redo the indicator fix then.
+        app.installEventFilter(self)
+
+    def eventFilter(self, obj, event) -> bool:
+        if obj is self._app and event.type() == QEvent.ApplicationPaletteChange:
+            _match_indicator_palettes(self._app)
+        return False
 
     @property
     def current(self) -> str:
@@ -765,6 +794,7 @@ class ThemeManager(QObject):
             app.setFont(font)
             app.setStyleSheet(sheet)
             _install_dock_theme(tokens)
+        _match_indicator_palettes(app)
         self._current = theme
 
 
@@ -819,14 +849,30 @@ def save_theme_choice(ini_path: Optional[str], choice: str) -> bool:
 # Roles: one name per meaning, rendered as today's literal in Classic and as a stylesheet rule otherwise
 # ---------------------------------------------------------------------------
 
-_LAVENDER = "background-color: #C2C2FF"
+# Text on Classic's light fills is pinned dark. Classic has no palette of its own, so on a dark OS colour scheme
+# (Windows dark mode, which Qt 6 hands to Fusion; likewise a dark macOS or Linux desktop theme) the palette's text
+# is white and a fill that only sets the background leaves white text on lavender or peach. Disabled text stays
+# about 4:1 on every fill below, readable and still plainly lighter than the enabled black.
+_FILL_TEXT = "#000000"
+_FILL_TEXT_DISABLED = "#5c5c5c"
+
+
+def _light_fill(background: str, extra: str = "") -> str:
+    """A widget stylesheet filling the widget with ``background`` and keeping its text dark in every state."""
+    return (
+        f"* {{ background-color: {background}; color: {_FILL_TEXT};{extra} }} "
+        f"*:disabled {{ color: {_FILL_TEXT_DISABLED}; }}"
+    )
+
+
+_LAVENDER = _light_fill("#C2C2FF")
 
 # role (or "role:state") -> the literal stylesheet the call sites use today. Several roles may share a literal.
 CLASSIC_STYLES = {
     "primary": _LAVENDER,
     "action": _LAVENDER,
-    "action:on": "background-color: #C2FFC2",
-    "action-bold": "background-color: #C2C2FF; font-weight: bold;",
+    "action:on": _light_fill("#C2FFC2"),
+    "action-bold": _light_fill("#C2C2FF", " font-weight: bold;"),
     "note": "color: #666;",
     "note-gray": "color: gray;",
     "note-engine": "color: #707b7c;",
@@ -848,10 +894,12 @@ CLASSIC_STYLES = {
     "status-info": "color: blue;",
     "status-warn": "color: orange;",
     "mono-note": "font-family: monospace; color: gray;",
-    "alert-badge": "background-color: #FFB0B0; border: 1px solid #A00; padding: 2px 6px; font-weight: bold;",
+    "alert-badge": (
+        "background-color: #FFB0B0; color: #000000; border: 1px solid #A00; padding: 2px 6px; font-weight: bold;"
+    ),
     "banner-danger": "background-color: #FF6B6B; color: white; font-weight: bold; padding: 8px;",
     "banner-engine": "background-color: #c0392b; color: white; padding: 4px;",
-    "callout-warning": "background-color: #fff3cd; padding: 10px; border-radius: 4px;",
+    "callout-warning": "background-color: #fff3cd; color: #000000; padding: 10px; border-radius: 4px;",
     "card": "",
     "group-plain": "",
     # Format template: {cls} is the widget's class name (drag-and-drop highlight, see set_drop_target_feedback).
@@ -887,6 +935,10 @@ _XY_CONTROLS_STYLE = """
             }
             QFrame QPushButton {
                 background-color: #FFD9B3;
+                color: black;
+            }
+            QFrame QPushButton:disabled {
+                color: #5c5c5c;
             }
             QFrame QLabel {
                 background-color: transparent;
@@ -906,9 +958,18 @@ _Z_CONTROLS_STYLE = """
             }
             QFrame QComboBox, QFrame QSpinBox, QFrame QDoubleSpinBox {
                 background-color: white;
+                color: black;
+            }
+            QFrame QComboBox:disabled, QFrame QSpinBox:disabled, QFrame QDoubleSpinBox:disabled {
+                background-color: palette(button);
+                color: palette(disabled-text);
             }
             QFrame QPushButton {
                 background-color: #C2D9FF;
+                color: black;
+            }
+            QFrame QPushButton:disabled {
+                color: #5c5c5c;
             }
             QFrame QLabel {
                 background-color: transparent;
@@ -928,9 +989,18 @@ _TIME_CONTROLS_STYLE = """
             }
             QFrame QComboBox, QFrame QSpinBox, QFrame QDoubleSpinBox {
                 background-color: white;
+                color: black;
+            }
+            QFrame QComboBox:disabled, QFrame QSpinBox:disabled, QFrame QDoubleSpinBox:disabled {
+                background-color: palette(button);
+                color: palette(disabled-text);
             }
             QFrame QPushButton {
                 background-color: #C2FFC2;
+                color: black;
+            }
+            QFrame QPushButton:disabled {
+                color: #5c5c5c;
             }
             QFrame QLabel {
                 background-color: transparent;

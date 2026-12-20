@@ -2,17 +2,23 @@
 import pytest
 from qtpy.QtCore import Qt
 from qtpy.QtGui import QPalette
-from qtpy.QtWidgets import QFrame, QLabel, QPushButton, QWidget
+from qtpy.QtWidgets import QApplication, QFrame, QLabel, QPushButton, QWidget
 
 import control.theme as theme
+
+# Classic's light fills pin dark text in every state: on a dark OS colour scheme the palette text is white.
+LAVENDER = "* { background-color: #C2C2FF; color: #000000; } *:disabled { color: #5c5c5c; }"
+LIGHT_GREEN = "* { background-color: #C2FFC2; color: #000000; } *:disabled { color: #5c5c5c; }"
 
 
 def test_classic_literals_are_pinned():
     s = theme.CLASSIC_STYLES
-    assert s["primary"] == "background-color: #C2C2FF"
-    assert s["action"] == "background-color: #C2C2FF"
-    assert s["action:on"] == "background-color: #C2FFC2"
-    assert s["action-bold"] == "background-color: #C2C2FF; font-weight: bold;"
+    assert s["primary"] == LAVENDER
+    assert s["action"] == LAVENDER
+    assert s["action:on"] == LIGHT_GREEN
+    assert s["action-bold"] == (
+        "* { background-color: #C2C2FF; color: #000000; font-weight: bold; } *:disabled { color: #5c5c5c; }"
+    )
     assert s["note"] == "color: #666;"
     assert s["note-gray"] == "color: gray;"
     assert s["note-engine"] == "color: #707b7c;"
@@ -34,10 +40,12 @@ def test_classic_literals_are_pinned():
     assert s["status-info"] == "color: blue;"
     assert s["status-warn"] == "color: orange;"
     assert s["mono-note"] == "font-family: monospace; color: gray;"
-    assert s["alert-badge"] == "background-color: #FFB0B0; border: 1px solid #A00; padding: 2px 6px; font-weight: bold;"
+    assert s["alert-badge"] == (
+        "background-color: #FFB0B0; color: #000000; border: 1px solid #A00; padding: 2px 6px; font-weight: bold;"
+    )
     assert s["banner-danger"] == "background-color: #FF6B6B; color: white; font-weight: bold; padding: 8px;"
     assert s["banner-engine"] == "background-color: #c0392b; color: white; padding: 4px;"
-    assert s["callout-warning"] == "background-color: #fff3cd; padding: 10px; border-radius: 4px;"
+    assert s["callout-warning"] == "background-color: #fff3cd; color: #000000; padding: 10px; border-radius: 4px;"
     assert s["card"] == ""
     assert s["group-plain"] == ""
     assert s["drop-target"] == " {cls} {{ border: 3px dashed #4a90d9; }}"
@@ -47,11 +55,11 @@ def test_set_role_in_classic_applies_the_literal(qapp):
     theme.install(qapp, "classic")
     b = QPushButton()
     theme.set_role(b, "action", on=True)
-    assert b.styleSheet() == "background-color: #C2FFC2"
+    assert b.styleSheet() == LIGHT_GREEN
     theme.set_role(b, "action")
-    assert b.styleSheet() == "background-color: #C2C2FF"
+    assert b.styleSheet() == LAVENDER
     theme.set_role(b, "primary")
-    assert b.styleSheet() == "background-color: #C2C2FF"
+    assert b.styleSheet() == LAVENDER
 
 
 def test_set_role_in_dark_sets_properties_not_literals(qapp):
@@ -76,7 +84,7 @@ def test_set_role_follows_a_switch_made_before_the_widget_existed(qapp):
         assert b.property("role") == "primary" and b.styleSheet() == ""
         m.apply("classic")
         theme.set_role(b, "primary")
-        assert b.styleSheet() == "background-color: #C2C2FF"
+        assert b.styleSheet() == LAVENDER
     finally:
         m.apply("classic")
 
@@ -190,6 +198,50 @@ def test_group_styles_keep_todays_literals():
     assert "border: 1px solid #00A000" in g[("time", "frame", True)]
     assert "palette(mid)" in g[("xy", "frame", False)]
     assert g[("xy", "body", False)] == ""
+
+
+@pytest.mark.parametrize(
+    "background, extra", [("#C2C2FF", ""), ("#C2FFC2", ""), ("#FFD9B3", ""), ("#C2D9FF", ""), ("#FFB0B0", "")]
+)
+def test_light_fill_text_is_readable_in_every_state(background, extra):
+    sheet = theme._light_fill(background, extra)
+    assert f"color: {theme._FILL_TEXT};" in sheet and f"*:disabled {{ color: {theme._FILL_TEXT_DISABLED}; }}" in sheet
+    assert theme.contrast_ratio(theme._FILL_TEXT, background) >= 4.5
+    # Disabled text: readable, and still plainly lighter than the enabled text.
+    assert theme.contrast_ratio(theme._FILL_TEXT_DISABLED, background) >= 3.5
+    assert theme.contrast_ratio(theme._FILL_TEXT_DISABLED, theme._FILL_TEXT) >= 2.5
+
+
+@pytest.mark.parametrize("axis", ["xy", "z", "time"])
+def test_group_band_buttons_and_inputs_pin_dark_text(axis):
+    body = theme.CLASSIC_GROUP_STYLES[(axis, "body", True)]
+    for selector in ("QFrame QPushButton {", "QFrame QComboBox, QFrame QSpinBox, QFrame QDoubleSpinBox {"):
+        rule = body.split(selector, 1)[1].split("}", 1)[0]
+        assert "color: black;" in rule, (axis, selector)
+    assert "QFrame QPushButton:disabled" in body
+    assert "QFrame QComboBox:disabled, QFrame QSpinBox:disabled, QFrame QDoubleSpinBox:disabled" in body
+
+
+def test_indicator_class_palettes_follow_the_application_palette(qapp):
+    # Windows dark mode hands QCheckBox/QRadioButton a class palette whose Base is the accent; Fusion fills every
+    # indicator with Base, so checked and unchecked boxes would look the same.
+    original_style = qapp.style().name()
+    qapp.setStyle("Fusion")  # as main_hcs.py
+    accent = QPalette(qapp.palette())
+    accent.setColor(QPalette.Base, Qt.magenta)
+    qapp.setPalette(accent, "QCheckBox")
+    qapp.setPalette(accent, "QRadioButton")
+    m = theme.install(qapp, "classic")
+    try:
+        m.apply("classic")
+        for cls in ("QCheckBox", "QRadioButton"):
+            assert QApplication.palette(cls) == qapp.palette(), cls
+        m.apply("dark")
+        for cls in ("QCheckBox", "QRadioButton"):
+            assert QApplication.palette(cls).color(QPalette.Base) == qapp.palette().color(QPalette.Base), cls
+    finally:
+        m.apply("classic")
+        qapp.setStyle(original_style)
 
 
 def test_style_group_classic_and_dark(qapp):
