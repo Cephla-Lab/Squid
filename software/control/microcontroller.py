@@ -678,14 +678,6 @@ class Microcontroller:
     # The micro has an update time it tries to keep to.  This must be > that time.  As of 2025-04-28, it's 10ms
     # on the micro.  So 0.1 is 10x that.
     STALE_READ_TIMEOUT = 0.1
-    # When a wait for a command runs out, wait_till_operation_is_completed() takes either of these as a sign that this
-    # process, not the controller, is behind: the wait itself returned this much later than asked (every thread was
-    # stopped for a while), or this many bytes of the controller's status stream wait unread (two packets: one is
-    # often in flight).
-    HOST_STALL_WAKE_LATE_S = 0.1
-    HOST_STALL_UNREAD_BYTES = 2 * MicrocontrollerDef.MSG_LENGTH
-    # How long the wait then goes on, for the reader thread to catch up, before the command counts as timed out.
-    HOST_STALL_CATCH_UP_S = 1.0
     # How long _detect_firmware_version waits for the connect handshake to be answered before it gives up.
     HANDSHAKE_TIMEOUT_S = 5
     # How long _detect_firmware_version waits for the connect handshake to settle before it sends its command again
@@ -2532,6 +2524,15 @@ class Microcontroller:
 
     def set_callback(self, function):
         self.new_packet_callback_external = function
+
+    # When a wait for a command runs out, wait_till_operation_is_completed() takes either of these as a sign that this
+    # process, not the controller, is behind: the wait itself returned this much later than asked (every thread was
+    # stopped for a while), or this many bytes of the controller's status stream wait unread (two packets: one is
+    # often in flight).
+    HOST_STALL_WAKE_LATE_S = 0.1
+    HOST_STALL_UNREAD_BYTES = 2 * MicrocontrollerDef.MSG_LENGTH
+    # How long the wait then goes on, for the reader thread to catch up, before the command counts as timed out.
+    HOST_STALL_CATCH_UP_S = 1.0
 
     def wait_till_operation_is_completed(self, timeout_limit_s=5):
         """

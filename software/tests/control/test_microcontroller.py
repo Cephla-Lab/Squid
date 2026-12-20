@@ -1,5 +1,4 @@
 import logging
-import sys
 import threading
 import time
 
@@ -329,6 +328,8 @@ def test_wait_timeout_error_includes_mcu_state():
 def _pause_whole_process(duration_s):
     """Stop every thread of this process for duration_s, as a long garbage collection does: the calling thread
     keeps the interpreter to itself for that long."""
+    import sys
+
     switch_interval = sys.getswitchinterval()
     sys.setswitchinterval(60)  # no other thread is given the interpreter until this one gives it up
     try:
