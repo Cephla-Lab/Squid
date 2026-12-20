@@ -33,6 +33,7 @@ class Follower:
         self.read = {}  # (well, fov, t, c, z) -> the plane as it was first read
         self.found_before_the_end = 0  # the most planes the scan reported while the run was still going on
         self.errors = []
+        self.waiting_for = "its plan was read"  # or why the plan could not be read yet
         self.progress = None
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._follow, name="follower", daemon=True)
@@ -47,7 +48,7 @@ class Follower:
 
     def wait_for_the_end(self, timeout_s=60.0):
         self._thread.join(timeout_s)
-        assert not self._thread.is_alive(), "the follower did not see the end of the run"
+        assert not self._thread.is_alive(), f"the follower did not see the end of the run ({self.waiting_for})"
         assert self.errors == []
 
     def _follow(self):
@@ -56,7 +57,10 @@ class Follower:
             while plan is None and not self._stop.is_set():
                 try:
                     plan = run_reader.load_plan(self.folder)
-                except run_reader.PlanNotReady:
+                except (run_reader.PlanNotReady, run_reader.PlanError) as e:
+                    # Tried again, as the viewer does: the file may not be there yet, or be there and still empty,
+                    # in the moment between Squid creating it and writing it.
+                    self.waiting_for = str(e)
                     time.sleep(0.01)
             if plan is None:
                 return

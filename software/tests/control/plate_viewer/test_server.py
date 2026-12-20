@@ -3,6 +3,7 @@
 import http.client
 import json
 import logging
+import re
 import socket
 import struct
 import sys
@@ -403,22 +404,38 @@ def reset(sock):
     sock.close()
 
 
+def whole_answer(sock) -> bytes:
+    """Read one whole answer from a connection that stays open; returns its head. The head and the body are sent
+    separately, so one recv may hold only the head."""
+    data = b""
+    while b"\r\n\r\n" not in data:
+        data += sock.recv(65536)
+    head, _, body = data.partition(b"\r\n\r\n")
+    length = int(re.search(rb"content-length: *(\d+)", head, re.IGNORECASE).group(1))
+    while len(body) < length:
+        body += sock.recv(65536)
+    return head
+
+
 class TestAPageThatGoesAway:
     """A browser drops connections all the time: a request it no longer needs, a kept-open connection it closes.
     On Windows each of these reaches the server as an error (WinError 10053 or 10054), where elsewhere most read
     as the end of the input. None is a fault of the viewer, so none is reported."""
 
     def test_a_connection_reset_between_two_requests_is_not_reported(self, server, capsys):
-        handled = threading.Event()
-        report = server._httpd.handle_error
-        server._httpd.handle_error = lambda *args: (report(*args), handled.set())
+        # Set when the server has finished with the connection, however it learned of the reset: as an error
+        # while it waits for the next request, or (Linux, when the reset comes during a send) as the end of the input.
+        finished = threading.Event()
+        shutdown_request = server._httpd.shutdown_request
+        server._httpd.shutdown_request = lambda request: (shutdown_request(request), finished.set())
         sock = socket.create_connection(("127.0.0.1", server.port), timeout=10)
         sock.sendall(f"GET /api/plan HTTP/1.1\r\nHost: 127.0.0.1:{server.port}\r\n\r\n".encode("ascii"))
-        assert sock.recv(65536).startswith(b"HTTP/1.1 200")  # answered, and kept open for the next request
+        head = whole_answer(sock)  # all of it: the server now waits for the next request on this connection
+        assert head.startswith(b"HTTP/1.1 200")
 
         reset(sock)
 
-        assert handled.wait(10)
+        assert finished.wait(10)
         assert capsys.readouterr().err == ""
 
     @pytest.mark.parametrize(
