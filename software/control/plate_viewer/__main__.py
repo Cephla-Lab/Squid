@@ -21,7 +21,8 @@ from control.plate_viewer.server import DEFAULT_PORT, ViewerServer
 
 log = logging.getLogger("control.plate_viewer")
 
-PAGE_GONE_S = 5.0  # a page asks for progress twice a second; none for this long means no window is open
+PAGE_GONE_S = 2.5  # a page on screen asks for progress twice a second; none for this long: no window is on screen
+WINDOW_OPENING_S = 10.0  # a window that was opened has this long to load and ask, before another one is opened
 
 
 def find_app_browser(
@@ -83,17 +84,31 @@ def open_window(
         return "none"
 
 
-def follow_input(server, stream, show: Optional[Callable[[str], object]]) -> None:
-    """Open every run folder that arrives as a UTF-8 line on stream, until the stream ends. When no page has
-    asked for progress lately (its window was closed), show(url) opens one again."""
+def follow_input(
+    server,
+    stream,
+    show: Optional[Callable[[str], object]],
+    *,
+    opened_at: float = float("-inf"),
+    clock: Callable[[], float] = time.monotonic,
+) -> None:
+    """Open every run folder that arrives as a UTF-8 line on stream, until the stream ends. A page that is on
+    screen shows the new run where it is. When none has asked for progress lately (the window was closed, or
+    it is covered or minimised), show(url) opens a window, which comes to the front; a page that is not on
+    screen then leaves the run to the new one and closes (see the page). opened_at: when a window was last
+    opened, by clock."""
     for raw in iter(stream.readline, b""):
         folder = raw.decode("utf-8", "replace").strip()
         if not folder:
             continue
         log.info("opening %s", folder)
         server.open_run(folder)
-        if show is not None and server.seconds_since_page_seen() > PAGE_GONE_S:
-            show(server.url)
+        if show is None or server.seconds_since_page_shown() <= PAGE_GONE_S:
+            continue
+        now = clock()
+        if now - opened_at > WINDOW_OPENING_S:
+            log.info("no window is on screen: opening one (%s)", show(server.url))
+            opened_at = now
 
 
 def wait_forever(sleep: Callable[[float], object] = time.sleep) -> None:
@@ -122,11 +137,12 @@ def main(argv=None) -> int:
     server.start()
     print(f"Plate viewer: {server.url}", flush=True)
     show = None if args.no_browser else open_window
+    opened_at = time.monotonic()
     if show is not None:
         log.info("window: %s", show(server.url))
     try:
         if args.follow_stdin:
-            follow_input(server, sys.stdin.buffer, show)
+            follow_input(server, sys.stdin.buffer, show, opened_at=opened_at)
         else:
             wait_forever()
     except KeyboardInterrupt:

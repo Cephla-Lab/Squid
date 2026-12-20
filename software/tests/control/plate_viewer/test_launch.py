@@ -79,20 +79,20 @@ def test_an_interrupt_ends_the_viewer_cleanly(tmp_path, monkeypatch, capsys):
 class FakeServer:
     url = "http://127.0.0.1:5075/"
 
-    def __init__(self, seen_s):
+    def __init__(self, shown_s):
         self.opened = []
-        self._seen_s = seen_s
+        self._shown_s = shown_s
 
     def open_run(self, folder):
         self.opened.append(folder)
 
-    def seconds_since_page_seen(self):
-        return self._seen_s
+    def seconds_since_page_shown(self):
+        return self._shown_s
 
 
 class TestFollowInput:
     def test_each_line_is_a_run_to_open(self):
-        server = FakeServer(seen_s=1.0)
+        server = FakeServer(shown_s=1.0)
         windows = []
 
         cli.follow_input(
@@ -100,81 +100,53 @@ class TestFollowInput:
         )
 
         assert server.opened == ["/data/run 1", "/data/r\u00e9sum\u00e9"]
-        assert windows == []  # a page is open and asking: it shows the new run by itself
+        assert windows == []  # a page is on screen and asking: it shows the new run by itself, where it is
 
-    def test_a_window_is_opened_again_when_no_page_is_asking(self):
-        server = FakeServer(seen_s=60.0)
+    def test_a_window_is_opened_when_no_page_on_screen_is_asking(self):
+        """The window was closed, or it is covered or minimised: the new one comes to the front."""
+        server = FakeServer(shown_s=60.0)
         windows = []
 
         cli.follow_input(server, io.BytesIO(b"/data/run_2\n"), windows.append)
 
         assert windows == [server.url]
 
+    def test_one_window_for_runs_that_follow_closely(self):
+        """A window that was just opened has not asked yet: a second run right after it opens no second one."""
+        server = FakeServer(shown_s=60.0)
+        windows = []
+        now = [100.0]
+
+        def clock():
+            now[0] += 1.0  # a second passes between two looks at the clock
+            return now[0]
+
+        cli.follow_input(server, io.BytesIO(b"/data/run_2\n/data/run_3\n"), windows.append, clock=clock)
+
+        assert server.opened == ["/data/run_2", "/data/run_3"] and windows == [server.url]
+
+    def test_no_second_window_right_after_the_first_one(self):
+        server = FakeServer(shown_s=60.0)
+        windows = []
+
+        cli.follow_input(server, io.BytesIO(b"/data/run_2\n"), windows.append, opened_at=99.5, clock=lambda: 100.0)
+
+        assert windows == []
+
+    def test_a_window_again_once_the_first_has_had_time_to_ask(self):
+        server = FakeServer(shown_s=60.0)
+        windows = []
+
+        cli.follow_input(server, io.BytesIO(b"/data/run_2\n"), windows.append, opened_at=50.0, clock=lambda: 100.0)
+
+        assert windows == [server.url]
+
     def test_no_window_when_none_is_wanted(self):
-        server = FakeServer(seen_s=60.0)
+        server = FakeServer(shown_s=60.0)
 
         cli.follow_input(server, io.BytesIO(b"/data/run_2\n"), None)
 
         assert server.opened == ["/data/run_2"]
-
-
-class TestWindow:
-    def test_an_app_window_when_a_browser_is_found(self):
-        started = []
-
-        used = cli.open_window(
-            "http://127.0.0.1:5075/",
-            popen=lambda argv, **kw: started.append((argv, kw)),
-            find=lambda: "/x/msedge",
-            fallback=lambda url: pytest.fail("the default browser was not wanted"),
-        )
-
-        assert used == "app window"
-        argv, kw = started[0]
-        assert argv[0] == "/x/msedge" and "--app=http://127.0.0.1:5075/" in argv
-        assert kw["stdin"] == subprocess.DEVNULL and kw["stdout"] == subprocess.DEVNULL
-
-    def test_the_default_browser_when_none_is_found(self):
-        opened = []
-
-        used = cli.open_window("http://x/", popen=None, find=lambda: None, fallback=opened.append)
-
-        assert used == "browser" and opened == ["http://x/"]
-
-    def test_the_default_browser_when_the_app_window_cannot_start(self):
-        opened = []
-
-        def failing(argv, **kw):
-            raise OSError("cannot start")
-
-        used = cli.open_window("http://x/", popen=failing, find=lambda: "/x/chrome", fallback=opened.append)
-
-        assert used == "browser" and opened == ["http://x/"]
-
-    def test_nothing_is_raised_when_no_window_can_be_opened(self):
-        def failing(url):
-            raise RuntimeError("no browser")
-
-        assert cli.open_window("http://x/", popen=None, find=lambda: None, fallback=failing) == "none"
-
-    def test_edge_is_found_on_windows_before_chrome(self):
-        env = {"ProgramFiles(x86)": r"C:\Program Files (x86)", "ProgramFiles": r"C:\Program Files"}
-        edge = r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
-        chrome = r"C:\Program Files\Google\Chrome\Application\chrome.exe"
-
-        def find(present):
-            return cli.find_app_browser("win32", exists=lambda p: p in present, which=lambda n: None, env=env)
-
-        assert find({edge, chrome}) == edge
-        assert find({chrome}) == chrome
-        assert find(set()) is None
-
-    def test_a_browser_on_the_path_is_found_on_linux(self):
-        found = cli.find_app_browser(
-            "linux", exists=lambda p: False, which=lambda n: "/usr/bin/chromium" if n == "chromium" else None, env={}
-        )
-
-        assert found == "/usr/bin/chromium"
 
 
 class FakeProcess:
@@ -249,6 +221,33 @@ class TestLauncher:
         assert len(popen.calls) == 1
         assert popen.processes[0].stdin.getvalue() == "/data/r\u00e9sum\u00e9 2\n".encode("utf-8")
 
+    def test_each_run_lets_the_viewers_window_come_to_the_front(self, popen, tmp_path):
+        """Before the run is handed over, so that the window opened for it may take the front."""
+        events = []
+        popen_and_note = lambda argv, **kw: events.append("start") or popen(argv, **kw)  # noqa: E731
+        viewer = launcher.PlateViewerLauncher(
+            popen=popen_and_note,
+            python="/env/python",
+            log_path=str(tmp_path / "viewer.log"),
+            allow_front=lambda: events.append("allow"),
+        )
+
+        viewer.show_run("/data/run_1")
+        viewer.show_run("/data/run_2")
+
+        assert events == ["allow", "start", "allow"]
+        assert popen.processes[0].stdin.getvalue() == b"/data/run_2\n"
+
+    def test_a_failure_to_allow_it_does_not_stop_the_viewer(self, popen, tmp_path):
+        def allow_front():
+            raise OSError("no user32")
+
+        viewer = launcher.PlateViewerLauncher(
+            popen=popen, python="/env/python", log_path=str(tmp_path / "viewer.log"), allow_front=allow_front
+        )
+
+        assert viewer.show_run("/data/run_1") is True and len(popen.calls) == 1
+
     def test_a_viewer_that_has_exited_is_started_again(self, viewer, popen):
         viewer.show_run("/data/run_1")
         popen.processes[0].exit_code = 1
@@ -286,3 +285,27 @@ class TestLauncher:
         viewer.show_run("/data/run_1")
 
         assert (tmp_path / "viewer.log").exists()
+
+
+class TestAllowFront:
+    def test_on_windows_every_program_is_allowed_to_take_the_front(self):
+        calls = []
+
+        class User32:
+            @staticmethod
+            def AllowSetForegroundWindow(process_id):
+                calls.append(process_id)
+                return 1
+
+        launcher.allow_window_to_front(platform="win32", user32=User32)
+
+        assert calls == [launcher.ASFW_ANY] and launcher.ASFW_ANY == 0xFFFFFFFF
+
+    def test_elsewhere_nothing_is_done(self):
+        class User32:
+            @staticmethod
+            def AllowSetForegroundWindow(process_id):
+                raise AssertionError("not on this system")
+
+        launcher.allow_window_to_front(platform="darwin", user32=User32)
+        launcher.allow_window_to_front(platform="linux", user32=User32)

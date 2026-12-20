@@ -3,6 +3,7 @@
 GET /                      the page
 GET /api/plan              the open run's plan, or {"ready": false, "message": ...}
 GET /api/progress?since=N  what the scan has found; the visits whose count changed after revision N
+                           (&hidden=1 from a page that is not on screen)
 GET /api/plane?...         one plane as 16-bit values, whole or averaged down, with its histogram
 GET /api/thumbs?...        small pictures of every FOV of a well at a time point
 GET /api/well?...          one picture per channel of a whole well at a time point, its FOVs in their places
@@ -413,7 +414,8 @@ class _Handler(BaseHTTPRequestHandler):
             if url.path == "/api/plan":
                 return self._json(200, self.viewer.plan_answer())
             if url.path == "/api/progress":
-                return self._json(200, self.viewer.progress_answer(_numbers(url.query).get("since", 0)))
+                q = _numbers(url.query)
+                return self._json(200, self.viewer.progress_answer(q.get("since", 0), bool(q.get("hidden"))))
             if url.path in ("/api/plane", "/api/thumbs", "/api/well"):
                 if session is None:
                     raise Refused(404, "no run is open")
@@ -476,7 +478,7 @@ class ViewerServer:
         self._lock = threading.Lock()
         self._run_id = 0
         self._id = secrets.token_hex(4)  # in every answer: a page left open sees when the viewer was started again
-        self._page_seen: Optional[float] = None
+        self._page_shown: Optional[float] = None  # when a page that is on screen last asked for progress
         self.session: Optional[RunSession] = None
 
     @property
@@ -502,9 +504,10 @@ class ViewerServer:
             old.close()
         self.session.ready()
 
-    def seconds_since_page_seen(self) -> float:
-        """How long ago a page last asked for progress (very long when none ever did)."""
-        return float("inf") if self._page_seen is None else time.monotonic() - self._page_seen
+    def seconds_since_page_shown(self) -> float:
+        """How long ago a page that is on screen last asked for progress (very long when none ever did). A page
+        says so itself when it is not: its window is covered or minimised, or it is a tab in the background."""
+        return float("inf") if self._page_shown is None else time.monotonic() - self._page_shown
 
     def plan_answer(self) -> dict:
         session = self.session
@@ -514,8 +517,9 @@ class ViewerServer:
             return self._answer(session.run_id, False, message=session.message, folder=session.folder)
         return self._answer(session.run_id, True, **session.plan.to_json())
 
-    def progress_answer(self, since: int) -> dict:
-        self._page_seen = time.monotonic()
+    def progress_answer(self, since: int, page_hidden: bool = False) -> dict:
+        if not page_hidden:
+            self._page_shown = time.monotonic()
         session = self.session
         if session is None:
             return self._answer(0, False, message="No run is open.")

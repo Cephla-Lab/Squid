@@ -53,6 +53,23 @@ def default_log_path() -> str:
     return os.path.join(str(history_dir()), LOG_FILE_NAME)
 
 
+ASFW_ANY = 0xFFFFFFFF  # AllowSetForegroundWindow: every process
+
+
+def allow_window_to_front(platform: str = sys.platform, user32=None) -> None:
+    """Let another program's window take the front. Windows lets only the program in front do that, and lets
+    it pass the right on. Squid is in front when a run is started or opened from it; the viewer and the browser
+    are not, so without this the window that the viewer opens for a run could only flash in the taskbar.
+    Nothing is needed on other systems."""
+    if platform != "win32":
+        return
+    if user32 is None:
+        import ctypes
+
+        user32 = ctypes.windll.user32
+    user32.AllowSetForegroundWindow(ASFW_ANY)
+
+
 class PlateViewerLauncher:
     def __init__(
         self,
@@ -60,14 +77,20 @@ class PlateViewerLauncher:
         popen: Callable = subprocess.Popen,
         python: str = sys.executable,
         log_path: Optional[str] = None,
+        allow_front: Callable[[], None] = allow_window_to_front,
     ):
         self._popen = popen
         self._python = python
         self._log_path = log_path
+        self._allow_front = allow_front
         self._process = None
 
     def show_run(self, folder: str) -> bool:
         """Show the run in folder: in the viewer that is running, or in a new one. False when it could not."""
+        try:
+            self._allow_front()  # first: the window that the viewer opens for this run may then take the front
+        except Exception as e:
+            _log.debug(f"The plate viewer's window may stay behind: {e}")
         try:
             if self._process is not None and self._process.poll() is None:
                 if self._send(folder):

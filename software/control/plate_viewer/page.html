@@ -248,8 +248,26 @@ function message(text) {
   $('message').textContent = text || '';
 }
 
+// ---------------------------------------------------------------- one window
+// Every page of this viewer says hello when it loads, and a page on screen answers. A page that is not on screen and
+// hears of another one leaves the viewer to it: it stops asking and closes (a window the viewer opened can close
+// itself; a tab that cannot shows the message instead). So the window opened in front for a new run replaces the
+// one that was covered or minimised, while two windows that are both on screen stay.
+const pages = 'BroadcastChannel' in window ? new BroadcastChannel('plate-viewer') : null;
+let retired = false;
+function retire() {
+  retired = true; clearTimeout(pollTimer); setPlaying(false);
+  message('The plate viewer is open in another window.\nReload this page to use this one.');
+  window.close();
+}
+if (pages) pages.onmessage = e => {
+  if (retired) return;
+  if (document.hidden) retire(); else if (e.data === 'hello') pages.postMessage('here');
+};
+
 // ---------------------------------------------------------------- start
 async function start() {
+  if (retired) return;
   let plan;
   try { plan = await getJson('/api/plan'); }
   catch (e) { message('The plate viewer is not running.\nStart a run in Squid, or start the viewer again.'); return setTimeout(start, 2000); }
@@ -285,11 +303,15 @@ let pollTimer = 0, firstPoll = true;
 async function poll() {
   clearTimeout(pollTimer);
   let p;
-  try { p = await getJson('/api/progress?since=' + S.rev); }
+  if (retired) return;
+  // A page that is not on screen (covered, minimised, a tab in the background) says so: at the next run the viewer
+  // then opens a window in front, and this one leaves the run to it (retire()).
+  try { p = await getJson('/api/progress?since=' + S.rev + (document.hidden ? '&hidden=1' : '')); }
   catch (e) {                                   // the viewer has stopped; asked again, as one started again reloads the page
     S.stopped = true; setState('', 'Viewer stopped'); settle();
     pollTimer = setTimeout(poll, 2000); return;
   }
+  if (retired) return;
   if (p.server !== S.server || p.run_id !== S.runId || !p.ready) { location.reload(); return; }   // another run, or the viewer was started again
   S.stopped = false;
   for (const [v, n] of p.changes) S.counts[v] = n;
@@ -1089,6 +1111,7 @@ resized.observe(document.body); resized.observe($('stage'));
 try { initGl(); } catch (err) { $('empty').textContent = 'The image cannot be drawn: ' + err.message; }
 resizeCanvas();
 start();
+if (pages) pages.postMessage('hello');
 </script>
 </body>
 </html>
