@@ -1,7 +1,7 @@
 # Plate viewer
 
 A separate window that shows a plate acquisition saved as Zarr, while it runs or after it: the plate, the FOVs
-of a well one by one or all in one picture, the channels with their contrast, z and time. It is a web page served by a small program on the same
+of a well, the channels with their contrast, z and time. It is a web page served by a small program on the same
 computer (`control/plate_viewer`), in its own process. It reads the files the acquisition saves and nothing
 else, so it does not slow a run, and closing or killing it does not affect a run.
 
@@ -50,9 +50,8 @@ default browser. The address is `http://127.0.0.1:5075/` and is only reachable f
 |---|---|
 | Top line | Run name, state (Acquiring, Ended, ...), where the run is, planes saved of planes planned |
 | **Follow the run** | Shows each new image as it is saved. On at the start of a run. Picking a well, a FOV or a time point turns it off; the button (or `f`) turns it on again. Moving z while following keeps that z |
-| Wells | The plate with a small picture of every imaged well. Click a well. Amber border: the well being imaged. In a run with several time points the pictures of the later time points are loaded in the background (as many time points as fit in 200 MB), so the plate changes with the image when the time points are played For a run with z-stacks, **Max projection** / **Middle plane** above the plate (or `m`) chooses what the small pictures show: each FOV by its brightest values over all z planes, or by its middle z plane. A stack that is still being imaged is shown by its middle plane once that one is saved, and by its newest plane before |
-| FOVs | The selected well's FOVs, laid out as on the plate. Click one to select it |
-| **FOV / Whole well** | What the image shows: the selected FOV, or all the FOVs of the selected well in one picture (below) |
+| Wells | The plate with a small picture of every imaged well. Click a well. Amber border: the well being imaged. In a run with several time points the pictures of the later time points are loaded in the background (as many time points as fit in 200 MB), so the plate changes with the image when the time points are played For a run with z-stacks, **Max projection** / **Middle plane** above the plate (or `m`) chooses what the small pictures show: each FOV by its brightest values over all z planes, or by its middle z plane. A stack that is still being imaged is shown by its newest plane |
+| FOVs | The selected well's FOVs, laid out as on the plate. Click one |
 | Channels | Tick to show, range in camera counts (drag the two lines on the histogram or type), **Auto** sets the range from the image on screen |
 | Image | Scroll to zoom, drag to move, double-click or **Fit** to fit. The pixel under the pointer is read out in camera counts. The scale bar at the bottom right follows the zoom (from the pixel size in `acquisition.yaml`; none when the run gives no pixel size) |
 | z, Time | Sliders; the play button steps through the time points of the FOV on screen, at the speed chosen at the right of the time slider (1 to 20 time points per second, 5 at first). A time point is left only once its image is on screen, so playing is never faster than the images load. A run with one z plane has no z slider; a run with one time point has no time slider |
@@ -69,8 +68,7 @@ Keys:
 | `;` `'` | previous, next time point |
 | `p` | play, pause the time points |
 | `f` | follow the run |
-| `m` | small pictures and the whole well: max projection or middle plane |
-| `w` | the image shows the whole well, or the selected FOV |
+| `m` | small pictures: max projection or middle plane |
 | `1` to `9` | that channel alone, in grey |
 | `0` | all ticked channels, in colour |
 | `+` `-` | zoom |
@@ -81,22 +79,6 @@ max projection, 8 times smaller, see [Zarr v3 Output Format](zarr-v3-format.md))
 older run, or one saved with `zarr_previews = False`) shows the middle planes only, with no switch; its
 pictures are then made from the full planes, which takes longer: on a run with many time points the plate
 fills in over some seconds after the run is opened.
-
-### The whole well
-
-**Whole well** (or `w`) puts all the FOVs of the selected well in one picture, in the place of the image, with
-the same channels, contrast, zoom and time slider. It follows a run: the picture fills up FOV by FOV while the
-well is imaged. The selected FOV has an outline. A click on an FOV selects it, a double click opens it (back to
-**FOV**).
-
-- The FOVs are placed by their stage positions, so FOVs that overlap do so in the picture (the later one lies
-  on top; nothing is blended or aligned). FOVs with room between them are put side by side instead; the line
-  above the picture then says "not to scale" and there is no scale bar.
-- The picture is made from the previews Squid saves, so one of its pixels is 8 x 8 pixels of a frame, and a
-  z-stack is shown by its max projection or its middle plane, as chosen for the small pictures. The z slider is
-  off meanwhile. Open an FOV for the full resolution and the single z planes.
-- A well with very many FOVs is averaged down further, to at most 4096 pixels across.
-- A run saved without previews is read from its full planes, which takes longer.
 
 ## Try it without a microscope
 
@@ -128,8 +110,7 @@ The first command writes a run folder with made-up images through Squid's own Za
 - `progress.py` finds what has been saved by looking for the plane files, which appear whole (they are written
   under another name and renamed). The run's `.done` file marks the end.
 - `server.py` answers the page on 127.0.0.1 only, GET only, and refuses requests that name another host. It
-  sends 16-bit values; the page sets the contrast. The whole well is one picture per channel, put together by
-  the server (`/api/well`, FOV places from `run_reader.well_places`).
+  sends 16-bit values; the page sets the contrast.
 - `launcher.py` is Squid's side: it starts the process and hands it run folders over the process's standard
   input. When that pipe closes (Squid closed, or crashed), the viewer ends.
 - Tests: `tests/control/plate_viewer/`; `test_live_run.py` follows a whole simulated acquisition.
