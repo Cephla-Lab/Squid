@@ -2529,9 +2529,7 @@ class Microcontroller:
     # The limit is for the controller, but the clock also runs while every thread of this process is stopped (a long
     # garbage collection, memory being paged back in), and the packet that says the command is done may then be
     # waiting unread. This time starts when the waiting thread runs again, so the reader thread gets it to catch up
-    # however long the stop was. It stays well under LAST_COMMAND_ACK_TIMEOUT: the reader thread gives up on an
-    # unacknowledged command on that schedule (at about 3.5 s), and a wait carried that far past a stage move's 3 s
-    # limit would raise CommandAborted where callers expect TimeoutError.
+    # however long the stop was.
     READER_CATCH_UP_S = 0.25
 
     def wait_till_operation_is_completed(self, timeout_limit_s=5):
@@ -2539,7 +2537,8 @@ class Microcontroller:
         Wait for the current command to complete.  If the wait times out, the current command isn't touched.  To
         abort it, you should call the abort_current_command(...) method.
 
-        A command still unfinished after timeout_limit_s gets READER_CATCH_UP_S more before TimeoutError is raised.
+        A command still unfinished after timeout_limit_s gets READER_CATCH_UP_S more to be reported done, before
+        TimeoutError is raised.
         """
         with self._received_packet_cv:
 
@@ -2550,15 +2549,17 @@ class Microcontroller:
 
             if still_busy():
                 self._received_packet_cv.wait_for(lambda: not still_busy(), timeout=self.READER_CATCH_UP_S)
-                if not self.is_busy() and self.last_command_aborted_error is None:
-                    self.log.warning(
-                        f"Cmd {self._cmd_id} ({self._last_command_name()}) was done only after its {timeout_limit_s}"
-                        f" [s] limit ran out, within the {self.READER_CATCH_UP_S} [s] the wait then gives this"
-                        " process to catch up on the mcu's status packets. Not counted as a timeout."
+                # Only a command found done changes the outcome. One still unfinished, or one the reader thread
+                # gave up on meanwhile, gets the TimeoutError its limit earned, as without the extra time.
+                if self.is_busy() or self.last_command_aborted_error is not None:
+                    raise TimeoutError(
+                        f"Current mcu operation timed out after {timeout_limit_s} [s]. {self._mcu_state()}"
                     )
-
-            if still_busy():
-                raise TimeoutError(f"Current mcu operation timed out after {timeout_limit_s} [s]. {self._mcu_state()}")
+                self.log.warning(
+                    f"Cmd {self._cmd_id} ({self._last_command_name()}) was done only after its {timeout_limit_s}"
+                    f" [s] limit ran out, within the {self.READER_CATCH_UP_S} [s] the wait then gives this"
+                    " process to catch up on the mcu's status packets. Not counted as a timeout."
+                )
 
             if self.last_command_aborted_error is not None:
                 raise self.last_command_aborted_error
