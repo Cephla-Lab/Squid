@@ -489,7 +489,7 @@ class LiveController(QObject):
                 # The channel's position applies to the first configured wheel (EMISSION_FILTER_WHEEL_INDICES),
                 # which is not always index 1: an Optospin wheel may sit on rotor port 2.
                 wheel = self.microscope.addons.emission_filter_wheel
-                if wheel.available_filter_wheels:
+                if configuration.emission_filter_position and wheel.available_filter_wheels:
                     wheel.set_filter_wheel_position(
                         {wheel.available_filter_wheels[0]: configuration.emission_filter_position}
                     )

@@ -8,6 +8,7 @@ import pytest
 from control.core.live_controller import LiveController
 from control.core.multi_point_worker import MultiPointWorker
 from control.serial_peripherals import XLight_Simulation
+from squid.filter_wheel_controller.utils import SimulatedFilterWheelController
 from tests.control.spinning_disk_test_utils import build_simulated_microscope, enable_spinning_disk, make_channel
 from tests.control.test_live_controller_confocal_iris import StuckIlluminationIrisXLight
 from tests.control.test_live_controller_emission_wheel import _RecordingWheel
@@ -58,6 +59,21 @@ def test_the_live_controller_says_whether_the_filter_unit_took_the_channel(scope
     live.enable_channel_auto_filter_switching = True
 
     assert live.apply_emission_filter(channel) is taken
+
+
+def test_a_channel_that_asks_for_no_filter_position_asks_nothing_of_the_wheel(scope):
+    """A channel's filter position is optional, and a wheel given None raises (this one a TypeError, the Cephla
+    wheel a ValueError). The wheel is left where it is, as the X-Light and the Dragonfly are: no move was made,
+    so none was refused, and a burst of such channels runs."""
+    wheel = SimulatedFilterWheelController(simulate_delays=False)
+    wheel.initialize([1])
+    wheel.set_filter_wheel_position({1: 5})
+    scope.addons.emission_filter_wheel = wheel
+    live = LiveController(microscope=scope, camera=scope.camera)
+    live.enable_channel_auto_filter_switching = True
+
+    assert live.apply_emission_filter(make_channel()) is True
+    assert wheel.get_filter_wheel_position() == {1: 5}
 
 
 @pytest.mark.parametrize("answer", [True, None], ids=["taken", "no answer"])
