@@ -2579,11 +2579,13 @@ class Microcontroller:
         """
         if woke_late_s > self.HOST_STALL_WAKE_LATE_S:
             return f"the wait returned {woke_late_s:.1f} [s] late"
+        # A port that is closing or gone may raise, or answer None (AbstractCephlaMicroSerial.bytes_available):
+        # either way there is no sign of a backlog, and the timeout stands.
         try:
             unread = self._serial.bytes_available()
-        except Exception:  # the port cannot say (it is closing, or gone): no sign of a backlog, the timeout stands
+        except Exception:
             return None
-        if unread >= self.HOST_STALL_UNREAD_BYTES:
+        if unread is not None and unread >= self.HOST_STALL_UNREAD_BYTES:
             return f"{unread} bytes of them unread"
         return None
 

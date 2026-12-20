@@ -438,6 +438,35 @@ def test_a_quiet_controller_is_not_this_process_falling_behind():
         micro.close()
 
 
+@pytest.mark.parametrize("answer", [None, OSError("the port is gone")])
+def test_a_port_that_cannot_say_what_is_unread_still_times_out(answer):
+    """A port that is no longer connected may answer None, or raise, when asked how much is waiting unread
+    (AbstractCephlaMicroSerial.bytes_available). Neither is a sign of a backlog: the wait raises its TimeoutError,
+    which callers catch, and nothing else."""
+    micro = get_test_micro()
+    try:
+        serial = micro._serial
+        serial.drop_responses = True
+        micro.move_x_to_usteps(1000)
+        real_bytes_available = serial.bytes_available
+        this_thread = threading.get_ident()
+
+        def bytes_available():  # the reader thread keeps its working port
+            if threading.get_ident() != this_thread:
+                return real_bytes_available()
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+        serial.bytes_available = bytes_available
+
+        assert micro._host_stall_evidence(woke_late_s=0.0) is None
+        with pytest.raises(TimeoutError, match=r"timed out after 0.15 \[s\]"):
+            micro.wait_till_operation_is_completed(0.15)
+    finally:
+        micro.close()
+
+
 def test_a_move_the_controller_never_finishes_still_times_out():
     """Catching up on unread packets must not turn a stuck move into a finished one: here the controller keeps
     sending packets, and every one of them says the move is still in progress."""
