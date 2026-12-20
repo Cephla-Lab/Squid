@@ -1,9 +1,12 @@
+import collections
+import gc
 import logging as py_logging
 import logging.handlers
 import os.path
 import queue
 import threading
-from typing import List, Optional, Tuple, Type
+import time
+from typing import Callable, List, Optional, Tuple, Type
 from types import TracebackType
 import sys
 import platformdirs
@@ -384,3 +387,76 @@ class BufferingHandler(py_logging.Handler):
             except queue.Empty:
                 break
         return messages
+
+
+class GcPauseLogger:
+    """Writes a log line for each Python garbage collection that stopped the process for threshold_s or longer.
+
+    A collection of the oldest generation walks every container object the process holds, and no thread runs while
+    it does. In a process that has piled up millions of objects that takes seconds: an acquisition 8 days in lost a
+    stage move to a pause of 4.2 s, and all the log showed of it was a gap. With this the log names the pause, and
+    pauses that get longer over a run show that something is piling up.
+
+    The collector calls _on_gc() in whichever thread set the collection off, wherever that thread happens to be:
+    possibly inside a logging handler that holds its lock (BufferingHandler's queue). Logging from there could
+    deadlock, so _on_gc() only notes the pause and a thread of this object's own writes the line (log_pending).
+    """
+
+    MAX_PENDING = 100  # pauses noted and not yet logged; beyond this the oldest are dropped
+
+    def __init__(
+        self, threshold_s: float = 0.2, poll_interval_s: float = 1.0, clock: Callable[[], float] = time.perf_counter
+    ):
+        self._log = get_logger(self.__class__.__name__)
+        self._threshold_s = threshold_s
+        self._poll_interval_s = poll_interval_s
+        self._clock = clock
+        self._collection_started: Optional[float] = None
+        self._pending = collections.deque(maxlen=self.MAX_PENDING)
+        self._stop_requested = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+
+    def start(self) -> None:
+        if self._thread is not None:
+            return
+        self._stop_requested.clear()
+        gc.callbacks.append(self._on_gc)
+        self._thread = threading.Thread(target=self._log_until_stopped, name="GcPauseLogger", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        """Stop watching the collector, and write out the pauses noted so far."""
+        if self._thread is None:
+            return
+        gc.callbacks.remove(self._on_gc)
+        self._stop_requested.set()
+        self._thread.join()
+        self._thread = None
+        self.log_pending()
+
+    def _log_until_stopped(self) -> None:
+        while not self._stop_requested.wait(self._poll_interval_s):
+            self.log_pending()
+
+    def _on_gc(self, phase: str, info: dict) -> None:
+        # Called by the collector: no logging and no locks in here (see the class docstring).
+        if phase == "start":
+            self._collection_started = self._clock()
+        elif self._collection_started is not None:
+            took_s = self._clock() - self._collection_started
+            self._collection_started = None
+            if took_s >= self._threshold_s:
+                self._pending.append((info.get("generation"), took_s))
+
+    def log_pending(self) -> None:
+        """Write a line for each pause noted since the last call."""
+        while True:
+            try:
+                generation, took_s = self._pending.popleft()
+            except IndexError:
+                return
+            self._log.warning(
+                f"Python garbage collection (generation {generation}) stopped every thread of this process for"
+                f" {took_s:.2f} [s]. Hardware waits can time out during such a pause; pauses that get longer over a"
+                " run mean objects are piling up in memory."
+            )

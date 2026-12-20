@@ -1,3 +1,4 @@
+import gc
 import logging
 import queue
 import tempfile
@@ -222,3 +223,89 @@ def test_file_loggers():
     log.debug(a_debug_message)
     assert line_count() > debug_ling_count
     assert contains(a_debug_message)
+
+
+class _Clock:
+    """A clock a test moves by hand, in place of time.perf_counter."""
+
+    def __init__(self):
+        self.now = 50.0
+
+    def __call__(self):
+        return self.now
+
+
+def _collect(gc_pause_logger, clock, generation, took_s):
+    """What the garbage collector tells its callbacks around one collection that takes took_s."""
+    gc_pause_logger._on_gc("start", {"generation": generation, "collected": 0, "uncollectable": 0})
+    clock.now += took_s
+    gc_pause_logger._on_gc("stop", {"generation": generation, "collected": 12, "uncollectable": 0})
+
+
+def _gc_messages(caplog):
+    return [r.getMessage() for r in caplog.records if "garbage collection" in r.getMessage()]
+
+
+class TestGcPauseLogger:
+    """GcPauseLogger: a log line for each garbage collection that stopped the process for too long."""
+
+    def test_logs_a_collection_longer_than_the_threshold(self, caplog):
+        clock = _Clock()
+        gc_pause_logger = squid.logging.GcPauseLogger(threshold_s=0.2, clock=clock)
+
+        _collect(gc_pause_logger, clock, generation=2, took_s=0.91)
+        with caplog.at_level(logging.WARNING):
+            gc_pause_logger.log_pending()
+
+        messages = _gc_messages(caplog)
+        assert len(messages) == 1
+        assert "generation 2" in messages[0]
+        assert "0.91 [s]" in messages[0]
+        assert all(r.levelno == logging.WARNING for r in caplog.records)
+
+    def test_does_not_log_a_collection_shorter_than_the_threshold(self, caplog):
+        clock = _Clock()
+        gc_pause_logger = squid.logging.GcPauseLogger(threshold_s=0.2, clock=clock)
+
+        _collect(gc_pause_logger, clock, generation=0, took_s=0.001)
+        _collect(gc_pause_logger, clock, generation=2, took_s=0.19)
+        with caplog.at_level(logging.DEBUG):
+            gc_pause_logger.log_pending()
+
+        assert not _gc_messages(caplog)
+
+    def test_the_collector_callback_does_not_log(self, caplog):
+        """The collector runs its callbacks in whichever thread set the collection off, wherever that thread is:
+        possibly inside a logging handler that holds its lock (BufferingHandler's queue). Logging from there could
+        deadlock, so the callback only notes the pause and log_pending() writes the line later."""
+        clock = _Clock()
+        gc_pause_logger = squid.logging.GcPauseLogger(threshold_s=0.2, clock=clock)
+
+        with caplog.at_level(logging.DEBUG):
+            _collect(gc_pause_logger, clock, generation=2, took_s=3.0)
+            assert not caplog.records
+
+            gc_pause_logger.log_pending()
+            assert len(_gc_messages(caplog)) == 1
+
+    def test_reports_real_collections_once_started(self, caplog):
+        gc_pause_logger = squid.logging.GcPauseLogger(threshold_s=0.0)  # every collection is "too long"
+
+        with caplog.at_level(logging.WARNING):
+            gc_pause_logger.start()
+            try:
+                gc.collect()
+            finally:
+                gc_pause_logger.stop()  # also writes out what is pending
+
+        assert any("generation 2" in message for message in _gc_messages(caplog))
+
+    def test_stop_takes_its_callback_off_the_collector(self):
+        callbacks_before = list(gc.callbacks)
+        gc_pause_logger = squid.logging.GcPauseLogger()
+
+        gc_pause_logger.start()
+        assert len(gc.callbacks) == len(callbacks_before) + 1
+
+        gc_pause_logger.stop()
+        assert gc.callbacks == callbacks_before
