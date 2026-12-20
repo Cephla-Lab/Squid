@@ -2,9 +2,9 @@
 
 The save jobs' backpressure paces the hand-over. A frame they made no room for within the backpressure timeout is
 handed over anyway, as in the software path. When for the frame timeout + 60 s they have neither made room nor
-kept up with what they were handed (finished as many jobs as the last frame gave them), the save has stopped: the
-hand-over ends there, the user is told what was not handed over, and the run ends as an error. The wait for validated
-bursts at the end of a time point and of the run has no limit of its own.
+once kept up with a frame (finished as many jobs as it gave them), the save has stopped or falls further behind with
+every frame: the hand-over ends there, the user is told what was not handed over, and the run ends as an error. The
+wait for validated bursts at the end of a time point and of the run has no limit of its own.
 """
 
 import time

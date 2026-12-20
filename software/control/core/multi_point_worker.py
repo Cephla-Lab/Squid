@@ -1803,11 +1803,11 @@ class MultiPointWorker:
 
         The save jobs' backpressure paces it. A frame they made no room for within the backpressure timeout is
         handed over anyway, as in the software path - until, for the frame timeout + 60 s, they have neither made
-        room nor kept up: finished as many jobs as the last frame gave them, so that no more are waiting than
-        before it was handed over. (A save slower than the hand-over makes no room again, but keeps up.) Then
-        the save has stopped, not slowed: the user is told what was not handed over and the hand-over fails,
-        which discards the bursts behind it and ends the run (BurstDispatcher). That time runs on from one burst
-        to the next: a burst of one or two frames is over before it has passed."""
+        room nor once kept up with a frame: finished as many jobs as it gave them, so that no more are waiting
+        than before it was handed over. Then the save has stopped, or is so slow that it falls further behind
+        with every frame: the user is told what was not handed over and the hand-over fails, which discards the
+        bursts behind it and ends the run (BurstDispatcher). That time runs on from one burst to the next: a
+        burst of one or two frames is over before it has passed."""
         frames, first_index = burst
         for index, (camera_frame, info) in enumerate(frames):
             if self._backpressure.should_throttle():
