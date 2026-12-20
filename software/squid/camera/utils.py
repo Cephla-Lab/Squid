@@ -328,8 +328,10 @@ class SimulatedCamera(AbstractCamera):
         self._continue_streaming = True
         self._start_streaming_thread()
 
-    def supports_level_trigger_global_reset(self) -> bool:
-        return True  # it takes a frame for whatever pulse it is triggered with
+    def _global_reset_active(self) -> bool:
+        # It takes a frame for whatever pulse triggers it, so in hardware trigger mode it stands in for a camera
+        # that confirmed the mode.
+        return self._acquisition_mode == CameraAcquisitionMode.HARDWARE_TRIGGER
 
     @debug_log
     def stop_streaming(self):

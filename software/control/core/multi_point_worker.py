@@ -1473,9 +1473,11 @@ class MultiPointWorker:
             and self.laser_auto_focus_controller.characterization_mode
         ):
             reason = "laser autofocus characterization mode saves an extra image per z level"
-        if reason is None and not self.camera.supports_level_trigger_global_reset():
-            # The settings ask for LEVEL trigger + global reset; a driver that does not implement them ignores them.
-            reason = "the camera's driver does not implement LEVEL trigger + global reset, which the settings ask for"
+        if reason is None and not self.camera.level_trigger_global_reset_active():
+            reason = (
+                "the camera has not confirmed LEVEL trigger + global reset (its driver does not implement it, or the "
+                "switch to hardware trigger did not put it there)"
+            )
         if reason is not None:
             self._log.warning(
                 f"Hardware-sequenced acquisition is enabled, but this acquisition runs software-sequenced: {reason}."
@@ -1560,7 +1562,6 @@ class MultiPointWorker:
         if self.liveController.apply_emission_filter(filter_config) is False:
             # A channel switch of the software path tries again at the next switch; a burst has none. Nothing is
             # run through the filter that was left in place: the user is told, which ends the run before the burst.
-            # (Only an explicit False: a stand-in for the live controller that gives no answer has not refused.)
             unit = self.liveController.emission_filter_unit()
             self._ask_user_to_intervene(
                 f"Hardware-sequenced acquisition stopped: the {unit.name if unit else 'emission filter unit'} could "

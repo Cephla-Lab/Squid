@@ -1,15 +1,12 @@
-"""A hardware-sequenced acquisition needs a camera in LEVEL trigger + global reset.
+"""A hardware-sequenced acquisition needs a camera that has confirmed LEVEL trigger + global reset. The settings ask
+for it; the gate asks the camera."""
 
-The two settings (hardware_trigger_mode = LEVEL, HARDWARE_TRIGGER_GLOBAL_RESET) ask for that, but only a driver that
-implements them puts the camera there; every other driver ignores them. So the gate asks the camera's driver too,
-not the settings alone.
-"""
+from unittest.mock import MagicMock
 
-import pytest
-
-from squid.abc import AbstractCamera
+import squid.camera.utils
+import squid.config
+from squid.abc import CameraAcquisitionMode
 from squid.camera.utils import SimulatedCamera
-from tests.control.test_camera_global_reset import camera_hamamatsu, camera_toupcam
 from tests.control.test_sequenced_acquisition_e2e import (  # noqa: F401 (sequencing_setup is a fixture)
     FLUORESCENCE,
     NZ,
@@ -18,18 +15,29 @@ from tests.control.test_sequenced_acquisition_e2e import (  # noqa: F401 (sequen
 )
 
 
-def test_a_driver_does_not_implement_level_trigger_with_global_reset_unless_it_says_so():
-    assert AbstractCamera.supports_level_trigger_global_reset(None) is False
+def test_a_camera_says_whether_it_has_confirmed_level_trigger_with_global_reset(monkeypatch):
+    camera = squid.camera.utils.get_camera(
+        squid.config.get_camera_config(),
+        simulated=True,
+        hw_trigger_fn=MagicMock(),
+        hw_set_strobe_delay_ms_fn=MagicMock(),
+    )
+    try:
+        assert not camera.level_trigger_global_reset_active()  # software trigger
+
+        camera.set_acquisition_mode(CameraAcquisitionMode.HARDWARE_TRIGGER)
+        assert camera.level_trigger_global_reset_active()  # the simulated camera takes whatever pulse triggers it
+
+        monkeypatch.delattr(SimulatedCamera, "_global_reset_active")  # a driver that does not implement the model
+        assert not camera.level_trigger_global_reset_active()
+    finally:
+        camera.close()
 
 
-@pytest.mark.parametrize("driver", [camera_toupcam.ToupcamCamera, camera_hamamatsu.HamamatsuCamera, SimulatedCamera])
-def test_the_drivers_that_implement_it_say_so(driver):
-    assert driver.supports_level_trigger_global_reset(None) is True
-
-
-def test_a_camera_whose_driver_does_not_implement_it_is_not_sequenced(sequencing_setup, monkeypatch):  # noqa: F811
-    """With both settings on, as before: the acquisition runs software-sequenced."""
-    monkeypatch.setattr(SimulatedCamera, "supports_level_trigger_global_reset", lambda self: False)
+def test_a_camera_that_has_not_confirmed_it_is_not_sequenced(sequencing_setup, monkeypatch):  # noqa: F811
+    """With every other condition met, the settings included: the acquisition runs software-sequenced. (Through
+    the end-to-end harness, which builds what the eligibility decision reads on every branch of the stack.)"""
+    monkeypatch.delattr(SimulatedCamera, "_global_reset_active")  # a driver that does not implement the model
 
     tracker, status, _ = run_acquisition(FLUORESCENCE, sequenced=True, monkeypatch=monkeypatch, binning=(4, 4))
 

@@ -60,7 +60,7 @@ def test_the_live_controller_says_whether_the_filter_unit_took_the_channel(scope
     assert live.apply_emission_filter(channel) is taken
 
 
-@pytest.mark.parametrize("answer", [True, None], ids=["taken", "no answer (a stand-in from before there was one)"])
+@pytest.mark.parametrize("answer", [True, None], ids=["taken", "no answer"])
 def test_a_filter_the_unit_took_lets_the_burst_run(answer):
     w = _fov_worker()
     w.liveController.apply_emission_filter.return_value = answer

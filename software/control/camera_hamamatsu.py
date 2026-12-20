@@ -429,9 +429,6 @@ class HamamatsuCamera(AbstractCamera):
         """
         return self._global_reset_verified
 
-    def supports_level_trigger_global_reset(self) -> bool:
-        return True
-
     # What each opt-in sets, in the order it is written. Global reset first makes the trigger LEVEL, then
     # refines how that exposure starts; _restore_trigger_timing undoes it in the reverse order.
     _GLOBAL_RESET_TRIGGER_TIMING = (
