@@ -44,6 +44,9 @@ MAX_THUMBS = 8000
 # 13 FOVs and 5 channels took over a second). No more at a time than this, and than fit in this much memory.
 READ_TOGETHER_MAX = 16
 READ_TOGETHER_BYTES = 128e6
+# A run can hold every plane a second time, 8 times smaller (Squid's small copies): the small pictures are then
+# made from those, up to this many at a time (and no more than fit in the same memory).
+SMALL_READ_TOGETHER = 256
 PAGE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "page.html")
 
 Plane = Tuple[int, int, int, int, int]  # well, fov, t, c, z
@@ -139,10 +142,12 @@ class RunSession:
         layout = self.reader.layout()
         if layout is None:
             raise Refused(404, "nothing imaged yet")
-        factor = -(-max(layout.height, layout.width) // THUMB_SIZE)
-        height, width = (
-            (layout.height // factor, layout.width // factor) if factor > 1 else (layout.height, layout.width)
-        )
+        # A picture is made from the plane's small copy where the run has those, else from the plane itself.
+        small_step = layout.small_step or 1
+        height, width = layout.height // small_step, layout.width // small_step
+        factor = -(-max(height, width) // THUMB_SIZE)
+        if factor > 1:
+            height, width = height // factor, width // factor
         n_fovs, n_channels = len(plan.wells[well_i].fovs), len(plan.channels)
         out = np.zeros((n_fovs, n_channels, height, width), dtype=np.uint16)
         chosen = []  # per FOV and channel: the z of its picture (the middle plane, or the last one imaged), or -1
@@ -154,10 +159,8 @@ class RunSession:
                 present = np.flatnonzero(have[c])
                 row.append(middle if have[c, middle] else (int(present[-1]) if len(present) else -1))
             chosen.append(row)
-        frame_bytes = layout.height * layout.width * np.dtype(layout.dtype).itemsize
         made = self._thumbs_of(
-            [(well_i, fov, t, c, z) for fov, row in enumerate(chosen) for c, z in enumerate(row) if z >= 0],
-            max(1, min(READ_TOGETHER_MAX, int(READ_TOGETHER_BYTES // frame_bytes))),
+            [(well_i, fov, t, c, z) for fov, row in enumerate(chosen) for c, z in enumerate(row) if z >= 0], layout
         )
         for fov, row in enumerate(chosen):
             for c, z in enumerate(row):
@@ -169,9 +172,16 @@ class RunSession:
         header = {"height": height, "width": width, "fovs": n_fovs, "channels": n_channels, "z": chosen}
         return framed(header, out)
 
-    def _thumbs_of(self, planes: List[Plane], together: int) -> Dict[Plane, np.ndarray]:
+    def _thumbs_of(self, planes: List[Plane], layout: run_reader.ArrayLayout) -> Dict[Plane, np.ndarray]:
         """The small pictures of these planes (none for a plane that cannot be read). The ones not kept from an
-        earlier call are made from their full frames, read `together` at a time."""
+        earlier call are made from the planes' small copies where the run has them, and from the full frames for
+        the rest: the same picture either way. Both are read several at a time."""
+        small_step = layout.small_step or 1
+        frame_bytes = layout.height * layout.width * np.dtype(layout.dtype).itemsize
+
+        def together(most: int, nbytes: int) -> int:
+            return max(1, min(most, int(READ_TOGETHER_BYTES // max(1, nbytes))))
+
         found: Dict[Plane, np.ndarray] = {}
         with self._lock:
             for plane in planes:
@@ -179,19 +189,30 @@ class RunSession:
                 if thumb is not None:
                     self._thumbs.move_to_end(plane)
                     found[plane] = thumb
-        missing = [plane for plane in planes if plane not in found]
-        for i in range(0, len(missing), together):
-            group = missing[i : i + together]
-            made = {
-                plane: run_reader.thumbnail(frame, THUMB_SIZE)
-                for plane, frame in zip(group, self.reader.read_many(group))
-                if frame is not None
-            }
-            with self._lock:
-                self._thumbs.update(made)
-                while len(self._thumbs) > MAX_THUMBS:
-                    self._thumbs.popitem(last=False)
-            found.update(made)
+
+        def make(read, group_size: int, shrink) -> None:
+            missing = [plane for plane in planes if plane not in found]
+            for i in range(0, len(missing), group_size):
+                group = missing[i : i + group_size]
+                made = {
+                    plane: run_reader.thumbnail(shrink(frame), THUMB_SIZE)
+                    for plane, frame in zip(group, read(group))
+                    if frame is not None
+                }
+                with self._lock:
+                    self._thumbs.update(made)
+                    while len(self._thumbs) > MAX_THUMBS:
+                        self._thumbs.popitem(last=False)
+                found.update(made)
+
+        if small_step > 1:
+            small_bytes = frame_bytes // (small_step * small_step)
+            make(self.reader.read_small_many, together(SMALL_READ_TOGETHER, small_bytes), lambda small: small)
+        make(
+            self.reader.read_many,
+            together(READ_TOGETHER_MAX, frame_bytes),
+            lambda frame: run_reader.bin_mean(frame, small_step),
+        )
         return found
 
     def _plan_for(self, q: Dict[str, int]) -> run_reader.RunPlan:

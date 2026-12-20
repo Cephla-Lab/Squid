@@ -71,6 +71,11 @@ Keys:
 | `+` `-` | zoom |
 | arrows (on the plate) | neighbouring well |
 
+The plate's small pictures are read from the small copy Squid saves of every plane (8 times smaller, see
+[Zarr v3 Output Format](zarr-v3-format.md)). A run saved without them (an older run, or one saved with
+`zarr_small_copy = False`) is shown the same way; its pictures are then made from the full planes, which takes
+longer: on a run with many time points the plate fills in over some seconds after the run is opened.
+
 ## Try it without a microscope
 
 ```
@@ -96,7 +101,7 @@ The first command writes a run folder with made-up images through Squid's own Za
 ## How it works
 
 - `run_reader.py` reads the plan (wells, FOVs, channels, z, time) from `acquisition.yaml` and single planes
-  from `plate.ome.zarr`.
+  from `plate.ome.zarr`: the full planes for the image of a FOV, their small copies (`<fov>/1`) for the plate.
 - `progress.py` finds what has been saved by looking for the plane files, which appear whole (they are written
   under another name and renamed). The run's `.done` file marks the end.
 - `server.py` answers the page on 127.0.0.1 only, GET only, and refuses requests that name another host. It

@@ -257,6 +257,7 @@ class ArrayLayout:
     sharded: bool  # the file of a plane is written more than once (Balanced and Best compression)
     c_per_file: int  # channels that share a file
     tiles: Tuple[int, int]  # files per plane along (y, x)
+    small_step: int = 0  # each plane also has a copy with sides this many times shorter (0: it has none)
 
     @property
     def live(self) -> bool:
@@ -274,20 +275,45 @@ def read_layout(array_dir: str) -> Optional[ArrayLayout]:
         if len(shape) != 5 or len(chunk) != 5:
             return None
         height, width = int(shape[3]), int(shape[4])
+        dtype = str(meta["data_type"])
         return ArrayLayout(
             height=height,
             width=width,
-            dtype=str(meta["data_type"]),
+            dtype=dtype,
             sharded=any(c.get("name") == "sharding_indexed" for c in meta.get("codecs", [])),
             c_per_file=max(1, int(chunk[1])),
             tiles=(-(-height // int(chunk[3])), -(-width // int(chunk[4]))),
+            small_step=_small_step(os.path.join(os.path.dirname(array_dir), "1"), height, width, dtype),
         )
     except (OSError, ValueError, KeyError, TypeError, IndexError, ZeroDivisionError):
         return None
 
 
-def array_dir(plan: RunPlan, well_i: int, fov: int) -> str:
-    return os.path.join(plan.plate_dir, *plan.wells[well_i].path.split("/"), str(fov), "0")
+def _small_step(small_dir: str, height: int, width: int, dtype: str) -> int:
+    """How many times shorter the sides of the small copies in small_dir are than height x width, or 0 when there
+    are none the viewer can use: the same counts as the planes, each small copy one file that is written once.
+    Squid makes this array before the planes' own, so it is there whenever the planes' layout can be read."""
+    try:
+        with open(os.path.join(small_dir, "zarr.json"), "r", encoding="utf-8") as f:
+            meta = json.load(f)
+        shape = [int(n) for n in meta["shape"]]
+        step = height // shape[3]
+        usable = (
+            len(shape) == 5
+            and step > 1
+            and shape[3:] == [height // step, width // step]
+            and [int(n) for n in meta["chunk_grid"]["configuration"]["chunk_shape"]] == [1, 1, 1] + shape[3:]
+            and not any(c.get("name") == "sharding_indexed" for c in meta.get("codecs", []))
+            and str(meta["data_type"]) == dtype
+        )
+        return step if usable else 0
+    except (OSError, ValueError, KeyError, TypeError, IndexError, ZeroDivisionError, AttributeError):
+        return 0
+
+
+def array_dir(plan: RunPlan, well_i: int, fov: int, level: int = 0) -> str:
+    """The folder of a FOV's planes (level 0) or of their small copies (level 1)."""
+    return os.path.join(plan.plate_dir, *plan.wells[well_i].path.split("/"), str(fov), str(level))
 
 
 def plane_file(plan: RunPlan, layout: ArrayLayout, well_i: int, fov: int, t: int, c: int, z: int) -> str:
@@ -303,6 +329,11 @@ def plane_file(plan: RunPlan, layout: ArrayLayout, well_i: int, fov: int, t: int
     )
 
 
+def small_plane_file(plan: RunPlan, well_i: int, fov: int, t: int, c: int, z: int) -> str:
+    """The file of a plane's small copy."""
+    return os.path.join(array_dir(plan, well_i, fov, 1), "c", str(t), str(c), str(z), "0", "0")
+
+
 class PlaneReader:
     """Reads planes of a run with TensorStore (the library that wrote them). Safe to use from several threads."""
 
@@ -311,7 +342,7 @@ class PlaneReader:
     def __init__(self, plan: RunPlan):
         self._plan = plan
         self._layout: Optional[ArrayLayout] = None
-        self._arrays: "OrderedDict[Tuple[int, int], object]" = OrderedDict()
+        self._arrays: "OrderedDict[Tuple[int, int, int], object]" = OrderedDict()  # by well, fov, level
         self._lock = threading.Lock()
 
     def layout(self) -> Optional[ArrayLayout]:
@@ -335,8 +366,8 @@ class PlaneReader:
                         return layout
         return None
 
-    def _array(self, well_i: int, fov: int):
-        key = (well_i, fov)
+    def _array(self, well_i: int, fov: int, level: int = 0):
+        key = (well_i, fov, level)
         with self._lock:
             array = self._arrays.get(key)
             if array is not None:
@@ -344,7 +375,7 @@ class PlaneReader:
                 return array
         import tensorstore
 
-        spec = {"driver": "zarr3", "kvstore": {"driver": "file", "path": array_dir(self._plan, well_i, fov)}}
+        spec = {"driver": "zarr3", "kvstore": {"driver": "file", "path": array_dir(self._plan, well_i, fov, level)}}
         array = tensorstore.open(spec, read=True).result()
         with self._lock:
             self._arrays[key] = array
@@ -361,16 +392,28 @@ class PlaneReader:
         """The planes (well, fov, t, c, z) as read() gives them, in the order asked. Every read is started before
         the first is waited for, so TensorStore reads and decodes them side by side: several times faster than
         one after another. All of them are in memory at once: the caller keeps the list short."""
-        out: List[Optional[np.ndarray]] = [None] * len(planes)
         layout = self.layout()
         if layout is None:
-            return out
+            return [None] * len(planes)
+        return self._read_many(planes, 0, lambda *plane: plane_file(self._plan, layout, *plane))
+
+    def read_small_many(self, planes: Sequence[Tuple[int, int, int, int, int]]) -> List[Optional[np.ndarray]]:
+        """The small copies of the planes, in the order asked and read side by side as read_many() does. None
+        for a plane that has none (the run has none, the plane was not imaged, its small copy is missing or holds
+        only zeros): the caller makes that one from the plane itself."""
+        layout = self.layout()
+        if layout is None or not layout.small_step:
+            return [None] * len(planes)
+        return self._read_many(planes, 1, lambda *plane: small_plane_file(self._plan, *plane))
+
+    def _read_many(self, planes, level: int, file_of) -> List[Optional[np.ndarray]]:
+        out: List[Optional[np.ndarray]] = [None] * len(planes)
         started = []
         for i, (well_i, fov, t, c, z) in enumerate(planes):
-            if not os.path.isfile(plane_file(self._plan, layout, well_i, fov, t, c, z)):
+            if not os.path.isfile(file_of(well_i, fov, t, c, z)):
                 continue
             try:
-                started.append((i, self._array(well_i, fov)[t, c, z, :, :].read()))
+                started.append((i, self._array(well_i, fov, level)[t, c, z, :, :].read()))
             except Exception as e:  # TensorStore raises its own errors; a plane that cannot be read is not shown
                 log.warning("plane %s could not be read: %s", tuple(planes[i]), e)
         for i, future in started:

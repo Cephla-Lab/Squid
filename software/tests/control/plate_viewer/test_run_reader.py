@@ -1,5 +1,6 @@
 """The plate viewer's reading of a run folder: the plan, the planes, pictures made from them."""
 
+import json
 import os
 
 import numpy as np
@@ -271,7 +272,7 @@ class TestPlanes:
                 return View(self._array[index])
 
         real = reader._array
-        monkeypatch.setattr(reader, "_array", lambda well_i, fov: Array(real(well_i, fov)))
+        monkeypatch.setattr(reader, "_array", lambda *which: Array(real(*which)))
 
         planes = reader.read_many([(0, 0, 0, 0, 0), (0, 0, 0, 1, 0)])
 
@@ -314,6 +315,98 @@ class TestPlanes:
         assert run_reader.plane_file(plan, layout, 0, 0, 0, 1, 0).endswith(os.path.join("c", "0", "1", "0", "1", "1"))
         assert os.path.isfile(run_reader.plane_file(plan, layout, 0, 0, 0, 1, 0))
         np.testing.assert_array_equal(reader.read(0, 0, 0, 1, 0), image)
+        writer.close()
+
+
+def small_file(plan, well_i, fov, t, c, z):
+    return os.path.join(
+        plan.plate_dir, *plan.wells[well_i].path.split("/"), str(fov), "1", "c", str(t), str(c), str(z), "0", "0"
+    )
+
+
+class TestSmallCopies:
+    """Squid can write every plane 8 times smaller next to it (<fov>/1): what the plate's pictures are read from."""
+
+    def test_a_run_with_small_copies_says_how_much_smaller_they_are(self, plan, reader):
+        writer = helpers.PlateWriter(plan, height=64, width=83, small_copy=True)
+        writer.write(1, 2, t=1, c=1, z=0)
+
+        assert reader.layout().small_step == 8
+        writer.close()
+
+    def test_a_run_without_small_copies(self, plan, reader):
+        writer = helpers.PlateWriter(plan, height=64, width=80)
+        writer.write(0, 0, t=0, c=0, z=0)
+
+        assert reader.layout().small_step == 0
+        assert reader.read_small_many([(0, 0, 0, 0, 0)]) == [None]
+        writer.close()
+
+    def test_small_copies_before_the_first_image(self, reader):
+        assert reader.read_small_many([(0, 0, 0, 0, 0), (0, 0, 0, 1, 0)]) == [None, None]
+
+    @pytest.mark.parametrize(
+        "change",
+        [
+            lambda meta: meta.update(shape=meta["shape"][:3] + [9, 10]),  # not a whole number of times smaller
+            lambda meta: meta.update(shape=meta["shape"][:3] + [64, 80]),  # not smaller
+            lambda meta: meta["chunk_grid"]["configuration"].update(chunk_shape=[1, 2, 1, 8, 10]),  # a shared file
+            lambda meta: meta["codecs"].insert(0, {"name": "sharding_indexed"}),  # a file written more than once
+            lambda meta: meta.update(data_type="uint8"),  # other counts than the images
+            lambda meta: meta.clear(),
+        ],
+    )
+    def test_a_second_level_the_viewer_cannot_use_is_left_alone(self, plan, reader, change):
+        writer = helpers.PlateWriter(plan, height=64, width=80, small_copy=True)
+        writer.write(0, 0, t=0, c=0, z=0)
+        path = os.path.join(os.path.dirname(writer.array_dir(0, 0)), "1", "zarr.json")
+        with open(path) as f:
+            meta = json.load(f)
+        change(meta)
+        with open(path, "w") as f:
+            json.dump(meta, f)
+
+        assert reader.layout().small_step == 0
+        assert reader.read_small_many([(0, 0, 0, 0, 0)]) == [None]
+        assert reader.read(0, 0, 0, 0, 0) is not None
+        writer.close()
+
+    def test_small_copies_are_read_in_one_call_in_the_order_asked(self, plan, reader):
+        writer = helpers.PlateWriter(plan, height=64, width=83, small_copy=True)
+        first = writer.write(0, 0, t=0, c=0, z=0)
+        second = writer.write(1, 2, t=1, c=1, z=0)
+        writer.write(0, 1, t=0, c=0, z=0, image=np.zeros((64, 83), np.uint16))
+        writer.write(0, 2, t=0, c=0, z=0)
+        os.remove(small_file(plan, 0, 2, 0, 0, 0))
+
+        small = reader.read_small_many(
+            [(1, 2, 1, 1, 0), (0, 0, 0, 1, 0), (0, 0, 0, 0, 0), (0, 1, 0, 0, 0), (2, 0, 0, 0, 0), (0, 2, 0, 0, 0)]
+        )
+
+        assert small[0].shape == (8, 10)
+        np.testing.assert_array_equal(small[0], run_reader.bin_mean(second, 8))
+        assert small[1] is None  # not written
+        np.testing.assert_array_equal(small[2], run_reader.bin_mean(first, 8))
+        assert small[3] is None  # only zeros
+        assert small[4] is None  # a FOV with no array yet
+        assert small[5] is None  # the plane is there, its small copy is not
+        np.testing.assert_array_equal(reader.read(0, 2, 0, 0, 0).shape, (64, 83))
+        writer.close()
+
+    def test_the_small_copy_squid_writes_is_the_viewers_own_average(self, plan, reader):
+        """A plane whose small copy is missing gets the same picture, made from the plane itself."""
+        from control.core.zarr_writer import SMALL_COPY_STEP, small_copy_of
+
+        for dtype in (np.uint16, np.uint8):
+            image = helpers.frame(70, 83, seed=5, dtype=dtype)
+            np.testing.assert_array_equal(small_copy_of(image), run_reader.bin_mean(image, SMALL_COPY_STEP))
+
+    def test_small_copies_of_an_eight_bit_run(self, plan, reader):
+        writer = helpers.PlateWriter(plan, height=64, width=80, dtype=np.uint8, small_copy=True)
+        image = writer.write(0, 0, t=0, c=0, z=0)
+
+        assert reader.layout().small_step == 8
+        np.testing.assert_array_equal(reader.read_small_many([(0, 0, 0, 0, 0)])[0], run_reader.bin_mean(image, 8))
         writer.close()
 
 

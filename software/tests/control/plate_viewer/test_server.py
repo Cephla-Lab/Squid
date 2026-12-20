@@ -3,6 +3,7 @@
 import http.client
 import json
 import logging
+import os
 import re
 import socket
 import struct
@@ -377,6 +378,94 @@ class TestThumbs:
         assert (header["height"], header["width"]) == (50, 25)
         np.testing.assert_array_equal(pixels.reshape(1, 2, 50, 25)[0, 0], run_reader.thumbnail(image))
         writer.close()
+
+
+class TestThumbsFromSmallCopies:
+    """A run whose planes Squid also wrote 8 times smaller: the plate's pictures are read from those."""
+
+    def imaged(self, server, client, run, monkeypatch, height=256, width=320):
+        """Well 0 with its 4 FOVs, 2 channels and 2 z planes imaged, each plane with its small copy; returns (the
+        images of the middle plane, the full planes read in groups, the sizes of the groups of small copies read)."""
+        (run / "0").mkdir()
+        server.open_run(str(run))
+        writer = helpers.PlateWriter(run_reader.load_plan(str(run)), height=height, width=width, small_copy=True)
+        images = {}
+        for fov in range(4):
+            for c in range(2):
+                writer.write(0, fov, t=0, c=c, z=0)
+                images[(fov, c)] = writer.write(0, fov, t=0, c=c, z=1)
+        writer.close()
+        found(client, 16)
+        reader = server.session.reader
+        full, small = [], []
+        read_many, read_small_many = reader.read_many, reader.read_small_many
+        monkeypatch.setattr(reader, "read_many", lambda planes: full.append(list(planes)) or read_many(planes))
+        monkeypatch.setattr(
+            reader, "read_small_many", lambda planes: small.append(len(planes)) or read_small_many(planes)
+        )
+        return images, full, small
+
+    def test_the_pictures_are_the_small_copies(self, server, client, run, monkeypatch):
+        images, full, small = self.imaged(server, client, run, monkeypatch)
+
+        status, header, pixels = client.framed("/api/thumbs?run=1&well=0&t=0")
+
+        assert status == 200 and full == [] and small == [8]  # no full plane is read, the small ones in one go
+        assert (header["height"], header["width"]) == (32, 40)
+        assert header["z"] == [[1, 1]] * 4
+        thumbs = pixels.reshape(4, 2, 32, 40)
+        for (fov, c), image in images.items():
+            np.testing.assert_array_equal(thumbs[fov, c], run_reader.bin_mean(image, 8))
+
+    def test_small_copies_bigger_than_a_picture_are_averaged_down(self, server, client, run, monkeypatch):
+        images, full, _ = self.imaged(server, client, run, monkeypatch, height=1024, width=640)
+
+        _, header, pixels = client.framed("/api/thumbs?run=1&well=0&t=0")
+
+        assert full == []
+        assert (header["height"], header["width"]) == (64, 40)  # 128 x 80 small copies, halved
+        np.testing.assert_array_equal(
+            pixels.reshape(4, 2, 64, 40)[2, 1], run_reader.thumbnail(run_reader.bin_mean(images[(2, 1)], 8))
+        )
+
+    def test_a_plane_without_its_small_copy_is_read_in_full(self, server, client, run, monkeypatch):
+        images, full, _ = self.imaged(server, client, run, monkeypatch)
+        plan = server.session.plan
+        os.remove(os.path.join(plan.plate_dir, *plan.wells[0].path.split("/"), "3", "1", "c", "0", "1", "1", "0", "0"))
+
+        status, header, pixels = client.framed("/api/thumbs?run=1&well=0&t=0")
+
+        assert status == 200 and full == [[(0, 3, 0, 1, 1)]]
+        assert header["z"] == [[1, 1]] * 4
+        thumbs = pixels.reshape(4, 2, 32, 40)
+        for (fov, c), image in images.items():  # the same picture, whichever way it was made
+            np.testing.assert_array_equal(thumbs[fov, c], run_reader.bin_mean(image, 8))
+
+    def test_pictures_asked_again_are_not_read_again(self, server, client, run, monkeypatch):
+        images, full, small = self.imaged(server, client, run, monkeypatch)
+        client.framed("/api/thumbs?run=1&well=0&t=0")
+        del small[:]
+
+        _, _, pixels = client.framed("/api/thumbs?run=1&well=0&t=0")
+
+        assert full == [] and small == []
+        np.testing.assert_array_equal(pixels.reshape(4, 2, 32, 40)[3, 1], run_reader.bin_mean(images[(3, 1)], 8))
+
+    def test_no_more_small_copies_are_read_together_than_the_limit(self, server, client, run, monkeypatch):
+        _, _, small = self.imaged(server, client, run, monkeypatch)
+        monkeypatch.setattr(viewer_server, "SMALL_READ_TOGETHER", 3)
+
+        assert client.framed("/api/thumbs?run=1&well=0&t=0")[0] == 200
+
+        assert small == [3, 3, 2]
+
+    def test_nor_more_than_fit_in_the_memory_limit(self, server, client, run, monkeypatch):
+        _, _, small = self.imaged(server, client, run, monkeypatch)
+        monkeypatch.setattr(viewer_server, "READ_TOGETHER_BYTES", 5 * 32 * 40 * 2)  # five small copies of 32 x 40
+
+        assert client.framed("/api/thumbs?run=1&well=0&t=0")[0] == 200
+
+        assert small == [5, 3]
 
 
 class TestRefusals:
