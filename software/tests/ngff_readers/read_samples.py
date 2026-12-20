@@ -19,8 +19,10 @@ exclude-newer makes uv ignore releases after that date, so the packages these
 two pull in do not change from run to run; move it forward with the pins.
 
 Exits non-zero if either library fails to open a sample or reads it differently
-from expected.json: fields, axes, channels, shape, known pixel values, the
-pixel size and z step with their units, and the second level (the small copies).
+from expected.json: fields, axes, channels, shape, known pixel values, and the
+pixel size and z step with their units. The samples hold Squid's previews (two
+small arrays next to each image's own): the readers must take the image as one
+level all the same.
 """
 
 import json
@@ -52,11 +54,7 @@ def check_ngff_zarr_image(path: str, expected: dict) -> None:
     for pixel in expected["pixels"]:
         check_pixel(image.data[tuple(pixel["index"])].compute(), pixel)
     check_scale(image.scale, image.axes_units, expected)
-    assert len(multiscales.images) == 2, len(multiscales.images)
-    small = multiscales.images[1]
-    assert list(small.data.shape) == expected["small_shape"], small.data.shape
-    check_pixel(small.data[tuple(expected["small_pixel"]["index"])].compute(), expected["small_pixel"])
-    check_scale(small.scale, small.axes_units, expected, in_plane=expected["small_step"])
+    assert len(multiscales.images) == 1, len(multiscales.images)  # the previews are not levels of the image
 
 
 def check_pixel(value, pixel: dict) -> None:
@@ -64,11 +62,9 @@ def check_pixel(value, pixel: dict) -> None:
     assert int(value) == pixel["value"], (int(value), pixel)
 
 
-def check_scale(scale: dict, units: dict, expected: dict, in_plane: int = 1) -> None:
-    """The reader puts the pixel size and z step on the right axes, in micrometers. A pixel of the second level
-    is in_plane times larger along y and x."""
+def check_scale(scale: dict, units: dict, expected: dict) -> None:
+    """The reader puts the pixel size and z step on the right axes, in micrometers."""
     for axis, step_um in expected["scale"].items():
-        step_um *= in_plane if axis in ("y", "x") else 1
         assert math.isclose(scale[axis], step_um) and units[axis] == "micrometer", (axis, scale, units)
 
 
@@ -95,9 +91,6 @@ def check_iohub_position(position, expected: dict) -> None:
     # Only spatial axes carry a unit in iohub (its channel axis has no unit attribute)
     units = {axis.name: axis.unit for axis in position.axes if axis.name in expected["scale"]}
     check_scale(dict(zip(names, position.scale)), units, expected)
-    small = position["1"]
-    assert list(small.shape) == expected["small_shape"], small.shape
-    check_pixel(small[tuple(expected["small_pixel"]["index"])], expected["small_pixel"])
 
 
 def main(out_dir: str) -> int:

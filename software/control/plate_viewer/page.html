@@ -44,6 +44,13 @@ aside section { display: flex; flex-direction: column; gap: 8px; }
 .legend { display: flex; flex-wrap: wrap; gap: 4px 12px; }
 .legend span { display: inline-flex; align-items: center; gap: 5px; }
 .legend i { width: 12px; height: 12px; border-radius: 3px; border: 2px solid; }
+#mipRow { align-items: center; justify-content: flex-start; flex-wrap: wrap; }
+#mipRow[hidden] { display: none; }
+.seg { display: inline-flex; }
+.seg button { min-height: 26px; padding: 2px 9px; border-radius: 0; }
+.seg button:first-child { border-radius: 4px 0 0 4px; }
+.seg button:last-child { border-radius: 0 4px 4px 0; margin-left: -1px; }
+.seg button[aria-pressed=true] { background: var(--accent); border-color: var(--accent); color: #0b1a2a; }
 
 #fovSection { flex-direction: row; align-items: flex-start; gap: 14px; }
 #fovTiles { flex: 0 0 auto; display: grid; gap: 4px; }
@@ -118,6 +125,13 @@ kbd { font: 12px ui-monospace, Consolas, monospace; background: var(--raised); b
   <aside>
     <section aria-label="Wells">
       <div class="row"><h2>Wells</h2><span class="muted small" id="plateNote"></span></div>
+      <div class="row small" id="mipRow" hidden>
+        <span class="muted">Small pictures show the</span>
+        <span class="seg" role="group" aria-label="What the small pictures of a z-stack show">
+          <button id="mipOn" aria-pressed="true" title="Each FOV by its brightest values over all z planes (key: m)">Max projection</button>
+          <button id="mipOff" aria-pressed="false" title="Each FOV by its middle z plane (key: m)">Middle plane</button>
+        </span>
+      </div>
       <canvas id="plate" tabindex="0" role="application" aria-label="Plate map. Click a well, or use the arrow keys."></canvas>
       <div class="legend muted tiny">
         <span><i style="border-color:#3d4b52;background:#0b1114"></i>imaged</span>
@@ -141,7 +155,8 @@ kbd { font: 12px ui-monospace, Consolas, monospace; background: var(--raised); b
       <div id="channels" style="display:flex;flex-direction:column;gap:10px"></div>
       <p class="muted tiny" style="margin:0">Camera counts; the height is on a log scale. Drag the lines, or type a value.
         Keys: <kbd>[</kbd> <kbd>]</kbd> z, <kbd>,</kbd> <kbd>.</kbd> FOV, <kbd>;</kbd> <kbd>'</kbd> time,
-        <kbd>1</kbd>–<kbd>9</kbd> one channel in grey, <kbd>0</kbd> all, <kbd>f</kbd> follow, <kbd>p</kbd> play.</p>
+        <kbd>1</kbd>–<kbd>9</kbd> one channel in grey, <kbd>0</kbd> all, <kbd>f</kbd> follow, <kbd>p</kbd> play,
+        <kbd>m</kbd> max projection or middle plane.</p>
     </section>
   </aside>
 
@@ -178,6 +193,8 @@ const POLL_MS = 500, CACHE_BYTES = 450e6, THUMB_MIN_GAP_MS = 1000, STEPS = [8, 4
 const S = {
   runId: null, plan: null, rev: 0, prog: null, counts: null,
   sel: { t: 0, well: 0, fov: 0, z: 0 }, follow: false, zPinned: false, solo: -1, playing: false,
+  mip: true,                                // the small pictures of a z-stack: its max projection (else its middle plane)
+  mipAvailable: false,                      // the run has max projections (known from the first small pictures)
   ch: [],                                   // {on, lo, hi, set, color:[r,g,b], top, hist, bin, cv, loIn, hiIn, box, row}
   view: { scale: 1, cx: 0, cy: 0, fit: true },
   frame: null,                              // {height, width, dtype}
@@ -643,8 +660,9 @@ function pumpThumbs() {
     if (wait > 0) { setTimeout(() => { thumbQueue.push([t, well]); pumpThumbs(); }, wait); continue; }
     e.queued = false; e.loading = true; thumbBusy++;
     const sig = wellSig(t, well);
-    getFramed(`/api/thumbs?run=${S.runId}&well=${well}&t=${t}`).then(r => {
+    getFramed(`/api/thumbs?run=${S.runId}&well=${well}&t=${t}&mip=${S.mip ? 1 : 0}`).then(r => {
       if (r) { e.head = r.head; e.data = r.data; e.sig = sig; wellPics.delete(key); thumbPx = thumbPx || r.head.height * r.head.width; }
+      if (r && r.head.mip_available !== S.mipAvailable) { S.mipAvailable = r.head.mip_available; $('mipRow').hidden = !S.mipAvailable; }
     }).catch(err => console.warn(err)).finally(() => {
       e.loading = false; e.at = performance.now(); thumbBusy--;
       if (t === S.sel.t) { drawPlate(); if (well === S.sel.well) drawTiles(); }
@@ -704,6 +722,15 @@ function wellPicture(t, well) {                 // a canvas with the well's FOVs
   return pic;
 }
 const lastPics = new Map();                     // well -> its newest picture, shown while another time point's is on its way
+function setMip(on) {
+  // The other kind of small picture is asked for anew. Until it comes the plate keeps the pictures it shows (lastPics).
+  if (on === S.mip) return;
+  S.mip = on; thumbs.clear(); wellPics.clear(); thumbQueue = [];
+  $('mipOn').setAttribute('aria-pressed', on ? 'true' : 'false'); $('mipOff').setAttribute('aria-pressed', on ? 'false' : 'true');
+  requestThumbs(); drawPlate();
+}
+$('mipOn').onclick = () => setMip(true);
+$('mipOff').onclick = () => setMip(false);
 
 // ---------------------------------------------------------------- plate map
 const P = { cell: 20, gap: 2, left: 18, top: 16 };
@@ -859,6 +886,7 @@ document.addEventListener('keydown', e => {
   else if (k === '0') { S.solo = -1; selectionChanged(); contrastChanged(); }
   else if (/^[1-9]$/.test(k) && S.ch[k - 1]) { S.solo = k - 1; selectionChanged(); contrastChanged(); }
   else if (k === 'f') $('follow').click();
+  else if (k === 'm' && S.mipAvailable) setMip(!S.mip);
   else if (k === '+' || k === '=') $('zoomIn').click();
   else if (k === '-') $('zoomOut').click();
   else return;

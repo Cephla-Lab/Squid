@@ -48,7 +48,7 @@ default browser. The address is `http://127.0.0.1:5075/` and is only reachable f
 |---|---|
 | Top line | Run name, state (Acquiring, Ended, ...), where the run is, planes saved of planes planned |
 | **Follow the run** | Shows each new image as it is saved. On at the start of a run. Picking a well, a FOV or a time point turns it off; the button (or `f`) turns it on again. Moving z while following keeps that z |
-| Wells | The plate with a small picture of every imaged well. Click a well. Amber border: the well being imaged. In a run with several time points the pictures of the later time points are loaded in the background (as many time points as fit in 200 MB), so the plate changes with the image when the time points are played |
+| Wells | The plate with a small picture of every imaged well. Click a well. Amber border: the well being imaged. In a run with several time points the pictures of the later time points are loaded in the background (as many time points as fit in 200 MB), so the plate changes with the image when the time points are played For a run with z-stacks, **Max projection** / **Middle plane** above the plate (or `m`) chooses what the small pictures show: each FOV by its brightest values over all z planes, or by its middle z plane. A stack that is still being imaged is shown by its newest plane |
 | FOVs | The selected well's FOVs, laid out as on the plate. Click one |
 | Channels | Tick to show, range in camera counts (drag the two lines on the histogram or type), **Auto** sets the range from the image on screen |
 | Image | Scroll to zoom, drag to move, double-click or **Fit** to fit. The pixel under the pointer is read out in camera counts |
@@ -66,15 +66,17 @@ Keys:
 | `;` `'` | previous, next time point |
 | `p` | play, pause the time points |
 | `f` | follow the run |
+| `m` | small pictures: max projection or middle plane |
 | `1` to `9` | that channel alone, in grey |
 | `0` | all ticked channels, in colour |
 | `+` `-` | zoom |
 | arrows (on the plate) | neighbouring well |
 
-The plate's small pictures are read from the small copy Squid saves of every plane (8 times smaller, see
-[Zarr v3 Output Format](zarr-v3-format.md)). A run saved without them (an older run, or one saved with
-`zarr_small_copy = False`) is shown the same way; its pictures are then made from the full planes, which takes
-longer: on a run with many time points the plate fills in over some seconds after the run is opened.
+The plate's small pictures are read from the previews Squid saves of every z-stack (its middle plane and its
+max projection, 8 times smaller, see [Zarr v3 Output Format](zarr-v3-format.md)). A run saved without them (an
+older run, or one saved with `zarr_previews = False`) shows the middle planes only, with no switch; its
+pictures are then made from the full planes, which takes longer: on a run with many time points the plate
+fills in over some seconds after the run is opened.
 
 ## Try it without a microscope
 
@@ -101,7 +103,8 @@ The first command writes a run folder with made-up images through Squid's own Za
 ## How it works
 
 - `run_reader.py` reads the plan (wells, FOVs, channels, z, time) from `acquisition.yaml` and single planes
-  from `plate.ome.zarr`: the full planes for the image of a FOV, their small copies (`<fov>/1`) for the plate.
+  from `plate.ome.zarr`: the full planes for the image of a FOV, the previews (`<fov>/preview_middle`,
+  `<fov>/preview_mip`) for the plate.
 - `progress.py` finds what has been saved by looking for the plane files, which appear whole (they are written
   under another name and renamed). The run's `.done` file marks the end.
 - `server.py` answers the page on 127.0.0.1 only, GET only, and refuses requests that name another host. It

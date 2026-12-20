@@ -78,11 +78,11 @@ class PlateWriter:
         dtype=np.uint16,
         compression=None,
         chunk_mode=None,
-        small_copy: bool = False,
+        previews: bool = False,
     ):
         self.plan = plan
         self.height, self.width, self.dtype = height, width, np.dtype(dtype)
-        self._compression, self._chunk_mode, self._small_copy = compression, chunk_mode, small_copy
+        self._compression, self._chunk_mode, self._previews = compression, chunk_mode, previews
         self._writers = {}
         self._seed = 0
 
@@ -105,7 +105,7 @@ class PlateWriter:
                 dtype=self.dtype,
                 pixel_size_um=self.plan.pixel_size_um,
                 channel_names=[c.name for c in self.plan.channels],
-                small_copy=self._small_copy,
+                previews=self._previews,
                 **extra,
             )
             writer = ZarrWriter(config)

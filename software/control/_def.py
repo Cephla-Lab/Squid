@@ -1935,10 +1935,11 @@ def tiff_compression_level_from_config(value) -> int:
 # Zarr v3 saving configuration
 ZARR_CHUNK_MODE = ZarrChunkMode.FULL_FRAME
 ZARR_COMPRESSION = ZarrCompression.FAST  # Safe for 10-20 fps, ~1000 MB/s encode
-# Also write every plane 8 times smaller (a second level of each FOV's image, <fov>/1), so that a viewer of the
-# whole plate need not read the full planes. A few ms and one more file per plane; per-FOV (5D) datasets only.
-# Turn off in the .ini with `zarr_small_copy = False` under [GENERAL].
-ZARR_SMALL_COPY = True
+# Also write previews of every FOV, time point and channel: its middle z plane and its max over z, 8 times
+# smaller (<fov>/preview_middle and <fov>/preview_mip), so that a viewer of the whole plate need not read the full
+# planes. A few ms per plane and two small files per z-stack; per-FOV (5D) datasets only.
+# Turn off in the .ini with `zarr_previews = False` under [GENERAL].
+ZARR_PREVIEWS = True
 
 # Use 6D array with FOV dimension for non-HCS acquisitions (non-standard, not OME-NGFF compliant)
 # When False (default): creates per-FOV 5D zarr files (OME-NGFF compliant)

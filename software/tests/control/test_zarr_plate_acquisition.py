@@ -162,9 +162,9 @@ def fov_dirs(run: PlateRun) -> Dict[Tuple[str, int], Path]:
     return found
 
 
-def read_plane(fov_dir: Path, t: int, c: int, z: int, level: str = "0") -> np.ndarray:
-    """A plane as saved (level 0), or its small copy (level 1)."""
-    spec = {"driver": "zarr3", "kvstore": {"driver": "file", "path": str(fov_dir / level)}}
+def read_plane(fov_dir: Path, t: int, c: int, z: int, array: str = "0") -> np.ndarray:
+    """A plane as saved (array 0), or a preview of its stack (array preview_middle or preview_mip, z 0)."""
+    spec = {"driver": "zarr3", "kvstore": {"driver": "file", "path": str(fov_dir / array)}}
     return np.asarray(tensorstore.open(spec, read=True).result()[t, c, z, :, :].read().result())
 
 
@@ -189,24 +189,29 @@ def test_every_plane_of_a_plate_run_is_saved_as_acquired(monkeypatch, z_stack_or
     assert [w["path"] for w in plate["wells"]] == ["A/1", "A/2", "B/1"]
 
 
-def test_every_plane_of_a_plate_run_also_gets_its_small_copy(monkeypatch):
-    """What a viewer of the whole plate reads in place of the full planes."""
-    from control.core.zarr_writer import small_copy_of
+@pytest.mark.parametrize("z_stack_order", ["CHANNEL FIRST", "Z FIRST"])
+def test_every_stack_of_a_plate_run_gets_its_previews(monkeypatch, z_stack_order):
+    """What a viewer of the whole plate reads in place of the full planes: the middle plane and the max over z of
+    every FOV, time point and channel, 8 times smaller."""
+    from control.core.zarr_writer import preview_of
 
-    run = run_plate(monkeypatch)
+    run = run_plate(monkeypatch, z_stack_order=z_stack_order)  # 2 z planes: the middle one is z 1
 
     dirs = fov_dirs(run)
     assert len(run.acquired) == 48
-    for (well, fov, t, c, z), image in run.acquired.items():
-        np.testing.assert_array_equal(read_plane(dirs[(well, fov)], t, c, z, level="1"), small_copy_of(image))
+    for well, fov, t, c in {key[:4] for key in run.acquired}:
+        small = [preview_of(run.acquired[(well, fov, t, c, z)]) for z in range(2)]
+        np.testing.assert_array_equal(read_plane(dirs[(well, fov)], t, c, 0, "preview_middle"), small[1])
+        np.testing.assert_array_equal(read_plane(dirs[(well, fov)], t, c, 0, "preview_mip"), np.maximum(*small))
     for fov_dir in dirs.values():
+        assert sorted(entry.name for entry in fov_dir.iterdir()) == ["0", "preview_middle", "preview_mip", "zarr.json"]
         levels = json.loads((fov_dir / "zarr.json").read_text())["attributes"]["ome"]["multiscales"][0]["datasets"]
-        assert [level["path"] for level in levels] == ["0", "1"]
+        assert [level["path"] for level in levels] == ["0"]
         assert marked_complete(fov_dir)
 
 
-def test_a_plate_run_with_small_copies_turned_off_is_saved_as_before(monkeypatch):
-    monkeypatch.setattr(control._def, "ZARR_SMALL_COPY", False)
+def test_a_plate_run_with_previews_turned_off_is_saved_as_before(monkeypatch):
+    monkeypatch.setattr(control._def, "ZARR_PREVIEWS", False)
 
     run = run_plate(monkeypatch, wells=("A1",), nt=1)
 
@@ -216,8 +221,6 @@ def test_a_plate_run_with_small_copies_turned_off_is_saved_as_before(monkeypatch
         np.testing.assert_array_equal(read_plane(dirs[(well, fov)], t, c, z), image)
     for fov_dir in dirs.values():
         assert sorted(entry.name for entry in fov_dir.iterdir()) == ["0", "zarr.json"]
-        levels = json.loads((fov_dir / "zarr.json").read_text())["attributes"]["ome"]["multiscales"][0]["datasets"]
-        assert [level["path"] for level in levels] == ["0"]
 
 
 def test_an_aborted_run_marks_only_fully_written_fovs_complete(monkeypatch):

@@ -9,7 +9,8 @@ Key features:
 - Per-z-level sharding for efficient memory usage
 - OME-NGFF HCS plate hierarchy support
 - Blosc compression with LZ4/Zstd codecs
-- Optionally a small copy of every plane (a second resolution level), for viewers that show many FOVs at once
+- Optionally previews of every z-stack (its middle plane and its max projection, 8 times smaller), for viewers
+  that show many FOVs at once
 """
 
 import asyncio
@@ -25,8 +26,11 @@ from control._def import ZarrChunkMode, ZarrCompression
 
 log = squid.logging.get_logger(__name__)
 
-# Each side of a plane's small copy is this many times shorter than the plane.
-SMALL_COPY_STEP = 8
+# Each side of a preview is this many times shorter than the images.
+PREVIEW_STEP = 8
+# The preview arrays, next to the images' own array in a FOV's group.
+PREVIEW_MIDDLE = "preview_middle"  # of every time point and channel: its middle z plane
+PREVIEW_MIP = "preview_mip"  # of every time point and channel: its max over z (not written for one z plane)
 
 # TensorStore is an optional dependency - import lazily to allow module import
 # even when tensorstore is not installed
@@ -62,7 +66,8 @@ class ZarrAcquisitionConfig:
         compression: Compression preset (FAST, BALANCED, BEST)
         is_hcs: Whether this is an HCS (5D) or non-HCS (6D with FOV) dataset
         plate_name: Name for HCS plate (if is_hcs)
-        small_copy: Also write every plane 8 times smaller, as a second level (5D per-FOV datasets only)
+        previews: Also write, 8 times smaller, the middle z plane and the max over z of every time point and
+            channel (5D per-FOV datasets only)
     """
 
     output_path: str
@@ -78,7 +83,7 @@ class ZarrAcquisitionConfig:
     compression: ZarrCompression = ZarrCompression.FAST
     is_hcs: bool = True  # Default to HCS (5D); non-HCS uses 6D with FOV dimension
     plate_name: str = "plate"
-    small_copy: bool = False
+    previews: bool = False
 
     @property
     def ndim(self) -> int:
@@ -246,10 +251,10 @@ def _dtype_to_zarr(dtype: np.dtype) -> str:
     raise ValueError(f"Unsupported dtype for zarr: {dtype}")
 
 
-def small_copy_of(image: np.ndarray) -> np.ndarray:
-    """The image (8-bit or 16-bit counts) with blocks of SMALL_COPY_STEP x SMALL_COPY_STEP pixels averaged, rounded
-    to the nearest count. An incomplete block at an edge is dropped."""
-    step = SMALL_COPY_STEP
+def preview_of(image: np.ndarray) -> np.ndarray:
+    """The image (8-bit or 16-bit counts) with blocks of PREVIEW_STEP x PREVIEW_STEP pixels averaged, rounded to
+    the nearest count. An incomplete block at an edge is dropped."""
+    step = PREVIEW_STEP
     height, width = image.shape[0] // step, image.shape[1] // step
     blocks = image[: height * step, : width * step].reshape(height, step, width, step)
     area = step * step
@@ -373,7 +378,9 @@ class ZarrWriter:
         """
         self._config = config
         self._dataset = None
-        self._small = None  # the level of small copies, while there is one and it can be written
+        self._previews: Dict[str, Any] = {}  # the preview arrays by name, while they can be written
+        # Of each (t, c) whose max projection is not written yet: the z planes that came, the max so far.
+        self._stacks: Dict[Tuple[int, int], Tuple[set, np.ndarray]] = {}
         self._pending_futures: List[Any] = []
         # One flag per planned plane, set when its write has finished: [fov, t, c, z], fov 0 for a 5D dataset.
         self._written = np.zeros((config.fov_size, config.t_size, config.c_size, config.z_size), dtype=bool)
@@ -485,13 +492,15 @@ class ZarrWriter:
                 return await ts.open(spec, create=True, delete_existing=True)
 
             loop = self._get_loop()
-            # The small level first: a reader that finds the images can then count on finding it too.
-            small_spec = self._small_copy_spec(dimension_names, transpose_order, compression_codec)
-            if small_spec is not None:
-                try:
-                    self._small = loop.run_until_complete(_open(small_spec))
-                except Exception as e:  # the images are the data, their small copies a convenience
-                    log.error(f"No small copies of {config.output_path}: {e}")
+            # The previews first: a reader that finds the images' array can then count on finding them too.
+            try:
+                for name, preview_spec in self._preview_specs(
+                    dimension_names, transpose_order, compression_codec
+                ).items():
+                    self._previews[name] = loop.run_until_complete(_open(preview_spec))
+            except Exception as e:  # the images are the data, their previews a convenience
+                log.error(f"No previews of {config.output_path}: {e}")
+                self._previews = {}
             self._dataset = loop.run_until_complete(_open(spec))
             self._initialized = True
             log.info("Zarr v3 dataset initialized successfully")
@@ -503,55 +512,68 @@ class ZarrWriter:
             self._cleanup_event_loop()
             raise
 
-    def _small_copy_path(self) -> str:
-        """Level 1 of the image, next to the images themselves (level 0)."""
-        return os.path.join(os.path.dirname(self._config.output_path.rstrip(os.sep)), "1")
+    def _preview_specs(self, dimension_names, transpose_order, compression_codec) -> Dict[str, Dict[str, Any]]:
+        """The TensorStore specs of the preview arrays by name; none when this dataset gets no previews.
 
-    def _small_copy_spec(self, dimension_names, transpose_order, compression_codec) -> Optional[Dict[str, Any]]:
-        """The TensorStore spec of the level of small copies, or None when this dataset gets none.
-
-        One file per plane whatever the chunk mode and compression of the images, so that a viewer can read a
-        plane's small copy as soon as it is written.
+        A preview array is (t, c, 1, y, x) and each of its pictures is one file, whatever the chunk mode and
+        compression of the images, so that a viewer can read a picture as soon as it is written.
         """
         config = self._config
-        height, width = config.y_size // SMALL_COPY_STEP, config.x_size // SMALL_COPY_STEP
+        height, width = config.y_size // PREVIEW_STEP, config.x_size // PREVIEW_STEP
         if not (
-            config.small_copy
+            config.previews
             and config.ndim == 5
             and self._is_ome_ngff_array_path()
             and np.dtype(config.dtype) in (np.dtype("uint8"), np.dtype("uint16"))
             and height > 0
             and width > 0
         ):
-            return None
+            return {}
         codecs = [
             {"name": "transpose", "configuration": {"order": transpose_order}},
             {"name": "bytes", "configuration": {"endian": "little"}},
         ]
         if compression_codec is not None:
             codecs.append(compression_codec)
+        group = os.path.dirname(config.output_path.rstrip(os.sep))
+        # The max over one plane is that plane: a dataset with one z plane gets no second copy of it.
+        names = [PREVIEW_MIDDLE] + ([PREVIEW_MIP] if config.z_size > 1 else [])
         return {
-            "driver": "zarr3",
-            "kvstore": {"driver": "file", "path": self._small_copy_path()},
-            "metadata": {
-                "shape": [config.t_size, config.c_size, config.z_size, height, width],
-                "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [1, 1, 1, height, width]}},
-                "chunk_key_encoding": {"name": "default"},
-                "data_type": _dtype_to_zarr(config.dtype),
-                "codecs": codecs,
-                "fill_value": 0,
-                "dimension_names": dimension_names,
-            },
+            name: {
+                "driver": "zarr3",
+                "kvstore": {"driver": "file", "path": os.path.join(group, name)},
+                "metadata": {
+                    "shape": [config.t_size, config.c_size, 1, height, width],
+                    "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [1, 1, 1, height, width]}},
+                    "chunk_key_encoding": {"name": "default"},
+                    "data_type": _dtype_to_zarr(config.dtype),
+                    "codecs": codecs,
+                    "fill_value": 0,
+                    "dimension_names": dimension_names,
+                },
+            }
+            for name in names
         }
 
-    def _write_small_copy(self, image: np.ndarray, t: int, c: int, z: int) -> None:
-        """Write the plane's small copy and wait for it. Never raises: a failure ends the small copies of this
-        dataset (one log line, not one per plane) and leaves the images alone."""
+    def _write_previews(self, image: np.ndarray, t: int, c: int, z: int) -> None:
+        """Write the previews this plane completes, and wait for them: the middle one when it is the middle plane
+        of its stack, the max projection when it is the last plane of its stack to come (in any order). The max
+        is taken over the planes' 8 x 8 averages. Never raises: a failure ends the previews of this dataset (one
+        log line, not one per plane) and leaves the images alone."""
         try:
-            self._small[t, c, z, :, :].write(small_copy_of(image)).result()
+            small = preview_of(image)
+            if z == self._config.z_size // 2:
+                self._previews[PREVIEW_MIDDLE][t, c, 0, :, :].write(small).result()
+            if PREVIEW_MIP in self._previews:
+                seen, highest = self._stacks.setdefault((t, c), (set(), small))
+                np.maximum(highest, small, out=highest)
+                seen.add(z)
+                if len(seen) == self._config.z_size:
+                    del self._stacks[(t, c)]
+                    self._previews[PREVIEW_MIP][t, c, 0, :, :].write(highest).result()
         except Exception as e:
-            log.error(f"Small copies of {self._config.output_path} stopped: {e}")
-            self._small = None
+            log.error(f"Previews of {self._config.output_path} stopped: {e}")
+            self._previews, self._stacks = {}, {}
 
     def _is_ome_ngff_array_path(self) -> bool:
         """Check if output_path is an OME-NGFF array path (needs group-level metadata).
@@ -677,8 +699,7 @@ class ZarrWriter:
                                 "path": "0" if self._is_ome_ngff_array_path() else ".",
                                 "coordinateTransformations": coordinate_transforms,
                             }
-                        ]
-                        + self._small_copy_dataset(coordinate_transforms),
+                        ],
                     }
                 ],
                 "omero": {
@@ -700,6 +721,14 @@ class ZarrWriter:
                 "acquisition_complete": False,
             },
         }
+        if self._previews:
+            # Where a reader finds the previews, which are not levels of the image (they do not hold every z).
+            zattrs["_squid"]["previews"] = {
+                "step": PREVIEW_STEP,
+                "middle_plane": PREVIEW_MIDDLE,
+                "middle_z": config.z_size // 2,
+                **({"max_projection": PREVIEW_MIP} if PREVIEW_MIP in self._previews else {}),
+            }
 
         # Write metadata to zarr.json attributes (strict Zarr v3 compliance)
         # For HCS, output_path is the array path ({fov}/0), but OME-NGFF metadata
@@ -735,14 +764,6 @@ class ZarrWriter:
                 log.error(f"Failed to write zarr metadata to {zarr_json_path}: {e}")
                 raise RuntimeError(f"Failed to write zarr metadata: {e}") from e
 
-    def _small_copy_dataset(self, coordinate_transforms: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """The multiscales entry of the level of small copies: none when this dataset has no such level."""
-        if self._small is None:
-            return []
-        scale = list(coordinate_transforms[0]["scale"])
-        scale[-2:] = [scale[-2] * SMALL_COPY_STEP, scale[-1] * SMALL_COPY_STEP]
-        return [{"path": "1", "coordinateTransformations": [{"type": "scale", "scale": scale}]}]
-
     def write_frame(self, image: np.ndarray, t: int, c: int, z: int, fov: Optional[int] = None) -> None:
         """Write a single frame and block until the TensorStore write completes.
 
@@ -753,8 +774,8 @@ class ZarrWriter:
         waits for that async operation to complete.
 
         This ensures data is visible to other processes reading the same zarr store
-        before this method returns. A dataset with small copies (config.small_copy)
-        gets the frame's small copy first, written and waited for the same way.
+        before this method returns. A dataset with previews (config.previews) gets
+        the previews this frame completes first, written and waited for the same way.
 
         Args:
             image: 2D image array (Y, X)
@@ -788,9 +809,10 @@ class ZarrWriter:
         if image.dtype != config.dtype:
             image = image.astype(config.dtype)
 
-        # The small copy first: a reader that finds the plane can then count on its small copy.
-        if self._small is not None:
-            self._write_small_copy(image, t, c, z)
+        # The previews first: a reader that finds the middle plane can then count on the middle preview, and one
+        # that finds every plane of a stack on its max projection.
+        if self._previews:
+            self._write_previews(image, t, c, z)
 
         # Write using TensorStore and wait for completion
         # This ensures data is flushed before we notify the viewer

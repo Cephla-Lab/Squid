@@ -380,92 +380,180 @@ class TestThumbs:
         writer.close()
 
 
-class TestThumbsFromSmallCopies:
-    """A run whose planes Squid also wrote 8 times smaller: the plate's pictures are read from those."""
+def small(image):
+    return run_reader.bin_mean(image, 8)
 
-    def imaged(self, server, client, run, monkeypatch, height=256, width=320):
-        """Well 0 with its 4 FOVs, 2 channels and 2 z planes imaged, each plane with its small copy; returns (the
-        images of the middle plane, the full planes read in groups, the sizes of the groups of small copies read)."""
+
+class TestThumbsFromPreviews:
+    """A run with Squid's previews (the middle z plane and the max over z of every stack, 8 times smaller): the
+    plate's pictures are read from those."""
+
+    def imaged(self, server, client, run, monkeypatch, height=256, width=320, previews=True):
+        """Well 0 with its 4 FOVs, 2 channels and 2 z planes imaged; returns (the images by (fov, c, z), the full
+        planes read in groups, the previews read as (array name, how many together))."""
         (run / "0").mkdir()
         server.open_run(str(run))
-        writer = helpers.PlateWriter(run_reader.load_plan(str(run)), height=height, width=width, small_copy=True)
-        images = {}
-        for fov in range(4):
-            for c in range(2):
-                writer.write(0, fov, t=0, c=c, z=0)
-                images[(fov, c)] = writer.write(0, fov, t=0, c=c, z=1)
+        writer = helpers.PlateWriter(run_reader.load_plan(str(run)), height=height, width=width, previews=previews)
+        images = {
+            (fov, c, z): writer.write(0, fov, t=0, c=c, z=z) for fov in range(4) for c in range(2) for z in range(2)
+        }
         writer.close()
         found(client, 16)
         reader = server.session.reader
-        full, small = [], []
-        read_many, read_small_many = reader.read_many, reader.read_small_many
+        full, previews_read = [], []
+        read_many, read_previews = reader.read_many, reader.read_previews
         monkeypatch.setattr(reader, "read_many", lambda planes: full.append(list(planes)) or read_many(planes))
         monkeypatch.setattr(
-            reader, "read_small_many", lambda planes: small.append(len(planes)) or read_small_many(planes)
+            reader,
+            "read_previews",
+            lambda name, stacks: previews_read.append((name, len(stacks))) or read_previews(name, stacks),
         )
-        return images, full, small
+        return images, full, previews_read
 
-    def test_the_pictures_are_the_small_copies(self, server, client, run, monkeypatch):
-        images, full, small = self.imaged(server, client, run, monkeypatch)
+    def preview_file(self, server, name, fov, c):
+        plan = server.session.plan
+        return os.path.join(
+            plan.plate_dir, *plan.wells[0].path.split("/"), str(fov), name, "c", "0", str(c), "0", "0", "0"
+        )
+
+    def test_the_pictures_are_the_middle_planes_previews(self, server, client, run, monkeypatch):
+        images, full, previews = self.imaged(server, client, run, monkeypatch)
 
         status, header, pixels = client.framed("/api/thumbs?run=1&well=0&t=0")
 
-        assert status == 200 and full == [] and small == [8]  # no full plane is read, the small ones in one go
+        assert status == 200 and full == []  # no full plane is read
+        assert previews == [("preview_middle", 8)]  # and the previews in one go
         assert (header["height"], header["width"]) == (32, 40)
-        assert header["z"] == [[1, 1]] * 4
+        assert header["z"] == [[1, 1]] * 4 and header["mip"] == [[False, False]] * 4
+        assert header["mip_available"] is True
         thumbs = pixels.reshape(4, 2, 32, 40)
-        for (fov, c), image in images.items():
-            np.testing.assert_array_equal(thumbs[fov, c], run_reader.bin_mean(image, 8))
+        for fov in range(4):
+            for c in range(2):
+                np.testing.assert_array_equal(thumbs[fov, c], small(images[(fov, c, 1)]))
 
-    def test_small_copies_bigger_than_a_picture_are_averaged_down(self, server, client, run, monkeypatch):
-        images, full, _ = self.imaged(server, client, run, monkeypatch, height=1024, width=640)
+    def test_the_pictures_are_the_max_projections_when_those_are_asked_for(self, server, client, run, monkeypatch):
+        images, full, previews = self.imaged(server, client, run, monkeypatch)
 
-        _, header, pixels = client.framed("/api/thumbs?run=1&well=0&t=0")
+        status, header, pixels = client.framed("/api/thumbs?run=1&well=0&t=0&mip=1")
 
-        assert full == []
-        assert (header["height"], header["width"]) == (64, 40)  # 128 x 80 small copies, halved
-        np.testing.assert_array_equal(
-            pixels.reshape(4, 2, 64, 40)[2, 1], run_reader.thumbnail(run_reader.bin_mean(images[(2, 1)], 8))
-        )
+        assert status == 200 and full == [] and previews == [("preview_mip", 8)]
+        assert (header["height"], header["width"]) == (32, 40)
+        assert header["mip"] == [[True, True]] * 4 and header["mip_available"] is True
+        thumbs = pixels.reshape(4, 2, 32, 40)
+        for fov in range(4):
+            for c in range(2):
+                np.testing.assert_array_equal(
+                    thumbs[fov, c], np.maximum(small(images[(fov, c, 0)]), small(images[(fov, c, 1)]))
+                )
 
-    def test_a_plane_without_its_small_copy_is_read_in_full(self, server, client, run, monkeypatch):
+    def test_a_stack_without_its_max_projection_is_shown_by_its_middle_plane(self, server, client, run, monkeypatch):
+        images, full, previews = self.imaged(server, client, run, monkeypatch)
+        os.remove(self.preview_file(server, "preview_mip", 3, 1))
+
+        status, header, pixels = client.framed("/api/thumbs?run=1&well=0&t=0&mip=1")
+
+        assert status == 200 and full == [] and previews == [("preview_mip", 8), ("preview_middle", 1)]
+        assert header["mip"] == [[True, True]] * 3 + [[True, False]] and header["z"] == [[1, 1]] * 4
+        thumbs = pixels.reshape(4, 2, 32, 40)
+        np.testing.assert_array_equal(thumbs[3, 1], small(images[(3, 1, 1)]))
+        np.testing.assert_array_equal(thumbs[3, 0], np.maximum(small(images[(3, 0, 0)]), small(images[(3, 0, 1)])))
+
+    def test_a_stack_that_is_being_imaged_is_shown_by_its_newest_plane(self, server, client, run, monkeypatch):
+        _, full, previews = self.imaged(server, client, run, monkeypatch)
+        writer = helpers.PlateWriter(server.session.plan, height=256, width=320, previews=True)
+        image = writer.write(1, 0, t=0, c=0, z=0)  # well 1: the first plane of its first stack, the middle one is z 1
+        found(client, 17)
+
+        status, header, pixels = client.framed("/api/thumbs?run=1&well=1&t=0&mip=1")
+
+        assert status == 200 and full == [[(1, 0, 0, 0, 0)]]
+        assert header["z"][0] == [0, -1] and header["mip"][0] == [False, False]
+        np.testing.assert_array_equal(pixels.reshape(4, 2, 32, 40)[0, 0], small(image))
+        writer.close()
+
+    def test_a_middle_plane_without_its_preview_is_read_in_full(self, server, client, run, monkeypatch):
         images, full, _ = self.imaged(server, client, run, monkeypatch)
-        plan = server.session.plan
-        os.remove(os.path.join(plan.plate_dir, *plan.wells[0].path.split("/"), "3", "1", "c", "0", "1", "1", "0", "0"))
+        os.remove(self.preview_file(server, "preview_middle", 3, 1))
 
         status, header, pixels = client.framed("/api/thumbs?run=1&well=0&t=0")
 
         assert status == 200 and full == [[(0, 3, 0, 1, 1)]]
         assert header["z"] == [[1, 1]] * 4
         thumbs = pixels.reshape(4, 2, 32, 40)
-        for (fov, c), image in images.items():  # the same picture, whichever way it was made
-            np.testing.assert_array_equal(thumbs[fov, c], run_reader.bin_mean(image, 8))
+        for fov in range(4):
+            for c in range(2):  # the same picture, whichever way it was made
+                np.testing.assert_array_equal(thumbs[fov, c], small(images[(fov, c, 1)]))
 
-    def test_pictures_asked_again_are_not_read_again(self, server, client, run, monkeypatch):
-        images, full, small = self.imaged(server, client, run, monkeypatch)
-        client.framed("/api/thumbs?run=1&well=0&t=0")
-        del small[:]
+    def test_a_run_without_max_projections_shows_its_middle_planes(self, server, client, run, monkeypatch):
+        images, _, previews = self.imaged(server, client, run, monkeypatch, height=32, width=40, previews=False)
 
-        _, _, pixels = client.framed("/api/thumbs?run=1&well=0&t=0")
+        status, header, pixels = client.framed("/api/thumbs?run=1&well=0&t=0&mip=1")
 
-        assert full == [] and small == []
-        np.testing.assert_array_equal(pixels.reshape(4, 2, 32, 40)[3, 1], run_reader.bin_mean(images[(3, 1)], 8))
+        assert status == 200 and header["mip_available"] is False and header["mip"] == [[False, False]] * 4
+        np.testing.assert_array_equal(pixels.reshape(4, 2, 32, 40)[2, 1], images[(2, 1, 1)])
 
-    def test_no_more_small_copies_are_read_together_than_the_limit(self, server, client, run, monkeypatch):
-        _, _, small = self.imaged(server, client, run, monkeypatch)
-        monkeypatch.setattr(viewer_server, "SMALL_READ_TOGETHER", 3)
+    def test_previews_bigger_than_a_picture_are_averaged_down(self, server, client, run, monkeypatch):
+        images, full, _ = self.imaged(server, client, run, monkeypatch, height=1024, width=640)
 
-        assert client.framed("/api/thumbs?run=1&well=0&t=0")[0] == 200
+        _, header, pixels = client.framed("/api/thumbs?run=1&well=0&t=0")
+        _, _, mip_pixels = client.framed("/api/thumbs?run=1&well=0&t=0&mip=1")
 
-        assert small == [3, 3, 2]
+        assert full == []
+        assert (header["height"], header["width"]) == (64, 40)  # previews of 128 x 80, halved
+        np.testing.assert_array_equal(
+            pixels.reshape(4, 2, 64, 40)[2, 1], run_reader.thumbnail(small(images[(2, 1, 1)]))
+        )
+        np.testing.assert_array_equal(
+            mip_pixels.reshape(4, 2, 64, 40)[2, 1],
+            run_reader.thumbnail(np.maximum(small(images[(2, 1, 0)]), small(images[(2, 1, 1)]))),
+        )
+
+    @pytest.mark.parametrize("mip", ["", "&mip=1"])
+    def test_pictures_asked_again_are_not_read_again(self, server, client, run, monkeypatch, mip):
+        _, full, previews = self.imaged(server, client, run, monkeypatch)
+        _, _, first = client.framed("/api/thumbs?run=1&well=0&t=0" + mip)
+        del previews[:]
+
+        _, _, again = client.framed("/api/thumbs?run=1&well=0&t=0" + mip)
+
+        assert full == [] and previews == []
+        np.testing.assert_array_equal(again, first)
+
+    def test_the_two_kinds_of_picture_are_kept_apart(self, server, client, run, monkeypatch):
+        images, _, _ = self.imaged(server, client, run, monkeypatch)
+        client.framed("/api/thumbs?run=1&well=0&t=0&mip=1")
+
+        _, header, pixels = client.framed("/api/thumbs?run=1&well=0&t=0")
+        _, mip_header, mip_pixels = client.framed("/api/thumbs?run=1&well=0&t=0&mip=1")
+
+        assert header["mip"] == [[False, False]] * 4 and mip_header["mip"] == [[True, True]] * 4
+        np.testing.assert_array_equal(pixels.reshape(4, 2, 32, 40)[1, 0], small(images[(1, 0, 1)]))
+        np.testing.assert_array_equal(
+            mip_pixels.reshape(4, 2, 32, 40)[1, 0], np.maximum(small(images[(1, 0, 0)]), small(images[(1, 0, 1)]))
+        )
+
+    @pytest.mark.parametrize("mip, name", [("", "preview_middle"), ("&mip=1", "preview_mip")])
+    def test_no_more_previews_are_read_together_than_the_limit(self, server, client, run, monkeypatch, mip, name):
+        _, _, previews = self.imaged(server, client, run, monkeypatch)
+        monkeypatch.setattr(viewer_server, "PREVIEW_READ_TOGETHER", 3)
+
+        assert client.framed("/api/thumbs?run=1&well=0&t=0" + mip)[0] == 200
+
+        assert previews == [(name, 3), (name, 3), (name, 2)]
 
     def test_nor_more_than_fit_in_the_memory_limit(self, server, client, run, monkeypatch):
-        _, _, small = self.imaged(server, client, run, monkeypatch)
-        monkeypatch.setattr(viewer_server, "READ_TOGETHER_BYTES", 5 * 32 * 40 * 2)  # five small copies of 32 x 40
+        _, _, previews = self.imaged(server, client, run, monkeypatch)
+        monkeypatch.setattr(viewer_server, "READ_TOGETHER_BYTES", 5 * 32 * 40 * 2)  # five previews of 32 x 40
 
         assert client.framed("/api/thumbs?run=1&well=0&t=0")[0] == 200
 
-        assert small == [5, 3]
+        assert previews == [("preview_middle", 5), ("preview_middle", 3)]
+
+    def test_mip_is_0_or_1(self, server, client, run, monkeypatch):
+        self.imaged(server, client, run, monkeypatch)
+
+        assert client.framed("/api/thumbs?run=1&well=0&t=0&mip=0")[0] == 200
+        assert client.framed("/api/thumbs?run=1&well=0&t=0&mip=2")[0] == 400
 
 
 class TestRefusals:
