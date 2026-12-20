@@ -121,6 +121,7 @@ class RunPlan:
                     "col": w.col,
                     "grid": list(w.grid),
                     "fovs": [[f.gx, f.gy] for f in w.fovs],
+                    "mm": _from_corner(w.fovs),
                 }
                 for w in self.wells
             ],
@@ -132,6 +133,13 @@ class RunPlan:
             "pixel_size_um": self.pixel_size_um,
             "objective": self.objective,
         }
+
+
+def _from_corner(fovs: Sequence[Fov]) -> List[List[float]]:
+    """Each FOV's stage position in mm, counted from the well's smallest x and y. The page places a well's FOVs
+    by these where they tile (the whole well in the list of FOVs)."""
+    x0, y0 = min(f.x_mm for f in fovs), min(f.y_mm for f in fovs)
+    return [[round(f.x_mm - x0, 6), round(f.y_mm - y0, 6)] for f in fovs]
 
 
 def _grid_lines(values: Sequence[float]) -> Dict[float, int]:
@@ -187,23 +195,6 @@ def _region(region: dict, as_well: bool) -> Well:
     row, col = _plate_place(name) if as_well else (None, None)
     grid = (max(xs.values()) + 1, max(ys.values()) + 1)
     return Well(name=name, row=row, col=col, path=_plate_path(name), fovs=fovs, grid=grid)
-
-
-def well_places(well: Well, pixel_size_um: float, height: int, width: int) -> Tuple[List[Tuple[int, int]], bool]:
-    """Where each FOV's top left corner goes in one picture of the whole well, as (x, y) in frame pixels, and
-    whether that is to scale. To scale means by the stage positions, so that FOVs that overlap do so in the
-    picture. It is used when it gives a tiling: FOVs that lie between half a frame and a frame apart, along x and
-    along y. FOVs with room between them, and a pixel size that is missing or wrong, are put side by side in
-    their grid places instead, where a picture to scale would be mostly empty or a pile."""
-    side_by_side = [(f.gx * width, f.gy * height) for f in well.fovs]
-    if pixel_size_um > 0:
-        x0, y0 = min(f.x_mm for f in well.fovs), min(f.y_mm for f in well.fovs)
-        per_mm = 1000.0 / pixel_size_um
-        to_scale = [(round((f.x_mm - x0) * per_mm), round((f.y_mm - y0) * per_mm)) for f in well.fovs]
-        spans = [(max(p[i] for p in to_scale), max(p[i] for p in side_by_side)) for i in (0, 1)]
-        if all(0.5 * apart <= span <= 1.05 * apart for span, apart in spans):
-            return to_scale, True
-    return side_by_side, False
 
 
 def _whole(value, least: int, what: str) -> int:
