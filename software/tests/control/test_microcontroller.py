@@ -1,4 +1,6 @@
 import logging
+import sys
+import threading
 import time
 
 import pytest
@@ -321,6 +323,141 @@ def test_wait_timeout_error_includes_mcu_state():
         with pytest.raises(TimeoutError, match=r"timed out after 0.05 \[s\].*Sent cmd \d+ \(MOVETO_Z\)"):
             micro.wait_till_operation_is_completed(0.05)
     finally:
+        micro.close()
+
+
+def _pause_whole_process(duration_s):
+    """Stop every thread of this process for duration_s, as a long garbage collection does: the calling thread
+    keeps the interpreter to itself for that long."""
+    switch_interval = sys.getswitchinterval()
+    sys.setswitchinterval(60)  # no other thread is given the interpreter until this one gives it up
+    try:
+        end = time.monotonic() + duration_s
+        while time.monotonic() < end:
+            pass
+    finally:
+        sys.setswitchinterval(switch_interval)
+
+
+def test_wait_survives_a_pause_of_the_whole_process():
+    """On 2026-12-18 an 8-day acquisition was aborted by "Current mcu operation timed out after 3 [s] ... The mcu
+    has gone quiet", although the stage had finished its move. A garbage collection had stopped every thread of
+    the process for 4.2 s: the wait's time ran out meanwhile, and the wait woke before the reader thread had read
+    the packet that said the move was done. A wait that wakes late now gives the reader time to catch up."""
+    micro = get_test_micro()
+    try:
+        serial = micro._serial
+        serial.hold_in_progress = True  # the move is still under way when the pause starts
+        micro.move_x_to_usteps(1000)
+        timeout_s = 0.2
+
+        def pause_then_report_the_move_done():
+            time.sleep(0.05)  # the wait below has started
+            _pause_whole_process(timeout_s + 0.3)  # outlasts the wait
+            time.sleep(0.03)  # the controller's next status packet arrives just after the pause
+            serial.hold_in_progress = False
+            serial.send_status_packet()
+
+        pauser = threading.Thread(target=pause_then_report_the_move_done, daemon=True)
+        pauser.start()
+
+        micro.wait_till_operation_is_completed(timeout_s)
+
+        assert not micro.is_busy()
+        pauser.join()
+    finally:
+        micro.close()
+
+
+def _hold_up_reader(micro):
+    """Stop micro's reader thread from reading the serial port until the returned event is set, so that what the
+    simulated controller sends stays unread, as it does while this process is paused or badly behind."""
+    serial = micro._serial
+    reader_may_read = threading.Event()
+    real_read = serial.read
+
+    def held_up_read(*args, **kwargs):
+        reader_may_read.wait()
+        return real_read(*args, **kwargs)
+
+    serial.read = held_up_read
+    return reader_may_read
+
+
+def test_wait_does_not_time_out_while_the_packet_that_ends_it_sits_unread(caplog):
+    """The same pause as above with the other outcome of the race: the wait runs out on time, but the reader
+    thread is behind and the packet that says the move is done is among those it has not read yet."""
+    micro = get_test_micro()
+    reader_may_read = _hold_up_reader(micro)
+    try:
+        micro.move_x_to_usteps(1000)  # the simulator answers "done" at once, in a packet the reader cannot get to
+        micro._serial.send_status_packet()  # ... and, like the controller every 10 ms, sends the next one behind it
+        threading.Timer(0.3, reader_may_read.set).start()
+
+        with caplog.at_level(logging.WARNING):
+            micro.wait_till_operation_is_completed(0.1)
+
+        assert not micro.is_busy()
+        warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+        assert any("fell behind" in w and "MOVETO_X" in w for w in warnings), warnings
+    finally:
+        reader_may_read.set()
+        micro.close()
+
+
+def test_one_unread_packet_is_not_this_process_falling_behind():
+    """A packet arrives every 10 ms, so one is often waiting when a wait runs out: that is the reader working
+    normally. Two or more waiting means it is behind."""
+    micro = get_test_micro()
+    reader_may_read = _hold_up_reader(micro)
+    try:
+        micro._serial.send_status_packet()
+        assert micro._host_stall_evidence(woke_late_s=0.0) is None
+
+        micro._serial.send_status_packet()
+        assert "unread" in micro._host_stall_evidence(woke_late_s=0.0)
+    finally:
+        reader_may_read.set()
+        micro.close()
+
+
+def test_a_quiet_controller_is_not_this_process_falling_behind():
+    """Nothing unread and a wait that woke on time: the controller really is not answering (a pulled cable; the
+    simulator sends nothing unprompted either), so the timeout stands and is raised without waiting any longer."""
+    micro = get_test_micro()
+    try:
+        micro._serial.drop_responses = True
+        micro.move_x_to_usteps(1000)
+
+        assert micro._host_stall_evidence(woke_late_s=0.0) is None
+        assert "late" in micro._host_stall_evidence(woke_late_s=1.2)
+        with pytest.raises(TimeoutError, match=r"timed out after 0.15 \[s\]"):
+            micro.wait_till_operation_is_completed(0.15)
+    finally:
+        micro.close()
+
+
+def test_a_move_the_controller_never_finishes_still_times_out():
+    """Catching up on unread packets must not turn a stuck move into a finished one: here the controller keeps
+    sending packets, and every one of them says the move is still in progress."""
+    micro = get_test_micro()
+    stop_sending = threading.Event()
+    try:
+        serial = micro._serial
+        serial.hold_in_progress = True
+        micro.move_x_to_usteps(1000)
+
+        def send_status_packets():
+            while not stop_sending.wait(0.01):
+                serial.send_status_packet()
+
+        threading.Thread(target=send_status_packets, daemon=True).start()
+
+        with pytest.raises(TimeoutError, match="reports this command as in progress"):
+            micro.wait_till_operation_is_completed(0.2)
+        assert micro.is_busy()
+    finally:
+        stop_sending.set()
         micro.close()
 
 
