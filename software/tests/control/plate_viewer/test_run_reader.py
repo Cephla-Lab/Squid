@@ -108,65 +108,18 @@ class TestPlan:
 
         assert data["name"] == "run_a"
         assert data["plate"] == {"rows": 8, "cols": 12}
-        assert data["wells"][0] == {
+        well = data["wells"][0]
+        assert {k: v for k, v in well.items() if k != "mm"} == {
             "name": "A1",
             "row": 0,
             "col": 0,
             "grid": [2, 2],
             "fovs": [[0, 0], [1, 0], [0, 1], [1, 1]],
         }
+        # where each FOV is, from the well's smallest x and y: the page places the FOVs by these
+        assert well["mm"] == [pytest.approx(p) for p in ([0, 0], [0.7, 0], [0, 0.7], [0.7, 0.7])]
         assert data["channels"][0] == {"name": "Fluorescence 405 nm Ex", "color": "#20ADF8"}
         assert (data["nz"], data["nt"], data["dz_um"]) == (5, 3, pytest.approx(1.5))
-
-
-class TestWellPlaces:
-    """Where each FOV goes in one picture of the whole well: (x, y) of its top left corner, in frame pixels."""
-
-    def well(self, tmp_path, fovs):
-        helpers.write_run_yaml(tmp_path / "run", {"A1": fovs})
-        return run_reader.load_plan(str(tmp_path / "run")).wells[0]
-
-    def test_fovs_that_overlap_are_placed_by_their_stage_positions(self, tmp_path):
-        well = self.well(tmp_path, helpers.square_fovs(20.0, 16.0, n=2, pitch_mm=0.7))
-
-        places, to_scale = run_reader.well_places(well, pixel_size_um=700 / 448, height=512, width=512)
-
-        assert to_scale is True and places == [(0, 0), (448, 0), (0, 448), (448, 448)]
-
-    def test_fovs_with_room_between_them_are_put_side_by_side(self, tmp_path):
-        well = self.well(tmp_path, helpers.square_fovs(20.0, 16.0, n=2, pitch_mm=0.7))
-
-        places, to_scale = run_reader.well_places(well, pixel_size_um=0.376, height=512, width=640)
-
-        assert to_scale is False and places == [(0, 0), (640, 0), (0, 512), (640, 512)]
-
-    def test_fovs_edge_to_edge_are_to_scale(self, tmp_path):
-        well = self.well(tmp_path, helpers.square_fovs(20.0, 16.0, n=3, pitch_mm=0.5))
-
-        places, to_scale = run_reader.well_places(well, pixel_size_um=1.0, height=500, width=500)
-
-        assert to_scale is True and places[4] == (500, 500) and places[8] == (1000, 1000)
-
-    @pytest.mark.parametrize("pixel_size_um", [0.0, 20.0])
-    def test_a_missing_or_wrong_pixel_size_puts_them_side_by_side(self, tmp_path, pixel_size_um):
-        """At 20 um per pixel the four FOVs would lie 35 px apart, on top of each other."""
-        well = self.well(tmp_path, helpers.square_fovs(20.0, 16.0, n=2, pitch_mm=0.7))
-
-        places, to_scale = run_reader.well_places(well, pixel_size_um=pixel_size_um, height=512, width=512)
-
-        assert to_scale is False and places == [(0, 0), (512, 0), (0, 512), (512, 512)]
-
-    def test_one_fov_is_at_the_corner(self, tmp_path):
-        well = self.well(tmp_path, [(20.0, 16.0)])
-
-        assert run_reader.well_places(well, pixel_size_um=0.376, height=512, width=640) == ([(0, 0)], True)
-
-    def test_a_row_of_fovs_is_to_scale_along_it(self, tmp_path):
-        well = self.well(tmp_path, [(20.0, 16.0), (20.45, 16.0), (20.9, 16.0)])
-
-        places, to_scale = run_reader.well_places(well, pixel_size_um=1.0, height=500, width=500)
-
-        assert to_scale is True and places == [(0, 0), (450, 0), (900, 0)]
 
 
 class TestPlanProblems:

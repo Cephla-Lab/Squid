@@ -6,13 +6,12 @@ GET /api/progress?since=N  what the scan has found; the visits whose count chang
                            (&hidden=1 from a page that is not on screen)
 GET /api/plane?...         one plane as 16-bit values, whole or averaged down, with its histogram
 GET /api/thumbs?...        small pictures of every FOV of a well at a time point
-GET /api/well?...          one picture per channel of a whole well at a time point, its FOVs in their places
 
 Every request must name this server in its Host header (127.0.0.1 or localhost, this port), so a page of
 another site that resolves its own name to 127.0.0.1 (DNS rebinding) is refused. Only GET is answered and no
 request changes anything. Planes are asked for by their indexes in the plan, never by a path.
 
-A plane, thumbnail or well answer is: a uint32 (little endian) with the length of a JSON header, the header
+A plane or thumbnail answer is: a uint32 (little endian) with the length of a JSON header, the header
 (padded with spaces so that the pixels start at a multiple of 4 bytes), then the pixels as uint16, little
 endian, row by row.
 """
@@ -49,10 +48,6 @@ READ_TOGETHER_BYTES = 128e6
 # A run can hold previews (Squid writes the middle z plane and the max over z of every stack 8 times smaller):
 # the small pictures are then made from those, up to this many at a time (and no more than fit in the same memory).
 PREVIEW_READ_TOGETHER = 256
-# The picture of a whole well (all channels) is averaged down until it is no larger than this many bytes and no
-# wider or higher than this many pixels (a texture of the page).
-WELL_BYTES = 64e6
-WELL_SIDE = 4096
 MIP = -1  # in the place of z in the key of a kept picture: the stack's max projection
 PAGE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "page.html")
 
@@ -144,7 +139,14 @@ class RunSession:
         return framed(header, out)
 
     def thumbs(self, q: Dict[str, int]) -> bytes:
-        plan, well_i, t, layout = self._well_asked(q)
+        plan = self._plan_for(q)
+        well_i = _index(q, "well", len(plan.wells))
+        t = _index(q, "t", plan.nt)
+        if q.get("mip", 0) not in (0, 1):
+            raise Refused(400, "mip must be 0 or 1")
+        layout = self.reader.layout()
+        if layout is None:
+            raise Refused(404, "nothing imaged yet")
         # A picture is made from a preview where the run has those, else from a plane: the same size either way.
         step = layout.preview_step or 1
         height, width = layout.height // step, layout.width // step
@@ -153,7 +155,16 @@ class RunSession:
             height, width = height // factor, width // factor
         n_fovs, n_channels = len(plan.wells[well_i].fovs), len(plan.channels)
         out = np.zeros((n_fovs, n_channels, height, width), dtype=np.uint16)
-        chosen, imaged = self._chosen(well_i, t)
+        chosen = []  # per FOV and channel: the z of its picture (the middle plane, or the last one imaged), or -1
+        middle = plan.nz // 2
+        for fov in range(n_fovs):
+            have = self.progress.planes_of(well_i, fov, t)
+            row = []
+            for c in range(n_channels):
+                present = np.flatnonzero(have[c])
+                row.append(middle if have[c, middle] else (int(present[-1]) if len(present) else -1))
+            chosen.append(row)
+        imaged = [(fov, c, z) for fov, row in enumerate(chosen) for c, z in enumerate(row) if z >= 0]
         # The max projection where it is asked for and there: a stack still being imaged, or one whose max
         # projection is missing, is shown by its plane as above.
         mips: Dict[Stack, np.ndarray] = {}
@@ -182,101 +193,6 @@ class RunSession:
             "mip_available": layout.preview_mip,  # the run has max projections
         }
         return framed(header, out)
-
-    def well(self, q: Dict[str, int]) -> bytes:
-        """One picture per channel of the whole well, each FOV in its place (run_reader.well_places). An FOV's
-        picture is chosen as for the small pictures: its max projection where that is asked for and there, else
-        its middle plane or the last one imaged, from the previews where the run has them. It is not kept here."""
-        plan, well_i, t, layout = self._well_asked(q)
-        n_channels = len(plan.channels)
-        places, to_scale = run_reader.well_places(plan.wells[well_i], plan.pixel_size_um, layout.height, layout.width)
-        preview_step = layout.preview_step or 1
-        factor = 0
-        while True:
-            factor += 1
-            step = preview_step * factor
-            h, w = layout.height // step, layout.width // step
-            spots = [(round(x / step), round(y / step)) for x, y in places]
-            height, width = max(y for _, y in spots) + h, max(x for x, _ in spots) + w
-            fits = n_channels * height * width * 2 <= WELL_BYTES and max(height, width) <= WELL_SIDE
-            if fits or min(h, w) <= 1:
-                break
-        out = np.zeros((n_channels, height, width), dtype=np.uint16)
-        chosen, imaged = self._chosen(well_i, t)
-        is_mip = [[False] * n_channels for _ in chosen]
-        todo = {(well_i, fov, t, c): z for fov, c, z in imaged}  # the stacks not in the picture yet, with their z
-
-        def put(stack: Stack, picture: np.ndarray) -> bool:
-            if picture.shape != (h, w):
-                return False
-            x, y = spots[stack[1]]
-            out[stack[3], y : y + h, x : x + w] = picture
-            del todo[stack]
-            return True
-
-        if preview_step > 1:
-            together = self._together(PREVIEW_READ_TOGETHER, self._preview_bytes(layout))
-            if q.get("mip") and layout.preview_mip:
-                read = lambda group: self.reader.read_previews(run_reader.PREVIEW_MIP, group)  # noqa: E731
-                for stack, preview in self._each(list(todo), read, together):
-                    is_mip[stack[1]][stack[3]] = put(stack, run_reader.bin_mean(preview, factor))
-            middle = plan.nz // 2
-            read = lambda group: self.reader.read_previews(run_reader.PREVIEW_MIDDLE, group)  # noqa: E731
-            for stack, preview in self._each([s for s, z in todo.items() if z == middle], read, together):
-                put(stack, run_reader.bin_mean(preview, factor))
-        frame_bytes = layout.height * layout.width * np.dtype(layout.dtype).itemsize
-        planes = [(*stack, z) for stack, z in todo.items()]
-        for plane, frame in self._each(planes, self.reader.read_many, self._together(READ_TOGETHER_MAX, frame_bytes)):
-            put(plane[:4], run_reader.bin_mean(frame, step))
-        for _, fov, _, c in todo:  # could not be read
-            chosen[fov][c] = -1
-        header = {
-            "height": height,
-            "width": width,
-            "channels": n_channels,
-            "step": step,  # one pixel of the picture is step x step pixels of a frame
-            "fov": [h, w],  # the size of one FOV in the picture
-            "places": [list(spot) for spot in spots],  # per FOV: x and y of its top left corner in the picture
-            "to_scale": to_scale,
-            "z": chosen,
-            "mip": is_mip,
-            "mip_available": layout.preview_mip,
-        }
-        return framed(header, out)
-
-    def _well_asked(self, q: Dict[str, int]) -> Tuple[run_reader.RunPlan, int, int, run_reader.ArrayLayout]:
-        plan = self._plan_for(q)
-        well_i = _index(q, "well", len(plan.wells))
-        t = _index(q, "t", plan.nt)
-        if q.get("mip", 0) not in (0, 1):
-            raise Refused(400, "mip must be 0 or 1")
-        layout = self.reader.layout()
-        if layout is None:
-            raise Refused(404, "nothing imaged yet")
-        return plan, well_i, t, layout
-
-    def _chosen(self, well_i: int, t: int) -> Tuple[List[List[int]], List[Tuple[int, int, int]]]:
-        """Per FOV and channel of the well: the z of its picture (the middle plane, or the last one imaged), or
-        -1. And the (fov, c, z) of the ones that have a picture."""
-        middle = self.plan.nz // 2
-        chosen = []
-        for fov in range(len(self.plan.wells[well_i].fovs)):
-            have = self.progress.planes_of(well_i, fov, t)
-            row = []
-            for c in range(len(self.plan.channels)):
-                present = np.flatnonzero(have[c])
-                row.append(middle if have[c, middle] else (int(present[-1]) if len(present) else -1))
-            chosen.append(row)
-        return chosen, [(fov, c, z) for fov, row in enumerate(chosen) for c, z in enumerate(row) if z >= 0]
-
-    @staticmethod
-    def _each(keys: list, read, group_size: int):
-        """Each key with its frame, read group_size at a time; a key that cannot be read is left out."""
-        for i in range(0, len(keys), group_size):
-            group = keys[i : i + group_size]
-            for key, frame in zip(group, read(group)):
-                if frame is not None:
-                    yield key, frame
 
     def _kept(self, keys: List[Plane]) -> Dict[Plane, np.ndarray]:
         """The pictures kept from earlier calls, by key: a plane, or a stack with MIP in the place of z."""
@@ -416,11 +332,12 @@ class _Handler(BaseHTTPRequestHandler):
             if url.path == "/api/progress":
                 q = _numbers(url.query)
                 return self._json(200, self.viewer.progress_answer(q.get("since", 0), bool(q.get("hidden"))))
-            if url.path in ("/api/plane", "/api/thumbs", "/api/well"):
+            if url.path in ("/api/plane", "/api/thumbs"):
                 if session is None:
                     raise Refused(404, "no run is open")
-                answer = {"/api/plane": session.plane, "/api/thumbs": session.thumbs, "/api/well": session.well}
-                return self._send(200, "application/octet-stream", answer[url.path](_numbers(url.query)))
+                q = _numbers(url.query)
+                body = session.plane(q) if url.path == "/api/plane" else session.thumbs(q)
+                return self._send(200, "application/octet-stream", body)
             return self._json(404, {"error": "no such address"})
         except Refused as e:
             self._json(e.status, {"error": str(e)})
