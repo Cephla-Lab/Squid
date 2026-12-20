@@ -728,31 +728,13 @@ class MultiPointWorker:
 
     def _drain_validated_bursts(self) -> None:
         """Validated bursts still being handed to the save jobs are outstanding frames too. A validated
-        burst is never dropped while its frames keep reaching the save jobs, on an abort either - as captured
-        frames are saved in software mode: that wait has no limit, so a time point never ends with frames of
-        it still on their way.
-
-        A hand-over that has stopped (no frame taken for the frame timeout + 60 s) is given up instead:
-        nothing more of it is handed over, the user is told which bursts were not saved, and the run ends.
-        That bounds the end of the run under a save pipeline that never takes another frame.
-        """
-        dispatcher = self._burst_dispatcher
-        if dispatcher is None or dispatcher.given_up:
+        burst is never dropped while the save jobs take frames, on an abort either - as captured frames are
+        saved in software mode. The wait has no limit of its own, so a time point never ends with frames of it
+        still on their way; a save that has stopped ends the hand-over itself (_dispatch_burst)."""
+        if self._burst_dispatcher is None:
             return
-        stalled_after_s = self._frame_wait_timeout_s() + 60
-        not_saved = dispatcher.drain_or_give_up(stalled_after_s)
-        if not not_saved:
-            return
-        what = "; ".join(
-            f"region {frames[0][1].region_id} FOV {frames[0][1].fov}: {taken} of {len(frames)} frames reached "
-            "the save jobs"
-            for (frames, _), taken in not_saved
-        )
-        self._ask_user_to_intervene(
-            f"Hardware-sequenced acquisition: the save jobs took no frame for {stalled_after_s:.0f} s, so the "
-            f"hand-over of validated image bursts was given up and the acquisition ends. Not saved completely: "
-            f"{what}. Check the disk and its free space, then restart the acquisition."
-        )
+        while not self._burst_dispatcher.drain(60):
+            self._log.warning("Still handing validated bursts to the save jobs.")
 
     def _wait_for_outstanding_callback_images(self):
         self._drain_validated_bursts()
@@ -1793,19 +1775,36 @@ class MultiPointWorker:
             time.sleep(0.005)
 
     def _dispatch_burst(self, burst) -> None:
-        """Runs on the burst dispatcher's thread: one validated burst into the save / display pipeline."""
+        """Runs on the burst dispatcher's thread: one validated burst into the save / display pipeline.
+
+        The save jobs' backpressure paces it. A frame they made no room for within the backpressure timeout is
+        handed over anyway, as in the software path - until they have made none for the frame timeout + 60 s.
+        Then the save has stopped, not slowed: the user is told what was not handed over and the hand-over
+        fails, which discards the bursts behind it and ends the run (BurstDispatcher)."""
         frames, first_index = burst
-        dispatcher = self._burst_dispatcher  # held here: the worker lets go of it at the end of the run
+        no_room_since = None
         for index, (camera_frame, info) in enumerate(frames):
-            if dispatcher.given_up:
-                return  # the hand-over stopped and the user was told what was not saved (_drain_validated_bursts)
             if self._backpressure.should_throttle():
-                if not self._backpressure.wait_for_capacity():
+                waiting_since = time.monotonic()
+                if self._backpressure.wait_for_capacity():
+                    no_room_since = None
+                else:
                     self._log.error(
                         f"Backpressure timeout - disk I/O cannot keep up. Stats: {self._backpressure.get_stats()}"
                     )
+                    no_room_since = waiting_since if no_room_since is None else no_room_since
+                    stalled_s = time.monotonic() - no_room_since
+                    if stalled_s >= self._frame_wait_timeout_s() + 60:
+                        self._ask_user_to_intervene(
+                            f"Hardware-sequenced acquisition stopped: the save jobs made no room for another frame "
+                            f"for {stalled_s:.0f} s. Of the validated image burst of region {info.region_id} FOV "
+                            f"{info.fov}, {index} of {len(frames)} frames were handed over; the rest of it and every "
+                            "burst after it were not. Check the disk and its free space, then restart the acquisition."
+                        )
+                        raise RuntimeError("the save jobs stopped taking frames")
+            else:
+                no_room_since = None
             self._dispatch_frame(camera_frame, info)
-            dispatcher.progressed()
             self.callbacks.signal_region_progress(
                 RegionProgressUpdate(current_fov=first_index + index + 1, region_fovs=self.total_scans)
             )
