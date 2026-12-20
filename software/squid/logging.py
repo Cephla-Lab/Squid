@@ -212,6 +212,11 @@ def add_file_logging(log_filename, replace_existing=False):
     return True
 
 
+class _AddedFileHandler(py_logging.FileHandler):
+    """What add_file_handler() attaches: the log file of one run (an acquisition, a protocol run), as against the
+    session's rotating log of add_file_logging()."""
+
+
 def add_file_handler(log_filename, replace_existing=False, level=py_logging.DEBUG) -> Optional[py_logging.Handler]:
     """
     Attach a plain FileHandler to the squid root logger and return it, so callers can later remove/close it.
@@ -238,7 +243,7 @@ def add_file_handler(log_filename, replace_existing=False, level=py_logging.DEBU
 
     os.makedirs(os.path.dirname(abs_path), exist_ok=True)
 
-    new_handler = logging.FileHandler(abs_path, encoding="utf-8", errors="replace")
+    new_handler = _AddedFileHandler(abs_path, encoding="utf-8", errors="replace")
     new_handler.setLevel(level)
     new_handler.setFormatter(py_logging.Formatter(fmt=_baseline_log_format, datefmt=_baseline_log_dateformat))
     new_handler.addFilter(_thread_id_filter)
@@ -269,6 +274,21 @@ def remove_handler(handler: py_logging.Handler) -> None:
         handler.close()
     except Exception as e:
         log.warning(f"Failed to close handler {handler_desc}: {e}")
+
+
+def remove_added_file_handlers() -> None:
+    """
+    Remove and close, in this process, every handler that add_file_handler() attached.
+
+    For a subprocess forked from the main process. It inherits the log files of the runs under way at that moment
+    and can outlive them, so anything it logged later would land in the files of runs that have ended. The main
+    process has its own handlers for those files and is not affected.
+    """
+    root_logger = get_logger()
+    for handler in list(root_logger.handlers):
+        if isinstance(handler, _AddedFileHandler):
+            root_logger.removeHandler(handler)
+            handler.close()
 
 
 def get_current_log_file_path() -> Optional[str]:
