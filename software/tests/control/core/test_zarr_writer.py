@@ -2235,3 +2235,261 @@ def test_save_zarr_job_uses_the_settings_it_carries(tmp_path, monkeypatch):
         written = json.load(f)["attributes"]["_squid"]
     assert written["chunk_mode"] == ZarrChunkMode.TILED_256.value
     assert written["compression"] == ZarrCompression.BEST.value
+
+
+class TestSmallCopy:
+    """The second, 8 times smaller level a 5D dataset can get next to its images (<group>/1 next to <group>/0)."""
+
+    @pytest.fixture
+    def group(self, tmp_path):
+        return str(tmp_path / "fov_0.ome.zarr")
+
+    @staticmethod
+    def config(group, shape=(2, 2, 2, 48, 40), dtype=np.uint16, **kwargs):
+        from control.core.zarr_writer import ZarrAcquisitionConfig
+
+        return ZarrAcquisitionConfig(
+            output_path=os.path.join(group, "0"), shape=shape, dtype=dtype, pixel_size_um=0.5, z_step_um=1.5, **kwargs
+        )
+
+    @staticmethod
+    def level(group, name):
+        import tensorstore as ts
+
+        return ts.open({"driver": "zarr3", "kvstore": {"driver": "file", "path": os.path.join(group, name)}}).result()
+
+    @staticmethod
+    def datasets(group):
+        with open(os.path.join(group, "zarr.json")) as f:
+            return json.load(f)["attributes"]["ome"]["multiscales"][0]["datasets"]
+
+    def test_blocks_of_8_by_8_are_averaged_and_rounded(self):
+        from control.core.zarr_writer import small_copy_of
+
+        image = np.random.default_rng(0).integers(0, 65535, (50, 43), dtype=np.uint16)
+        expected = np.floor(image[:48, :40].reshape(6, 8, 5, 8).mean(axis=(1, 3)) + 0.5)  # edge blocks are dropped
+
+        small = small_copy_of(image)
+
+        assert small.dtype == np.uint16
+        assert np.array_equal(small, expected)
+
+    def test_an_8_bit_image_stays_8_bit(self):
+        from control.core.zarr_writer import small_copy_of
+
+        image = np.full((16, 16), 255, dtype=np.uint8)
+        image[:8, :8] = 3
+
+        small = small_copy_of(image)
+
+        assert small.dtype == np.uint8
+        assert small.tolist() == [[3, 255], [255, 255]]
+
+    def test_each_plane_is_also_written_at_one_eighth_size(self, group):
+        from control.core.zarr_writer import ZarrWriter, small_copy_of
+
+        rng = np.random.default_rng(1)
+        frames = {
+            (t, c, z): rng.integers(0, 65535, (48, 40), dtype=np.uint16)
+            for t in range(2)
+            for c in range(2)
+            for z in range(2)
+        }
+        writer = ZarrWriter(self.config(group, small_copy=True))
+        writer.initialize()
+        for (t, c, z), frame in frames.items():
+            writer.write_frame(frame, t=t, c=c, z=z)
+        writer.finalize()
+
+        small = self.level(group, "1")
+        assert tuple(small.shape) == (2, 2, 2, 6, 5)
+        for (t, c, z), frame in frames.items():
+            assert np.array_equal(small[t, c, z].read().result(), small_copy_of(frame))
+            assert np.array_equal(self.level(group, "0")[t, c, z].read().result(), frame)
+
+    def test_a_small_plane_is_one_file_of_its_own(self, group):
+        """What lets a viewer read it while the run goes on, whatever the compression of the images themselves."""
+        from control.core.zarr_writer import ZarrWriter
+
+        writer = ZarrWriter(
+            self.config(group, shape=(1, 3, 2, 48, 40), small_copy=True, compression=ZarrCompression.BALANCED)
+        )
+        writer.initialize()
+        writer.write_frame(np.ones((48, 40), dtype=np.uint16), t=0, c=2, z=1)
+        writer.finalize()
+
+        assert os.path.isfile(os.path.join(group, "1", "c", "0", "2", "1", "0", "0"))
+        with open(os.path.join(group, "1", "zarr.json")) as f:
+            meta = json.load(f)
+        assert meta["chunk_grid"]["configuration"]["chunk_shape"] == [1, 1, 1, 6, 5]
+        assert all(codec["name"] != "sharding_indexed" for codec in meta["codecs"])
+        assert meta["dimension_names"] == ["t", "c", "z", "y", "x"]
+
+    def test_the_small_copy_is_the_second_level_of_the_image(self, group):
+        from control.core.zarr_writer import ZarrWriter
+
+        writer = ZarrWriter(self.config(group, small_copy=True))
+        writer.initialize()
+        writer.finalize()
+
+        assert self.datasets(group) == [
+            {"path": "0", "coordinateTransformations": [{"type": "scale", "scale": [1.0, 1.0, 1.5, 0.5, 0.5]}]},
+            {"path": "1", "coordinateTransformations": [{"type": "scale", "scale": [1.0, 1.0, 1.5, 4.0, 4.0]}]},
+        ]
+
+    def test_the_small_copy_of_a_plane_is_there_before_the_plane(self, group):
+        """A reader that finds a plane's file can count on its small copy."""
+        from control.core.zarr_writer import ZarrWriter
+
+        writer = ZarrWriter(self.config(group, small_copy=True))
+        writer.initialize()
+        small_file = os.path.join(group, "1", "c", "1", "0", "1", "0", "0")
+        seen = []
+
+        class Watched:
+            def __init__(self, dataset):
+                self._dataset = dataset
+
+            def __getitem__(self, index):
+                seen.append(os.path.isfile(small_file))
+                return self._dataset[index]
+
+        writer._dataset = Watched(writer._dataset)
+        writer.write_frame(np.ones((48, 40), dtype=np.uint16), t=1, c=0, z=1)
+        writer.finalize()
+
+        assert seen == [True]
+
+    def test_no_small_copy_unless_asked_for(self, group):
+        from control.core.zarr_writer import ZarrWriter
+
+        writer = ZarrWriter(self.config(group))
+        writer.initialize()
+        writer.write_frame(np.ones((48, 40), dtype=np.uint16), t=0, c=0, z=0)
+        writer.finalize()
+
+        assert sorted(os.listdir(group)) == ["0", "zarr.json"]
+        assert [d["path"] for d in self.datasets(group)] == ["0"]
+
+    def test_no_small_copy_for_a_6d_dataset(self, tmp_path):
+        from control.core.zarr_writer import ZarrAcquisitionConfig, ZarrWriter
+
+        store = tmp_path / "region" / "acquisition.zarr"
+        writer = ZarrWriter(
+            ZarrAcquisitionConfig(
+                output_path=str(store),
+                shape=(2, 1, 1, 1, 48, 40),
+                dtype=np.uint16,
+                pixel_size_um=0.5,
+                is_hcs=False,
+                small_copy=True,
+            )
+        )
+        writer.initialize()
+        writer.write_frame(np.ones((48, 40), dtype=np.uint16), t=0, c=0, z=0, fov=1)
+        writer.finalize()
+
+        assert os.listdir(tmp_path / "region") == ["acquisition.zarr"]
+        with open(store / "zarr.json") as f:
+            assert len(json.load(f)["attributes"]["ome"]["multiscales"][0]["datasets"]) == 1
+
+    @pytest.mark.parametrize(
+        "shape, dtype", [((1, 1, 1, 7, 40), np.uint16), ((1, 1, 1, 48, 5), np.uint16), ((1, 1, 1, 48, 40), np.float32)]
+    )
+    def test_no_small_copy_of_an_image_it_cannot_be_made_of(self, group, shape, dtype):
+        """An image with a side shorter than one block, or one that is not 8-bit or 16-bit counts."""
+        from control.core.zarr_writer import ZarrWriter
+
+        writer = ZarrWriter(self.config(group, shape=shape, dtype=dtype, small_copy=True))
+        writer.initialize()
+        writer.write_frame(np.ones(shape[-2:], dtype=dtype), t=0, c=0, z=0)
+        writer.finalize()
+
+        assert sorted(os.listdir(group)) == ["0", "zarr.json"]
+        assert [d["path"] for d in self.datasets(group)] == ["0"]
+        assert writer.planes_written == 1
+
+    def test_a_small_copy_that_cannot_be_written_does_not_stop_the_image(self, group, caplog):
+        from control.core.zarr_writer import ZarrWriter
+
+        class Broken:
+            asked = 0
+
+            def __getitem__(self, index):
+                Broken.asked += 1
+                raise OSError("no space left on device")
+
+        writer = ZarrWriter(self.config(group, small_copy=True))
+        writer.initialize()
+        writer._small = Broken()
+        frame = np.random.default_rng(2).integers(0, 65535, (48, 40), dtype=np.uint16)
+        with caplog.at_level("ERROR"):
+            writer.write_frame(frame, t=0, c=0, z=0)
+            writer.write_frame(frame, t=0, c=1, z=0)
+        writer.finalize()
+
+        assert writer.planes_written == 2
+        assert np.array_equal(self.level(group, "0")[0, 1, 0].read().result(), frame)
+        assert Broken.asked == 1  # not tried again for every plane of the dataset
+        assert [r.getMessage() for r in caplog.records if "mall cop" in r.getMessage()] == [
+            f"Small copies of {os.path.join(group, '0')} stopped: no space left on device"
+        ]
+
+    def test_a_small_level_that_cannot_be_made_does_not_stop_the_dataset(self, group, caplog):
+        from control.core.zarr_writer import ZarrWriter
+
+        os.makedirs(group)
+        with open(os.path.join(group, "1"), "w") as f:  # a file where the small level's folder would go
+            f.write("in the way")
+        writer = ZarrWriter(self.config(group, small_copy=True))
+        with caplog.at_level("ERROR"):
+            writer.initialize()
+        writer.write_frame(np.ones((48, 40), dtype=np.uint16), t=0, c=0, z=0)
+        writer.finalize()
+
+        assert writer.planes_written == 1
+        assert [d["path"] for d in self.datasets(group)] == ["0"]
+        assert any("mall cop" in r.getMessage() for r in caplog.records)
+
+    def test_small_copies_do_not_count_as_planes(self, group):
+        from control.core.zarr_writer import ZarrWriter
+
+        writer = ZarrWriter(self.config(group, shape=(1, 1, 2, 48, 40), small_copy=True))
+        writer.initialize()
+        writer.write_frame(np.ones((48, 40), dtype=np.uint16), t=0, c=0, z=0)
+
+        assert (writer.planes_written, writer.planes_expected) == (1, 2)
+        writer.finalize()
+
+
+@pytest.mark.parametrize("small_copy", [True, False])
+def test_save_zarr_job_writes_small_copies_when_its_settings_say_so(tmp_path, monkeypatch, small_copy):
+    """The setting travels with the job, like the other saving settings (the subprocess's control._def can be old)."""
+    import control._def
+
+    monkeypatch.setattr(control._def, "ZARR_SMALL_COPY", not small_copy)
+    SaveZarrJob.clear_writers()
+
+    job = SaveZarrJob(
+        capture_info=make_test_capture_info(),
+        capture_image=JobImage(image_array=np.ones((64, 64), dtype=np.uint16)),
+        save_settings=SaveSettings(zarr_small_copy=small_copy),
+    )
+    job.zarr_writer_info = ZarrWriterInfo(
+        base_path=str(tmp_path), t_size=1, c_size=1, z_size=1, channel_names=["BF"], pixel_size_um=1.0
+    )
+    try:
+        job.run()
+    finally:
+        SaveZarrJob.clear_writers()
+
+    group = tmp_path / "zarr" / "A1" / "fov_0.ome.zarr"
+    assert (group / "0" / "c" / "0" / "0" / "0" / "0" / "0").is_file()
+    assert (group / "1" / "c" / "0" / "0" / "0" / "0" / "0").is_file() == small_copy
+
+
+def test_small_copies_are_on_unless_the_configuration_turns_them_off():
+    import control._def
+
+    assert control._def.ZARR_SMALL_COPY is True
+    assert SaveSettings().zarr_small_copy is True

@@ -162,8 +162,9 @@ def fov_dirs(run: PlateRun) -> Dict[Tuple[str, int], Path]:
     return found
 
 
-def read_plane(fov_dir: Path, t: int, c: int, z: int) -> np.ndarray:
-    spec = {"driver": "zarr3", "kvstore": {"driver": "file", "path": str(fov_dir / "0")}}
+def read_plane(fov_dir: Path, t: int, c: int, z: int, level: str = "0") -> np.ndarray:
+    """A plane as saved (level 0), or its small copy (level 1)."""
+    spec = {"driver": "zarr3", "kvstore": {"driver": "file", "path": str(fov_dir / level)}}
     return np.asarray(tensorstore.open(spec, read=True).result()[t, c, z, :, :].read().result())
 
 
@@ -186,6 +187,37 @@ def test_every_plane_of_a_plate_run_is_saved_as_acquired(monkeypatch, z_stack_or
 
     plate = json.loads((run.plate / "zarr.json").read_text())["attributes"]["ome"]["plate"]
     assert [w["path"] for w in plate["wells"]] == ["A/1", "A/2", "B/1"]
+
+
+def test_every_plane_of_a_plate_run_also_gets_its_small_copy(monkeypatch):
+    """What a viewer of the whole plate reads in place of the full planes."""
+    from control.core.zarr_writer import small_copy_of
+
+    run = run_plate(monkeypatch)
+
+    dirs = fov_dirs(run)
+    assert len(run.acquired) == 48
+    for (well, fov, t, c, z), image in run.acquired.items():
+        np.testing.assert_array_equal(read_plane(dirs[(well, fov)], t, c, z, level="1"), small_copy_of(image))
+    for fov_dir in dirs.values():
+        levels = json.loads((fov_dir / "zarr.json").read_text())["attributes"]["ome"]["multiscales"][0]["datasets"]
+        assert [level["path"] for level in levels] == ["0", "1"]
+        assert marked_complete(fov_dir)
+
+
+def test_a_plate_run_with_small_copies_turned_off_is_saved_as_before(monkeypatch):
+    monkeypatch.setattr(control._def, "ZARR_SMALL_COPY", False)
+
+    run = run_plate(monkeypatch, wells=("A1",), nt=1)
+
+    dirs = fov_dirs(run)
+    assert len(run.acquired) == 8
+    for (well, fov, t, c, z), image in run.acquired.items():
+        np.testing.assert_array_equal(read_plane(dirs[(well, fov)], t, c, z), image)
+    for fov_dir in dirs.values():
+        assert sorted(entry.name for entry in fov_dir.iterdir()) == ["0", "zarr.json"]
+        levels = json.loads((fov_dir / "zarr.json").read_text())["attributes"]["ome"]["multiscales"][0]["datasets"]
+        assert [level["path"] for level in levels] == ["0"]
 
 
 def test_an_aborted_run_marks_only_fully_written_fovs_complete(monkeypatch):

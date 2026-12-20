@@ -101,6 +101,7 @@ class SaveSettings:
     tiff_compression_level: int = field(default_factory=lambda: _def.TIFF_COMPRESSION_LEVEL)
     zarr_chunk_mode: _def.ZarrChunkMode = field(default_factory=lambda: _def.ZARR_CHUNK_MODE)
     zarr_compression: _def.ZarrCompression = field(default_factory=lambda: _def.ZARR_COMPRESSION)
+    zarr_small_copy: bool = field(default_factory=lambda: _def.ZARR_SMALL_COPY)
 
 
 T = TypeVar("T")
@@ -723,6 +724,7 @@ class SaveZarrJob(Job):
                 chunk_mode=self.save_settings.zarr_chunk_mode,
                 compression=self.save_settings.zarr_compression,
                 is_hcs=is_hcs or not use_6d_fov,  # 5D for HCS and non-HCS default
+                small_copy=self.save_settings.zarr_small_copy,
             )
             try:
                 writer = ZarrWriter(config)

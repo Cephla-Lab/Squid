@@ -9,6 +9,7 @@ Key features:
 - Per-z-level sharding for efficient memory usage
 - OME-NGFF HCS plate hierarchy support
 - Blosc compression with LZ4/Zstd codecs
+- Optionally a small copy of every plane (a second resolution level), for viewers that show many FOVs at once
 """
 
 import asyncio
@@ -23,6 +24,9 @@ import squid.logging
 from control._def import ZarrChunkMode, ZarrCompression
 
 log = squid.logging.get_logger(__name__)
+
+# Each side of a plane's small copy is this many times shorter than the plane.
+SMALL_COPY_STEP = 8
 
 # TensorStore is an optional dependency - import lazily to allow module import
 # even when tensorstore is not installed
@@ -58,6 +62,7 @@ class ZarrAcquisitionConfig:
         compression: Compression preset (FAST, BALANCED, BEST)
         is_hcs: Whether this is an HCS (5D) or non-HCS (6D with FOV) dataset
         plate_name: Name for HCS plate (if is_hcs)
+        small_copy: Also write every plane 8 times smaller, as a second level (5D per-FOV datasets only)
     """
 
     output_path: str
@@ -73,6 +78,7 @@ class ZarrAcquisitionConfig:
     compression: ZarrCompression = ZarrCompression.FAST
     is_hcs: bool = True  # Default to HCS (5D); non-HCS uses 6D with FOV dimension
     plate_name: str = "plate"
+    small_copy: bool = False
 
     @property
     def ndim(self) -> int:
@@ -240,6 +246,16 @@ def _dtype_to_zarr(dtype: np.dtype) -> str:
     raise ValueError(f"Unsupported dtype for zarr: {dtype}")
 
 
+def small_copy_of(image: np.ndarray) -> np.ndarray:
+    """The image (8-bit or 16-bit counts) with blocks of SMALL_COPY_STEP x SMALL_COPY_STEP pixels averaged, rounded
+    to the nearest count. An incomplete block at an edge is dropped."""
+    step = SMALL_COPY_STEP
+    height, width = image.shape[0] // step, image.shape[1] // step
+    blocks = image[: height * step, : width * step].reshape(height, step, width, step)
+    area = step * step
+    return ((blocks.sum(axis=(1, 3), dtype=np.uint32) + area // 2) // area).astype(image.dtype)
+
+
 # HCS Plate Metadata Functions
 
 
@@ -357,6 +373,7 @@ class ZarrWriter:
         """
         self._config = config
         self._dataset = None
+        self._small = None  # the level of small copies, while there is one and it can be written
         self._pending_futures: List[Any] = []
         # One flag per planned plane, set when its write has finished: [fov, t, c, z], fov 0 for a 5D dataset.
         self._written = np.zeros((config.fov_size, config.t_size, config.c_size, config.z_size), dtype=bool)
@@ -464,11 +481,18 @@ class ZarrWriter:
                 )
 
             # Use asyncio only for the TensorStore open operation
-            async def _open():
+            async def _open(spec):
                 return await ts.open(spec, create=True, delete_existing=True)
 
             loop = self._get_loop()
-            self._dataset = loop.run_until_complete(_open())
+            # The small level first: a reader that finds the images can then count on finding it too.
+            small_spec = self._small_copy_spec(dimension_names, transpose_order, compression_codec)
+            if small_spec is not None:
+                try:
+                    self._small = loop.run_until_complete(_open(small_spec))
+                except Exception as e:  # the images are the data, their small copies a convenience
+                    log.error(f"No small copies of {config.output_path}: {e}")
+            self._dataset = loop.run_until_complete(_open(spec))
             self._initialized = True
             log.info("Zarr v3 dataset initialized successfully")
 
@@ -478,6 +502,56 @@ class ZarrWriter:
             # Clean up event loop if we created it during failed initialization
             self._cleanup_event_loop()
             raise
+
+    def _small_copy_path(self) -> str:
+        """Level 1 of the image, next to the images themselves (level 0)."""
+        return os.path.join(os.path.dirname(self._config.output_path.rstrip(os.sep)), "1")
+
+    def _small_copy_spec(self, dimension_names, transpose_order, compression_codec) -> Optional[Dict[str, Any]]:
+        """The TensorStore spec of the level of small copies, or None when this dataset gets none.
+
+        One file per plane whatever the chunk mode and compression of the images, so that a viewer can read a
+        plane's small copy as soon as it is written.
+        """
+        config = self._config
+        height, width = config.y_size // SMALL_COPY_STEP, config.x_size // SMALL_COPY_STEP
+        if not (
+            config.small_copy
+            and config.ndim == 5
+            and self._is_ome_ngff_array_path()
+            and np.dtype(config.dtype) in (np.dtype("uint8"), np.dtype("uint16"))
+            and height > 0
+            and width > 0
+        ):
+            return None
+        codecs = [
+            {"name": "transpose", "configuration": {"order": transpose_order}},
+            {"name": "bytes", "configuration": {"endian": "little"}},
+        ]
+        if compression_codec is not None:
+            codecs.append(compression_codec)
+        return {
+            "driver": "zarr3",
+            "kvstore": {"driver": "file", "path": self._small_copy_path()},
+            "metadata": {
+                "shape": [config.t_size, config.c_size, config.z_size, height, width],
+                "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [1, 1, 1, height, width]}},
+                "chunk_key_encoding": {"name": "default"},
+                "data_type": _dtype_to_zarr(config.dtype),
+                "codecs": codecs,
+                "fill_value": 0,
+                "dimension_names": dimension_names,
+            },
+        }
+
+    def _write_small_copy(self, image: np.ndarray, t: int, c: int, z: int) -> None:
+        """Write the plane's small copy and wait for it. Never raises: a failure ends the small copies of this
+        dataset (one log line, not one per plane) and leaves the images alone."""
+        try:
+            self._small[t, c, z, :, :].write(small_copy_of(image)).result()
+        except Exception as e:
+            log.error(f"Small copies of {self._config.output_path} stopped: {e}")
+            self._small = None
 
     def _is_ome_ngff_array_path(self) -> bool:
         """Check if output_path is an OME-NGFF array path (needs group-level metadata).
@@ -603,7 +677,8 @@ class ZarrWriter:
                                 "path": "0" if self._is_ome_ngff_array_path() else ".",
                                 "coordinateTransformations": coordinate_transforms,
                             }
-                        ],
+                        ]
+                        + self._small_copy_dataset(coordinate_transforms),
                     }
                 ],
                 "omero": {
@@ -660,6 +735,14 @@ class ZarrWriter:
                 log.error(f"Failed to write zarr metadata to {zarr_json_path}: {e}")
                 raise RuntimeError(f"Failed to write zarr metadata: {e}") from e
 
+    def _small_copy_dataset(self, coordinate_transforms: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """The multiscales entry of the level of small copies: none when this dataset has no such level."""
+        if self._small is None:
+            return []
+        scale = list(coordinate_transforms[0]["scale"])
+        scale[-2:] = [scale[-2] * SMALL_COPY_STEP, scale[-1] * SMALL_COPY_STEP]
+        return [{"path": "1", "coordinateTransformations": [{"type": "scale", "scale": scale}]}]
+
     def write_frame(self, image: np.ndarray, t: int, c: int, z: int, fov: Optional[int] = None) -> None:
         """Write a single frame and block until the TensorStore write completes.
 
@@ -670,7 +753,8 @@ class ZarrWriter:
         waits for that async operation to complete.
 
         This ensures data is visible to other processes reading the same zarr store
-        before this method returns.
+        before this method returns. A dataset with small copies (config.small_copy)
+        gets the frame's small copy first, written and waited for the same way.
 
         Args:
             image: 2D image array (Y, X)
@@ -703,6 +787,10 @@ class ZarrWriter:
         # Ensure image is correct dtype
         if image.dtype != config.dtype:
             image = image.astype(config.dtype)
+
+        # The small copy first: a reader that finds the plane can then count on its small copy.
+        if self._small is not None:
+            self._write_small_copy(image, t, c, z)
 
         # Write using TensorStore and wait for completion
         # This ensures data is flushed before we notify the viewer

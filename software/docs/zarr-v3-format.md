@@ -35,7 +35,8 @@ When acquiring from wellplate positions (region names match pattern `[A-Z]+\d+`)
     │       ├── zarr.json  # Well metadata (ome.well)
     │       ├── 0/
     │       │   ├── zarr.json  # FOV group (ome.multiscales, omero)
-    │       │   └── 0/         # 5D array (T, C, Z, Y, X)
+    │       │   ├── 0/         # 5D array (T, C, Z, Y, X)
+    │       │   └── 1/         # the same planes 8 times smaller (see "Small copies")
     │       └── 1/
     │           └── ...
     └── B/
@@ -87,6 +88,22 @@ Shape: `(FOV, T, C, Z, Y, X)` where:
 - FOV = number of fields of view in the region
 - Other dimensions same as 5D
 
+### Small copies (second level)
+
+In HCS and per-FOV mode every plane is also written 8 times smaller, to the array `1` next to `0`: blocks of
+8 x 8 pixels averaged, same data type, shape `(T, C, Z, Y // 8, X // 8)`. A program that shows many FOVs at
+once (the plate viewer's plate) reads these in place of the full planes. A 2084 x 2084 plane gets a 260 x 260
+copy: about 1.5 % more disk, one more file per plane and a few ms per plane in the saving process.
+
+- The group's `multiscales` lists both levels, `0` and `1`, the second with 8 times the pixel size.
+- A small copy is always one file per plane, whatever the chunk mode and compression of the images, and it is
+  written before its plane: a reader that finds a plane's file finds its small copy.
+- A small copy that cannot be written is logged once and no more are written for that FOV; the images are
+  saved all the same. A reader must fall back on the plane itself.
+- None in 6D mode, for images that are not 8-bit or 16-bit, or with a side under 8 pixels.
+- To turn them off: `zarr_small_copy = False` under `[GENERAL]` in the configuration `.ini`. The output is
+  then as it was before: `0` only.
+
 ## Metadata Structure (OME-NGFF 0.5)
 
 ```json
@@ -102,7 +119,8 @@ Shape: `(FOV, T, C, Z, Y, X)` where:
         {"name": "y", "type": "space", "unit": "micrometer"},
         {"name": "x", "type": "space", "unit": "micrometer"}
       ],
-      "datasets": [{"path": "0", "coordinateTransformations": [...]}]  // "." for 6D mode
+      "datasets": [{"path": "0", "coordinateTransformations": [...]},  // "." for 6D mode
+                   {"path": "1", "coordinateTransformations": [...]}]  // the small copies, when written
     }],
     "omero": {
       "version": "0.5",
@@ -150,6 +168,7 @@ Zarr v3 uses sharding to optimize both read and write performance:
 | `ZARR_COMPRESSION` | none, fast, balanced, best | Compression level |
 | `ZARR_CHUNK_MODE` | full_frame, tiled_512, tiled_256 | Chunk size |
 | `ZARR_USE_6D_FOV_DIMENSION` | True/False | 6D array with FOV dimension |
+| `ZARR_SMALL_COPY` | True/False | Every plane also 8 times smaller, as level `1` (default True) |
 
 ## Live Viewing
 

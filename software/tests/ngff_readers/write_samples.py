@@ -6,6 +6,7 @@ Writes, with fixed save settings whatever the loaded config file says:
   (fast compression, one chunk per plane, no shards);
 - a per-FOV image with best compression and 256-pixel tiles, so each z-level
   is one shard holding 2 channels x 4 tiles;
+each with the small copies Squid writes by default (a second level, 8 times smaller);
 plus expected.json describing what a reader should find. read_samples.py then
 opens them with ngff-zarr and iohub, which need a newer Python than the Squid
 environment.
@@ -24,6 +25,7 @@ import control._def
 import squid.abc
 from control._def import FileSavingOption, ZarrChunkMode, ZarrCompression
 from control.core.job_processing import CaptureInfo, JobImage, SaveSettings, SaveZarrJob, ZarrWriterInfo
+from control.core.zarr_writer import SMALL_COPY_STEP
 from control.models import AcquisitionChannel, CameraSettings, IlluminationSettings
 
 CHANNELS = ["BF LED matrix full", "Fluorescence 488 nm Ex"]
@@ -35,12 +37,14 @@ DEFAULT_SETTINGS = SaveSettings(
     file_saving_option=FileSavingOption.ZARR_V3,
     zarr_compression=ZarrCompression.FAST,
     zarr_chunk_mode=ZarrChunkMode.FULL_FRAME,
+    zarr_small_copy=True,
 )
 # One shard per z-level, holding 256-pixel tiles (best and balanced compression both shard)
 SHARDED_TILED_SETTINGS = SaveSettings(
     file_saving_option=FileSavingOption.ZARR_V3,
     zarr_compression=ZarrCompression.BEST,
     zarr_chunk_mode=ZarrChunkMode.TILED_256,
+    zarr_small_copy=True,
 )
 
 
@@ -125,6 +129,10 @@ def main(out_dir: str) -> None:
         "images": [os.path.join(per_fov_base, "zarr", "region_0", "fov_0.ome.zarr"), sharded_image],
         "channels": CHANNELS,
         "shape": [T_SIZE, len(CHANNELS), Z_SIZE, *IMAGE_SHAPE],
+        # The second level: every plane again, its sides this many times shorter (so its pixels that much larger)
+        "small_step": SMALL_COPY_STEP,
+        "small_shape": [T_SIZE, len(CHANNELS), Z_SIZE, *(n // SMALL_COPY_STEP for n in IMAGE_SHAPE)],
+        "small_pixel": {"index": [0, 1, 1, 0, 0], "value": pixel_value(1, 1)},
         # (t, c, z, y, x) of pixels to read back, channel 1 z 1: in the first and in the last 256-pixel tile
         "pixels": [
             {"index": [0, 1, 1, 0, 0], "value": pixel_value(1, 1)},
