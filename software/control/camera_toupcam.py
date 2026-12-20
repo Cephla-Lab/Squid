@@ -998,6 +998,9 @@ class ToupcamCamera(AbstractCamera):
         """
         return self._global_reset_verified
 
+    def supports_level_trigger_global_reset(self) -> bool:
+        return True
+
     def _check_opt_in_support(self):
         """Refuse to open a camera that cannot do what an enabled opt-in needs, naming the setting to turn off.
 

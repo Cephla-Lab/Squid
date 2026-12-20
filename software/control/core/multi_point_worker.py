@@ -1473,6 +1473,9 @@ class MultiPointWorker:
             and self.laser_auto_focus_controller.characterization_mode
         ):
             reason = "laser autofocus characterization mode saves an extra image per z level"
+        if reason is None and not self.camera.supports_level_trigger_global_reset():
+            # The settings ask for LEVEL trigger + global reset; a driver that does not implement them ignores them.
+            reason = "the camera's driver does not implement LEVEL trigger + global reset, which the settings ask for"
         if reason is not None:
             self._log.warning(
                 f"Hardware-sequenced acquisition is enabled, but this acquisition runs software-sequenced: {reason}."

@@ -328,6 +328,9 @@ class SimulatedCamera(AbstractCamera):
         self._continue_streaming = True
         self._start_streaming_thread()
 
+    def supports_level_trigger_global_reset(self) -> bool:
+        return True  # it takes a frame for whatever pulse it is triggered with
+
     @debug_log
     def stop_streaming(self):
         self._continue_streaming = False

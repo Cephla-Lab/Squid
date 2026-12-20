@@ -493,6 +493,13 @@ class AbstractCamera(metaclass=abc.ABCMeta):
         """The current run of the camera's stream; a frame of an earlier run carries a smaller number."""
         return self._stream_generation
 
+    def supports_level_trigger_global_reset(self) -> bool:
+        """True for a driver that implements the LEVEL trigger + global reset exposure model: with
+        hardware_trigger_mode = LEVEL and HARDWARE_TRIGGER_GLOBAL_RESET on, its camera exposes for the width of
+        the trigger pulse, every row from the trigger on. A driver that does not implement it ignores those
+        settings, so a hardware-sequenced acquisition asks the driver as well as the settings."""
+        return False
+
     def __init__(
         self,
         camera_config: CameraConfig,
