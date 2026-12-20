@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Plate viewer</title>
 <style>
+[hidden] { display: none !important; }  /* whatever sets an element's display: hidden means not displayed */
 :root { --bg:#10161a; --panel:#182024; --line:#2c383e; --text:#e6ecee; --muted:#a7b4ba; --accent:#6fb3ff;
   --raised:#1f272b; --amber:#e3b35c; --amber-bg:#2c2414; --green:#7cc79a; --green-bg:#18291f; }
 * { box-sizing: border-box; }
@@ -41,14 +42,11 @@ aside section { display: flex; flex-direction: column; gap: 8px; }
 .row { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
 #plate { display: block; width: 100%; cursor: pointer; border-radius: 3px; }
 #plate:focus-visible { outline: 1px solid #46565e; outline-offset: 3px; }
-#plate[hidden] { display: none; }
 .legend { display: flex; flex-wrap: wrap; gap: 4px 12px; }
 .legend span { display: inline-flex; align-items: center; gap: 5px; }
 .legend i { width: 12px; height: 12px; border-radius: 3px; border: 2px solid; }
-.legend span[hidden] { display: none; }
 #regions { display: grid; grid-template-columns: repeat(auto-fill, minmax(62px, 1fr)); gap: 6px; max-height: 312px;
   overflow-y: auto; padding: 3px; }
-#regions[hidden] { display: none; }
 #regions button { display: flex; flex-direction: column; align-items: stretch; gap: 2px; min-width: 0; padding: 2px;
   border-radius: 3px; border: 2px solid #6b7d85; background: transparent; }
 #regions button.imaged { border-color: #3d4b52; background: #0b1114; }

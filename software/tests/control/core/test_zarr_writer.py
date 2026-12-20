@@ -2466,6 +2466,58 @@ class TestPreviews:
 
         assert seen == [(False, False), (True, False), (True, True)]
 
+    def test_the_preview_arrays_are_made_before_the_images_array(self, group, monkeypatch):
+        """A reader works out a run's layout once, when it finds the images' array: the previews must be there by
+        then, or it goes without them for the whole run."""
+        import tensorstore
+
+        import control.core.zarr_writer as zarr_writer
+
+        made = []
+        real_open = tensorstore.open
+
+        def recording_open(spec, *args, **kwargs):
+            made.append(spec["kvstore"])
+            return real_open(spec, *args, **kwargs)
+
+        monkeypatch.setattr(tensorstore, "open", recording_open)
+        writer = zarr_writer.ZarrWriter(self.config(group, previews=True))
+        writer.initialize()
+        writer.finalize()
+
+        assert [os.path.basename(kvstore["path"]) for kvstore in made] == ["preview_middle", "preview_mip", "0"]
+
+    def test_only_the_previews_are_written_without_waiting_for_the_disk(self, group, monkeypatch):
+        """A preview that a power cut loses is made again from its plane by a reader; waiting for the disk to
+        confirm each one would cost every plane of a run without z-stacks a second flush. The images wait."""
+        import tensorstore
+
+        import control.core.zarr_writer as zarr_writer
+
+        made = {}
+        real_open = tensorstore.open
+
+        def recording_open(spec, *args, **kwargs):
+            made[os.path.basename(spec["kvstore"]["path"])] = spec["kvstore"]
+            return real_open(spec, *args, **kwargs)
+
+        monkeypatch.setattr(tensorstore, "open", recording_open)
+        writer = zarr_writer.ZarrWriter(self.config(group, shape=(1, 1, 2, 48, 40), previews=True))
+        writer.initialize()
+        low, high = self.frame(1), self.frame(2)
+        writer.write_frame(low, t=0, c=0, z=0)
+        writer.write_frame(high, t=0, c=0, z=1)
+        writer.finalize()
+
+        assert made["preview_middle"]["file_io_sync"] is False and made["preview_mip"]["file_io_sync"] is False
+        assert "file_io_sync" not in made["0"]  # TensorStore's own setting for the images: it waits
+        from control.core.zarr_writer import preview_of
+
+        np.testing.assert_array_equal(self.array(group, "preview_middle")[0, 0, 0].read().result(), preview_of(high))
+        np.testing.assert_array_equal(
+            self.array(group, "preview_mip")[0, 0, 0].read().result(), np.maximum(preview_of(low), preview_of(high))
+        )
+
     def test_no_previews_unless_asked_for(self, group):
         from control.core.zarr_writer import ZarrWriter
 
@@ -2612,8 +2664,27 @@ def test_save_zarr_job_writes_previews_when_its_settings_say_so(tmp_path, monkey
     assert (group / "preview_middle" / "c" / "0" / "0" / "0" / "0" / "0").is_file() == previews
 
 
-def test_previews_are_on_unless_the_configuration_turns_them_off():
+@pytest.mark.parametrize("configured", [True, False])
+def test_a_runs_save_settings_take_the_previews_from_the_configuration(monkeypatch, configured):
+    """Whatever this machine's .ini says (`zarr_previews` under [GENERAL]; on unless it says False)."""
     import control._def
 
-    assert control._def.ZARR_PREVIEWS is True
-    assert SaveSettings().zarr_previews is True
+    monkeypatch.setattr(control._def, "ZARR_PREVIEWS", configured)
+
+    assert SaveSettings().zarr_previews is configured
+
+
+def test_previews_are_on_when_the_configuration_does_not_mention_them():
+    """Read from the source, so that a machine whose .ini turns them off does not fail this."""
+    import ast
+
+    import control._def
+
+    with open(control._def.__file__, encoding="utf-8") as f:
+        tree = ast.parse(f.read())
+    values = [
+        node.value.value
+        for node in tree.body
+        if isinstance(node, ast.Assign) and any(getattr(t, "id", None) == "ZARR_PREVIEWS" for t in node.targets)
+    ]
+    assert values == [True]
