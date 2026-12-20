@@ -94,6 +94,10 @@ aside section { display: flex; flex-direction: column; gap: 8px; }
 #gl.drag { cursor: grabbing; }
 #fovBox { position: absolute; box-sizing: border-box; border: 2px solid var(--accent); pointer-events: none; }
 #fovBox[hidden] { display: none; }
+#scaleBar { position: absolute; right: 14px; bottom: 12px; display: flex; flex-direction: column; align-items: flex-end;
+  gap: 3px; pointer-events: none; color: #fff; font-size: 12.5px; font-weight: 600; text-shadow: 0 0 3px #000, 0 0 3px #000; }
+#scaleBar i { display: block; height: 4px; background: #fff; box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.6); }
+#scaleBar[hidden] { display: none; }
 #empty { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; padding: 24px;
   text-align: center; color: var(--muted); pointer-events: none; }
 #sliders { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; font-size: 12.5px; }
@@ -184,6 +188,7 @@ kbd { font: 12px ui-monospace, Consolas, monospace; background: var(--raised); b
     <div id="stage">
       <canvas id="gl" role="img" aria-label="Image of the selected FOV"></canvas>
       <div id="fovBox" hidden></div>
+      <div id="scaleBar" hidden><span></span><i></i></div>
       <div id="empty"></div>
     </div>
     <div id="sliders">
@@ -622,13 +627,23 @@ function drawNow() {
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   }
 }
-function placeMarks() {                         // what lies over the image: the selected FOV's outline in the whole well
-  const v = V(), d = devicePixelRatio || 1, e = S.wellView && S.wellShown, box = $('fovBox');
+function placeMarks() {                         // what lies over the image: the scale bar, and the selected FOV's outline in the whole well
+  const v = V(), d = devicePixelRatio || 1, e = S.wellView && S.wellShown, box = $('fovBox'), bar = $('scaleBar');
   box.hidden = !e || e.well !== S.sel.well || e.head.places.length < 2;
-  if (box.hidden) return;
-  const [x, y] = e.head.places[S.sel.fov], [h, w] = e.head.fov;
-  box.style.left = ((x - v.cx) * v.scale + canvas.width / 2) / d + 'px'; box.style.top = ((y - v.cy) * v.scale + canvas.height / 2) / d + 'px';
-  box.style.width = w * v.scale / d + 'px'; box.style.height = h * v.scale / d + 'px';
+  if (!box.hidden) {
+    const [x, y] = e.head.places[S.sel.fov], [h, w] = e.head.fov;
+    box.style.left = ((x - v.cx) * v.scale + canvas.width / 2) / d + 'px'; box.style.top = ((y - v.cy) * v.scale + canvas.height / 2) / d + 'px';
+    box.style.width = w * v.scale / d + 'px'; box.style.height = h * v.scale / d + 'px';
+  }
+  // The bar is a round length, 60 to 150 px long. None without a pixel size, without an image, and over a well whose
+  // FOVs are side by side (not to scale).
+  const shown = S.wellView ? !!e && (e.head.to_scale || e.head.places.length < 2) : S.shown.length > 0;
+  const um = shown && S.plan ? S.plan.pixel_size_um * (e ? e.head.step : 1) * d / v.scale : 0;   // µm per pixel of the page
+  bar.hidden = !(um > 0 && isFinite(um));
+  if (bar.hidden) return;
+  const most = 150 * um, p = Math.pow(10, Math.floor(Math.log10(most))), m = most / p, len = (m >= 5 ? 5 : m >= 2 ? 2 : 1) * p;
+  bar.lastChild.style.width = len / um + 'px';
+  bar.firstChild.textContent = len >= 1000 ? `${+(len / 1000).toPrecision(3)} mm` : `${+len.toPrecision(3)} µm`;
 }
 canvas.addEventListener('webglcontextlost', e => { e.preventDefault(); });
 canvas.addEventListener('webglcontextrestored', () => {

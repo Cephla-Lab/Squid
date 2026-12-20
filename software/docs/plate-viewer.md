@@ -52,7 +52,7 @@ default browser. The address is `http://127.0.0.1:5075/` and is only reachable f
 | FOVs | The selected well's FOVs, laid out as on the plate. Click one to select it |
 | **FOV / Whole well** | What the image shows: the selected FOV, or all the FOVs of the selected well in one picture (below) |
 | Channels | Tick to show, range in camera counts (drag the two lines on the histogram or type), **Auto** sets the range from the image on screen |
-| Image | Scroll to zoom, drag to move, double-click or **Fit** to fit. The pixel under the pointer is read out in camera counts |
+| Image | Scroll to zoom, drag to move, double-click or **Fit** to fit. The pixel under the pointer is read out in camera counts. The scale bar at the bottom right follows the zoom (from the pixel size in `acquisition.yaml`; none when the run gives no pixel size) |
 | z, Time | Sliders; the play button steps through the time points of the FOV on screen, at the speed chosen at the right of the time slider (1 to 20 time points per second, 5 at first). A time point is left only once its image is on screen, so playing is never faster than the images load. A run with one z plane has no z slider; a run with one time point has no time slider |
 
 The range of a channel is set from its first image and only widens by itself (a brighter image later widens
@@ -88,8 +88,8 @@ well is imaged. The selected FOV has an outline. A click on an FOV selects it, a
 **FOV**).
 
 - The FOVs are placed by their stage positions, so FOVs that overlap do so in the picture (the later one lies
-  on top; nothing is blended or aligned). FOVs with room between them are put side by side instead, and the
-  line above the picture then says "not to scale".
+  on top; nothing is blended or aligned). FOVs with room between them are put side by side instead; the line
+  above the picture then says "not to scale" and there is no scale bar.
 - The picture is made from the previews Squid saves, so one of its pixels is 8 x 8 pixels of a frame, and a
   z-stack is shown by its max projection or its middle plane, as chosen for the small pictures. The z slider is
   off meanwhile. Open an FOV for the full resolution and the single z planes.
