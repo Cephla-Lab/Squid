@@ -541,7 +541,10 @@ class ZarrWriter:
         return {
             name: {
                 "driver": "zarr3",
-                "kvstore": {"driver": "file", "path": os.path.join(group, name)},
+                # Written without waiting for the disk to confirm (TensorStore's file_io_sync, on for the images): a
+                # preview lost in a power cut is made again from its plane by a reader, and the wait would be a
+                # second flush for every plane of a run without z-stacks.
+                "kvstore": {"driver": "file", "path": os.path.join(group, name), "file_io_sync": False},
                 "metadata": {
                     "shape": [config.t_size, config.c_size, 1, height, width],
                     "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [1, 1, 1, height, width]}},
