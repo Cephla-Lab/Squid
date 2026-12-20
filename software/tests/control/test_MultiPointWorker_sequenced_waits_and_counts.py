@@ -38,6 +38,11 @@ def _fov_worker(**kwargs):
     return w
 
 
+def _told(w) -> str:
+    """What the user was told when the run was handed to them."""
+    return w.callbacks.signal_user_intervention_needed.call_args.args[0]
+
+
 def test_a_fov_whose_burst_was_handed_over_is_counted_as_finished():
     w = _fov_worker()
 
@@ -153,6 +158,5 @@ def test_a_camera_that_does_not_restart_after_a_failed_burst_ends_the_run_with_t
 
     assert [m.args[0] for m in w.piezo._mc.set_piezo_um.call_args_list[moves_before:]] == [START_UM]
     w._abort_due_to_error.assert_called_once()
-    told = w.callbacks.signal_user_intervention_needed.call_args.args[0]
-    assert "the camera is gone" in told and "FAILED/WAIT_TIMEOUT" in told
+    assert "the camera is gone" in _told(w) and "FAILED/WAIT_TIMEOUT" in _told(w)
     assert not w._burst_dispatcher.submit.called

@@ -2115,14 +2115,9 @@ class Microcontroller:
 
     def _resend_command_without_ack(self):
         """Resend the pending command if it has gone LAST_COMMAND_ACK_TIMEOUT without an ack - judged again under
-        _cmd_lock.
-
-        The read loop judges it without the lock, and send_command() sets the new command id before the write and
-        the send time after it: a packet read in between shows the new id with the send time of the command before
-        it. A command sent under one that runs for seconds (the heartbeat under a hardware sequence or a long move)
-        looked timed out that way the moment it got its id, and was sent twice. Under the lock the id and the send
-        time are one command's.
-        """
+        _cmd_lock. The read loop judges it without the lock, and send_command() sets the new command id before the
+        write and the send time after it: a packet read in between shows the new id with the send time of the
+        command before it. Under the lock the id and the send time are one command's."""
         with self._cmd_lock:
             if time.time() - self.last_command_send_timestamp <= self.LAST_COMMAND_ACK_TIMEOUT:
                 return

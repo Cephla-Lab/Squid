@@ -433,9 +433,8 @@ class LiveController(QObject):
         set before the burst - without selecting a channel, which would also rewrite the camera
         exposure the burst was set up with.
 
-        A move the unit refuses is logged and the rest is still set, as before. Returns False then (True
-        when every move was taken, or there was none to make): a channel switch tries again at the next
-        one, a burst has no next one and must not run through the filter that was left in place.
+        Returns False when a move was refused (it is logged, and the rest is still set); True when every
+        move was taken or there was none to make.
         """
         taken = True
         if ENABLE_SPINNING_DISK_CONFOCAL and self.microscope.addons.xlight and not USE_DRAGONFLY:
