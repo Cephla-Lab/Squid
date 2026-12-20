@@ -160,3 +160,20 @@ def test_a_camera_that_does_not_restart_after_a_failed_burst_ends_the_run_with_t
     w._abort_due_to_error.assert_called_once()
     assert "the camera is gone" in _told(w) and "FAILED/WAIT_TIMEOUT" in _told(w)
     assert not w._burst_dispatcher.submit.called
+
+
+@pytest.mark.parametrize("refused", ["stop_streaming", "start_streaming"])
+def test_a_camera_whose_driver_answers_false_to_the_restart_ends_the_run_too(refused):
+    """The Hamamatsu driver reports a stream it could not stop or start by answering False (its error is in the
+    log) where the others raise."""
+    w = _fov_worker()
+    getattr(w.camera, refused).return_value = False
+    w._run_sequenced_burst = lambda captures, stack_start, channel: MultiPointWorker._discard_failed_burst(
+        w, "the sequence ended FAILED/WAIT_TIMEOUT"
+    )
+
+    w._acquire_sequenced_stack("A1", "/tmp", 0, af_succeeded=True)
+
+    w._abort_due_to_error.assert_called_once()
+    assert refused in _told(w) and "FAILED/WAIT_TIMEOUT" in _told(w)
+    assert not w._burst_dispatcher.submit.called

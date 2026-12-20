@@ -1753,8 +1753,11 @@ class MultiPointWorker:
         """
         self._log.warning(f"Hardware-sequenced burst failed and was discarded (nothing saved): {reason}.")
         try:
-            self.camera.stop_streaming()
-            self.camera.start_streaming()
+            answers = {"stop_streaming": self.camera.stop_streaming(), "start_streaming": self.camera.start_streaming()}
+            refused = [call for call, answer in answers.items() if answer is False]
+            if refused:
+                # The Hamamatsu driver answers False where the others raise.
+                raise RuntimeError(f"the camera driver answered False to {' and '.join(refused)} (the log has why)")
         except Exception as e:
             # Without the restart a frame of this burst may still arrive, so there is no retry: the user is told,
             # which ends the run. The burst is still returned as a failed one, not raised: the controller's run is
