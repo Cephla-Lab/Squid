@@ -53,6 +53,9 @@ PREVIEW_READ_TOGETHER = 256
 # wider or higher than this many pixels (a texture of the page).
 WELL_BYTES = 64e6
 WELL_SIDE = 4096
+# The parts of whole-well pictures made from full frames are kept, up to this many bytes: a page that
+# follows a run asks for the well again at every new plane, and its frames would be read again each time.
+WELL_KEPT_BYTES = 128e6
 MIP = -1  # in the place of z in the key of a kept picture: the stack's max projection
 PAGE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "page.html")
 
@@ -86,6 +89,8 @@ class RunSession:
         self._stop = threading.Event()
         self._lock = threading.Lock()
         self._thumbs: "OrderedDict[Plane, np.ndarray]" = OrderedDict()
+        self._well_parts: "OrderedDict[tuple, np.ndarray]" = OrderedDict()  # by plane and step
+        self._well_part_bytes = 0
 
     def ready(self) -> bool:
         """True once the plan is read. Tried again on every call until then: the yaml may not be there yet."""
@@ -186,7 +191,8 @@ class RunSession:
     def well(self, q: Dict[str, int]) -> bytes:
         """One picture per channel of the whole well, each FOV in its place (run_reader.well_places). An FOV's
         picture is chosen as for the small pictures: its max projection where that is asked for and there, else
-        its middle plane or the last one imaged, from the previews where the run has them. It is not kept here."""
+        its middle plane or the last one imaged, from the previews where the run has them. The picture is not
+        kept here; the parts of it that are made from full frames are (WELL_KEPT_BYTES)."""
         plan, well_i, t, layout = self._well_asked(q)
         n_channels = len(plan.channels)
         places, to_scale = run_reader.well_places(plan.wells[well_i], plan.pixel_size_um, layout.height, layout.width)
@@ -226,8 +232,14 @@ class RunSession:
                 put(stack, run_reader.bin_mean(preview, factor))
         frame_bytes = layout.height * layout.width * np.dtype(layout.dtype).itemsize
         planes = [(*stack, z) for stack, z in todo.items()]
+        kept = self._well_parts_kept(planes, step)
+        for plane, part in kept.items():
+            put(plane[:4], part)
+        planes = [plane for plane in planes if plane not in kept]
         for plane, frame in self._each(planes, self.reader.read_many, self._together(READ_TOGETHER_MAX, frame_bytes)):
-            put(plane[:4], run_reader.bin_mean(frame, step))
+            part = run_reader.bin_mean(frame, step)
+            if put(plane[:4], part):
+                self._keep_well_part(plane, step, part)
         for _, fov, _, c in todo:  # could not be read
             chosen[fov][c] = -1
         header = {
@@ -243,6 +255,28 @@ class RunSession:
             "mip_available": layout.preview_mip,
         }
         return framed(header, out)
+
+    def _well_parts_kept(self, planes: List[Plane], step: int) -> Dict[Plane, np.ndarray]:
+        """The planes whose part of a whole-well picture is kept from an earlier call, with that part."""
+        found: Dict[Plane, np.ndarray] = {}
+        with self._lock:
+            for plane in planes:
+                part = self._well_parts.get((*plane, step))
+                if part is not None:
+                    self._well_parts.move_to_end((*plane, step))
+                    found[plane] = part
+        return found
+
+    def _keep_well_part(self, plane: Plane, step: int, part: np.ndarray) -> None:
+        with self._lock:
+            again = self._well_parts.pop((*plane, step), None)
+            if again is not None:
+                self._well_part_bytes -= again.nbytes
+            self._well_parts[(*plane, step)] = part
+            self._well_part_bytes += part.nbytes
+            while self._well_part_bytes > WELL_KEPT_BYTES and self._well_parts:  # the oldest ones go
+                _, gone = self._well_parts.popitem(last=False)
+                self._well_part_bytes -= gone.nbytes
 
     def _well_asked(self, q: Dict[str, int]) -> Tuple[run_reader.RunPlan, int, int, run_reader.ArrayLayout]:
         plan = self._plan_for(q)

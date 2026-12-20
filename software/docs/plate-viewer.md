@@ -16,7 +16,8 @@ With it on, the viewer opens when a run starts that is both:
 - not run with saving skipped.
 
 Runs of the wellplate tab and of the flexible tab are shown. A run of selected wells is shown on the plate, any
-other run as a list of its regions (below).
+other run as a list of its regions (below). **Snap Images** is not handed to the viewer: the run on screen
+stays. A snap saved as Zarr can be opened from the Gallery tab.
 
 The first such run starts the viewer. A later run appears in the same window when that window is on screen;
 a window that is covered or minimised is replaced by a new one in front (below). The viewer ends when Squid closes. Its window
@@ -91,8 +92,8 @@ the same channels, contrast, zoom and time slider. It follows a run: the picture
 well is imaged. The selected FOV has an outline. A click on an FOV selects it, a double click opens it (back to
 **FOV**).
 
-- The FOVs are placed by their stage positions, so FOVs that overlap do so in the picture (the later one lies
-  on top; nothing is blended or aligned). FOVs with room between them are put side by side instead; the line
+- The FOVs are placed by their stage positions, so FOVs that overlap do so in the picture (one lies on top
+  of the other, as a rule the later one; nothing is blended or aligned). FOVs with room between them are put side by side instead; the line
   above the picture then says "not to scale" and there is no scale bar.
 - The picture is made from the previews Squid saves, so one of its pixels is 8 x 8 pixels of a frame, and a
   z-stack is shown by its max projection or its middle plane, as chosen for the small pictures. The z slider is
@@ -133,8 +134,10 @@ The first command writes a run folder with made-up images through Squid's own Za
 
 ## Limits
 
-- Runs saved as Zarr, one array per FOV. Not shown: runs saved as TIFF, and runs saved with the 6D option
-  (`ZARR_USE_6D_FOV_DIMENSION`, one array per region), which Squid applies to every run but one of selected wells.
+- Runs saved as Zarr, one array per FOV. Not shown: runs saved as TIFF, and runs saved as one array per
+  region. That is the 6D option (`ZARR_USE_6D_FOV_DIMENSION`, off by default), which applies to the runs
+  Squid does not save in the plate's folders. The Gallery offers its button for such a run too; the viewer
+  then says why it does not show it.
 - Monochrome 8 or 16 bit images.
 - One run at a time: the window shows the run it was given last.
 - One window per viewer is the rule for windows that are not looked at: a window that is covered, minimised or
@@ -151,10 +154,11 @@ The first command writes a run folder with made-up images through Squid's own Za
   planes from the run's arrays: the full planes for the image of a FOV, the previews (`<fov>/preview_middle`,
   `<fov>/preview_mip`) for the plate. A run is shown as a plate when it comes from the wellplate tab and every
   region is named like a well of a plate up to 1536 wells; else as a list of regions.
-- Where the arrays are is read from the disk, not from the scan mode. Squid saves a run of selected wells in
-  `plate.ome.zarr/<row>/<column>/<fov>`, and any other run in `zarr/<region>/fov_<n>.ome.zarr`. The flexible tab
-  does not set the scan mode, so its run made after one of selected wells is saved in the plate's folders, a
-  region's name split into letters and the rest (`R0` in `plate.ome.zarr/R/0`). The viewer reads both.
+- Where the arrays are is read from the disk, not from the scan mode. Squid saves a run in
+  `plate.ome.zarr/<row>/<column>/<fov>` when the scan mode is Select Wells, or Load Coordinates with the
+  same FOV grid in every region; any other run in `zarr/<region>/fov_<n>.ome.zarr`. The flexible tab does
+  not set the scan mode, so its run made after one of those is saved in the plate's folders, a region's
+  name split into letters and the rest (`R0` in `plate.ome.zarr/R/0`). The viewer reads both.
 - `progress.py` finds what has been saved by looking for the plane files, which appear whole (they are written
   under another name and renamed). The run's `.done` file marks the end.
 - `server.py` answers the page on 127.0.0.1 only, GET only, and refuses requests that name another host. It

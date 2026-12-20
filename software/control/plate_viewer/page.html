@@ -413,7 +413,7 @@ function renderTexts() {
     b.textContent = q.now ? 'Imaging now' : q.done === q.total ? 'Imaged' : q.any ? `${q.done} of ${q.total} FOVs` : 'Planned';
     $('frameNote').textContent = !h ? '' : `${h.width} × ${h.height} px`
       + (plan.pixel_size_um ? ` · ${+(plan.pixel_size_um * h.step).toFixed(2)} µm per px` : '')
-      + (plan.nz > 1 ? (e.mip ? ' · max projection' : ' · middle plane') : '')
+      + (plan.nz > 1 ? (e.mip && h.mip_available ? ' · max projection' : ' · middle plane') : '')
       + (h.to_scale ? '' : ' · FOVs side by side, not to scale');
   } else {
     $('title').textContent = `${w.name} · FOV ${s.fov + 1} of ${w.fovs.length}`;

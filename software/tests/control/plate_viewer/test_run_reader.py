@@ -325,9 +325,11 @@ class TestPlanProblems:
         with pytest.raises(run_reader.PlanError, match="lists no well or region"):
             run_reader.load_plan(str(run))
 
-    @pytest.mark.parametrize("name", ["../elsewhere", "a/b", "a\\b", "..", ".", ""])
+    @pytest.mark.parametrize("name", ["../elsewhere", "a/b", "a\\b", "..", ".", "", "a..", "x."])
     def test_a_region_whose_name_cannot_be_a_folder(self, tmp_path, name):
-        """The name is a folder name on disk: one that would lead out of the run's folder is refused."""
+        """The name is a folder name on disk: one that would lead out of the run's folder is refused. In the
+        plate's folders Squid splits a name into its letters and the rest, so the rest counts too: a.. would
+        be the folder A/.. there."""
         run = tmp_path / "r"
         helpers.write_run_yaml(run, {"R0": [(1.0, 1.0)], name: [(2.0, 1.0)]}, scan_section="flexible_scan")
 

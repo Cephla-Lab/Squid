@@ -635,6 +635,28 @@ class TestWellPicture:
             for c in range(2):
                 np.testing.assert_array_equal(picture[c, y : y + 512, x : x + 640], images[(fov, c, 1)])
 
+    def test_the_planes_of_a_well_are_read_once(self, server, client, run, monkeypatch):
+        """A page that follows a run asks for the well again at every new plane. A well of full frames is
+        gigabytes: read again each time, the viewer would load the disk the run is saving to."""
+        _, full, _ = self.imaged(server, client, run, monkeypatch, previews=False)
+        _, _, first = client.framed("/api/well?run=1&well=0&t=0")
+        assert sum(len(group) for group in full) == 8
+
+        status, _, again = client.framed("/api/well?run=1&well=0&t=0")
+
+        assert status == 200 and sum(len(group) for group in full) == 8  # nothing more is read
+        np.testing.assert_array_equal(again, first)
+
+    def test_the_parts_kept_of_a_well_hold_no_more_than_their_memory_limit(self, server, client, run, monkeypatch):
+        _, full, _ = self.imaged(server, client, run, monkeypatch, previews=False)
+        monkeypatch.setattr(viewer_server, "WELL_KEPT_BYTES", 3 * 512 * 640 * 2)  # three FOVs of 512 x 640, 16 bit
+        _, _, first = client.framed("/api/well?run=1&well=0&t=0")
+
+        status, _, again = client.framed("/api/well?run=1&well=0&t=0")
+
+        assert status == 200 and sum(len(group) for group in full) == 8 + 5  # the three kept are not read again
+        np.testing.assert_array_equal(again, first)
+
     @pytest.mark.parametrize("limit", ["WELL_BYTES", "WELL_SIDE"])
     def test_a_picture_too_large_is_averaged_down(self, server, client, run, monkeypatch, limit):
         images, _, _ = self.imaged(server, client, run, monkeypatch, previews=False)

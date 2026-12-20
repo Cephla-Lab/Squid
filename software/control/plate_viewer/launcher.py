@@ -26,16 +26,21 @@ def wants_plate_viewer(saves_zarr: bool, one_array_per_fov: bool, skip_saving: b
     return bool(enabled and saves_zarr and one_array_per_fov and not skip_saving)
 
 
-def plate_run_folder(parameters) -> Optional[str]:
+def plate_run_folder(parameters, snap: bool = False) -> Optional[str]:
     """The folder of a run that is starting, when the plate viewer should show it; else None.
 
     parameters is the run's AcquisitionParameters. Runs of both tabs are shown: selected wells on the plate, any
-    other run as a list of its regions. Not shown is a run saved as one array per region (the 6D option), which
-    Squid does for every run but one with the scan mode Select Wells (MultiPointWorker: is_hcs).
+    other run as a list of its regions. Not shown:
+
+    - a snap (Snap Images: the FOV under the objective, saved as a run of its own). Handed over, every snap
+      would take the place of the run on screen and could bring a browser window in front of Squid.
+    - a run saved as one array per region (the 6D option). With that option on, only a run with the scan mode
+      Select Wells is taken here as saved FOV by FOV; Squid saves some runs of loaded coordinates so too
+      (MultiPointWorker: is_hcs), and those are opened from the Gallery.
     """
     import control._def
 
-    if not (parameters.base_path and parameters.experiment_ID):
+    if snap or not (parameters.base_path and parameters.experiment_ID):
         return None
     if not wants_plate_viewer(
         saves_zarr=control._def.FILE_SAVING_OPTION == control._def.FileSavingOption.ZARR_V3,
