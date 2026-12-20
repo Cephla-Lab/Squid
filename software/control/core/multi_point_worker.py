@@ -1794,29 +1794,30 @@ class MultiPointWorker:
         while len(collected) < fired and time.monotonic() < deadline:
             time.sleep(0.005)
 
-    # Since when the save jobs have neither made room nor finished a job; None while they do either.
+    # Since when the save jobs have neither made room nor kept up; None while they do either.
     _save_stopped_since: Optional[float] = None
+    _jobs_before_last_hand_over: Optional[int] = None
 
     def _dispatch_burst(self, burst) -> None:
         """Runs on the burst dispatcher's thread: one validated burst into the save / display pipeline.
 
         The save jobs' backpressure paces it. A frame they made no room for within the backpressure timeout is
         handed over anyway, as in the software path - until, for the frame timeout + 60 s, they have neither made
-        room nor finished a job (a save slower than the hand-over makes no room again, but still finishes jobs).
-        Then the save has stopped, not slowed: the user is told what was not handed over and the hand-over
-        fails, which discards the bursts behind it and ends the run (BurstDispatcher). That time runs on from
-        one burst to the next: a burst of one or two frames is over before it has passed."""
+        room nor kept up: finished as many jobs as the last frame gave them, so that no more are waiting than
+        before it was handed over. (A save slower than the hand-over makes no room again, but keeps up.) Then
+        the save has stopped, not slowed: the user is told what was not handed over and the hand-over fails,
+        which discards the bursts behind it and ends the run (BurstDispatcher). That time runs on from one burst
+        to the next: a burst of one or two frames is over before it has passed."""
         frames, first_index = burst
         for index, (camera_frame, info) in enumerate(frames):
             if self._backpressure.should_throttle():
                 waiting_since = time.monotonic()
-                jobs_before = self._backpressure.get_pending_jobs()
                 made_room = self._backpressure.wait_for_capacity()
                 if not made_room:
                     self._log.error(
                         f"Backpressure timeout - disk I/O cannot keep up. Stats: {self._backpressure.get_stats()}"
                     )
-                if made_room or self._backpressure.get_pending_jobs() < jobs_before:
+                if made_room or self._save_jobs_kept_up():
                     self._save_stopped_since = None
                 else:
                     if self._save_stopped_since is None:
@@ -1825,18 +1826,27 @@ class MultiPointWorker:
                     if stopped_s >= self._frame_wait_timeout_s() + 60:
                         self._ask_user_to_intervene(
                             f"Hardware-sequenced acquisition stopped: for {stopped_s:.0f} s the save jobs neither "
-                            f"made room for another frame nor finished one. Of the validated image burst of region "
-                            f"{info.region_id} FOV {info.fov}, {index} of {len(frames)} frames were handed over; the "
-                            "rest of it and every burst after it were not. Check the disk and its free space, then "
-                            "restart the acquisition."
+                            f"made room for another frame nor kept up with the frames they were given. Of the "
+                            f"validated image burst of region {info.region_id} FOV {info.fov}, {index} of "
+                            f"{len(frames)} frames were handed over; the rest of it and every burst after it were "
+                            "not. Check the disk and its free space, then restart the acquisition."
                         )
                         raise RuntimeError("the save jobs stopped taking frames")
             else:
                 self._save_stopped_since = None
+            self._jobs_before_last_hand_over = self._backpressure.get_pending_jobs()
             self._dispatch_frame(camera_frame, info)
             self.callbacks.signal_region_progress(
                 RegionProgressUpdate(current_fov=first_index + index + 1, region_fovs=self.total_scans)
             )
+
+    def _save_jobs_kept_up(self) -> bool:
+        """True when no more jobs are waiting than before the last frame was handed over: the save jobs finished
+        what that frame gave them, whenever in between - while it was handed over or during the wait after it.
+        Every job runner counts into the one number, so a runner that still finishes its jobs does not make up
+        for one that stopped."""
+        before = self._jobs_before_last_hand_over
+        return before is not None and self._backpressure.get_pending_jobs() <= before
 
     def _ask_user_to_intervene(self, message: str) -> None:
         """The acquisition cannot continue on its own, so the user decides what happens next.

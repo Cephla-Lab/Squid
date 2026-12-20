@@ -2,8 +2,9 @@
 
 The save jobs' backpressure paces the hand-over. A frame they made no room for within the backpressure timeout is
 handed over anyway, as in the software path. When for the frame timeout + 60 s they have neither made room nor
-finished a job, the save has stopped: the hand-over ends there, the user is told what was not handed over, and the run
-ends as an error. The wait for validated bursts at the end of a time point and of the run has no limit of its own.
+kept up with what they were handed (finished as many jobs as the last frame gave them), the save has stopped: the
+hand-over ends there, the user is told what was not handed over, and the run ends as an error. The wait for validated
+bursts at the end of a time point and of the run has no limit of its own.
 """
 
 import time
@@ -41,9 +42,9 @@ def saving_worker(monkeypatch):
     clock = _Clock()
     monkeypatch.setattr(control.core.multi_point_worker, "time", clock)
 
-    def make(*, room, jobs_finished_per_wait=0) -> MultiPointWorker:
-        """A worker whose save jobs are at their limit; `room` says, for each wait, whether they made room, and
-        `jobs_finished_per_wait` how many of their jobs they finished in it."""
+    def make(*, room, jobs_per_frame=1, jobs_finished_per_wait=0, jobs_finished_per_hand_over=0) -> MultiPointWorker:
+        """A worker whose save jobs are at their limit. `room` says, for each wait, whether they made room; the
+        rest, how many jobs a frame gives them and how many they finish in a wait and while a frame is handed over."""
         w = MultiPointWorker.__new__(MultiPointWorker)
         w._log = MagicMock()
         w.callbacks = MagicMock()
@@ -57,7 +58,7 @@ def saving_worker(monkeypatch):
 
         def dispatch_frame(camera_frame, info):
             w.saved.append((info.fov, info.z_index))
-            w.pending_jobs += 1
+            w.pending_jobs += jobs_per_frame - jobs_finished_per_hand_over
 
         w._dispatch_frame = dispatch_frame
         answers = iter(room)
@@ -145,6 +146,31 @@ def test_a_save_that_still_finishes_jobs_is_waited_for_also_when_it_makes_no_roo
 
     assert w.saved == [(fov, z) for fov in (3, 4) for z in range(4)]
     w._abort_due_to_error.assert_not_called()
+
+
+def test_a_job_finished_while_a_frame_was_handed_over_counts_too(saving_worker):
+    """Not only what the save jobs finish during the wait for room: the backlog is compared over the hand-over as
+    well, so a job that ends just then is not missed."""
+    w = saving_worker(room=[False] * 8, jobs_finished_per_hand_over=1)
+    w._burst_dispatcher.submit(_burst(3, 4))
+    w._burst_dispatcher.submit(_burst(4, 4))
+
+    w._drain_validated_bursts()
+
+    assert w.saved == [(fov, z) for fov in (3, 4) for z in range(4)]
+    w._abort_due_to_error.assert_not_called()
+
+
+def test_a_save_that_stopped_is_not_hidden_by_other_jobs_that_still_finish(saving_worker):
+    """Every job runner counts into the one backlog. With two jobs per frame and only one kind still finishing,
+    the backlog grows with every frame: the save has not kept up, whatever else finished."""
+    w = saving_worker(room=[False] * 10, jobs_per_frame=2, jobs_finished_per_wait=1)
+    w._burst_dispatcher.submit(_burst(3, 5))
+
+    w._drain_validated_bursts()
+
+    assert w.saved == [(3, 0), (3, 1)]
+    assert w._abort_due_to_error.called
 
 
 def test_a_run_that_was_not_hardware_sequenced_has_nothing_to_wait_for():
