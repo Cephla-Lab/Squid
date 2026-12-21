@@ -417,6 +417,13 @@ class DefaultCamera(AbstractCamera):
             # Hardware triggers also reach the camera straight from the microcontroller (contrast AF), unseen
             # here, so in that mode a frame that is no longer fresh cannot be told from an earlier trigger's.
             if first_read_after_software_trigger and now - last_trigger_timestamp <= timeout_period_s:
+                # Such a read returns like any other, so this line is its only trace: late reads are counted, and
+                # how late they were is read, from the log.
+                self._log.debug(
+                    f"Late read: the read came {(now - last_trigger_timestamp) * 1000.0:.1f} ms after its software "
+                    f"trigger and took the frame, which was {(now - cached_frame.timestamp) * 1000.0:.1f} ms old "
+                    f"(fresh for {total_exposure_time_ms:.1f} ms)."
+                )
                 return cached_frame
 
         timeout_time_s = time.time() + timeout_period_s
