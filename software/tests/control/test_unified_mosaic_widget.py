@@ -1,3 +1,4 @@
+import logging
 import types
 
 import numpy as np
@@ -5,7 +6,7 @@ import pytest
 
 import control._def
 from qtpy.QtGui import QShowEvent
-from control.core.multi_point_utils import MosaicTileUpdate
+from control.core.multi_point_utils import MosaicTileUpdate, PlateViewInit
 from control.widgets_mosaic import DisplayMode, UnifiedMosaicWidget, blit_tiles_to_canvas
 
 
@@ -241,3 +242,72 @@ def test_a_deferred_tile_refresh_keeps_the_view(mosaic_widget, monkeypatch):
     widget._reset_view_or_defer(widget.resetView)  # the canvas grew
     widget.showEvent(QShowEvent())
     assert resets == ["reset"]
+
+
+def test_a_run_that_drew_nothing_on_the_canvas_saves_no_view_of_it(mosaic_widget, monkeypatch, tmp_path):
+    """Plate View with the last plate scan still on the canvas, then a run that is not a plate scan (a snap, a
+    scan at the current position): its tiles have no place in the plate and are not drawn, so the canvas still
+    shows the earlier run. Saved into the new run's folder, it would file one sample's picture under another."""
+    widget, _ = mosaic_widget
+    monkeypatch.setattr(control._def, "SAVE_DOWNSAMPLED_OVERVIEW", True)
+    saved = []
+    monkeypatch.setattr(widget, "_dispatch_save", saved.append)
+    widget.mode = DisplayMode.PLATE
+    widget.setPlateLayout(
+        PlateViewInit(num_rows=2, num_cols=2, well_slot_shape=(60, 60), fov_grid_shape=(1, 1), well_ids=["A1"])
+    )
+    tile = np.full((100, 100), 200, dtype=np.uint8)
+
+    plate_run, snap = str(tmp_path / "plate run"), str(tmp_path / "snap")
+    widget.set_acquisition_save_target(plate_run)
+    widget.updateTile(_tile_update(tile, 10.0, 10.0, well_origin_mm=(9.9, 9.9), well_id="A1"))
+    widget.save_for_timepoint(0)
+    widget.save_for_timepoint(1)  # a later time point of the same run: its tiles are there
+    assert len(saved) == 2 and all(target.startswith(plate_run) for target in saved)
+
+    widget.set_acquisition_save_target(snap)
+    widget.updateTile(_tile_update(tile, 30.0, 30.0))  # no place in the plate: not drawn
+    widget.save_for_timepoint(0)
+    assert len(saved) == 2, f"the earlier run's canvas was saved for the new run: {saved[2:]}"
+
+
+def test_a_run_drawn_in_full_view_saves_its_view(mosaic_widget, monkeypatch, tmp_path):
+    widget, _ = mosaic_widget
+    monkeypatch.setattr(control._def, "SAVE_DOWNSAMPLED_OVERVIEW", True)
+    saved = []
+    monkeypatch.setattr(widget, "_dispatch_save", saved.append)
+
+    widget.set_acquisition_save_target(str(tmp_path / "snap"))
+    widget.updateTile(_tile_update(np.full((100, 100), 200, dtype=np.uint8), 10.0, 10.0))
+    widget.save_for_timepoint(0)
+    assert len(saved) == 1 and saved[0].startswith(str(tmp_path / "snap"))
+
+
+class _SaveGate:
+    """What set_acquisition_save_target and save_for_timepoint use of the widget, without its napari viewer (which
+    needs OpenGL): the rule of the two tests above, on a machine that cannot draw."""
+
+    def __init__(self):
+        self.layers_initialized = True
+        self._acquisition_save_dir = None
+        self._run_drew_a_tile = False
+        self._log = logging.getLogger("test")
+        self.saved = []
+
+    def _dispatch_save(self, target):
+        self.saved.append(target)
+
+
+def test_the_view_is_saved_only_for_a_run_that_drew_a_tile(monkeypatch, tmp_path):
+    monkeypatch.setattr(control._def, "SAVE_DOWNSAMPLED_OVERVIEW", True)
+    gate = _SaveGate()
+
+    UnifiedMosaicWidget.set_acquisition_save_target(gate, str(tmp_path / "plate run"))
+    gate._run_drew_a_tile = True  # updateTile sets this when it draws a tile
+    UnifiedMosaicWidget.save_for_timepoint(gate, 0)
+    UnifiedMosaicWidget.save_for_timepoint(gate, 1)
+    assert len(gate.saved) == 2
+
+    UnifiedMosaicWidget.set_acquisition_save_target(gate, str(tmp_path / "snap"))  # the next run; none of its tiles yet
+    UnifiedMosaicWidget.save_for_timepoint(gate, 0)
+    assert len(gate.saved) == 2, f"the earlier run's canvas was saved for the new run: {gate.saved[2:]}"
