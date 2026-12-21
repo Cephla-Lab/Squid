@@ -3308,7 +3308,7 @@ def test_flexible_a_typed_region_name_that_cannot_be_used_is_refused_and_the_old
 def test_flexible_a_typed_region_name_is_kept_whole(monkeypatch):
     # The names are in an array of 20 characters: a longer one was cut there, and not in the scan's own list.
     monkeypatch.setattr(control.widgets.QMessageBox, "warning", MagicMock())
-    long_name = "tumor margin, left side, slice 3"
+    long_name = "tumor margin left side slice 3"
     fake, _ = _flexible_table_fake(["R0", "R1"], typed=long_name)
 
     control.widgets.FlexibleMultiPointWidget.cell_was_changed(fake, 1, 3)

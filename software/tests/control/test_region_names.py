@@ -13,18 +13,14 @@ from control.utils import REGION_NAME_MAX_LENGTH, region_name_problem
         "edge 2",
         "ctrl-1",
         "a_b",
-        "10x (left)",
-        "50% DMSO",
-        "A+B",
-        "#3",
-        "v1.2",
-        "day 3, well 4",
+        "10x left",
         "µ-slide",
         "对照",
+        "tumor margin left side slice 3 repeat 2",  # 39 characters: a name may be long
         "x" * REGION_NAME_MAX_LENGTH,
     ],
 )
-def test_a_name_that_can_be_a_folder_is_accepted(name):
+def test_a_name_of_letters_digits_spaces_hyphens_and_underscores_is_accepted(name):
     assert region_name_problem(name, ["R1", "other"]) is None
 
 
@@ -52,9 +48,17 @@ def test_a_name_that_can_be_a_folder_is_accepted(name):
         "con",
         "COM1",
         "lpt9.txt",
+        # a folder could have these names, but only letters, digits, spaces, - and _ are allowed
+        "10x (left)",
+        "50% DMSO",
+        "A+B",
+        "#3",
+        "v1.2",
+        "day 3, well 4",
+        "a[1]",
     ],
 )
-def test_a_name_that_cannot_be_a_folder_on_some_computer_is_refused(name):
+def test_any_other_name_is_refused(name):
     assert region_name_problem(name)
 
 
