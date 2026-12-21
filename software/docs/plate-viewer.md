@@ -17,7 +17,8 @@ With it on, the viewer opens when a run starts that is all of:
 
 **Snap Images** is not handed to the viewer: the run on screen stays.
 
-The first such run starts the viewer. Later runs appear in the same window. The viewer ends when Squid closes. Its window
+The first such run starts the viewer. A later run appears in the same window when that window is on screen;
+a window that is covered or minimised is replaced by a new one in front (below). The viewer ends when Squid closes. Its window
 stays open and then says **Viewer stopped**: what was already loaded can still be looked at, anything else shows
 a message in place of the image. To see the run again, open it from the Gallery tab or the command line (below).
 
@@ -80,6 +81,22 @@ older run, or one saved with `zarr_previews = False`) shows the middle planes on
 pictures are then made from the full planes, which takes longer: on a run with many time points the plate
 fills in over some seconds after the run is opened.
 
+### The window at a new run
+
+When a run starts, or is opened from the Gallery tab, the viewer's window is on screen or it is brought there:
+
+- A window that is on screen (also partly, or on a second monitor) stays where it is and shows the new run.
+- A window that was closed, minimised or fully covered by another window is not on screen. A new window is
+  opened in front, and the old one closes itself. The new window starts with the default zoom and contrast,
+  as any window does at a new run.
+
+The viewer decides this when the run comes, and looks once more about 2.5 s later: a window that was closed
+or covered just before the run came is found then, and a new one is opened. A window closed after that stays
+closed until the next run.
+
+A browser tells a page whether it is on screen; Edge and Chrome on Windows and macOS count a fully covered
+window as not on screen. Where a browser does not (Linux), a covered window stays covered, as before.
+
 ## Try it without a microscope
 
 ```
@@ -98,7 +115,9 @@ The first command writes a run folder with made-up images through Squid's own Za
 - The image shows one FOV at a time. A whole well there needs stitched images in a full-resolution pyramid, which
   Squid does not write; the whole well in the list of FOVs is made of the thumbnails.
 - One run at a time: the window shows the run it was given last.
-- A viewer window that is already open shows the new run but does not come to the front by itself. A window that was closed is opened again at the next run.
+- One window per viewer is the rule for windows that are not looked at: a window that is covered, minimised or
+  a tab in the background leaves the viewer to the window opened in its place (it closes; a browser tab that
+  cannot close itself says so instead). Windows that are both on screen both stay.
 - A plane whose pixels are all zero is shown as not imaged.
 - The viewer needs the run's `acquisition.yaml` (written since the acquisition settings file was introduced).
 - Its log: when Squid starts the viewer, `plate_viewer.log` in the acquisition history folder. A viewer started
@@ -114,5 +133,9 @@ The first command writes a run folder with made-up images through Squid's own Za
 - `server.py` answers the page on 127.0.0.1 only, GET only, and refuses requests that name another host. It
   sends 16-bit values; the page sets the contrast.
 - `launcher.py` is Squid's side: it starts the process and hands it run folders over the process's standard
-  input. When that pipe closes (Squid closed, or crashed), the viewer ends.
+  input. When that pipe closes (Squid closed, or crashed), the viewer ends. On Windows it first lets other
+  programs take the front (`AllowSetForegroundWindow`), so that the window the viewer opens is not held back.
+- The page tells the server when it is not on screen (`hidden=1` with its progress requests). At a new run
+  the viewer opens a window when no page on screen has asked in the last 2.5 s. Pages find each other over a
+  `BroadcastChannel`: one that is not on screen and hears of another stops and closes.
 - Tests: `tests/control/plate_viewer/`; `test_live_run.py` follows a whole simulated acquisition.

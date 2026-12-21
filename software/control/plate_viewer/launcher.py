@@ -56,6 +56,23 @@ def default_log_path() -> str:
     return os.path.join(str(history_dir()), LOG_FILE_NAME)
 
 
+ASFW_ANY = 0xFFFFFFFF  # AllowSetForegroundWindow: every process
+
+
+def allow_window_to_front(platform: str = sys.platform, user32=None) -> bool:
+    """Let another program's window take the front. Windows lets only the program in front do that, and lets
+    it pass the right on. Squid is in front when a run is started or opened from it; the viewer and the browser
+    are not, so without this the window that the viewer opens for a run could only flash in the taskbar.
+    Nothing is needed on other systems. False when Windows refused (Squid was not in front itself)."""
+    if platform != "win32":
+        return True
+    if user32 is None:
+        import ctypes
+
+        user32 = ctypes.windll.user32
+    return bool(user32.AllowSetForegroundWindow(ASFW_ANY))
+
+
 class PlateViewerLauncher:
     def __init__(
         self,
@@ -63,10 +80,12 @@ class PlateViewerLauncher:
         popen: Callable = subprocess.Popen,
         python: str = sys.executable,
         log_path: Optional[str] = None,
+        allow_front: Callable[[], None] = allow_window_to_front,
     ):
         self._popen = popen
         self._python = python
         self._log_path = log_path
+        self._allow_front = allow_front
         self._process = None
         self._lock = threading.Lock()  # for the three below
         self._waiting: Optional[str] = None  # the run to hand over next; a newer one takes its place
@@ -78,6 +97,7 @@ class PlateViewerLauncher:
         or writes to it, so a viewer that is slow to start, or that runs but no longer reads its input (a write
         to a full pipe does not return), cannot hold up the caller. Of several runs that wait, only the newest
         is handed over."""
+        self._allow()  # here and now: Squid is in front at this moment, the hand-off thread may come to it later
         with self._lock:
             if self._closed:
                 return
@@ -93,7 +113,7 @@ class PlateViewerLauncher:
                 if folder is None or self._closed:
                     self._hand_off = None
                     return
-            self.show_run(folder)
+            self._show(folder)
 
     def wait_until_idle(self, timeout: float) -> bool:
         """Wait until no hand-off is under way; False when one still is after timeout seconds."""
@@ -108,6 +128,17 @@ class PlateViewerLauncher:
         """Show the run in folder: in the viewer that is running, or in a new one. False when it could not.
         This waits for the start of the viewer or for the write to it: use show_run_later() where that must
         not hold anything up."""
+        self._allow()  # first: the window that the viewer opens for this run may then take the front
+        return self._show(folder)
+
+    def _allow(self) -> None:
+        try:
+            if self._allow_front() is False:
+                _log.debug("Windows did not let Squid pass the front on: the plate viewer's window may stay behind.")
+        except Exception as e:
+            _log.debug(f"The plate viewer's window may stay behind: {e}")
+
+    def _show(self, folder: str) -> bool:
         try:
             if self._process is not None and self._process.poll() is None:
                 if self._send(folder):

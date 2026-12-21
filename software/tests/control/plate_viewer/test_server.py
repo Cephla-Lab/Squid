@@ -185,13 +185,21 @@ class TestProgress:
         _, later = client.json(f"/api/progress?since={progress['rev']}")
         assert later["changes"] == []
 
-    def test_a_page_that_asks_for_progress_is_seen(self, server, client, run):
+    def test_a_page_on_screen_that_asks_for_progress_is_noted(self, server, client, run):
         server.open_run(str(run))
-        assert server.seconds_since_page_seen() > 1e6
+        assert server.seconds_since_page_shown() > 1e6
 
         client.json("/api/progress?since=0")
 
-        assert server.seconds_since_page_seen() < 5
+        assert server.seconds_since_page_shown() < 5
+
+    def test_a_page_that_is_covered_or_minimised_does_not_count_as_on_screen(self, server, client, run):
+        server.open_run(str(run))
+
+        status, progress = client.json("/api/progress?since=0&hidden=1")
+
+        assert status == 200 and progress["ready"] is True  # it is answered as any other
+        assert server.seconds_since_page_shown() > 1e6
 
     def test_the_end_of_the_run(self, server, client, run, writer):
         (run / "0").mkdir()
