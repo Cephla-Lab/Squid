@@ -287,6 +287,8 @@ class ToupcamCamera(AbstractCamera):
         # it receives a frame.
         self._trigger_sent = False
         self._last_trigger_timestamp = 0
+        # The time of a software trigger, until the next read_camera_frame(): see the late reader there.
+        self._unread_software_trigger_time: Optional[float] = None
 
         # _raw_camera_stream_started keeps track of the ToupcamCamera <-> hardware stream. This should always be running,
         # because it is how we get notified by the camera that new frames are available.  Our _on_frame_callback
@@ -641,6 +643,9 @@ class ToupcamCamera(AbstractCamera):
             self._start_raw_camera_stream()
 
     def stop_streaming(self):
+        # First, not after the SDK has stopped: a trigger that send_trigger() drops while a settings change holds
+        # the stream stopped must not leave its caller's read the frame of the trigger before.
+        self._unread_software_trigger_time = None
         self._camera.Stop()
         self._raw_camera_stream_started = False
         self._trigger_sent = False  # a frame in flight is lost with the stream; don't wait out its timeout
@@ -925,6 +930,9 @@ class ToupcamCamera(AbstractCamera):
             self._hw_trigger_fn(illumination_time)
         elif self.get_acquisition_mode() == CameraAcquisitionMode.SOFTWARE_TRIGGER:
             self._log.debug("Sending software trigger..")
+            # Before the camera gets the trigger: the frame callback runs on the SDK's thread, and the frame of this
+            # trigger must carry a later time than this one (see the late reader in read_camera_frame).
+            self._unread_software_trigger_time = time.time()
             self._camera.Trigger(1)
 
         self._last_trigger_timestamp = time.time()
@@ -1003,8 +1011,31 @@ class ToupcamCamera(AbstractCamera):
     def read_camera_frame(self):
         # TODO(imo): Seems like the timeout should be something passed in, not hard coded.
         timeout_s = (self.get_exposure_time() / 1000) * 1.02 + 4
+
+        # One view of the last software trigger and of the frame for the whole read: a trigger sent from another
+        # thread meanwhile, with its later time, never makes an earlier frame count as just triggered.
+        software_trigger_time = self._unread_software_trigger_time
+        self._unread_software_trigger_time = None
+        cached_frame = self._current_frame
+
+        # The late reader: a caller that was held up after send_trigger() can get here after its frame. In software
+        # trigger mode only send_trigger() makes the camera expose, so that frame is the one the caller asked for,
+        # and no other is coming: waiting for the next frame would time out with the frame in hand. It is taken by
+        # the first read after the trigger only, and only within the time that read would have waited for it.
+        # Hardware triggers also reach the camera straight from the microcontroller (contrast AF), unseen here, so
+        # in that mode a frame that is already here cannot be told from an earlier trigger's: the read waits.
+        # The frame must be later than the trigger, not merely as late: where time.time() counts in coarse steps
+        # (Windows before Python 3.13), the frame from just before a trigger can carry the trigger's own time.
+        if (
+            software_trigger_time is not None
+            and cached_frame
+            and cached_frame.timestamp > software_trigger_time
+            and time.time() - software_trigger_time <= timeout_s
+        ):
+            return cached_frame
+
         timeout_end_time_s = time.time() + timeout_s
-        starting_frame_id = self.get_frame_id()
+        starting_frame_id = cached_frame.frame_id if cached_frame else -1
 
         while time.time() < timeout_end_time_s:
             if self.get_frame_id() != starting_frame_id:
@@ -1073,6 +1104,7 @@ class ToupcamCamera(AbstractCamera):
         else:
             raise ValueError(f"Do not know how to handle {acquisition_mode=}")
         self._camera.put_Option(toupcam.TOUPCAM_OPTION_TRIGGER, trigger_option_value)
+        self._unread_software_trigger_time = None
         self._set_global_reset(acquisition_mode)
 
         if acquisition_mode == CameraAcquisitionMode.HARDWARE_TRIGGER:
