@@ -90,6 +90,10 @@ When a run starts, or is opened from the Gallery tab, the viewer's window is on 
   opened in front, and the old one closes itself. The new window starts with the default zoom and contrast,
   as any window does at a new run.
 
+The viewer decides this when the run comes, and looks once more about 2.5 s later: a window that was closed
+or covered just before the run came is found then, and a new one is opened. A window closed after that stays
+closed until the next run.
+
 A browser tells a page whether it is on screen; Edge and Chrome on Windows and macOS count a fully covered
 window as not on screen. Where a browser does not (Linux), a covered window stays covered, as before.
 

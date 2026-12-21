@@ -277,7 +277,8 @@ async function start() {
   if (retired) return;
   let plan;
   try { plan = await getJson('/api/plan'); }
-  catch (e) { message('The plate viewer is not running.\nStart a run in Squid, or start the viewer again.'); return setTimeout(start, 2000); }
+  catch (e) { if (retired) return; message('The plate viewer is not running.\nStart a run in Squid, or start the viewer again.'); return setTimeout(start, 2000); }
+  if (retired) return;                           // it retired while the plan was on its way: its message stays
   if (!plan.ready) {
     message((plan.message || 'Waiting for a run.') + (plan.folder ? '\n' + plan.folder : ''));
     S.runId = plan.run_id;
