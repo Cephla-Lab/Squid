@@ -278,7 +278,7 @@ class TestPlanProblems:
         with pytest.raises(run_reader.PlanError, match="lists no well or region"):
             run_reader.load_plan(str(run))
 
-    @pytest.mark.parametrize("name", ["../elsewhere", "a/b", "a\\b", "..", ".", "", "a..", "x."])
+    @pytest.mark.parametrize("name", ["../elsewhere", "a/b", "a\\b", "..", ".", "", "a.."])
     def test_a_region_whose_name_cannot_be_a_folder(self, tmp_path, name):
         """The name is a folder name on disk: one that would lead out of the run's folder is refused. In the
         plate's folders Squid splits a name into its letters and the rest, so the rest counts too: a.. would
@@ -288,6 +288,31 @@ class TestPlanProblems:
 
         with pytest.raises(run_reader.PlanError, match="cannot be a folder"):
             run_reader.load_plan(str(run))
+
+    @pytest.mark.parametrize("name", ["sample.left", "x.", "v1.a"])
+    def test_a_name_with_one_dot_is_a_region_like_any_other(self, tmp_path, name):
+        """With one dot the rest of the name is "." in the plate's folders: the letters' own folder, inside the
+        run. Such a name must not stop the whole run from opening."""
+        run = tmp_path / "r"
+        helpers.write_run_yaml(run, {"R0": [(1.0, 1.0)], name: [(2.0, 1.0)]}, scan_section="flexible_scan")
+
+        plan = run_reader.load_plan(str(run))
+
+        assert [w.name for w in plan.wells] == ["R0", name]
+        inside = os.path.normpath(str(run)) + os.sep
+        for by_region in (True, False):
+            assert os.path.normpath(run_reader.fov_dir(plan, by_region, 1, 0)).startswith(inside)
+
+    def test_a_name_with_a_windows_drive_is_refused_on_windows(self, tmp_path):
+        """On Windows a path that starts with a drive (D:sample) takes the place of the folder it is joined to:
+        the viewer would read outside the run's folder. Elsewhere a colon is an ordinary character."""
+        import ntpath
+        import posixpath
+
+        assert run_reader.is_folder_name("D:sample", ntpath) is False
+        assert run_reader.is_folder_name("C:1", ntpath) is False
+        assert run_reader.is_folder_name("D:sample", posixpath) is True
+        assert run_reader.is_folder_name("R0", ntpath) is True and run_reader.is_folder_name("t:1", posixpath) is True
 
     def test_a_run_saved_as_one_array_per_region(self, tmp_path):
         """Squid's 6D option (off by default): zarr/<region>/acquisition.zarr holds every FOV of the region."""

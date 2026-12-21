@@ -178,10 +178,21 @@ def _plate_path(name: str) -> str:
     return "".join(ch for ch in upper if ch.isalpha()) + "/" + "".join(ch for ch in upper if not ch.isalpha())
 
 
+def is_folder_name(name: str, paths=os.path) -> bool:
+    """Whether a region's name is one folder inside the run: not empty, not . or .., without a separator, and
+    on Windows without a drive (D:sample, joined to a folder, takes that folder's place). In the plate's folders
+    Squid splits a name into its letters and the rest (A/1): a rest of .. is refused too (a.. would be A/..);
+    a rest of . is the letters' own folder (sample.left is SAMPLELEFT)."""
+    if not name or name in (".", "..") or any(ch in name for ch in ("/", chr(92), chr(0))):
+        return False
+    if paths.splitdrive(name)[0]:
+        return False
+    return _plate_path(name).split("/")[1] != ".."
+
+
 def _region(region: dict, as_well: bool) -> Well:
     name = str(region.get("name", ""))
-    rest = _plate_path(name).split("/")[1]
-    if not name or name in (".", "..") or rest in (".", "..") or any(ch in name for ch in ("/", chr(92), chr(0))):
+    if not is_folder_name(name):
         raise PlanError(f"The region name {name!r} cannot be a folder's name.")
     try:
         positions = [(float(p[0]), float(p[1])) for p in (region.get("fovs") or [])]
