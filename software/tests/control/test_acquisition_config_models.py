@@ -35,7 +35,7 @@ from control.models.illumination_config import (
     DEFAULT_WAVELENGTH_COLORS,
     IlluminationType,
 )
-from control._def import SpotDetectionMode
+from control._def import SpotDetectionMode, SpotDetector
 
 
 class TestIlluminationChannelConfig:
@@ -726,6 +726,13 @@ class TestLaserAFConfig:
         assert config.min_peak_distance == float(_def.LASER_AF_MIN_PEAK_DISTANCE)
         assert config.spot_spacing == float(_def.LASER_AF_SPOT_SPACING)
         assert config.filter_sigma == _def.LASER_AF_FILTER_SIGMA
+        assert config.spot_detector == SpotDetector.LINE_PROFILE
+        assert config.cc_threshold == float(_def.LASER_AF_CC_THRESHOLD)
+        assert config.cc_min_area == _def.LASER_AF_CC_MIN_AREA
+        assert config.cc_max_area == _def.LASER_AF_CC_MAX_AREA
+        assert config.cc_row_tolerance == float(_def.LASER_AF_CC_ROW_TOLERANCE)
+        assert config.cc_max_aspect_ratio == float(_def.LASER_AF_CC_MAX_ASPECT_RATIO)
+        assert config.cc_filter_sigma == float(_def.LASER_AF_CC_FILTER_SIGMA)
         assert config.initialize_crop_width == _def.LASER_AF_INITIALIZE_CROP_WIDTH
         assert config.initialize_crop_height == _def.LASER_AF_INITIALIZE_CROP_HEIGHT
 
@@ -782,6 +789,97 @@ class TestLaserAFConfig:
     def test_laser_af_config_rejects_a_setting_it_does_not_know(self):
         with pytest.raises(ValidationError):
             LaserAFConfig(displacement_success_window=1.0)
+
+    def test_laser_af_config_detects_by_line_profile_unless_told_otherwise(self):
+        """The connected-components detector is opt-in: a profile from before it has no detector, and keeps its own."""
+        assert LaserAFConfig().spot_detector == SpotDetector.LINE_PROFILE
+        assert LaserAFConfig(spot_detector="connected_components").spot_detector == SpotDetector.CONNECTED_COMPONENTS
+
+    def test_laser_af_config_takes_no_detector_from_the_machine_configuration(self, monkeypatch):
+        """A machine's .ini has defaults for the settings of the detectors, not for which detector. A profile saved
+        before there were two names none: a machine default would change the detector under its reference."""
+        import control._def as _def
+
+        monkeypatch.setattr(_def, "LASER_AF_SPOT_DETECTOR", "connected_components", raising=False)
+        monkeypatch.setattr(_def, "LASER_AF_CC_MAX_AREA", 9000)
+
+        saved_before_there_were_two = LaserAFConfig(x_reference=760.0, has_reference=True)
+
+        assert saved_before_there_were_two.spot_detector == SpotDetector.LINE_PROFILE
+        assert LaserAFConfig().spot_detector == SpotDetector.LINE_PROFILE
+        assert saved_before_there_were_two.cc_max_area == 9000
+
+    def test_laser_af_config_rejects_unknown_detector(self):
+        with pytest.raises(ValidationError):
+            LaserAFConfig(spot_detector="blob")
+
+    def test_laser_af_config_gives_the_line_profile_detector_its_own_settings(self):
+        config = LaserAFConfig(
+            y_window=80,
+            x_window=25,
+            min_peak_width=8.0,
+            min_peak_distance=12.0,
+            min_peak_prominence=0.3,
+            spot_spacing=90.0,
+            filter_sigma=2.0,
+            cc_threshold=40.0,
+            cc_filter_sigma=3.0,
+        )
+
+        expected = {
+            "detector": SpotDetector.LINE_PROFILE,
+            "params": {
+                "y_window": 80,
+                "x_window": 25,
+                "min_peak_width": 8.0,
+                "min_peak_distance": 12.0,
+                "min_peak_prominence": 0.3,
+                "spot_spacing": 90.0,
+            },
+            "filter_sigma": 2.0,
+        }
+        assert config.spot_detection_arguments() == expected
+        # the line profile finds the row of the spot itself, on the crop region or off it
+        assert config.spot_detection_arguments(on_crop_region=False) == expected
+
+    def test_laser_af_config_gives_the_connected_components_detector_its_own_settings(self):
+        config = LaserAFConfig(
+            spot_detector="connected_components",
+            cc_threshold=40.0,
+            cc_min_area=10,
+            cc_max_area=9000,
+            cc_row_tolerance=30.0,
+            cc_max_aspect_ratio=2.0,
+            cc_filter_sigma=3.0,
+            filter_sigma=2.0,
+            y_window=80,
+        )
+
+        assert config.spot_detection_arguments() == {
+            "detector": SpotDetector.CONNECTED_COMPONENTS,
+            "params": {
+                "threshold": 40.0,
+                "min_area": 10,
+                "max_area": 9000,
+                "row_tolerance": 30.0,
+                "max_aspect_ratio": 2.0,
+            },
+            "filter_sigma": 3.0,
+        }
+
+    def test_laser_af_config_does_not_hold_a_spot_to_the_centre_row_off_the_crop_region(self):
+        """Initialize looks for the spot on the whole sensor, where it can be on any row."""
+        config = LaserAFConfig(spot_detector="connected_components", cc_row_tolerance=30.0)
+
+        assert config.spot_detection_arguments(on_crop_region=False)["params"]["row_tolerance"] is None
+        assert config.spot_detection_arguments(on_crop_region=True)["params"]["row_tolerance"] == 30.0
+
+    def test_laser_af_config_filters_the_alignment_crops_only_with_connected_components(self):
+        """With the line profile the check compares the crops as they are, as it did before there were two
+        detectors."""
+        assert LaserAFConfig(filter_sigma=2.0, cc_filter_sigma=3.0).alignment_filter_sigma is None
+        assert LaserAFConfig(spot_detector="connected_components", cc_filter_sigma=3.0).alignment_filter_sigma == 3.0
+        assert LaserAFConfig(spot_detector="connected_components", cc_filter_sigma=0.0).alignment_filter_sigma is None
 
 
 class TestMergeChannelConfigs:
