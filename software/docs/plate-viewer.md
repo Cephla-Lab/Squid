@@ -46,14 +46,14 @@ A run is shown image by image while it goes on only with the default Zarr settin
   `--port N` (default 5075; a free port is taken when it is in use), `--no-browser` (print the address only).
 
 The window is Microsoft Edge or Google Chrome without address bar when one is installed, else a tab of the
-default browser. The address is `http://127.0.0.1:5075/` and is only reachable from the same computer.
+default browser. The address is `http://127.0.0.1:5075/` (another port when 5075 is in use; the viewer's log names it) and is only reachable from the same computer.
 
 ## The window
 
 | Part | What it does |
 |---|---|
 | Top line | Run name, state (Acquiring, Ended, ...), where the run is, planes saved of planes planned |
-| **Follow the run** | Shows each new image as it is saved. On at the start of a run. Picking a well, a FOV or a time point turns it off; the button (or `f`) turns it on again. Moving z while following keeps that z |
+| **Follow the run** | Shows the newest image as it is saved: the next one once the one before it is on screen, so a run that saves faster than the images load skips some, and the last image of the run is always shown. On at the start of a run. Picking a well, a FOV or a time point turns it off; the button (or `f`) turns it on again. Moving z while following keeps that z |
 | Wells (or Regions) | The plate with a thumbnail of every imaged well; for a run that is not a plate, the list of its regions (below). Click a well. Amber border: the well being imaged. In a run with several time points the pictures of the later time points are loaded in the background (as many time points as fit in 200 MB), so the plate changes with the image when the time points are played For a run with z-stacks, **Max projection** / **Middle plane** above the plate (or `m`) chooses what the thumbnails show: each FOV by its brightest values over all z planes, or by its middle z plane. A stack that is still being imaged is shown by its middle plane once that one is saved, and by its newest plane before |
 | FOVs | The selected well's FOVs, as thumbnails. Click one to open it in the image. **Grid** shows them as numbered tiles side by side. **Whole well** puts them at their stage positions, edge to edge, so the well is seen as one picture (FOVs that overlap do so there, the later one on top; nothing is blended or aligned). The page starts with the grid, and with the whole well for a well of more than 5 FOVs along a side, where grid tiles would be too small; a click on the switch holds from then on. FOVs with room between them have the grid only |
 | Channels | Tick to show, range in camera counts (drag the two lines on the histogram or type), **Auto** sets the range from the image on screen |

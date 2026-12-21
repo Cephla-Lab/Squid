@@ -229,7 +229,7 @@ kbd { font: 12px ui-monospace, Consolas, monospace; background: var(--raised); b
 <script>
 'use strict';
 const $ = id => document.getElementById(id);
-const POLL_MS = 500, CACHE_BYTES = 450e6, THUMB_MIN_GAP_MS = 1000, STEPS = [8, 4, 2, 1];
+const POLL_MS = 500, FOLLOW_WAIT_MS = 8000, CACHE_BYTES = 450e6, THUMB_MIN_GAP_MS = 1000, STEPS = [8, 4, 2, 1];
 
 const S = {
   runId: null, plan: null, rev: 0, prog: null, counts: null,
@@ -274,7 +274,7 @@ function message(text) {
 const pages = 'BroadcastChannel' in window ? new BroadcastChannel('plate-viewer') : null;
 let retired = false;
 function retire() {
-  retired = true; clearTimeout(pollTimer); setPlaying(false);
+  retired = true; clearTimeout(pollTimer); setPlaying(false); thumbQueue = [];
   message('The plate viewer is open in another window.\nReload this page to use this one.');
   window.close();
 }
@@ -327,6 +327,7 @@ async function start() {
 }
 
 let pollTimer = 0, firstPoll = true;
+let followedAt = -Infinity;                     // when following last took a new image
 async function poll() {
   clearTimeout(pollTimer);
   let p;
@@ -351,11 +352,19 @@ async function poll() {
     S.follow = p.state !== 'ended';
     if (p.state === 'ended') selectFirstImaged();
   }
-  if (p.state === 'ended' && !wasEnded) S.follow = false;
+  const ending = p.state === 'ended' && !wasEnded;
   if (S.follow && p.newest) {
-    const n = p.newest;
-    S.sel = { t: n.t, well: n.well, fov: n.fov, z: S.zPinned ? S.sel.z : n.z };
+    // One image at a time: the next one is taken when the one before it is on screen (or has not come for long).
+    // Taking each newest at once ended the loading of the one before it, so a run that makes images faster than
+    // they load showed none. The last image of a run is always taken: it may come with the news of the end.
+    const n = p.newest, next = { t: n.t, well: n.well, fov: n.fov, z: S.zPinned ? S.sel.z : n.z };
+    const onScreen = !!S.shownSel && sameSel(S.shownSel, S.sel);
+    if (ending || onScreen || performance.now() - followedAt > FOLLOW_WAIT_MS) {
+      if (!sameSel(next, S.sel)) followedAt = performance.now();
+      S.sel = next;
+    }
   }
+  if (ending) S.follow = false;
   renderAll();
   pollTimer = setTimeout(poll, POLL_MS);
 }
@@ -448,7 +457,7 @@ function buildChannels() {
     row.querySelector('.dot').style.background = c.color; cb.style.accentColor = c.color;
     const ch = { on: true, lo: 0, hi: 65535, set: false, color: hexRgb(c.color), css: c.color, top: 4095, hist: null, bin: 16, cv, loIn, hiIn, row };
     cb.onchange = () => { ch.on = cb.checked; row.classList.toggle('off', !ch.on); if (S.solo >= 0) S.solo = -1; selectionChanged(); contrastChanged(); };
-    const typed = () => { setWindow(ch, +loIn.value, +hiIn.value); };
+    const typed = () => { setWindow(ch, +loIn.value, +hiIn.value); loIn.value = ch.lo; hiIn.value = ch.hi; };
     loIn.onchange = hiIn.onchange = typed;
     row.querySelector('button').onclick = () => { if (ch.hist) { autoWindow(ch); contrastChanged(); } };
     histPointer(ch);
@@ -494,7 +503,9 @@ function drawHist(ch) {
   const cv = ch.cv, dpr = devicePixelRatio || 1, W = Math.max(50, Math.round(cv.clientWidth * dpr)), H = Math.round(34 * dpr);
   if (cv.width !== W || cv.height !== H) { cv.width = W; cv.height = H; }
   const g = cv.getContext('2d'); g.clearRect(0, 0, W, H);
-  ch.loIn.value = ch.lo; ch.hiIn.value = ch.hi;
+  // Not the field that a number is being typed in: this is drawn again with every answer on the progress, twice
+  // a second, and took the digits away.
+  for (const [box, v] of [[ch.loIn, ch.lo], [ch.hiIn, ch.hi]]) if (document.activeElement !== box) box.value = v;
   if (ch.hist) {
     const N = Math.max(1, Math.min(256, Math.round((ch.top + 1) / ch.bin))), bars = new Float64Array(N), per = (ch.top + 1) / N; let most = 0;
     for (let i = 0; i < ch.hist.length; i++) { const n = ch.hist[i]; if (!n) continue; const j = Math.floor(i * ch.bin / per); if (j < N) bars[j] += n; }
@@ -754,6 +765,7 @@ let thumbQueue = [], thumbBusy = 0;
 let thumbPx = 0;                                // the pixels of one FOV's thumbnail, known from the first answer
 function wellSig(t, well) { let s = 0; const w = S.plan.wells[well]; for (let f = 0; f < w.fovs.length; f++) s += S.counts[visitOf(t, flatOf(well, f))]; return s; }
 function wantThumbs(t, well, first) {
+  if (retired) return;                          // this tab has left the run to another window: it asks for nothing more
   const key = t + '|' + well, sig = wellSig(t, well); let e = thumbs.get(key);
   if (!sig || (e && (e.sig === sig || e.loading))) return;
   if (!e) { e = { sig: -1, at: 0 }; thumbs.set(key, e); }
@@ -849,20 +861,23 @@ $('mipOn').onclick = () => setMip(true);
 $('mipOff').onclick = () => setMip(false);
 
 // ---------------------------------------------------------------- plate map
-const P = { cell: 20, gap: 2, left: 18, top: 16 };
+const P = { cell: 20, gap: 2, left: 18, top: 16, ratio: 0 };   // ratio: canvas pixels per page pixel, as laid out
 function layoutPlate() {
   if (S.plan.kind === 'regions') return buildRegions();
   const cv = $('plate'), plan = S.plan, wide = cv.parentElement.clientWidth;
   P.gap = plan.plate.cols > 24 ? 1 : plan.plate.cols > 12 ? 2 : 3;
   P.cell = Math.max(5, Math.min(46, Math.floor((wide - P.left - 2) / plan.plate.cols)));
-  const dpr = devicePixelRatio || 1, W = P.left + P.cell * plan.plate.cols + 2, H = P.top + P.cell * plan.plate.rows + 2;
+  const dpr = P.ratio = devicePixelRatio || 1, W = P.left + P.cell * plan.plate.cols + 2, H = P.top + P.cell * plan.plate.rows + 2;
   cv.style.height = H + 'px'; cv.style.width = W + 'px'; cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr);
 }
 const rowName = i => { let s = ''; i += 1; while (i) { const r = (i - 1) % 26; s = String.fromCharCode(65 + r) + s; i = Math.floor((i - 1) / 26); } return s; };
 function drawPlate() {
   if (S.plan && S.plan.kind === 'regions') return drawRegions();
   const cv = $('plate'), plan = S.plan; if (!plan) return;
-  const g = cv.getContext('2d'), dpr = devicePixelRatio || 1, t = S.sel.t;
+  // The window went to a screen with another scaling, which changes no size on the page: the canvas is sized anew.
+  // Drawn with the new ratio into the old canvas, the wells were not where a click finds them.
+  if (P.ratio !== (devicePixelRatio || 1)) layoutPlate();
+  const g = cv.getContext('2d'), dpr = P.ratio, t = S.sel.t;
   g.setTransform(dpr, 0, 0, dpr, 0, 0); g.clearRect(0, 0, cv.width, cv.height);
   g.font = '11.5px system-ui, "Segoe UI", sans-serif'; g.fillStyle = '#a7b4ba'; g.textBaseline = 'middle';
   const every = P.cell >= 14 ? 1 : P.cell >= 8 ? 2 : 4;
