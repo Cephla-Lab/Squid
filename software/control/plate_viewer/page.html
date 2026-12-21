@@ -622,7 +622,7 @@ function drawNow() {
 }
 function placeMarks() {                         // what lies over the image: the scale bar
   // A round length, 60 to 150 px long. None without a pixel size and without an image.
-  const d = devicePixelRatio || 1, bar = $('scaleBar');
+  const d = canvasRatio(), bar = $('scaleBar');
   const um = S.shown.length > 0 && S.plan ? S.plan.pixel_size_um * d / S.view.scale : 0;   // µm per pixel of the page
   bar.hidden = !(um > 0 && isFinite(um));
   if (bar.hidden) return;
@@ -660,7 +660,10 @@ function resizeCanvas() {
   canvas.width = W; canvas.height = H;
   if (S.view.fit) fitView(); else viewChanged();
 }
-const devXY = e => { const r = canvas.getBoundingClientRect(), d = devicePixelRatio || 1; return [(e.clientX - r.left) * d, (e.clientY - r.top) * d]; };
+// Pixels of the canvas per pixel of the page, as the canvas is now. Not devicePixelRatio: that changes when the
+// window moves to a screen with another scaling, and the canvas keeps its size until the page is laid out again.
+const canvasRatio = () => canvas.width / (canvas.getBoundingClientRect().width || canvas.width);
+const devXY = e => { const r = canvas.getBoundingClientRect(), d = canvasRatio(); return [(e.clientX - r.left) * d, (e.clientY - r.top) * d]; };
 canvas.addEventListener('wheel', e => { e.preventDefault(); const [x, y] = devXY(e); zoomAt(Math.exp(-e.deltaY * (e.ctrlKey ? 0.01 : 0.0015)), x, y); }, { passive: false });
 let dragFrom = null;
 canvas.onpointerdown = e => { dragFrom = [...devXY(e), S.view.cx, S.view.cy]; canvas.setPointerCapture(e.pointerId); canvas.classList.add('drag'); };
