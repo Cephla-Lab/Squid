@@ -742,13 +742,20 @@ function wellPicture(t, well) {                 // a canvas with the well's FOVs
   let pic = wellPics.get(key);
   if (pic) return pic;
   const w = S.plan.wells[well], { height: h, width: tw } = e.head;
-  pic = document.createElement('canvas'); pic.width = tw * w.grid[0]; pic.height = h * w.grid[1];
-  const g = pic.getContext('2d');
-  w.fovs.forEach(([gx, gy], f) => { if (e.head.z[f].some(z => z >= 0)) g.putImageData(fovPicture(e, f), gx * tw, gy * h); });
+  // A FOV's place is as large as its thumbnail, or smaller when the well has many grid lines (FOVs at scattered
+  // positions each make their own): the picture is at most WELL_PIC_MOST px a side, not gigabytes.
+  const cw = Math.max(1, Math.min(tw, Math.floor(WELL_PIC_MOST / w.grid[0]))), chh = Math.max(1, Math.min(h, Math.floor(WELL_PIC_MOST / w.grid[1])));
+  pic = document.createElement('canvas'); pic.width = cw * w.grid[0]; pic.height = chh * w.grid[1];
+  const g = pic.getContext('2d'), one = document.createElement('canvas'); one.width = tw; one.height = h;
+  w.fovs.forEach(([gx, gy], f) => {
+    if (!e.head.z[f].some(z => z >= 0)) return;
+    one.getContext('2d').putImageData(fovPicture(e, f), 0, 0); g.drawImage(one, gx * cw, gy * chh, cw, chh);
+  });
   wellPics.set(key, pic); lastPics.set(well, pic);
   return pic;
 }
 const lastPics = new Map();                     // well -> its newest picture, shown while another time point's is on its way
+const WELL_PIC_MOST = 1024;                     // px: the longest side of a well's picture on the plate map
 function setMip(on) {
   // The other kind of small picture is asked for anew. Until it comes the plate keeps the pictures it shows (lastPics).
   if (on === S.mip) return;
