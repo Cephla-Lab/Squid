@@ -7,20 +7,20 @@ for was there all along. The first read after a software trigger now takes that 
 waited for it. The same rule as DefaultCamera's (tests/squid/test_camera_read_after_software_trigger.py).
 
 Time is a fake clock, so the timeouts cost nothing and the lateness is exact. Only the SDK boundary is faked, and
-the read thread is not started: the tests put a frame where that thread leaves it.
+the read thread is not started: the tests run its read of the newest frame themselves, for one frame at a time.
 """
 
 import contextlib
 import ctypes
 import threading
+import types
 from unittest import mock
 
 import numpy as np
 import pytest
 
 import squid.logging
-from squid.abc import CameraAcquisitionMode, CameraFrame, CameraFrameFormat
-from squid.config import CameraPixelFormat
+from squid.abc import CameraAcquisitionMode
 
 # control/dcamapi4.py loads the vendor library (libdcamapi.so / dcamapi.dll) at import time. Only
 # that load is patched, and only while importing, so the driver module is the real one.
@@ -66,7 +66,9 @@ class _FakeDcam:
             prop.TRIGGERSOURCE: float(_TRIGGER_SOURCE[mode]),
             prop.INTERNAL_LINEINTERVAL: LINE_INTERVAL_S,
             prop.TRIGGERDELAY: 0.0,
+            prop.IMAGE_PIXELTYPE: float(camera_hamamatsu.DCAM_PIXELTYPE.MONO16),
         }
+        self.framestamp = 0  # the camera's stamp of the newest frame; DCAM counts it from 0 at cap_start
         self.during_software_trigger = None  # what happens before cap_firetrigger() returns
         self.during_prop_setvalue = None  # what another thread does while a property is being set
 
@@ -84,6 +86,10 @@ class _FakeDcam:
             self.during_software_trigger()
         return True
 
+    def buf_getframe(self, index):
+        assert index == -1  # the newest frame
+        return types.SimpleNamespace(framestamp=self.framestamp), np.full((2, 2), self.framestamp, dtype=np.uint16)
+
     def _done(self, *args):
         return True
 
@@ -91,6 +97,18 @@ class _FakeDcam:
 
     def lasterr(self):
         return 0
+
+
+class _TriggerSent(threading.Event):
+    """The driver's "a trigger is out" flag, with a hook for what another thread does the moment it is cleared."""
+
+    when_next_cleared = None  # one shot
+
+    def clear(self):
+        super().clear()
+        other_thread, self.when_next_cleared = self.when_next_cleared, None
+        if other_thread is not None:
+            other_thread()
 
 
 @pytest.fixture
@@ -110,12 +128,14 @@ def _camera(mode: CameraAcquisitionMode):
     cam._capture_lock = threading.Lock()
     cam._frame_lock = threading.Lock()
     cam._current_frame = None
+    cam._current_frame_received = None
+    cam._process_raw_frame = lambda raw_frame: raw_frame
     cam._frame_id_base = 1
     cam._last_frame_number = -1
     cam._exposure_time_ms = EXPOSURE_MS
     cam._last_trigger_timestamp = 0
     cam._unread_software_trigger_time = None
-    cam._trigger_sent = threading.Event()
+    cam._trigger_sent = _TriggerSent()
     cam._is_streaming = threading.Event()
     cam._is_streaming.set()
     cam._read_thread_running = threading.Event()
@@ -126,18 +146,16 @@ def _camera(mode: CameraAcquisitionMode):
     return cam
 
 
-def _deliver_frame(cam, clock, frame_id):
-    """What the read thread leaves behind for a frame."""
-    cam._trigger_sent.clear()
-    with cam._frame_lock:
-        cam._current_frame = CameraFrame(
-            frame_id=frame_id,
-            timestamp=clock.time(),
-            frame=np.full((2, 2), frame_id, dtype=np.uint16),
-            frame_format=CameraFrameFormat.RAW,
-            frame_pixel_format=CameraPixelFormat.MONO16,
-        )
-    return cam._current_frame
+def _deliver_frame(cam, clock, frame_id, while_the_driver_has_it=None):
+    """One frame through the driver's own read of the newest frame, as its read thread does it at a wake-up: DCAM
+    hands over the frame with the camera's stamp, the driver does the rest. `while_the_driver_has_it` is what another
+    thread does from the moment the driver takes the camera as ready for the next trigger, the frame still to be
+    processed and published. The same id a second time is DCAM handing over the same frame again."""
+    cam._camera.framestamp = frame_id - cam._frame_id_base
+    cam._trigger_sent.when_next_cleared = while_the_driver_has_it
+    frame = cam._read_newest_frame()
+    assert frame is not None and frame.frame_id == frame_id, "the driver did not publish this frame"
+    return frame
 
 
 def test_a_reader_that_is_late_still_gets_the_frame_of_its_software_trigger(clock):
@@ -303,3 +321,119 @@ def test_a_trigger_dropped_during_an_exposure_change_is_not_given_the_frame_of_t
 
     assert fired == [], "the second trigger never reached the camera"
     assert reads == [None]
+
+
+def test_a_frame_that_a_waiting_read_returned_is_not_handed_to_the_next_read_as_well(clock):
+    """A read is already waiting when another thread sends the trigger, and returns that trigger's frame. The claim
+    of the trigger on its frame ends there: left in place, it would give the same image to the next read too."""
+    cam = _camera(CameraAcquisitionMode.SOFTWARE_TRIGGER)
+    delivered = []
+
+    def another_thread_triggers_and_the_frame_arrives():
+        cam.send_trigger()
+        clock.sleep(FRAME_ARRIVES_AFTER_S)
+        delivered.append(_deliver_frame(cam, clock, frame_id=1))
+
+    clock.during_next_time_call = another_thread_triggers_and_the_frame_arrives  # inside the read, as its wait begins
+    assert cam.read_camera_frame() is delivered[0]
+    clock.sleep(0.030)
+
+    assert cam.read_camera_frame() is None, "no new trigger: the frame already read is not handed out again"
+
+
+def test_a_frame_the_driver_had_in_hand_when_the_trigger_was_sent_is_not_the_frame_of_that_trigger(clock):
+    """The driver takes the camera as ready for the next trigger as soon as a frame has come in, before that frame is
+    processed and published. A trigger sent in between is earlier than the time the frame carries, and the frame is
+    not its frame: it came in before. A late reader of the new trigger must not be given it."""
+    cam = _camera(CameraAcquisitionMode.SOFTWARE_TRIGGER)
+    sent_at = []
+
+    def another_thread_sends_the_next_trigger():
+        clock.sleep(0.001)
+        cam.send_trigger()
+        sent_at.append(clock.now)
+        clock.sleep(0.002)  # the rest of the processing
+
+    cam.send_trigger()
+    clock.sleep(FRAME_ARRIVES_AFTER_S)
+    frame_before = _deliver_frame(cam, clock, frame_id=1, while_the_driver_has_it=another_thread_sends_the_next_trigger)
+    assert frame_before.timestamp > sent_at[0], "the case under test: published after the next trigger was sent"
+    clock.sleep(0.030)  # the reader of the new trigger is held up; its frame has not come
+
+    assert cam.read_camera_frame() is None, "a timeout, not the frame of the trigger before"
+
+
+def test_a_waiting_read_that_returns_the_frame_of_the_trigger_before_leaves_the_new_trigger_its_claim(clock):
+    """As above, with a read already waiting for the earlier frame. That read returns it, and it is not the frame of
+    the new trigger: the new trigger keeps its claim, so that its own reader, held up, still gets its frame."""
+    cam = _camera(CameraAcquisitionMode.SOFTWARE_TRIGGER)
+    delivered = []
+
+    def another_thread_sends_the_next_trigger():
+        clock.sleep(0.001)
+        cam.send_trigger()
+        clock.sleep(0.002)  # the rest of the processing
+
+    def another_thread_triggers_and_the_frame_arrives():
+        cam.send_trigger()
+        clock.sleep(FRAME_ARRIVES_AFTER_S)
+        delivered.append(
+            _deliver_frame(cam, clock, frame_id=1, while_the_driver_has_it=another_thread_sends_the_next_trigger)
+        )
+
+    clock.during_next_time_call = another_thread_triggers_and_the_frame_arrives  # inside the read, as its wait begins
+    assert cam.read_camera_frame() is delivered[0]
+    clock.sleep(FRAME_ARRIVES_AFTER_S)
+    frame_of_the_new_trigger = _deliver_frame(cam, clock, frame_id=2)
+    clock.sleep(0.030)  # the reader of the new trigger is held up until after its frame is in
+
+    assert cam.read_camera_frame() is frame_of_the_new_trigger
+
+
+def test_a_time_of_receipt_kept_for_another_frame_says_nothing_about_the_frame_in_hand(clock):
+    """The driver keeps the time a frame came in together with the id of that frame, and writes both with the frame.
+    Should the record ever name another frame, the frame in hand is not known to be later than the trigger: the read
+    waits for the next frame, as it always did."""
+    cam = _camera(CameraAcquisitionMode.SOFTWARE_TRIGGER)
+    frame = _deliver_frame(cam, clock, frame_id=1)
+    clock.sleep(0.001)
+
+    cam.send_trigger()
+    clock.sleep(FRAME_ARRIVES_AFTER_S)
+    cam._current_frame_received = (frame.frame_id + 1, clock.now)  # of the next frame, later than the trigger
+    clock.sleep(0.030)
+
+    assert cam.read_camera_frame() is None
+
+
+def test_a_frame_read_a_second_time_is_not_taken_for_the_frame_of_a_trigger_sent_in_between(clock):
+    """The read thread takes the newest frame at every wake-up, and DCAM can hand over the same frame twice (see
+    _read_newest_frame). The second time it is published with a new time. A trigger sent in between is earlier than
+    that time, and the frame is not its frame: it came in before."""
+    cam = _camera(CameraAcquisitionMode.SOFTWARE_TRIGGER)
+    cam.send_trigger()
+    clock.sleep(FRAME_ARRIVES_AFTER_S)
+    _deliver_frame(cam, clock, frame_id=1)
+    clock.sleep(0.001)
+
+    cam.send_trigger()
+    sent_at = clock.now
+    clock.sleep(0.001)
+    the_same_frame_again = _deliver_frame(cam, clock, frame_id=1)
+    assert the_same_frame_again.timestamp > sent_at, "the case under test: published again after the new trigger"
+    clock.sleep(0.030)  # the reader of the new trigger is held up; its frame has not come
+
+    assert cam.read_camera_frame() is None, "a timeout, not the frame of the trigger before"
+
+
+def test_a_frame_read_a_second_time_is_still_the_frame_of_its_own_trigger(clock):
+    """A frame that DCAM hands over twice keeps the time it first came in, and with it its place after its trigger."""
+    cam = _camera(CameraAcquisitionMode.SOFTWARE_TRIGGER)
+    cam.send_trigger()
+    clock.sleep(FRAME_ARRIVES_AFTER_S)
+    _deliver_frame(cam, clock, frame_id=1)
+    clock.sleep(0.001)
+    the_same_frame_again = _deliver_frame(cam, clock, frame_id=1)
+    clock.sleep(0.030)  # the caller is held up until after its frame is in
+
+    assert cam.read_camera_frame() is the_same_frame_again

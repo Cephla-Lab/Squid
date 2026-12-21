@@ -101,6 +101,9 @@ class HamamatsuCamera(AbstractCamera):
         self._last_trigger_timestamp = 0
         # The time of a software trigger, until the next read_camera_frame(): see the late reader there.
         self._unread_software_trigger_time: Optional[float] = None
+        # (frame id, time) of the moment the current frame came in from the SDK, written with the frame. Not
+        # CameraFrame.timestamp, which is taken when the frame is published, after its processing.
+        self._current_frame_received: Optional[Tuple[int, float]] = None
         self._trigger_sent = threading.Event()
 
         camera, capabilities = HamamatsuCamera._open(index=0)
@@ -149,6 +152,11 @@ class HamamatsuCamera(AbstractCamera):
         DCAM counts the stamp from 0 at every cap_start; _frame_id_base keeps ids increasing across
         restarts, and the very first id is still 1.
         """
+        # When the frame came in, as near as this driver knows it: the wake-up of the read thread. Before the camera
+        # is taken as ready for the next trigger, and before the frame is processed (see the late reader in
+        # read_camera_frame). A frame that lands between here and the read below gets a time that is too early: its
+        # late reader then waits for the next frame, as every read did before.
+        received_time = time.time()
         # Finish publishing an in-flight frame before a restart can rebase its IDs.
         with self._capture_lock:
             # The dcam driver handles setting the correct width and height, so we can use the
@@ -172,6 +180,10 @@ class HamamatsuCamera(AbstractCamera):
                     frame_pixel_format=self.get_pixel_format(),
                 )
 
+                # The same frame read a second time (same id, see the docstring) keeps the time it first came in:
+                # it is not later than a trigger sent since.
+                if self._current_frame is None or self._current_frame.frame_id != camera_frame.frame_id:
+                    self._current_frame_received = (camera_frame.frame_id, received_time)
                 self._current_frame = camera_frame
             return camera_frame
 
@@ -481,8 +493,7 @@ class HamamatsuCamera(AbstractCamera):
         # thread meanwhile, with its later time, never makes an earlier frame count as just triggered.
         software_trigger_time = self._unread_software_trigger_time
         self._unread_software_trigger_time = None
-        with self._frame_lock:
-            cached_frame = self._current_frame
+        cached_frame, cached_frame_received_time = self._current_frame_and_its_received_time()
         timeout_s = (1.04 * self.get_total_frame_time() + 1000) / 1000.0
 
         # The late reader: a caller that was held up after send_trigger() can get here after its frame. In software
@@ -491,12 +502,14 @@ class HamamatsuCamera(AbstractCamera):
         # the first read after the trigger only, and only within the time that read would have waited for it.
         # Hardware triggers also reach the camera straight from the microcontroller (contrast AF), unseen here, so
         # in that mode a frame that is already here cannot be told from an earlier trigger's: the read waits.
-        # The frame must be later than the trigger, not merely as late: where time.time() counts in coarse steps
-        # (Windows before Python 3.13), the frame from just before a trigger can carry the trigger's own time.
+        # The frame must have come in later than the trigger was sent, not merely as late: where time.time() counts
+        # in coarse steps (Windows before Python 3.13), the frame from just before a trigger can carry the trigger's
+        # own time. It is judged by the time it came in, not by the time in the frame: that one is taken after the
+        # processing, when the next trigger can already be out.
         if (
             software_trigger_time is not None
-            and cached_frame
-            and cached_frame.timestamp > software_trigger_time
+            and cached_frame_received_time is not None
+            and cached_frame_received_time > software_trigger_time
             and time.time() - software_trigger_time <= timeout_s
         ):
             return cached_frame
@@ -511,8 +524,31 @@ class HamamatsuCamera(AbstractCamera):
                 return None
             time.sleep(0.001)
 
+        frame, frame_received_time = self._current_frame_and_its_received_time()
+        # A software trigger sent from another thread while this read waited still has its claim, and this is its
+        # frame if it came in later than that trigger: the claim ends here, or the next read would be given the same
+        # frame once more. The claim of a trigger sent after the frame came in stays. No lock around the check and
+        # the clearing, because send_trigger() must never wait for a read: a trigger sent between the two loses its
+        # claim, and a late read after it waits for the next frame, as every read did before. It is never given a
+        # wrong frame.
+        unread_software_trigger_time = self._unread_software_trigger_time
+        if (
+            unread_software_trigger_time is not None
+            and frame_received_time is not None
+            and frame_received_time > unread_software_trigger_time
+        ):
+            self._unread_software_trigger_time = None
+        return frame
+
+    def _current_frame_and_its_received_time(self) -> Tuple[Optional[CameraFrame], Optional[float]]:
+        """The current frame and the time it came in from the SDK, as one view. No time when the record is of
+        another frame: such a frame is not known to be later than any trigger."""
         with self._frame_lock:
-            return self._current_frame
+            frame = self._current_frame
+            received = self._current_frame_received
+        if frame is None or received is None or received[0] != frame.frame_id:
+            return frame, None
+        return frame, received[1]
 
     def get_frame_id(self) -> int:
         with self._frame_lock:
@@ -585,7 +621,7 @@ class HamamatsuCamera(AbstractCamera):
             self._hw_trigger_fn(illumination_time)
         elif self.get_acquisition_mode() == CameraAcquisitionMode.SOFTWARE_TRIGGER:
             # Before the camera gets the trigger: the read thread runs beside this one, and the frame of this
-            # trigger must carry a later time than this one (see the late reader in read_camera_frame).
+            # trigger must come in at a later time than this one (see the late reader in read_camera_frame).
             self._unread_software_trigger_time = time.time()
             if not self._camera.cap_firetrigger():
                 raise CameraError(f"Failed to send software trigger: {self._last_dcam_error_string()}")
