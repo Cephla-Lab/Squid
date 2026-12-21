@@ -61,18 +61,33 @@ def _driver_against_a_fake_sdk():
 
 
 class _Clock:
+    """The driver module's `time`: the computer's clock (time(), which can be set back) and the clock that only runs
+    forward (perf_counter()). sleep() moves both on."""
+
     def __init__(self):
         self.now = 1000.0
-        self.during_next_time_call = None  # one shot: what another thread does while the caller reads the clock
+        self.forward_only = 50.0
+        self.during_next_time_call = None  # one shot: what another thread does while the caller reads a clock
 
-    def time(self):
+    def _let_the_other_thread_run(self):
         other_thread, self.during_next_time_call = self.during_next_time_call, None
         if other_thread is not None:
             other_thread()
+
+    def time(self):
+        self._let_the_other_thread_run()
         return self.now
+
+    def perf_counter(self):
+        self._let_the_other_thread_run()
+        return self.forward_only
 
     def sleep(self, seconds):
         self.now += seconds
+        self.forward_only += seconds
+
+    def set_back(self, seconds):
+        self.now -= seconds
 
 
 class _FakeSdkCamera:
@@ -251,12 +266,12 @@ def test_a_reader_never_gets_a_frame_from_before_its_software_trigger(clock):
 
 
 def test_a_frame_with_the_time_of_the_trigger_is_not_taken_for_the_frame_of_that_trigger(clock):
-    """Where time.time() counts in coarse steps (Windows before Python 3.13), the frame that came just before a
-    trigger carries the trigger's own time. It is a frame from before the trigger all the same."""
+    """The frame must have come in later than the trigger was sent. One that came in at the trigger's own time, to
+    the last digit of the clock, is not later: it is taken for a frame from before the trigger."""
     cam = _camera(CameraAcquisitionMode.SOFTWARE_TRIGGER)
     _deliver_frame(cam, clock, frame_id=1)
 
-    cam.send_trigger()  # within the same step of the clock
+    cam.send_trigger()  # at the same reading of the clock
     clock.sleep(0.030)
 
     assert cam.read_camera_frame() is None
@@ -383,7 +398,24 @@ def test_a_time_of_receipt_kept_for_another_frame_says_nothing_about_the_frame_i
 
     cam.send_trigger()
     clock.sleep(FRAME_ARRIVES_AFTER_S)
-    cam._current_frame_received = (frame.frame_id + 1, clock.now)  # of the next frame, later than the trigger
+    cam._current_frame_received = (frame.frame_id + 1, clock.forward_only)  # of the next frame, after the trigger
     clock.sleep(0.030)
 
     assert cam.read_camera_frame() is None
+
+
+def test_a_clock_set_back_does_not_make_the_frame_before_count_as_later_than_the_trigger(clock):
+    """The computer's clock can be set back at any moment (a time sync). On that clock the frame from before a trigger
+    would then count as later than the trigger, and a read right after the trigger would return it at once instead
+    of waiting for its own frame. Trigger and frame are compared on a clock that only runs forward."""
+    cam = _camera(CameraAcquisitionMode.SOFTWARE_TRIGGER)
+    cam.send_trigger()
+    clock.sleep(FRAME_ARRIVES_AFTER_S)
+    _deliver_frame(cam, clock, frame_id=1)
+    clock.sleep(0.5)
+    clock.set_back(2.0)
+
+    cam.send_trigger()
+    clock.sleep(0.005)  # the reader is not even late; the frame of this trigger has not come
+
+    assert cam.read_camera_frame() is None, "a timeout, not the frame of the trigger before"
