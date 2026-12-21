@@ -99,6 +99,8 @@ class HamamatsuCamera(AbstractCamera):
         # The number (from 0 at cap_start) of the newest frame delivered in this capture; see _frame_number().
         self._last_frame_number = -1
         self._last_trigger_timestamp = 0
+        # The time of a software trigger, until the next read_camera_frame(): see the late reader there.
+        self._unread_software_trigger_time: Optional[float] = None
         self._trigger_sent = threading.Event()
 
         camera, capabilities = HamamatsuCamera._open(index=0)
@@ -230,6 +232,9 @@ class HamamatsuCamera(AbstractCamera):
         # send_trigger drops triggers while this is held; the lock is reentrant, so
         # callers that already hold it (set_sensor_mode, set_region_of_interest) are fine.
         with self._trigger_lock:
+            # First: a trigger that send_trigger() drops while this lock is held, with the stream running, must not
+            # leave its caller's read the frame of the trigger before (see the late reader in read_camera_frame).
+            self._unread_software_trigger_time = None
             camera_exposure_time_s = exposure_time_ms / 1000.0
             if self.get_acquisition_mode() == CameraAcquisitionMode.HARDWARE_TRIGGER:
                 strobe_time_ms = self.get_strobe_time()
@@ -444,6 +449,8 @@ class HamamatsuCamera(AbstractCamera):
         # Clear the flag before tearing down capture so get_ready_for_trigger()
         # reports not-ready for the whole teardown, not just after it.
         self._is_streaming.clear()
+        # Every settings change that restarts the stream, a change of acquisition mode included, comes through here.
+        self._unread_software_trigger_time = None
         success = True
         with self._capture_lock:
             if not self._camera.cap_stop():
@@ -470,8 +477,31 @@ class HamamatsuCamera(AbstractCamera):
             self._log.error("Fatal camera error: read thread not running!")
             return None
 
-        starting_id = self.get_frame_id()
+        # One view of the last software trigger and of the frame for the whole read: a trigger sent from another
+        # thread meanwhile, with its later time, never makes an earlier frame count as just triggered.
+        software_trigger_time = self._unread_software_trigger_time
+        self._unread_software_trigger_time = None
+        with self._frame_lock:
+            cached_frame = self._current_frame
         timeout_s = (1.04 * self.get_total_frame_time() + 1000) / 1000.0
+
+        # The late reader: a caller that was held up after send_trigger() can get here after its frame. In software
+        # trigger mode only send_trigger() makes the camera expose, so that frame is the one the caller asked for,
+        # and no other is coming: waiting for the next frame would time out with the frame in hand. It is taken by
+        # the first read after the trigger only, and only within the time that read would have waited for it.
+        # Hardware triggers also reach the camera straight from the microcontroller (contrast AF), unseen here, so
+        # in that mode a frame that is already here cannot be told from an earlier trigger's: the read waits.
+        # The frame must be later than the trigger, not merely as late: where time.time() counts in coarse steps
+        # (Windows before Python 3.13), the frame from just before a trigger can carry the trigger's own time.
+        if (
+            software_trigger_time is not None
+            and cached_frame
+            and cached_frame.timestamp > software_trigger_time
+            and time.time() - software_trigger_time <= timeout_s
+        ):
+            return cached_frame
+
+        starting_id = cached_frame.frame_id if cached_frame else -1
         timeout_time_s = time.time() + timeout_s
         while self.get_frame_id() == starting_id:
             if time.time() > timeout_time_s:
@@ -554,6 +584,9 @@ class HamamatsuCamera(AbstractCamera):
         if self.get_acquisition_mode() == CameraAcquisitionMode.HARDWARE_TRIGGER:
             self._hw_trigger_fn(illumination_time)
         elif self.get_acquisition_mode() == CameraAcquisitionMode.SOFTWARE_TRIGGER:
+            # Before the camera gets the trigger: the read thread runs beside this one, and the frame of this
+            # trigger must carry a later time than this one (see the late reader in read_camera_frame).
+            self._unread_software_trigger_time = time.time()
             if not self._camera.cap_firetrigger():
                 raise CameraError(f"Failed to send software trigger: {self._last_dcam_error_string()}")
 
