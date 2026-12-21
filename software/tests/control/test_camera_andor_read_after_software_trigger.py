@@ -497,3 +497,24 @@ def test_a_read_that_began_just_past_its_time_limit_gets_a_timeout(clock):
     clock.sleep(1.040 - FRAME_ARRIVES_AFTER_S)  # held up for a little over the read timeout of this camera, 1.021 s
 
     assert cam.read_camera_frame() is None
+
+
+def test_two_reads_under_way_at_once_are_not_both_given_the_frame_of_one_trigger(clock):
+    """Two threads read the camera. The first read has taken note of the trigger when the second begins: the second
+    is not the first read after the trigger, and waits for the next frame. A read takes the claim away at its start
+    for this, not only when it returns the frame."""
+    cam = _camera(CameraAcquisitionMode.SOFTWARE_TRIGGER)
+    cam.send_trigger()
+    clock.sleep(FRAME_ARRIVES_AFTER_S)
+    triggered_frame = _deliver_frame(cam, clock, frame_id=1)
+    clock.sleep(0.030)  # the reader is held up until after its frame is in
+    given_to_the_second_read = []
+
+    def another_thread_reads():
+        given_to_the_second_read.append(cam.read_camera_frame())
+
+    # inside the first read, after it has taken note of the trigger
+    _at_the_next_call_of(cam, "_current_frame_and_its_received_time", another_thread_reads)
+    assert cam.read_camera_frame() is triggered_frame
+
+    assert given_to_the_second_read == [None], "one image, one read: the second read waited for the next frame"
