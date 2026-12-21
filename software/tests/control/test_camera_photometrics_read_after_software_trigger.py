@@ -173,9 +173,12 @@ def _deliver_frame(cam, clock, frame_id, while_the_driver_has_it=None):
         cam._read_thread_keep_running.clear()  # this frame, then the loop ends
         return {"pixel_data": np.full((2, 2), frame_id, dtype=np.uint16)}, 0.0, 0
 
+    clocks_at_publication = []
+
     def process(raw_frame):
         if while_the_driver_has_it is not None:
             while_the_driver_has_it()
+        clocks_at_publication.append((clock.now, clock.forward_only))  # no time passes from here to publication
         return raw_frame
 
     cam._camera.poll_frame = frame_from_the_sdk
@@ -185,7 +188,8 @@ def _deliver_frame(cam, clock, frame_id, while_the_driver_has_it=None):
     cam._read_thread_running.set()  # the loop marks its thread as ended on its way out; the camera's goes on
     frame = cam._current_frame
     assert frame is not None and frame.frame_id == frame_id, "the read loop did not publish this frame"
-    clock.sleep(frame.timestamp - clock.now)  # back: the loop's pause after a frame is the read thread's own
+    # The loop's pause after a frame is the read thread's own: none of the caller's time has passed.
+    clock.now, clock.forward_only = clocks_at_publication[0]
     return frame
 
 
