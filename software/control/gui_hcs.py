@@ -2104,7 +2104,7 @@ class HighContentScreeningGui(QMainWindow):
         """Show a starting plate run in the plate viewer (a separate process; started on its first run)."""
         if self._plate_viewer_launcher is None:
             self._plate_viewer_launcher = PlateViewerLauncher()
-        self._plate_viewer_launcher.show_run(folder)
+        self._plate_viewer_launcher.show_run_later(folder)  # never waits: this is the window's thread
 
     def _on_acquisition_save_target(self, save_target):
         """Route the controller's per-run save dir to the unified widget."""

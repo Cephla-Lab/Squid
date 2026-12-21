@@ -309,3 +309,76 @@ class TestAllowFront:
 
         launcher.allow_window_to_front(platform="darwin", user32=User32)
         launcher.allow_window_to_front(platform="linux", user32=User32)
+
+
+class TestHandOffThatDoesNotWait:
+    """show_run_later() is what Squid calls when an acquisition starts, from its window's thread. It must return
+    at once, whatever the viewer does: a start that takes long, or a viewer that runs but no longer reads."""
+
+    def test_it_returns_while_the_viewer_is_still_being_started(self, tmp_path):
+        import threading
+
+        release, calls = threading.Event(), []
+
+        def slow_popen(argv, **kw):
+            release.wait(5)
+            calls.append(argv)
+            return FakeProcess()
+
+        viewer = launcher.PlateViewerLauncher(popen=slow_popen, python="/env/python", log_path=str(tmp_path / "v.log"))
+
+        began = time.monotonic()
+        viewer.show_run_later("/data/run_1")
+        waited = time.monotonic() - began
+
+        release.set()
+        assert waited < 1.0
+        assert viewer.wait_until_idle(5) and calls[0][-1] == "/data/run_1"
+
+    def test_of_the_runs_that_wait_only_the_newest_is_handed_over(self, tmp_path):
+        import threading
+
+        release, processes = threading.Event(), []
+
+        def slow_popen(argv, **kw):
+            release.wait(5)
+            processes.append((argv, FakeProcess()))
+            return processes[-1][1]
+
+        viewer = launcher.PlateViewerLauncher(popen=slow_popen, python="/env/python", log_path=str(tmp_path / "v.log"))
+
+        viewer.show_run_later("/data/run_1")  # the start of the viewer for it is held up
+        time.sleep(0.2)
+        viewer.show_run_later("/data/run_2")
+        viewer.show_run_later("/data/run_3")
+        release.set()
+
+        assert viewer.wait_until_idle(5)
+        assert len(processes) == 1 and processes[0][0][-1] == "/data/run_1"
+        assert processes[0][1].stdin.getvalue() == b"/data/run_3\n"
+
+    def test_a_viewer_that_does_not_read_holds_up_neither_the_caller_nor_the_close(self, viewer, popen):
+        import threading
+
+        viewer.show_run("/data/run_1")
+        process, release, closed_input = popen.processes[0], threading.Event(), []
+        process.stdin.write = lambda data: release.wait(5)  # the pipe is full: the write does not return
+        process.stdin.close = lambda: closed_input.append(1)  # (a real close would wait for that write)
+
+        began = time.monotonic()
+        viewer.show_run_later("/data/run_2")
+        viewer.show_run_later("/data/run_3")
+        time.sleep(0.2)
+        viewer.close()
+        waited = time.monotonic() - began
+
+        release.set()
+        assert waited < 1.5
+        assert process.terminated and not closed_input
+
+    def test_a_failure_in_the_background_is_not_raised_anywhere(self, viewer, popen):
+        popen.error = OSError("no such python")
+
+        viewer.show_run_later("/data/run_1")
+
+        assert viewer.wait_until_idle(5)
