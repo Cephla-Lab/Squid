@@ -253,7 +253,14 @@ class MultiPointWorker:
         # mosaic/plate refactor (see plan 2026-03-14-unified-mosaic-plate-view.md
         # R2/R7); the scan-mode detection survives because the widget still
         # needs the plate layout.
-        is_select_wells = acquisition_parameters.xy_mode == "Select Wells"
+        # The scan mode is what the wellplate tab was left at: a snap (region "current") and a run of the flexible
+        # tab keep it, and their regions need not be wells. A name that is not letters then digits has no column
+        # for the plate's folders (plate.ome.zarr/<row>/<column>): saved there, every image of the run was lost.
+        is_select_wells = (
+            acquisition_parameters.xy_mode == "Select Wells"
+            and len(self.scan_region_names) > 0
+            and all(utils.looks_like_well_id(name) for name in self.scan_region_names)
+        )
         is_loaded_wells = acquisition_parameters.xy_mode == "Load Coordinates" and self._is_well_based_acquisition()
         self._is_plate_based_scan = is_select_wells or is_loaded_wells
         self._plate_num_rows = acquisition_parameters.plate_num_rows

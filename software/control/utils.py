@@ -783,6 +783,19 @@ class TimingManager:
         return self.get_timer(name).get_intervals()
 
 
+_WELL_ID_SHAPE = re.compile(r"[A-Za-z]+[0-9]+")
+
+
+def looks_like_well_id(name) -> bool:
+    """Whether name is letters followed by digits, as a well's name is (A1, AA12).
+
+    Only such a name has the row and the column that the plate's folders need
+    (plate.ome.zarr/<row>/<column>): parse_well_id() splits any name, and gives an empty column for
+    "current" (a snap) or for a region named by hand.
+    """
+    return _WELL_ID_SHAPE.fullmatch(str(name)) is not None
+
+
 def parse_well_id(well_id: str) -> Tuple[str, str]:
     """Parse well ID to (row_letter, col_number) strings.
 
