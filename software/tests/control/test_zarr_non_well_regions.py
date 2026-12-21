@@ -64,7 +64,8 @@ def image_files(run_folder: Path) -> List[str]:
 
 def run_at_select_wells(monkeypatch, *, regions: Optional[Sequence[str]], widget_type: str = "wellplate"):
     """A run saved as Zarr with the scan mode at Select Wells: one FOV, one channel, one plane per region.
-    regions None is a snap (Snap Images). Returns (the regions of the images handed to saving, the run's folder)."""
+    regions None is a snap (Snap Images). Returns (the regions of the images handed to saving, the run's folder,
+    the plate layouts sent to the mosaic view)."""
     monkeypatch.setattr(control._def, "FILE_SAVING_OPTION", control._def.FileSavingOption.ZARR_V3)
     monkeypatch.setattr(control._def, "MERGE_CHANNELS", False)
     monkeypatch.setattr(squid.config._camera_config, "crop_width", 512)
@@ -72,10 +73,11 @@ def run_at_select_wells(monkeypatch, *, regions: Optional[Sequence[str]], widget
     with fresh_save_process():
         scope = control.microscope.Microscope.build_from_global_config(True)
         try:
-            finished, handed = threading.Event(), []
+            finished, handed, layouts = threading.Event(), [], []
             callbacks = dataclasses.replace(
                 NoOpCallbacks,
                 signal_new_image=lambda frame, info: handed.append(str(info.region_id)),
+                signal_plate_view_init=layouts.append,
                 signal_acquisition_finished=finished.set,
             )
             mpc = ts.get_test_multi_point_controller(microscope=scope, callbacks=callbacks)
@@ -104,18 +106,18 @@ def run_at_select_wells(monkeypatch, *, regions: Optional[Sequence[str]], widget
             mpc.thread.join(30)
         finally:
             scope.close()
-    return handed, Path(base_path) / "run"
+    return handed, Path(base_path) / "run", layouts
 
 
 def test_a_snap_is_saved(monkeypatch):
-    handed, run = run_at_select_wells(monkeypatch, regions=None)
+    handed, run, _ = run_at_select_wells(monkeypatch, regions=None)
 
     assert handed == ["current"]
     assert image_files(run) == ["zarr/current/fov_0.ome.zarr/0/c/0/0/0/0/0"]
 
 
 def test_a_flexible_run_with_regions_named_by_hand_is_saved(monkeypatch):
-    handed, run = run_at_select_wells(monkeypatch, regions=("tumor", "edge"), widget_type="flexible")
+    handed, run, _ = run_at_select_wells(monkeypatch, regions=("tumor", "edge"), widget_type="flexible")
 
     assert sorted(handed) == ["edge", "tumor"]
     assert image_files(run) == [
@@ -132,7 +134,17 @@ def test_a_flexible_run_with_regions_named_by_hand_is_saved(monkeypatch):
     ],
 )
 def test_regions_named_like_wells_stay_in_the_plates_folders(monkeypatch, regions, folders):
-    handed, run = run_at_select_wells(monkeypatch, regions=regions)
+    handed, run, _ = run_at_select_wells(monkeypatch, regions=regions)
 
     assert sorted(handed) == sorted(regions)
     assert image_files(run) == [f"{folder}/0/0/c/0/0/0/0/0" for folder in folders]
+
+
+@pytest.mark.parametrize("regions", [None, ("tumor", "edge"), ("A1", "B2")])
+def test_the_mosaic_view_gets_the_plate_layout_as_before(monkeypatch, regions):
+    """Only where the Zarr files go follows the names. The mosaic view is told the plate layout at Select Wells
+    whatever the regions are called, as it was: Squid's window gives every tile of such a run a place in it."""
+    _, _, layouts = run_at_select_wells(monkeypatch, regions=regions)
+
+    assert len(layouts) == 1
+    assert sorted(layouts[0].well_ids) == sorted(regions or ["current"])
