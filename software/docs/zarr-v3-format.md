@@ -115,7 +115,8 @@ averaging) and two small files per z-stack.
 - None in 6D mode, for images that are not 8-bit or 16-bit, or with a side under 8 pixels.
 - What they cost a run, in the save process: the 8 x 8 averages of every plane (about 4 ms for a 2084 x 2084
   frame, 17 ms for 5472 x 3648) and one small file per preview. A preview file is written without waiting for
-  the disk to confirm it (the images do wait): one lost in a power cut is made again from its plane by a reader.
+  the disk to confirm it (the images do wait): for one lost in a power cut a reader falls back on the planes.
+  The plate viewer then shows that stack by its middle plane, also where the max projection was asked for.
 - To turn them off: `zarr_previews = False` under `[GENERAL]` in the configuration `.ini`. The output is then
   `0` only.
 

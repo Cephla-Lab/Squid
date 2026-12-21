@@ -542,7 +542,7 @@ class ZarrWriter:
             name: {
                 "driver": "zarr3",
                 # Written without waiting for the disk to confirm (TensorStore's file_io_sync, on for the images): a
-                # preview lost in a power cut is made again from its plane by a reader, and the wait would be a
+                # preview lost in a power cut is replaced by a plane in a reader, and the wait would be a
                 # second flush for every plane of a run without z-stacks.
                 "kvstore": {"driver": "file", "path": os.path.join(group, name), "file_io_sync": False},
                 "metadata": {
