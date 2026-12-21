@@ -4,7 +4,7 @@ GET /                      the page
 GET /api/plan              the open run's plan, or {"ready": false, "message": ...}
 GET /api/progress?since=N  what the scan has found; the visits whose count changed after revision N
 GET /api/plane?...         one plane as 16-bit values, whole or averaged down, with its histogram
-GET /api/thumbs?...        small pictures of every FOV of a well at a time point
+GET /api/thumbs?...        thumbnails of every FOV of a well at a time point
 
 Every request must name this server in its Host header (127.0.0.1 or localhost, this port), so a page of
 another site that resolves its own name to 127.0.0.1 (DNS rebinding) is refused. Only GET is answered and no
@@ -40,12 +40,12 @@ LOCAL_HOSTS = ("127.0.0.1", "localhost")
 STEPS = (1, 2, 4, 8)
 THUMB_SIZE = 64
 MAX_THUMBS = 8000
-# The full frames behind a well's small pictures are read several at a time (one after another, a well of
+# The full frames behind a well's thumbnails are read several at a time (one after another, a well of
 # 13 FOVs and 5 channels took over a second). No more at a time than this, and than fit in this much memory.
 READ_TOGETHER_MAX = 16
 READ_TOGETHER_BYTES = 128e6
 # A run can hold previews (Squid writes the middle z plane and the max over z of every stack 8 times smaller):
-# the small pictures are then made from those, up to this many at a time (and no more than fit in the same memory).
+# the thumbnails are then made from those, up to this many at a time (and no more than fit in the same memory).
 PREVIEW_READ_TOGETHER = 256
 MIP = -1  # in the place of z in the key of a kept picture: the stack's max projection
 PAGE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "page.html")
@@ -231,7 +231,7 @@ class RunSession:
         return (layout.height // step) * (layout.width // step) * np.dtype(layout.dtype).itemsize
 
     def _mips_of(self, stacks: List[Stack], layout: run_reader.ArrayLayout) -> Dict[Stack, np.ndarray]:
-        """The small pictures of these stacks' max projections: none for a stack that has none."""
+        """The thumbnails of these stacks' max projections: none for a stack that has none."""
         keys = [(*stack, MIP) for stack in stacks]
         found = self._kept(keys)
         found.update(
@@ -245,7 +245,7 @@ class RunSession:
         return {key[:4]: thumb for key, thumb in found.items()}
 
     def _thumbs_of(self, planes: List[Plane], layout: run_reader.ArrayLayout) -> Dict[Plane, np.ndarray]:
-        """The small pictures of these planes (none for a plane that cannot be read). The ones not kept from an
+        """The thumbnails of these planes (none for a plane that cannot be read). The ones not kept from an
         earlier call are made from the middle planes' previews where the run has them, and from the full frames
         for the rest: the same picture either way. Both are read several at a time."""
         step = layout.preview_step or 1
