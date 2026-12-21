@@ -16,13 +16,15 @@ _log = squid.logging.get_logger(__name__)
 # The library's run ends early by making the rig safe; what it could not switch off it appends to the run's message
 # (fluidics.experiment_worker._end_early). The runner shows that part as an unsafe hold, never as "made safe".
 UNSAFE_PREFIX = "Making the rig safe failed: "
+UNSAID = "a make_safe step failed without saying why"  # the library joins str(e), which can be ""
 
 
 def safe_failures(message: Optional[str]) -> List[str]:
     """The library's make_safe failures named in a run's end message ([] when it names none)."""
     if not message or UNSAFE_PREFIX not in message:
         return []
-    return [part.strip() for part in message.split(UNSAFE_PREFIX, 1)[1].split("; ") if part.strip()]
+    named = [part.strip() for part in message.split(UNSAFE_PREFIX, 1)[1].split("; ") if part.strip()]
+    return named or [UNSAID]
 
 
 class LibraryTicket:

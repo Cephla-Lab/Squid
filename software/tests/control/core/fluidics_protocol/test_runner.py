@@ -319,9 +319,10 @@ def test_a_hold_is_answered_once(tmp_path):
     runner._set_state = slow_set_state
     runner.start()
     assert _held(runner)
-    runner.hold_action(HoldAction.RESTART, restore_tec=True)
-    with pytest.raises(RuntimeError):
-        runner.hold_action(HoldAction.END)  # a second answer: refused, never replaces the first
+    with runner._lock:  # the runner cannot take the first answer before the second one comes
+        runner.hold_action(HoldAction.RESTART, restore_tec=True)
+        with pytest.raises(RuntimeError, match="already answered"):
+            runner.hold_action(HoldAction.END)  # a second answer: refused, never replaces the first
     gate.set()
     assert runner.wait(10) and runner.outcome == "finished" and fluidics.restored == [tec]
 
@@ -368,6 +369,18 @@ def test_a_hold_records_a_make_safe_that_raised(tmp_path):
     runner.start()
     assert _held(runner)
     assert runner.hold.safe_failures == ["port closed"]
+    runner.hold_action(HoldAction.END)
+    assert runner.wait(10)
+
+
+def test_a_make_safe_failure_with_no_text_is_named_by_its_kind(tmp_path):
+    imaging = FakeImagingPort(script=["error"])
+    fluidics = FakeFluidicsPort()
+    fluidics.make_safe = lambda: [TimeoutError()]
+    runner, fluidics, imaging, run_dir = _runner(tmp_path, fluidics=fluidics, imaging=imaging)
+    runner.start()
+    assert _held(runner)
+    assert runner.hold.safe_failures == ["TimeoutError"]
     runner.hold_action(HoldAction.END)
     assert runner.wait(10)
 

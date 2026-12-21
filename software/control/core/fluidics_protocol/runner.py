@@ -656,9 +656,9 @@ class ProtocolRunner:
     def _make_safe(self) -> List[str]:
         """Make the fluidics system safe; returns what failed (the library reports failures, or the call raises)."""
         try:
-            failures = [str(e) for e in (self._fluidics.make_safe() or [])]
+            failures = [str(e) or type(e).__name__ for e in (self._fluidics.make_safe() or [])]
         except Exception as e:
-            failures = [str(e)]
+            failures = [str(e) or type(e).__name__]
         for failure in failures:
             self._log.warning(f"Error making the fluidics system safe: {failure}")
         return failures
