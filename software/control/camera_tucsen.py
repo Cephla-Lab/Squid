@@ -502,6 +502,8 @@ class TucsenCamera(AbstractCamera):
             and cached_frame_received_time > software_trigger_time
             and time.perf_counter() - software_trigger_time <= timeout_s
         ):
+            # The frame can be that of a trigger sent from another thread since this read began as well.
+            self._end_claim_on_frame_received_at(cached_frame_received_time)
             return cached_frame
 
         starting_id = cached_frame.frame_id if cached_frame else -1
@@ -515,12 +517,18 @@ class TucsenCamera(AbstractCamera):
             time.sleep(0.001)
 
         frame, frame_received_time = self._current_frame_and_its_received_time()
-        # A software trigger sent from another thread while this read waited still has its claim, and this is its
-        # frame if it came in later than that trigger: the claim ends here, or the next read would be given the same
-        # frame once more. The claim of a trigger sent after the frame came in stays. No lock around the check and
-        # the clearing, because send_trigger() must never wait for a read: a trigger sent between the two loses its
-        # claim, and a late read after it waits for the next frame, as every read did before. It is never given a
-        # wrong frame.
+        self._end_claim_on_frame_received_at(frame_received_time)
+        return frame
+
+    def _end_claim_on_frame_received_at(self, frame_received_time: Optional[float]) -> None:
+        """For a read that is about to return a frame: ends the claim of a software trigger on that frame. A trigger
+        sent from another thread during the read (while it waited, or between its look at the last trigger and its
+        look at the frame) still has its claim, and the frame is that trigger's if it came in later than the trigger:
+        the claim ends here, or the next read would be given the same frame once more. The claim of a trigger sent
+        after the frame came in stays."""
+        # No lock around the check and the clearing, because send_trigger() must never wait for a read: a trigger
+        # sent between the two loses its claim, and a late read after it waits for the next frame, as every read did
+        # before. It is never given a wrong frame.
         unread_software_trigger_time = self._unread_software_trigger_time
         if (
             unread_software_trigger_time is not None
@@ -528,7 +536,6 @@ class TucsenCamera(AbstractCamera):
             and frame_received_time > unread_software_trigger_time
         ):
             self._unread_software_trigger_time = None
-        return frame
 
     def _current_frame_and_its_received_time(self) -> Tuple[Optional[CameraFrame], Optional[float]]:
         """The current frame and the time it came in from the SDK, as one view. No time when the record is of

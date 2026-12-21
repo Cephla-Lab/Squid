@@ -187,6 +187,21 @@ def _deliver_frame(cam, clock, frame_id, while_the_driver_has_it=None):
     return frame
 
 
+def _at_the_next_call_of(cam, method_name, other_thread):
+    """What another thread does while a read is at one of its steps: `other_thread` runs at the camera's next call of
+    `method_name`, before the driver's own method. For the steps of a read that read no clock. Set on this camera
+    object only."""
+    drivers_own = getattr(cam, method_name)
+    waiting = [other_thread]
+
+    def method(*args, **kwargs):
+        if waiting:
+            waiting.pop()()
+        return drivers_own(*args, **kwargs)
+
+    setattr(cam, method_name, method)
+
+
 def test_a_reader_that_is_late_still_gets_the_frame_of_its_software_trigger(clock):
     cam = _camera(CameraAcquisitionMode.SOFTWARE_TRIGGER)
     _deliver_frame(cam, clock, frame_id=1)  # an earlier capture
@@ -419,3 +434,47 @@ def test_a_clock_set_back_does_not_make_the_frame_before_count_as_later_than_the
     clock.sleep(0.005)  # the reader is not even late; the frame of this trigger has not come
 
     assert cam.read_camera_frame() is None, "a timeout, not the frame of the trigger before"
+
+
+def test_a_frame_that_came_in_as_a_late_read_began_is_not_handed_to_the_next_read_as_well(clock):
+    """A late read has taken note of its trigger, and before it looks at the frame in hand another thread sends the
+    next trigger and that trigger's frame comes in. The read returns that frame: the newest, and the only one left.
+    The claim of the new trigger on it ends there: left in place, it would give the same image to the next read too."""
+    cam = _camera(CameraAcquisitionMode.SOFTWARE_TRIGGER)
+    cam.send_trigger()
+    clock.sleep(FRAME_ARRIVES_AFTER_S)
+    _deliver_frame(cam, clock, frame_id=1)
+    clock.sleep(0.030)  # the reader is held up until after its frame is in
+    delivered = []
+
+    def another_thread_triggers_and_the_frame_arrives():
+        cam.send_trigger()
+        clock.sleep(FRAME_ARRIVES_AFTER_S)
+        delivered.append(_deliver_frame(cam, clock, frame_id=2))
+
+    # inside the read, between its look at the last trigger and its look at the frame
+    _at_the_next_call_of(cam, "_current_frame_and_its_received_time", another_thread_triggers_and_the_frame_arrives)
+    assert cam.read_camera_frame() is delivered[0]
+    clock.sleep(0.030)
+
+    assert cam.read_camera_frame() is None, "no new trigger: the frame already read is not handed out again"
+
+
+def test_a_late_read_leaves_its_claim_to_a_trigger_sent_after_the_frame_it_returns_came_in(clock):
+    """As above, but the frame of the new trigger has not come when the read looks: the read returns the frame of its
+    own trigger, which came in before the new trigger was sent. The new trigger keeps its claim, so that its own
+    reader, held up, still gets its frame."""
+    cam = _camera(CameraAcquisitionMode.SOFTWARE_TRIGGER)
+    cam.send_trigger()
+    clock.sleep(FRAME_ARRIVES_AFTER_S)
+    triggered_frame = _deliver_frame(cam, clock, frame_id=1)
+    clock.sleep(0.030)  # the reader is held up until after its frame is in
+
+    # inside the read, between its look at the last trigger and its look at the frame
+    _at_the_next_call_of(cam, "_current_frame_and_its_received_time", cam.send_trigger)
+    assert cam.read_camera_frame() is triggered_frame
+    clock.sleep(FRAME_ARRIVES_AFTER_S)
+    frame_of_the_new_trigger = _deliver_frame(cam, clock, frame_id=2)
+    clock.sleep(0.030)  # the reader of the new trigger is held up until after its frame is in
+
+    assert cam.read_camera_frame() is frame_of_the_new_trigger
