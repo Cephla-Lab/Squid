@@ -105,6 +105,8 @@ class AndorCamera(AbstractCamera):
         self._frame_lock = threading.Lock()
         self._current_frame: Optional[CameraFrame] = None
         self._last_trigger_timestamp = 0
+        # The time of a software trigger, until the next read_camera_frame(): see the late reader there.
+        self._unread_software_trigger_time: Optional[float] = None
         self._trigger_sent = threading.Event()
 
         camera, capabilities = AndorCamera._open(index=0)
@@ -464,6 +466,8 @@ class AndorCamera(AbstractCamera):
         # reports not-ready for the whole teardown, not just after it. A failed
         # AcquisitionStop is retried by close() (_acquisition_started stays set).
         self._is_streaming.clear()
+        # Every settings change that restarts the stream, a change of acquisition mode included, comes through here.
+        self._unread_software_trigger_time = None
         if self._stop_capture():
             self._log.info("Andor camera stopped streaming")
         self._trigger_sent.clear()
@@ -480,8 +484,31 @@ class AndorCamera(AbstractCamera):
             self._log.error("Fatal camera error: read thread not running!")
             return None
 
-        starting_id = self.get_frame_id()
+        # One view of the last software trigger and of the frame for the whole read: a trigger sent from another
+        # thread meanwhile, with its later time, never makes an earlier frame count as just triggered.
+        software_trigger_time = self._unread_software_trigger_time
+        self._unread_software_trigger_time = None
+        with self._frame_lock:
+            cached_frame = self._current_frame
         timeout_s = (1.04 * self.get_total_frame_time() + 1000) / 1000.0
+
+        # The late reader: a caller that was held up after send_trigger() can get here after its frame. In software
+        # trigger mode only send_trigger() makes the camera expose, so that frame is the one the caller asked for,
+        # and no other is coming: waiting for the next frame would time out with the frame in hand. It is taken by
+        # the first read after the trigger only, and only within the time that read would have waited for it.
+        # Hardware triggers also reach the camera straight from the microcontroller (contrast AF), unseen here, so
+        # in that mode a frame that is already here cannot be told from an earlier trigger's: the read waits.
+        # The frame must be later than the trigger, not merely as late: where time.time() counts in coarse steps
+        # (Windows before Python 3.13), the frame from just before a trigger can carry the trigger's own time.
+        if (
+            software_trigger_time is not None
+            and cached_frame
+            and cached_frame.timestamp > software_trigger_time
+            and time.time() - software_trigger_time <= timeout_s
+        ):
+            return cached_frame
+
+        starting_id = cached_frame.frame_id if cached_frame else -1
         timeout_time_s = time.time() + timeout_s
 
         while self.get_frame_id() == starting_id:
@@ -565,6 +592,9 @@ class AndorCamera(AbstractCamera):
         if self.get_acquisition_mode() == CameraAcquisitionMode.HARDWARE_TRIGGER:
             self._hw_trigger_fn(illumination_time)
         elif self.get_acquisition_mode() == CameraAcquisitionMode.SOFTWARE_TRIGGER:
+            # Before the camera gets the trigger: the read thread runs beside this one, and the frame of this
+            # trigger must carry a later time than this one (see the late reader in read_camera_frame).
+            self._unread_software_trigger_time = time.time()
             try:
                 self._camera.SoftwareTrigger()
                 self._last_trigger_timestamp = time.time()
