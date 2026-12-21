@@ -8196,6 +8196,14 @@ class FlexibleMultiPointWidget(AcquisitionYAMLDropMixin, _ApplyChannelOffsetMixi
         No dialogs, no start_new_experiment, no run - the Start button and the fluidics protocol's
         "Apply current settings" share this. Returns None, or a reason nothing further should happen.
         """
+        # A region's name becomes a folder or the start of file names. Typed names are checked in the table
+        # (cell_was_changed); a list file or an acquisition.yaml brings names that were not, so check all here.
+        names = [str(name) for name in self.location_ids]
+        for i, name in enumerate(names):
+            problem = utils.region_name_problem(name, names[:i])
+            if problem:
+                return f"Region {i + 1} is named '{name}'. {problem} Rename it in the list of regions."
+
         # No Set Z-range in this tab: locations keep their own z, the stack is dz & Nz from the current z
         # (Hongquan, 2026-10-31). A piezo range left by the Wellplate tab must not leak into this run.
         z = self.stage.get_pos().z_mm
@@ -8332,7 +8340,12 @@ class FlexibleMultiPointWidget(AcquisitionYAMLDropMixin, _ApplyChannelOffsetMixi
         x = pos.x_mm
         y = pos.y_mm
         z = pos.z_mm
-        region_id = f"R{len(self.location_ids)}"
+        # R<count of regions> is still in use after an earlier region was removed (R0 removed, R1 R2 left: R2)
+        taken = {str(name).casefold() for name in self.location_ids}
+        number = len(self.location_ids)
+        while f"r{number}" in taken:
+            number += 1
+        region_id = f"R{number}"
 
         # Check for duplicates using rounded values for comparison
         if not np.any(np.all(self.location_list[:, :2] == [round(x, 3), round(y, 3)], axis=1)):
@@ -8505,6 +8518,17 @@ class FlexibleMultiPointWidget(AcquisitionYAMLDropMixin, _ApplyChannelOffsetMixi
         # Get region ID
         region_id = self.location_ids[row]
 
+        if column > 2:  # the name: refuse one that cannot be used, before anything of the region is touched
+            cell = self.table_location_list.item(row, column)
+            others = [str(name) for i, name in enumerate(self.location_ids) if i != row]
+            problem = utils.region_name_problem(cell.text(), others)
+            if problem:
+                self.table_location_list.blockSignals(True)
+                cell.setText(str(region_id))  # the old name back
+                self.table_location_list.blockSignals(False)
+                QMessageBox.warning(self, "Region name", problem)
+                return
+
         # Clear all FOVs for this region
         if region_id in self.scanCoordinates.region_fov_coordinates.keys():
             self.navigationViewer.deregister_fovs_from_image(self.scanCoordinates.region_fov_coordinates[region_id])
@@ -8545,7 +8569,11 @@ class FlexibleMultiPointWidget(AcquisitionYAMLDropMixin, _ApplyChannelOffsetMixi
             self.scanCoordinates.region_centers[region_id][2] = z
         else:  # ID changed
             new_id = val_edit
-            self.location_ids[row] = new_id
+            # Not self.location_ids[row] = new_id: the array has a fixed width (20 characters at first) and cut a
+            # longer name to it, while the scan coordinates got the whole name.
+            names = self.location_ids.tolist()
+            names[row] = new_id
+            self.location_ids = np.array(names, dtype=str)
             self.scanCoordinates.rename_region(region_id, new_id)
 
         # Update UI

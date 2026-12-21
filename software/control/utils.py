@@ -19,7 +19,7 @@ from scipy.ndimage import label, gaussian_filter
 from scipy import signal
 from skimage.registration import phase_cross_correlation
 import os
-from typing import Optional, Tuple, List, Callable
+from typing import Optional, Tuple, List, Callable, Iterable
 
 from control._def import (
     LASER_AF_Y_WINDOW,
@@ -866,6 +866,42 @@ def build_hcs_zarr_fov_path(base_path: str, well_id: str, fov: int) -> str:
     """
     row_letter, col_num = parse_well_id(well_id)
     return os.path.join(base_path, "plate.ome.zarr", row_letter, col_num, str(fov))
+
+
+REGION_NAME_MAX_LENGTH = 64
+_NOT_IN_A_FOLDER_NAME = '<>:"/\\|?*'  # not allowed in a file or folder name on Windows; / nowhere
+_WINDOWS_DEVICE_NAMES = frozenset(
+    ["CON", "PRN", "AUX", "NUL"] + [f"COM{i}" for i in range(1, 10)] + [f"LPT{i}" for i in range(1, 10)]
+)
+
+
+def region_name_problem(name: str, other_names: Iterable[str] = ()) -> Optional[str]:
+    """Why a region cannot have this name, in one sentence, or None when it can.
+
+    A region's name becomes a folder (zarr/{name}/fov_{n}.ome.zarr) and the start of every file name of the TIFF
+    formats, and a run made on one computer is read on another. So the name must be one folder name on Windows,
+    macOS and Linux, and no other region may have it: with only the capitals different (edge, EDGE) the two are
+    one folder on Windows and macOS, and the second region's images replace the first's.
+    """
+    if not name.strip():
+        return "A region needs a name."
+    if len(name) > REGION_NAME_MAX_LENGTH:
+        return f"A region name can have at most {REGION_NAME_MAX_LENGTH} characters."
+    if name != name.strip():
+        return "A region name cannot start or end with a space."
+    if name.endswith("."):
+        return "A region name cannot end with a dot."
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in name):
+        return "A region name cannot contain a tab or another control character."
+    not_allowed = [ch for ch in _NOT_IN_A_FOLDER_NAME if ch in name]
+    if not_allowed:
+        return f"A region name cannot contain {' '.join(not_allowed)}"
+    if name.split(".")[0].upper() in _WINDOWS_DEVICE_NAMES:
+        return f"{name} cannot be a folder's name on Windows."
+    for other in other_names:
+        if str(other).casefold() == name.casefold():
+            return f"Another region is already named {other}."
+    return None
 
 
 def build_per_fov_zarr_path(base_path: str, region_id: str, fov: int) -> str:

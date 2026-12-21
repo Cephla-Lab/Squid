@@ -3235,7 +3235,95 @@ def _flexible_ui_fake(z_stacking_config="FROM CENTER"):
         multipointController=MagicMock(),
         stage=stage,
         _log=MagicMock(),
+        location_ids=np.array(["R0", "R1"]),
     )
+
+
+def test_flexible_start_is_refused_when_a_region_name_cannot_be_a_folder():
+    # Names also come from a list file or an acquisition.yaml, so the start is where every one is checked.
+    fake = _flexible_ui_fake()
+    fake.location_ids = np.array(["R0", "1:10"])
+
+    problem = control.widgets.FlexibleMultiPointWidget.configure_controller_from_ui(fake)
+
+    assert problem and "1:10" in problem
+    assert fake.multipointController.method_calls == []  # refused before anything is handed on
+
+
+def test_flexible_start_is_refused_when_two_regions_share_a_name():
+    fake = _flexible_ui_fake()
+    fake.location_ids = np.array(["edge", "R1", "EDGE"])
+
+    problem = control.widgets.FlexibleMultiPointWidget.configure_controller_from_ui(fake)
+
+    assert problem and "EDGE" in problem and "edge" in problem
+    assert fake.multipointController.method_calls == []
+
+
+def _flexible_table_fake(ids, typed=""):
+    """The flexible tab's list of regions, with `typed` in the cell that was edited."""
+    cell = MagicMock()
+    cell.text.return_value = typed
+    table = MagicMock()
+    table.item.return_value = cell
+    table.rowCount.return_value = len(ids)
+    scan_coordinates = MagicMock()
+    scan_coordinates.region_fov_coordinates = {name: [] for name in ids}
+    stage = MagicMock()
+    stage.get_pos.return_value = SimpleNamespace(x_mm=50.0, y_mm=60.0, z_mm=1.0)
+    fake = SimpleNamespace(
+        location_ids=np.array(ids, dtype="<U20"),
+        location_list=np.array([[float(i), float(i), 0.0] for i in range(len(ids))]).reshape(len(ids), 3),
+        scanCoordinates=scan_coordinates,
+        navigationViewer=MagicMock(),
+        table_location_list=table,
+        dropdown_location_list=MagicMock(),
+        go_to=MagicMock(),
+        stage=stage,
+        use_overlap=True,
+        entry_NX=MagicMock(),
+        entry_NY=MagicMock(),
+        entry_overlap=MagicMock(),
+        _log=MagicMock(),
+    )
+    return fake, cell
+
+
+@pytest.mark.parametrize("typed", ["1:10", "a/b", "", "r0"])  # r0: another region is named R0
+def test_flexible_a_typed_region_name_that_cannot_be_used_is_refused_and_the_old_one_put_back(monkeypatch, typed):
+    warning = MagicMock()
+    monkeypatch.setattr(control.widgets.QMessageBox, "warning", warning)
+    fake, cell = _flexible_table_fake(["R0", "R1"], typed=typed)
+
+    control.widgets.FlexibleMultiPointWidget.cell_was_changed(fake, 1, 3)
+
+    assert list(fake.location_ids) == ["R0", "R1"]
+    cell.setText.assert_called_once_with("R1")
+    warning.assert_called_once()
+    # nothing of the region is touched
+    fake.scanCoordinates.rename_region.assert_not_called()
+    fake.navigationViewer.deregister_fovs_from_image.assert_not_called()
+
+
+def test_flexible_a_typed_region_name_is_kept_whole(monkeypatch):
+    # The names are in an array of 20 characters: a longer one was cut there, and not in the scan's own list.
+    monkeypatch.setattr(control.widgets.QMessageBox, "warning", MagicMock())
+    long_name = "tumor margin, left side, slice 3"
+    fake, _ = _flexible_table_fake(["R0", "R1"], typed=long_name)
+
+    control.widgets.FlexibleMultiPointWidget.cell_was_changed(fake, 1, 3)
+
+    assert list(fake.location_ids) == ["R0", long_name]
+    fake.scanCoordinates.rename_region.assert_called_once_with("R1", long_name)
+
+
+def test_flexible_a_new_region_never_gets_a_name_that_is_in_use():
+    # R0 was removed: the count of regions is 2, and R2 is taken
+    fake, _ = _flexible_table_fake(["R1", "R2"])
+
+    control.widgets.FlexibleMultiPointWidget.add_location(fake)
+
+    assert list(fake.location_ids) == ["R1", "R2", "R3"]
 
 
 @pytest.mark.parametrize("z_stacking_config", ["FROM BOTTOM", "FROM CENTER"])
