@@ -328,7 +328,9 @@ function renderTexts() {
   $('title').textContent = `${w.name} · FOV ${s.fov + 1} of ${w.fovs.length}`;
   const b = $('badge'), n = S.counts[visitOf(s.t, flatOf(s.well, s.fov))];
   b.className = st === 'now' ? 'now' : st === 'imaged' ? 'imaged' : '';
-  b.textContent = st === 'now' ? 'Newest image' : st === 'imaged' ? 'Imaged' : st === 'part' ? `${n} of ${ppv()} planes` : 'Planned';
+  // 'now' is the FOV being imaged; its newest plane is one z of it, and another z may be on screen
+  b.textContent = st === 'now' ? (S.prog.newest.z === s.z ? 'Newest image' : 'Imaging now')
+    : st === 'imaged' ? 'Imaged' : st === 'part' ? `${n} of ${ppv()} planes` : 'Planned';
   $('frameNote').textContent = S.frame ? `${S.frame.width} × ${S.frame.height} px` + (plan.pixel_size_um ? ` · ${+plan.pixel_size_um.toFixed(3)} µm per px` : '') : '';
   $('zSlider').value = s.z + 1; $('tSlider').value = s.t + 1;
   $('zText').textContent = `${s.z + 1}/${plan.nz}` + (plan.nz > 1 && plan.dz_um ? ` · ${+plan.dz_um.toFixed(2)} µm steps` : '');
