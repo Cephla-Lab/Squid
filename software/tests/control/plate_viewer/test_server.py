@@ -311,7 +311,7 @@ class TestThumbs:
 
     def one_well_imaged(self, server, client, run, writer, monkeypatch):
         """Well 0 with its 4 FOVs, 2 channels and 2 z planes imaged; returns (the images of the middle plane, the
-        one a small picture is made from, and the sizes of the groups read)."""
+        one a thumbnail is made from, and the sizes of the groups read)."""
         (run / "0").mkdir()
         server.open_run(str(run))
         images = {}
