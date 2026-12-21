@@ -59,7 +59,7 @@ aside section { display: flex; flex-direction: column; gap: 8px; }
 #fovTiles button.imaged { border-color: #3d4b52; }
 #fovTiles button.now { border-color: var(--amber); background: var(--amber-bg); }
 #fovTiles button.sel { outline: 2px solid var(--accent); outline-offset: 1px; }
-#fovTiles canvas { position: absolute; inset: 0; width: 100%; height: 100%; image-rendering: auto; }
+#fovTiles canvas { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; image-rendering: auto; }
 #fovTiles b { position: absolute; left: 3px; top: 3px; min-width: 18px; padding: 0 4px; border-radius: 3px;
   background: var(--bg); font-size: 11.5px; font-weight: 600; }
 #fovText { min-width: 0; display: flex; flex-direction: column; gap: 4px; }
@@ -98,8 +98,8 @@ aside section { display: flex; flex-direction: column; gap: 8px; }
 #sliders .srow { display: flex; align-items: center; gap: 10px; min-height: 28px; }
 #sliders[hidden], #sliders .srow[hidden] { display: none; }
 #sliders .srow > label { flex: 0 0 34px; font-weight: 700; }
-#sliders .srow > input { flex: 1 1 0; }
-#sliders .srow > .note { flex: 0 0 170px; text-align: right; color: var(--muted); white-space: nowrap; }
+#sliders .srow > input { flex: 1 1 0; min-width: 60px; }
+#sliders .srow > .note { flex: 0 1 170px; min-width: 0; overflow: hidden; text-overflow: ellipsis; text-align: right; color: var(--muted); white-space: nowrap; }
 #sliders .srow > .side { flex: 0 0 32px; height: 26px; }
 #sliders .srow > .rate { flex: 0 0 64px; height: 26px; }
 select { font: inherit; font-size: 12.5px; color: var(--text); background: var(--raised); border: 1px solid var(--line);
@@ -464,12 +464,23 @@ let cacheBytes = 0;
 const keyOf = (s, c, step) => `${s.t}|${s.well}|${s.fov}|${c}|${s.z}|${step}`;
 function touch(e) { cache.delete(e.key); cache.set(e.key, e); }
 function evict() {
-  for (const e of cache.values()) {
-    if (cacheBytes <= CACHE_BYTES) break;
-    if (S.shown.some(x => x.e === e) || e.status === 'loading') continue;
-    if (e.tex) gl.deleteTexture(e.tex);
-    cacheBytes -= e.bytes || 0; cache.delete(e.key);
-  }
+  // Never a plane the selection waits for: it could not come on screen without it. (Its planes alone may be over
+  // the limit: they are kept all the same.)
+  const s = S.sel, step = wantedStep(), wanted = new Set(visibleChannels().map(c => keyOf(s, c, step)));
+  const drop = keep => {
+    for (const e of cache.values()) {
+      if (cacheBytes <= CACHE_BYTES) return;
+      if (e.status === 'loading' || wanted.has(e.key) || keep(e)) continue;
+      if (e.tex) gl.deleteTexture(e.tex);
+      cacheBytes -= e.bytes || 0; cache.delete(e.key);
+    }
+  };
+  drop(e => S.shown.some(x => x.e === e));
+  if (cacheBytes <= CACHE_BYTES || !S.shown.some(x => !wanted.has(x.e.key))) return;
+  // What is on screen and what the selection waits for do not fit together (large frames at full resolution, many
+  // channels): what is on screen goes.
+  S.shown = []; S.shownSel = null; $('empty').textContent = 'Loading the image.'; draw();
+  drop(() => false);
 }
 function wantedStep() {
   const perDevicePx = 1 / S.view.scale;         // image pixels per device pixel
@@ -481,7 +492,10 @@ function requestPlanes() {
   if (!S.plan || !S.frame) return;
   const step = wantedStep(), channels = visibleChannels(), sels = [{ ...S.sel }];
   // While the time points play, the planes of the coming ones are asked for too: they are here when their turn comes.
-  if (S.playing) for (let i = 0, t = S.sel.t; i < PLAY_AHEAD; i++) { t = nextImagedTime(t); if (sels.some(x => x.t === t)) break; sels.push({ ...S.sel, t }); }
+  // Only as many as fit beside what is on screen and the selection (2 bytes a pixel at most).
+  const each = channels.length * Math.ceil(S.frame.width / step) * Math.ceil(S.frame.height / step) * 2;
+  const ahead = Math.min(PLAY_AHEAD, Math.floor(CACHE_BYTES / Math.max(1, each)) - 2);
+  if (S.playing) for (let i = 0, t = S.sel.t; i < ahead; i++) { t = nextImagedTime(t); if (sels.some(x => x.t === t)) break; sels.push({ ...S.sel, t }); }
   const wanted = new Set(sels.flatMap(s => channels.map(c => keyOf(s, c, step))));
   for (const e of cache.values()) if (e.status === 'loading' && !wanted.has(e.key)) { e.ctl.abort(); cache.delete(e.key); }
   for (const s of sels) for (const c of channels) {
