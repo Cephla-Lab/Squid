@@ -1021,6 +1021,10 @@ class ToupcamCamera(AbstractCamera):
         )
 
     def read_camera_frame(self):
+        # When this read began, on the clock of the trigger and frame times. How late the read is, for the late reader
+        # below, is counted to here and not to the moment of the comparison: the steps in between can take a while.
+        read_entry_time = time.perf_counter()
+
         # TODO(imo): Seems like the timeout should be something passed in, not hard coded.
         timeout_s = (self.get_exposure_time() / 1000) * 1.02 + 4
 
@@ -1043,7 +1047,7 @@ class ToupcamCamera(AbstractCamera):
             software_trigger_time is not None
             and cached_frame_received_time is not None
             and cached_frame_received_time > software_trigger_time
-            and time.perf_counter() - software_trigger_time <= timeout_s
+            and read_entry_time - software_trigger_time <= timeout_s
         ):
             # The frame can be that of a trigger sent from another thread since this read began as well.
             self._end_claim_on_frame_received_at(cached_frame_received_time)

@@ -38,19 +38,11 @@ class _Clock:
     def __init__(self):
         self.now = 1000.0
         self.forward_only = 50.0
-        self.during_next_time_call = None  # one shot: what another thread does while the caller reads a clock
-
-    def _let_the_other_thread_run(self):
-        other_thread, self.during_next_time_call = self.during_next_time_call, None
-        if other_thread is not None:
-            other_thread()
 
     def time(self):
-        self._let_the_other_thread_run()
         return self.now
 
     def perf_counter(self):
-        self._let_the_other_thread_run()
         return self.forward_only
 
     def sleep(self, seconds):
@@ -125,8 +117,7 @@ def _deliver_frame(cam, clock, frame_id, while_the_driver_has_it=None):
 
 def _at_the_next_call_of(cam, method_name, other_thread):
     """What another thread does while a read is at one of its steps: `other_thread` runs at the camera's next call of
-    `method_name`, before the driver's own method. For the steps of a read that read no clock. Set on this camera
-    object only."""
+    `method_name`, before the driver's own method. Set on this camera object only."""
     drivers_own = getattr(cam, method_name)
     waiting = [other_thread]
 
@@ -200,7 +191,8 @@ def test_a_trigger_sent_during_a_read_does_not_bring_an_earlier_frame_back_withi
     clock.sleep(FRAME_ARRIVES_AFTER_S)
     _deliver_frame(cam, clock, frame_id=1)
     clock.sleep(5.0)  # too late for this frame: the read timeout of this camera is 4.0204 s
-    clock.during_next_time_call = cam.send_trigger  # inside the read, after it has compared frame and trigger times
+    # inside the read, after it has taken note of the first trigger
+    _at_the_next_call_of(cam, "_current_frame_and_its_received_time", cam.send_trigger)
 
     assert cam.read_camera_frame() is None
 
@@ -311,7 +303,8 @@ def test_a_frame_that_a_waiting_read_returned_is_not_handed_to_the_next_read_as_
         clock.sleep(FRAME_ARRIVES_AFTER_S)
         delivered.append(_deliver_frame(cam, clock, frame_id=1))
 
-    clock.during_next_time_call = another_thread_triggers_and_the_frame_arrives  # inside the read, as its wait begins
+    # inside the read, as its wait begins
+    _at_the_next_call_of(cam, "get_frame_id", another_thread_triggers_and_the_frame_arrives)
     assert cam.read_camera_frame() is delivered[0]
     clock.sleep(0.030)
 
@@ -358,7 +351,8 @@ def test_a_waiting_read_that_returns_the_frame_of_the_trigger_before_leaves_the_
             _deliver_frame(cam, clock, frame_id=1, while_the_driver_has_it=another_thread_sends_the_next_trigger)
         )
 
-    clock.during_next_time_call = another_thread_triggers_and_the_frame_arrives  # inside the read, as its wait begins
+    # inside the read, as its wait begins
+    _at_the_next_call_of(cam, "get_frame_id", another_thread_triggers_and_the_frame_arrives)
     assert cam.read_camera_frame() is delivered[0]
     clock.sleep(FRAME_ARRIVES_AFTER_S)
     frame_of_the_new_trigger = _deliver_frame(cam, clock, frame_id=2)
@@ -442,3 +436,28 @@ def test_a_late_read_leaves_its_claim_to_a_trigger_sent_after_the_frame_it_retur
     clock.sleep(0.030)  # the reader of the new trigger is held up until after its frame is in
 
     assert cam.read_camera_frame() is frame_of_the_new_trigger
+
+
+@pytest.mark.parametrize("slow_step", ["_current_frame_and_its_received_time", "get_exposure_time"])
+def test_a_read_that_began_within_its_time_limit_gets_its_frame_however_long_its_first_steps_take(clock, slow_step):
+    """How late a read is, is counted to the moment it began. Its first steps (it takes the frame in hand, and works
+    out how long it would wait) can take a while when the frame thread is busy: a read that began in time is not
+    refused its frame for that."""
+    cam = _camera(CameraAcquisitionMode.SOFTWARE_TRIGGER)
+    cam.send_trigger()
+    clock.sleep(FRAME_ARRIVES_AFTER_S)
+    triggered_frame = _deliver_frame(cam, clock, frame_id=1)
+    clock.sleep(4.000 - FRAME_ARRIVES_AFTER_S)  # held up for a little under the read timeout of this camera, 4.0204 s
+
+    _at_the_next_call_of(cam, slow_step, lambda: clock.sleep(0.050))  # and past it before the read compares
+    assert cam.read_camera_frame() is triggered_frame
+
+
+def test_a_read_that_began_just_past_its_time_limit_gets_a_timeout(clock):
+    cam = _camera(CameraAcquisitionMode.SOFTWARE_TRIGGER)
+    cam.send_trigger()
+    clock.sleep(FRAME_ARRIVES_AFTER_S)
+    _deliver_frame(cam, clock, frame_id=1)
+    clock.sleep(4.040 - FRAME_ARRIVES_AFTER_S)  # held up for a little over the read timeout of this camera, 4.0204 s
+
+    assert cam.read_camera_frame() is None
