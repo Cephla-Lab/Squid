@@ -1480,19 +1480,110 @@ def test_the_gallery_shows_a_past_acquisition_in_the_mosaic_view(qtbot, confirm_
     recorder.end()
     recorder.stop()
 
+    # A second acquisition: what this computer has of it does not open, and its folder holds a copy.
+    import os
+
+    from control.core.mosaic_record import export_path, local_record_path
+    from control.widgets_mosaic import DisplayMode
+
+    copied = tmp_path / "data" / "run_2"
+    (copied / "0").mkdir(parents=True)
+    recorder = MosaicRecorder(tmp_path / "history")
+    recorder.begin(RunInfo(entry_id=entry_id_for(str(copied)), folder=str(copied), target_pixel_size_um=2.0))
+    tile = dict(time_point=0, region="A1", fov=0, x_mm=14.0, y_mm=10.0, pixel_size_um=2.0)
+    recorder.add(RecordTile(channel="20x DAPI", image=np.full((100, 100), 900, np.uint16), **tile))
+    recorder.end_time_point(0)
+    recorder.end()
+    recorder.stop()
+    assert os.path.isfile(export_path(str(copied), 0))
+    local_record_path(tmp_path / "history", entry_id_for(str(copied))).write_bytes(b"not a database " * 400)
+
     scope = control.microscope.Microscope.build_from_global_config(True)
     win = control.gui_hcs.HighContentScreeningGui(microscope=scope, is_simulation=True)
     qtbot.add_widget(win)
     mosaic = win.unifiedMosaicWidget
-    win.acquisitionGalleryWidget.signal_open_mosaic.emit(folder, entry_id_for(folder))
+    gallery = win.acquisitionGalleryWidget
+    mosaic._set_mode(DisplayMode.PLATE)  # left up by an earlier plate scan; this record has no wells
+    gallery.signal_open_mosaic.emit(folder, entry_id_for(folder))
     qtbot.waitUntil(lambda: "20x DAPI" in mosaic._stores and mosaic._data_bounds() is not None, timeout=10000)
     qtbot.waitUntil(lambda: set(np.unique(mosaic.canvas_array("20x DAPI"))) == {0, 500, 501}, timeout=10000)
-    assert win.imageDisplayTabs.currentWidget() is mosaic
+    qtbot.waitUntil(lambda: win._mosaic_record_folder_shown == folder, timeout=10000)
+    assert win.imageDisplayTabs.currentWidget() is mosaic and mosaic.mode == DisplayMode.MOSAIC
+    qtbot.waitUntil(lambda: gallery.status_label.text() == "Showing the mosaic of run_1 (2 tiles)", timeout=10000)
+    # A double-click in Plate View would go to this acquisition's images, which are not here: not to those
+    # of whatever the image viewer holds.
+    if win.ndviewerTab is not None:
+        went = []
+        monkeypatch.setattr(win.ndviewerTab, "go_to_fov", lambda *args: went.append(args) or True)
+        win._on_plate_view_fov_clicked("A1", 0)
+        assert went == [] and "not on this computer" in win.statusBar().currentMessage()
 
     shown = []
-    monkeypatch.setattr(QMessageBox, "information", lambda *args, **kwargs: shown.append(args[1]))
-    win.acquisitionGalleryWidget.signal_open_mosaic.emit(str(tmp_path / "data" / "other"), "")
-    assert shown == ["No mosaic to show"]
+    monkeypatch.setattr(QMessageBox, "information", lambda *args, **kwargs: shown.append(args[1:3]))
+    gallery.signal_open_mosaic.emit(str(tmp_path / "data" / "other"), "")
+    qtbot.waitUntil(lambda: len(shown) == 1, timeout=10000)
+    assert shown[0][0] == "No mosaic to show" and "left no mosaic record" in shown[0][1]
+    assert gallery.status_label.text() == "No mosaic to show for other"
+    assert win._mosaic_record_folder_shown is None
+
+    gallery.signal_open_mosaic.emit(str(copied), entry_id_for(str(copied)))
+    qtbot.waitUntil(lambda: 900 in np.unique(mosaic.canvas_array("20x DAPI")), timeout=10000)
+    qtbot.waitUntil(lambda: win._mosaic_record_folder_shown == str(copied), timeout=10000)
+    assert len(shown) == 1, "the copy in the acquisition's folder was shown, without a word"
+
+    # The view now shows two acquisitions: a double-click in Plate View cannot say which one is meant.
+    qtbot.waitUntil(lambda: len(win._mosaic_view_shown) == 2, timeout=10000)
+    if win.ndviewerTab is not None:
+        win._on_plate_view_fov_clicked("A1", 0)
+        assert went == [] and "more than one acquisition" in win.statusBar().currentMessage()
+
+    # An acquisition that starts ends the showing: the view is the acquisition's from there on.
+    win._on_gallery_acquisition_start()
+    assert win._mosaic_record_folder_shown is None
+    assert not win.mosaicIngest.submit_recorded(None, replay=win.mosaicIngest.replay_number() - 1)
+    # ... and while it runs, no past acquisition is read into the mosaic.
+    win._on_mosaic_acquisition_start()
+    number = win.mosaicIngest.replay_number()
+    gallery.signal_open_mosaic.emit(folder, entry_id_for(folder))
+    assert win.mosaicIngest.replay_number() == number and "running acquisition" in win.statusBar().currentMessage()
+    win._on_mosaic_acquisition_finished()
+
+
+def test_an_acquisition_tells_the_mosaic_it_starts_and_records_only_what_it_saves(
+    qtbot, confirm_exit_yes, monkeypatch, tmp_path
+):
+    from types import SimpleNamespace
+
+    monkeypatch.setenv("SQUID_ACQUISITION_HISTORY_DIR", str(tmp_path / "history"))
+    monkeypatch.setattr(control._def, "SAVE_MOSAIC_RECORD", True)
+    scope = control.microscope.Microscope.build_from_global_config(True)
+    win = control.gui_hcs.HighContentScreeningGui(microscope=scope, is_simulation=True)
+    qtbot.add_widget(win)
+    mpc, ingest = win.multipointController, win.mosaicIngest
+    assert mpc.mosaic_ingest is ingest
+    begun = []
+    monkeypatch.setattr(ingest, "submit_begin", begun.append)
+    parameters = SimpleNamespace(
+        skip_saving=True,
+        scan_position_information=SimpleNamespace(scan_region_fov_coords_mm={"A1": [(0, 0, 0), (1, 0, 0)]}),
+        selected_configurations=[object(), object()],
+        NZ=3,
+        Nt=2,
+    )
+    target = str(tmp_path / "data" / "run")
+    monkeypatch.setattr(mpc, "run_acquisition_current_fov", False, raising=False)
+    # "Skip saving": no images, no entry in the history, and no mosaic record that nothing would lead to.
+    mpc._begin_mosaic_record(parameters, target)
+    assert begun == [] and mpc.mosaic_record_folder is None
+    parameters.skip_saving = False
+    mpc._begin_mosaic_record(parameters, target)
+    (info,) = begun
+    assert (info.folder, info.tiles_per_time_point, info.planes_per_tile, info.time_points) == (target, 4, 3, 2)
+    assert mpc.mosaic_record_folder == target
+    # A snap is shown in the mosaic and leaves no record.
+    monkeypatch.setattr(mpc, "run_acquisition_current_fov", True)
+    mpc._begin_mosaic_record(parameters, target)
+    assert len(begun) == 1 and mpc.mosaic_record_folder is None
 
 
 def test_preview_waits_for_the_mosaic_record(qtbot, confirm_exit_yes, monkeypatch, tmp_path):
@@ -1822,7 +1913,10 @@ def test_the_plate_layout_reaches_the_mosaic_view_with_where_each_well_is_scanne
     controller.abort_acqusition_requested = True  # a time point that ends because the run is stopped
     controller._signal_timepoint_finished_fn(4)
     controller.abort_acqusition_requested = False
-    assert marked == [((3, "run_folder"), {"complete": True}), ((4, "run_folder"), {"complete": False})]
+    assert marked == [
+        ((3, "run_folder"), {"complete": True, "done": None}),
+        ((4, "run_folder"), {"complete": False, "done": None}),
+    ]
     qtbot.waitUntil(lambda: finished == [3, 4])
 
     viewer_class = type(mosaic.viewer)
@@ -1839,3 +1933,236 @@ def test_the_plate_layout_reaches_the_mosaic_view_with_where_each_well_is_scanne
     win.deleteLater()
     QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
     assert order == ["mosaic saves finished", "viewer closed"]
+
+
+def _recorded_scan(win, tmp_path, name, x_mm, value):
+    """An acquisition of two tiles, as the controller hands one to the mosaic, with its folder."""
+    import numpy as np
+
+    from control.core.mosaic_record import RunInfo
+    from control.core.multi_point_utils import MosaicTileUpdate
+    from squid.acquisition_history import entry_id_for
+
+    folder = tmp_path / "data" / name
+    (folder / "0").mkdir(parents=True)
+    ingest = win.mosaicIngest
+    ingest.submit_run_start()
+    ingest.submit_begin(RunInfo(entry_id=entry_id_for(str(folder)), folder=str(folder), target_pixel_size_um=2.0))
+    for fov in range(2):
+        image = np.full((100, 100), value + fov, np.uint16)
+        ingest.submit_tile(
+            MosaicTileUpdate(image=image, x_mm=x_mm + 0.2 * fov, y_mm=10.0, channel_name="BF", region="R", fov=fov),
+            2.0,
+        )
+    ingest.submit_timepoint_end(0, str(folder))
+    ingest.submit_end()
+    assert ingest.flush() and win.mosaicRecorder.flush()
+    return (entry_id_for(str(folder)), str(folder))
+
+
+def test_the_mosaic_view_is_restored_after_a_clear_and_after_a_restart(qtbot, confirm_exit_yes, monkeypatch, tmp_path):
+    """Which recorded acquisitions the Mosaic View shows is kept on disk. Restore brings back what the last
+    Clear took away, or what was shown when Squid was closed, from the acquisitions' mosaic records."""
+    import os
+    import shutil
+
+    import numpy as np
+
+    from control.core.mosaic_record import read_view_file
+
+    history = tmp_path / "history"
+    monkeypatch.setenv("SQUID_ACQUISITION_HISTORY_DIR", str(history))
+    monkeypatch.setattr(control.gui_hcs, "USE_NAPARI_FOR_MOSAIC_DISPLAY", True)
+    monkeypatch.setattr(control._def, "SAVE_MOSAIC_RECORD", True)
+    monkeypatch.setattr(control._def, "MOSAIC_VIEW_TARGET_PIXEL_SIZE_UM", 2.0)
+    monkeypatch.setattr(control._def, "MOSAIC_BACKUP_PIXEL_SIZE_UM", 2.0)
+    scope = control.microscope.Microscope.build_from_global_config(True)
+    win = control.gui_hcs.HighContentScreeningGui(microscope=scope, is_simulation=True)
+    qtbot.add_widget(win)
+    mosaic = win.unifiedMosaicWidget
+    assert not mosaic.restore_button.isEnabled(), "nothing was ever shown"
+
+    first = _recorded_scan(win, tmp_path, "run_1", 10.0, 500)
+    second = _recorded_scan(win, tmp_path, "run_2", 10.1, 900)  # half over the first
+    qtbot.waitUntil(lambda: win._mosaic_view_shown == [first, second], timeout=10000)
+    assert win._mosaic_view_writer.flush() and read_view_file(history) == ([first, second], [])
+    qtbot.waitUntil(lambda: "BF" in mosaic._stores and mosaic._data_bounds() is not None, timeout=10000)
+    before = mosaic.canvas_array("BF").copy()
+    assert {500, 900, 901} <= set(np.unique(before))
+    assert not mosaic.restore_button.isEnabled(), "it is all on screen"
+
+    mosaic.clear_button.click()  # by accident
+    qtbot.waitUntil(lambda: win._mosaic_view_restorable == [first, second] and not win._mosaic_view_shown)
+    assert win._mosaic_view_writer.flush() and read_view_file(history) == ([], [first, second])
+    assert mosaic.restore_button.isEnabled()
+
+    # Not while an acquisition runs.
+    win._on_mosaic_acquisition_start()
+    assert not mosaic.restore_button.isEnabled()
+    number = win.mosaicIngest.replay_number()
+    win._restore_mosaic_view()
+    assert win.mosaicIngest.replay_number() == number
+    win._on_mosaic_acquisition_finished()
+
+    # What is on screen now is drawn again after what comes back, and so stays on top.
+    asked = []
+    with monkeypatch.context() as patch:
+        patch.setattr(win, "_replay_mosaic_sources", lambda sources, restore: asked.append(list(sources)))
+        patch.setattr(win, "_mosaic_view_shown", [first])
+        win._restore_mosaic_view()
+    assert asked == [[second, first]]
+
+    # Restore is over when the mosaic has taken in what was read, not when it was handed in: until then
+    # what to restore stays written down.
+    events = []
+    flush = win.mosaicIngest.flush
+    monkeypatch.setattr(win.mosaicIngest, "flush", lambda *a, **k: (events.append("taken in"), flush(*a, **k))[1])
+    win.signal_mosaic_record_shown.connect(
+        lambda result: events.append(("finished", list(win._mosaic_view_restorable))) if result["finished"] else None
+    )
+    mosaic.restore_button.click()
+    qtbot.waitUntil(lambda: win._mosaic_view_shown == [first, second], timeout=10000)
+    qtbot.waitUntil(lambda: win._mosaic_view_restorable == [], timeout=10000)
+    assert events[0] == "taken in" and events[1][0] == "finished"
+    assert win.mosaicIngest.flush()
+    qtbot.waitUntil(lambda: np.array_equal(mosaic.canvas_array("BF"), before), timeout=10000)
+    assert not mosaic.restore_button.isEnabled()
+    assert win._mosaic_view_writer.flush() and read_view_file(history) == ([first, second], [])
+    assert "restored from 2 acquisitions" in win.statusBar().currentMessage()
+
+    # Squid is closed and started again, and the acquisitions' folders were uploaded and removed meanwhile:
+    # what was on screen comes back from what this computer kept.
+    shutil.rmtree(tmp_path / "data")
+    mosaic.clearAllLayers()
+    qtbot.waitUntil(lambda: not win._mosaic_view_shown)
+    win._mosaic_view_restorable = []
+    win._save_mosaic_view_file()
+    assert win._mosaic_view_writer.close()
+    from control.core.mosaic_record import write_view_file
+
+    write_view_file(history, [first, second], [])  # as a Squid that showed both left it
+    win._load_mosaic_view_file()
+    win._mosaic_view_clear_token = mosaic._clear_token  # this window's view was cleared before; a new one's was not
+    assert win._mosaic_view_restorable == [first, second] and mosaic.restore_button.isEnabled()
+    mosaic.restore_button.click()
+    qtbot.waitUntil(lambda: win._mosaic_view_shown == [first, second], timeout=10000)
+    qtbot.waitUntil(lambda: win._mosaic_view_restorable == [], timeout=10000)
+    assert win.mosaicIngest.flush()
+    qtbot.waitUntil(lambda: np.array_equal(mosaic.canvas_array("BF"), before), timeout=10000)
+
+    # What was shown has no record to read (the history folder was emptied, or is on a drive that is away):
+    # Restore says so, and what to restore stays, for when the records are back.
+    mosaic.clearAllLayers()
+    qtbot.waitUntil(lambda: win._mosaic_view_restorable == [first, second] and mosaic.restore_button.isEnabled())
+    assert win.mosaicRecorder.flush()
+    for name in os.listdir(history / "mosaics"):
+        if name.endswith(".sqlite"):
+            os.remove(history / "mosaics" / name)
+    mosaic.restore_button.click()
+    qtbot.waitUntil(lambda: "Nothing to restore" in win.statusBar().currentMessage(), timeout=10000)
+    assert win._mosaic_view_restorable == [first, second] and mosaic.restore_button.isEnabled()
+    assert win._mosaic_view_writer.flush() and read_view_file(history) == ([], [first, second])
+
+
+def test_a_folder_s_done_file_waits_for_the_mosaic_record(qtbot, confirm_exit_yes, monkeypatch, tmp_path):
+    """.done can start a folder's upload and removal: the controller takes it over from the acquisition while
+    a mosaic record is made, and it is written when the record's copy for the folder is in."""
+    import os
+
+    import numpy as np
+
+    import control.core.mosaic_record
+    from control.core.mosaic_record import RunInfo, export_path
+    from control.core.multi_point_utils import MosaicTileUpdate
+    from squid.acquisition_history import entry_id_for
+
+    monkeypatch.setenv("SQUID_ACQUISITION_HISTORY_DIR", str(tmp_path / "history"))
+    monkeypatch.setattr(control._def, "SAVE_MOSAIC_RECORD", True)
+    scope = control.microscope.Microscope.build_from_global_config(True)
+    win = control.gui_hcs.HighContentScreeningGui(microscope=scope, is_simulation=True)
+    qtbot.add_widget(win)
+    mpc, ingest, recorder = win.multipointController, win.mosaicIngest, win.mosaicRecorder
+    folder = tmp_path / "data" / "run"
+    for time_point in range(3):
+        (folder / str(time_point)).mkdir(parents=True)
+
+    # No record is being made (a snap, records off): the acquisition writes its .done files itself.
+    assert mpc._take_timepoint_done_file_fn(0, str(folder / "0")) is False
+    assert mpc._take_acquisition_done_file_fn(str(folder)) is False
+
+    seen = []
+    write = control.core.mosaic_record._write_done_file
+
+    def checked(path):
+        seen.append((os.path.basename(path), os.path.isfile(export_path(str(folder), 0))))
+        write(path)
+
+    monkeypatch.setattr(control.core.mosaic_record, "_write_done_file", checked)
+    ingest.submit_begin(RunInfo(entry_id=entry_id_for(str(folder)), folder=str(folder), target_pixel_size_um=2.0))
+    image = np.full((100, 100), 700, np.uint16)
+    ingest.submit_tile(MosaicTileUpdate(image=image, x_mm=10.0, y_mm=10.0, channel_name="BF", region="R", fov=0), 2.0)
+    mpc._mosaic_recording = True
+    mpc._mosaic_save_target = str(folder)
+    # The folder's images are still being saved, behind the acquisition: the .done waits for them too.
+    from concurrent.futures import Future
+
+    images_saved = Future()
+    assert mpc._take_timepoint_done_file_fn(0, str(folder / "0"), images_saved) is True
+    assert not (folder / "0" / ".done").exists()
+    mpc._signal_timepoint_finished_fn(0)
+    qtbot.waitUntil(lambda: os.path.isfile(export_path(str(folder), 0)), timeout=10000)
+    assert recorder.flush() and not (folder / "0" / ".done").exists(), "the copy is in; the images are not"
+    images_saved.set_result(True)
+    qtbot.waitUntil(lambda: (folder / "0" / ".done").exists(), timeout=10000)
+    assert seen == [("0", True)], "the record's copy was in the folder first"
+
+    # A time point whose end is never told (the acquisition broke off in it), and the acquisition's own
+    # folder: the time point's marker waits for its copy too, and the acquisition's comes last.
+    def checked_1(path):
+        seen.append((os.path.basename(path), os.path.isfile(export_path(str(folder), 1))))
+        write(path)
+
+    monkeypatch.setattr(control.core.mosaic_record, "_write_done_file", checked_1)
+    late = MosaicTileUpdate(image=image, x_mm=10.2, y_mm=10.0, channel_name="BF", region="R", fov=0, time_point=1)
+    ingest.submit_tile(late, 2.0)
+    assert mpc._take_timepoint_done_file_fn(1, str(folder / "1")) is True
+    held = mpc._timepoint_done_files[1]
+    assert mpc._take_timepoint_done_file_fn(1, str(folder / "1")) is True, "asked twice: still the one marker"
+    assert mpc._timepoint_done_files[1] is held and not held.released
+    assert mpc._take_acquisition_done_file_fn(str(folder)) is True
+    mpc._signal_acquisition_finished_fn()
+    qtbot.waitUntil(lambda: (folder / ".done").exists(), timeout=10000)
+    assert seen == [("0", True), ("1", True), ("run", True)]
+    assert recorder.flush() and not mpc._mosaic_recording
+
+    # With nothing to write records (the recorder could not be made) no folder is made to wait for one.
+    from unittest.mock import MagicMock
+
+    parameters = MagicMock(skip_saving=False, NZ=1, Nt=1)
+    parameters.scan_position_information.scan_region_fov_coords_mm = {}
+    mpc.run_acquisition_current_fov = False
+    with monkeypatch.context() as patch:
+        patch.setattr(ingest, "recorder", None)
+        mpc._begin_mosaic_record(parameters, str(folder))
+        assert not mpc._mosaic_recording and mpc._take_acquisition_done_file_fn(str(folder)) is False
+
+    # Squid closes with one still waiting: it is written, nothing more will go into that folder.
+    mpc._mosaic_recording = True
+    assert mpc._take_timepoint_done_file_fn(2, str(folder / "2")) is True
+    # One of them is for a folder that does not answer: the other is written all the same, and closing does
+    # not wait for the first.
+    import threading
+    import time
+
+    from control.core.mosaic_record import DoneFile
+
+    never = threading.Event()
+    stuck = DoneFile(folder / "1", lambda path: never.wait(30))
+    mpc._done_files.insert(0, stuck)
+    mpc._mosaic_recording = False
+    assert not (folder / "2" / ".done").exists()
+    started = time.perf_counter()
+    mpc.write_done_files(timeout=0.5)
+    assert time.perf_counter() - started < 3
+    assert (folder / "2" / ".done").exists() and not stuck.written
+    never.set()

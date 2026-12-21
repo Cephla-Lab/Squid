@@ -229,3 +229,228 @@ def test_the_time_point_is_reported_finished_only_after_that_wait(tmp_path):
     callback.join()
 
     assert order == ["acquired", "last image sent to the mosaic", "finished"]
+    # Nobody took the folder's .done over (the answer was not True): it is written here, as ever.
+    assert (tmp_path / "0" / ".done").exists()
+
+
+def _worker_for_one_time_point(tmp_path):
+    w = MultiPointWorker.__new__(MultiPointWorker)
+    w.time_point = 0
+    w.experiment_path = str(tmp_path)
+    w.microcontroller = MagicMock()
+    w._slack_notifier = None
+    w._log = MagicMock()
+    w._timing = MagicMock()
+    w._timing.get_timer.return_value = contextlib.nullcontext()
+    w.coordinates_pd = MagicMock()
+    w.initialize_coordinates_dataframe = MagicMock()
+    w.initialize_z_stack = MagicMock()
+    w._wait_for_time_point_images = MagicMock()
+    w.run_coordinate_acquisition = MagicMock()
+    return w
+
+
+def test_a_time_point_s_done_file_is_left_to_whoever_takes_it_over(tmp_path):
+    """A folder's .done may start its upload and removal. Whoever still has something to put into the folder
+    is asked before the end of the time point is told, and then writes the .done itself."""
+    from control.core.multi_point_utils import MultiPointControllerFunctions
+
+    nothing = lambda *args, **kwargs: None  # noqa: E731
+    order = []
+
+    def callbacks(**more):
+        return MultiPointControllerFunctions(
+            signal_acquisition_start=nothing,
+            signal_acquisition_finished=nothing,
+            signal_new_image=nothing,
+            signal_current_configuration=nothing,
+            signal_current_fov=nothing,
+            signal_overall_progress=nothing,
+            signal_region_progress=nothing,
+            signal_timepoint_finished=lambda time_point: order.append(("finished", time_point)),
+            **more,
+        )
+
+    w = _worker_for_one_time_point(tmp_path)
+    futures = []
+    w.callbacks = callbacks(
+        take_timepoint_done_file=lambda time_point, folder, images_saved: (
+            order.append(("asked", time_point, folder)),
+            futures.append(images_saved),
+        )
+        and True
+    )
+    w.run_single_time_point()
+    assert order == [("asked", 0, str(tmp_path / "0")), ("finished", 0)]
+    assert not (tmp_path / "0" / ".done").exists()
+    assert futures[0].done(), "nothing saves images behind this acquisition: they are saved"
+
+    # Not taken over, or asking failed: written at once.
+    for time_point, take in ((1, lambda *args: False), (2, lambda *args: 1 / 0)):
+        w = _worker_for_one_time_point(tmp_path)
+        w.time_point = time_point
+        w.callbacks = callbacks(take_timepoint_done_file=take)
+        w.run_single_time_point()
+        assert (tmp_path / str(time_point) / ".done").exists()
+    # By default nobody takes it.
+    w = _worker_for_one_time_point(tmp_path)
+    w.time_point = 3
+    w.callbacks = callbacks()
+    w.run_single_time_point()
+    assert (tmp_path / "3" / ".done").exists()
+
+
+class _Runner:
+    """A job runner as the worker sees it: jobs run one at a time, in the order they were dispatched."""
+
+    def __init__(self):
+        self.dispatched = self.done = 0
+        self.ended = False
+
+    def jobs_dispatched(self):
+        return self.dispatched
+
+    def finished_up_to(self, mark):
+        return self.ended or self.done >= mark
+
+
+def _wait(condition, seconds=10.0):
+    import time
+
+    deadline = time.monotonic() + seconds
+    while not condition() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    return condition()
+
+
+def test_a_time_point_s_done_file_waits_for_its_images_to_be_saved(tmp_path):
+    """Another program may upload a folder and take it away on seeing its .done, and the images are saved
+    behind the acquisition, by other processes. The .done is written when the time point's own images are
+    saved: the acquisition goes on meanwhile, and the next time point's images are not waited for."""
+    import threading
+    import time
+
+    from concurrent.futures import Future
+
+    runner = _Runner()
+    w = _worker_for_one_time_point(tmp_path)
+    w._job_runners = [(object, runner), (object, None)]  # the second job runs in the camera callback itself
+    w._jobs_over = threading.Event()
+    w._image_save_waits = []
+    w._all_images_saved = Future()
+
+    runner.dispatched = 5  # time point 0: five images handed over, two saved so far
+    runner.done = 2
+    started = time.perf_counter()
+    w.run_single_time_point()
+    assert time.perf_counter() - started < 2, "the acquisition does not wait for the disk"
+    runner.dispatched = 9  # time point 1 is being acquired, and its images queue up behind
+    runner.done = 4
+    time.sleep(0.3)
+    assert not (tmp_path / "0" / ".done").exists()
+    runner.done = 5  # the last image of time point 0 is saved; those of time point 1 are not
+    assert _wait(lambda: (tmp_path / "0" / ".done").exists())
+
+    # Whoever takes the .done over is told when the images are saved.
+    futures = []
+    w.time_point = 1
+    w.callbacks = MagicMock()
+    w.callbacks.take_timepoint_done_file = lambda time_point, folder, images_saved: futures.append(images_saved) or True
+    w.run_single_time_point()
+    time.sleep(0.3)
+    assert not futures[0].done() and not (tmp_path / "1" / ".done").exists()
+    runner.done = 9
+    assert futures[0].result(10) is True
+    assert not (tmp_path / "1" / ".done").exists(), "theirs to write"
+
+    # A runner that ended with jobs left (it was killed: the disk was too far behind) is not waited for.
+    w.time_point = 2
+    w.callbacks = MagicMock()
+    runner.dispatched = 12
+    w.run_single_time_point()
+    time.sleep(0.2)
+    assert not (tmp_path / "2" / ".done").exists()
+    runner.ended = True
+    assert _wait(lambda: (tmp_path / "2" / ".done").exists())
+
+    # The acquisition's own .done comes after the time points': when the runners have ended and every time
+    # point's wait is over.
+    w.time_point = 3
+    runner.ended = False
+    runner.dispatched = 15
+    w.run_single_time_point()
+    assert not w.all_images_saved().done()
+    w._image_saving_concluding = False
+    w._conclude_image_saving([])
+    assert w.all_images_saved().result(10) is True
+    assert (tmp_path / "3" / ".done").exists(), "written before the acquisition's future was done"
+
+    # An acquisition whose teardown failed before it got to its job runners: asked when it is over, the future
+    # is completed all the same, and the folder's .done is not kept back for ever.
+    broken = _worker_for_one_time_point(tmp_path)
+    broken._job_runners = [(object, _Runner())]
+    broken._job_runners[0][1].dispatched = 1
+    broken._jobs_over = threading.Event()
+    broken._image_save_waits = []
+    broken._all_images_saved = Future()
+    broken._image_saving_concluding = False
+    broken.time_point = 4
+    broken.run_single_time_point()
+    assert not (tmp_path / "4" / ".done").exists()
+    assert broken.all_images_saved().result(10) is True
+    assert (tmp_path / "4" / ".done").exists()
+
+
+def test_a_job_runner_says_whether_the_jobs_up_to_a_mark_have_run():
+    from control.core.job_processing import JobRunner
+
+    runner = JobRunner()  # not started: nothing runs
+    assert runner.jobs_dispatched() == 0 and runner.finished_up_to(0)
+
+    class _Job:
+        capture_image = None
+
+    runner.dispatch(_Job())
+    runner.dispatch(_Job())
+    mark = runner.jobs_dispatched()
+    runner.dispatch(_Job())
+    assert mark == 2 and not runner.finished_up_to(mark)
+    with runner._pending_count.get_lock():
+        runner._pending_count.value -= 1  # as the runner's process does when a job has run
+    assert not runner.finished_up_to(mark) and runner.finished_up_to(1)
+    with runner._pending_count.get_lock():
+        runner._pending_count.value -= 1
+    assert runner.finished_up_to(mark) and not runner.finished_up_to(3)
+    for mp_queue in (runner._input_queue, runner._output_queue):
+        mp_queue.cancel_join_thread()
+        mp_queue.close()
+    runner._pending_count = None  # as shutdown() leaves it
+    assert runner.finished_up_to(3), "shut down: what did not run will not"
+
+
+def test_a_real_job_runner_keeps_count_across_processes():
+    """The jobs run in another process. One that has run counts; one that never ends does not, until the
+    runner is killed (as the acquisition does with a runner that is too far behind when it ends)."""
+    from control.core.job_processing import HangForeverJob, JobRunner, ThrowImmediatelyJob
+
+    runner = JobRunner()
+    runner.start()
+    try:
+        assert runner.wait_ready(30)
+        runner.dispatch(ThrowImmediatelyJob(capture_info=None, capture_image=None))
+        assert _wait(lambda: runner.finished_up_to(1), 30), "a job that failed has run all the same"
+        runner.dispatch(HangForeverJob(capture_info=None, capture_image=None))
+        runner.dispatch(ThrowImmediatelyJob(capture_info=None, capture_image=None))
+        mark = runner.jobs_dispatched()
+        assert mark == 3 and runner.finished_up_to(1)
+        import time
+
+        time.sleep(0.5)
+        assert not runner.finished_up_to(2) and not runner.finished_up_to(mark)
+        runner.kill()
+        assert _wait(lambda: runner.finished_up_to(mark), 30), "it ended: what did not run will not"
+    finally:
+        if runner.is_alive():
+            runner.kill()
+        runner.shutdown(timeout_s=2.0)
+    assert runner.finished_up_to(mark)

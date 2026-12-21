@@ -147,6 +147,51 @@ class TestOrder:
         assert not _region(state, x_mm=10.1, y_mm=10.1).any() and dirty == {"BF": None}
         assert state.well_origins_mm == {"A1": (11.0, 10.0)}
 
+    @staticmethod
+    def _plate(origin=(10.0, 10.0), wells=("A1",), **extra):
+        return PlateViewInit(
+            num_rows=2,
+            num_cols=3,
+            well_slot_shape=(200, 200),
+            fov_grid_shape=(2, 2),
+            well_ids=list(wells),
+            well_slot_size_mm=(0.4, 0.4),
+            well_origins_mm={well: origin for well in wells},
+            **extra,
+        )
+
+    def _scan_a1(self, ingest, plate):
+        ingest.submit_plate_layout(plate)
+        ingest.submit_tile(
+            _update(300, 10.1, 10.1, well_id="A1", well_row=0, well_col=0, well_origin_mm=(10.0, 10.0)), 2.0
+        )
+        ingest.flush()
+        assert _region(ingest.take()[0], x_mm=10.1, y_mm=10.1).any()
+
+    def test_how_far_a_well_moved_is_measured_across_both_axes(self, ingest):
+        """8 um along x and 8 um along y is 11 um: over the 10 um that tells a moved plate."""
+        self._scan_a1(ingest, self._plate())
+        ingest.submit_plate_layout(self._plate(origin=(10.007, 10.007)))  # 9.9 um: the same plate
+        ingest.flush()
+        assert _region(ingest.take()[0], x_mm=10.1, y_mm=10.1).any()
+        # From where the well is now scanned, 8 um further along each axis.
+        ingest.submit_plate_layout(self._plate(origin=(10.015, 10.015)))
+        ingest.flush()
+        assert not _region(ingest.take()[0], x_mm=10.1, y_mm=10.1).any()
+
+    def test_a_plate_with_as_many_wells_and_another_spacing_is_another_plate(self, ingest):
+        self._scan_a1(ingest, self._plate(well_spacing_mm=(9.0, 9.0)))
+        # Other wells of the same plate: what is there stays.
+        ingest.submit_plate_layout(self._plate(origin=(19.0, 19.0), wells=("B2",), well_spacing_mm=(9.0, 9.0)))
+        ingest.flush()
+        assert _region(ingest.take()[0], x_mm=10.1, y_mm=10.1).any()
+        # Another plate of 2 x 3 wells, 4.5 mm apart, of which a well not scanned before is scanned: no well
+        # is seen to have moved, and still nothing that is stored is of this plate.
+        ingest.submit_plate_layout(self._plate(origin=(14.5, 10.0), wells=("A3",), well_spacing_mm=(4.5, 4.5)))
+        ingest.flush()
+        state = ingest.take()[0]
+        assert not _region(state, x_mm=10.1, y_mm=10.1).any() and list(state.well_origins_mm) == ["A3"]
+
 
 class TestNeverInTheWay:
     def test_handing_a_frame_in_does_not_wait_for_the_mosaic(self, ingest, monkeypatch):

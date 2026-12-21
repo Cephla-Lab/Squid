@@ -1251,7 +1251,10 @@ ENABLE_NDVIEWER = False
 NDVIEWER_LIGHT_COMMAND = ""
 # Also record Snap images in the acquisition history
 RECORD_SNAPS_IN_HISTORY = False
-MOSAIC_VIEW_TARGET_PIXEL_SIZE_UM = 2
+# The mosaic's pixel size: what the Mosaic View shows, and what an acquisition's mosaic record keeps as
+# full detail. 5 um keeps a whole plate of several channels within a few GB of memory (the view is held in
+# memory: its cost goes with 1 / pixel size squared). Preferences > Views > Target Pixel Size changes it.
+MOSAIC_VIEW_TARGET_PIXEL_SIZE_UM = 5
 # How z-planes combine in the mosaic view (and its saved overview): running max, or last plane wins.
 MOSAIC_Z_PROJECTION = ZProjectionMode.MIP
 
@@ -1267,13 +1270,21 @@ MOSAIC_Z_PROJECTION = ZProjectionMode.MIP
 SAVE_DOWNSAMPLED_OVERVIEW = False
 SAVE_DOWNSAMPLED_WELL_IMAGES = False
 
-# Keep each acquisition's mosaic on disk as it is acquired (control.core.mosaic_record): on this computer, in
-# Squid's history folder, and per time point in the acquisition's folder (<time point>/mosaic_view/
-# mosaic_record.sqlite). It is made whether or not the Mosaic View is shown.
+# Keep each acquisition's mosaic on disk as it is acquired (control.core.mosaic_record). Two records, each
+# written once at a pixel size fixed before its first tile: the detail, at the mosaic's target pixel size, per
+# time point in the acquisition's folder (<time point>/mosaic_view/mosaic_record.sqlite), and a coarse backup of
+# every time point on this computer, in Squid's history folder, which stays when the acquisition's folder is
+# uploaded and removed. They are made whether or not the Mosaic View is shown.
 SAVE_MOSAIC_RECORD = True
-# What the mosaic records may take on this computer. Over it, the oldest are rewritten at 8 um per pixel; none
-# is deleted. The copies in the acquisitions' folders are not counted and not touched.
-MOSAIC_RECORD_BUDGET_GB = 5.0
+# The backup's pixel size. An acquisition whose time points would take more than the limit below at this size
+# gets a coarser one, decided from its plan at its first tile. Never finer than the mosaic itself.
+MOSAIC_BACKUP_PIXEL_SIZE_UM = 8.0
+# What one time point of a backup should stay under on this computer. An estimate from the acquisition's plan
+# decides the pixel size once; nothing is measured afterwards and nothing is rewritten.
+MOSAIC_BACKUP_MAX_GB_PER_TIME_POINT = 0.5
+# A folder's .done (which may start its upload and removal) waits for the mosaic record's copy for that folder,
+# but never longer than this.
+MOSAIC_DONE_FILE_TIMEOUT_S = 300.0
 
 # Plate view zoom limits
 # MIN_VISIBLE_PIXELS: At maximum zoom, ensure at least this many pixels are visible
@@ -2238,9 +2249,11 @@ if CACHED_CONFIG_FILE_PATH and os.path.exists(CACHED_CONFIG_FILE_PATH):
                 ).lower() in ("true", "1", "yes")
             if _views_config.has_option("VIEWS", "save_mosaic_record"):
                 SAVE_MOSAIC_RECORD = _views_config.get("VIEWS", "save_mosaic_record").lower() in ("true", "1", "yes")
-            if _views_config.has_option("VIEWS", "mosaic_record_budget_gb"):
+            if _views_config.has_option("VIEWS", "mosaic_backup_pixel_size_um"):
                 try:
-                    MOSAIC_RECORD_BUDGET_GB = max(0.1, _views_config.getfloat("VIEWS", "mosaic_record_budget_gb"))
+                    MOSAIC_BACKUP_PIXEL_SIZE_UM = max(
+                        0.5, _views_config.getfloat("VIEWS", "mosaic_backup_pixel_size_um")
+                    )
                 except ValueError:
                     pass
             if _views_config.has_option("VIEWS", "mosaic_view_target_pixel_size_um"):

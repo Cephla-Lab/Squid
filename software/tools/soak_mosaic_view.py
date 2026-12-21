@@ -87,6 +87,10 @@ def _watch(seconds: float, seed: int) -> int:
         summary["problems"] = problems
         summary["result"] = "skipped" if summary.get("result") == "skipped" else ("failed" if problems else "ok")
         if problems:
+            at = output.find("Traceback (most recent call last)")
+            if at >= 0:  # the first one, with what led up to it: the end of the output is rarely where it is
+                print(output[max(0, at - 2000) : at + 4000])
+                print("[...]")
             print(output[-6000:])
         print(json.dumps(summary))
         return 0 if not problems else 1
@@ -107,8 +111,8 @@ def _child(work_dir: str, seconds: float, seed: int) -> None:
 
     import control._def
     import control.widgets_mosaic as widgets_mosaic
-    from control.core.mosaic_ingest import MosaicIngest
-    from control.core.mosaic_record import MosaicRecord, MosaicRecorder, RunInfo
+    from control.core.mosaic_ingest import MosaicIngest, replay_sources
+    from control.core.mosaic_record import DoneFile, MosaicRecord, MosaicRecorder, RunInfo, replay_plan
     from control.core.multi_point_utils import MosaicTileUpdate, PlateViewInit
     from control.widgets_mosaic import DisplayMode, UnifiedMosaicWidget
     import squid.logging
@@ -164,8 +168,9 @@ def _child(work_dir: str, seconds: float, seed: int) -> None:
     widgets_mosaic._save_last_view_mode = lambda mode: None
     widgets_mosaic.LAST_VIEW_MODE_CACHE = os.path.join(work_dir, "last_view_mode.yaml")
 
-    # Every acquisition also writes its mosaic record, with its time points copied into folders that are at
-    # times taken away the moment the time point ends (as an uploader would).
+    # Every acquisition also writes its mosaic records: a backup here, and its time points copied into
+    # folders that are at times taken away the moment the time point ends, and else when their .done is
+    # written (as an uploader would). Nothing may be put into a folder after its .done.
     recorder = MosaicRecorder(os.path.join(work_dir, "history"))
     widget = UnifiedMosaicWidget(_Objective(), _Camera(), _Contrast(), ingest=MosaicIngest(recorder=recorder))
     widget.resize(1200, 800)
@@ -214,10 +219,133 @@ def _child(work_dir: str, seconds: float, seed: int) -> None:
 
     saves_dir = os.path.join(work_dir, "saves")
     counts = {"frames": 0, "acquisitions": 0, "time_points": 0, "actions": 0, "saved": 0, "lag_max_ms": 0.0}
+    # What was handed to the mosaic, kept apart from what the recorder says it wrote: per acquisition, the
+    # tiles of a time point and the time points that were ended. The records are checked against this.
+    ledger = {}
     slowest = {"action": "", "ms": 0.0}
     widget.signal_view_saved.connect(lambda target: counts.__setitem__("saved", counts["saved"] + 1))
     stop = threading.Event()
+    idle = threading.Event()  # no acquisition runs: the time for a Restore
+    restoring = threading.Event()
     channels = ["Fluorescence 405 nm Ex", "Fluorescence 488 nm Ex", "Fluorescence 638 nm Ex", "BF LED matrix full"]
+    history = os.path.join(work_dir, "history")
+    done_files = []
+    done_counts = {
+        "written": 0,
+        "without_copy": 0,
+        "folders_taken": 0,
+        "restores": 0,
+        "restored_tiles": 0,
+        "waited_for_images": 0,
+        "in_a_hurry": 0,
+    }
+    let_go = {}  # folder -> what was in it when its .done was written
+    being_saved = {}  # folder -> set when its images are saved and its .done is dealt with
+    to_take_away = []  # acquisitions' folders whose .done is written, oldest first
+
+    def listing(folder):
+        found = []
+        for root, _, names in os.walk(folder):
+            for name in names:
+                path = os.path.join(root, name)
+                try:
+                    found.append((os.path.relpath(path, folder), os.path.getsize(path), os.path.getmtime(path)))
+                except OSError:
+                    pass
+        return sorted(found)
+
+    def take_away(folder):
+        """What an uploader does on seeing .done. Somebody reading a copy for a moment may hold it up."""
+        for _ in range(40):
+            shutil.rmtree(folder, ignore_errors=True)
+            if not os.path.exists(folder):
+                done_counts["folders_taken"] += 1
+                return
+            time.sleep(0.05)
+        note(f"{folder} could not be taken away 2 s after its .done: something of Squid's holds a file in it")
+
+    def check_untouched(folder):
+        before = let_go.pop(folder, None)
+        if before is not None and os.path.isdir(folder) and listing(folder) != before:
+            note(f"{folder} was written into after its .done")
+
+    def time_point_done(folder, remove):
+        def write(path):
+            if os.path.isdir(path):
+                view = os.path.join(path, "mosaic_view")
+                names = os.listdir(view) if os.path.isdir(view) else []
+                if any(name.endswith(".partial") for name in names):
+                    note(f"a copy was still being made in {path} when its .done was written")
+                if "mosaic_record.sqlite" not in names:
+                    done_counts["without_copy"] += 1
+                with open(os.path.join(path, ".done"), "w"):
+                    pass
+                if remove:
+                    take_away(path)
+                else:
+                    let_go[path] = listing(path)
+            done_counts["written"] += 1
+
+        return write
+
+    def acquisition_done(path):
+        if os.path.isdir(path):
+            for folder in [f for f in list(let_go) if os.path.dirname(f) == path]:
+                check_untouched(folder)
+            partial = [name for name, _, _ in listing(path) if name.endswith(".partial")]
+            if partial:
+                note(f"copies were still being made in {path} when its .done was written: {partial[:3]}")
+            with open(os.path.join(path, ".done"), "w"):
+                pass
+            let_go[path] = listing(path)
+        done_counts["written"] += 1
+        to_take_away.append(path)
+        while len(to_take_away) > 2:  # the two latest stay a while: a Restore reads their detail
+            folder = to_take_away.pop(0)
+            check_untouched(folder)
+            take_away(folder)
+
+    def new_done(folder, write):
+        # The images of the time points' folders in this one (when it is an acquisition's) that are still
+        # being saved: an acquisition's images are saved when its time points' are, as the acquisition says.
+        # (Waited for as the acquisition does: until whatever waited for a time point's images, its .done, is
+        # dealt with too, which is a moment after its future is done.)
+        inside = [over for path, over in list(being_saved.items()) if os.path.dirname(path) == folder]
+        images_saved = None
+        if inside or rng.random() < 0.3:
+            # The folder's images are still being saved, by another process, for a while: its .done waits.
+            from concurrent.futures import Future
+
+            images_saved, checked = Future(), write
+
+            def write(path, images_saved=images_saved, checked=checked):
+                if not images_saved.done():
+                    note(f"the .done of {path} was written while its images were still being saved")
+                checked(path)
+
+            over = threading.Event()
+
+            def saved(images_saved=images_saved, inside=inside, over=over):
+                for earlier in inside:
+                    earlier.wait(30)
+                images_saved.set_result(True)  # the .done that waited for it is written in here
+                over.set()
+                being_saved.pop(folder, None)
+
+            being_saved[folder] = over
+            saving = threading.Timer(float(rng.uniform(0.0, 0.6)), saved)
+            saving.daemon = True
+            saving.start()
+            done_counts["waited_for_images"] += 1
+        done = DoneFile(folder, write=write)
+        if images_saved is not None:
+            done.wait_for(images_saved)
+        if rng.random() < 0.1:
+            # One that does not wait long: it falls due before, while or after the folder's copy is made.
+            done.write_after(float(rng.uniform(0.0, 0.5)))
+            done_counts["in_a_hurry"] += 1
+        done_files.append(done)
+        return done
 
     def acquire():
         """One acquisition after another: a plate scan of a few wells, or a scan with no wells at all, each
@@ -261,9 +389,15 @@ def _child(work_dir: str, seconds: float, seed: int) -> None:
             time_points = int(rng.integers(1, 4))
             # Where the record's copies go: not where the view saves its TIFFs, so that taking a folder
             # away tests the record alone.
-            copies_dir = os.path.join(work_dir, "copies", f"run{counts['acquisitions'] % 3}")
+            copies_dir = os.path.join(work_dir, "copies", f"acquisition_{counts['acquisitions']}")
             for time_point in range(time_points):
                 os.makedirs(os.path.join(copies_dir, str(time_point)), exist_ok=True)
+                os.makedirs(os.path.join(run_dir, str(time_point)), exist_ok=True)  # as an acquisition does
+            entry = ledger[f"acquisition_{counts['acquisitions']}"] = {
+                "tiles": len(places) * grid * grid * len(used),
+                "ended": 0,
+            }
+            widget.ingest.submit_run_start()
             widget.ingest.submit_begin(
                 RunInfo(
                     entry_id=f"acquisition_{counts['acquisitions']}",
@@ -282,7 +416,13 @@ def _child(work_dir: str, seconds: float, seed: int) -> None:
                             for z in range(num_z):
                                 for channel in used:
                                     if stop.is_set():
-                                        widget.ingest.submit_end("aborted")
+                                        # It breaks off in a time point, whose folder's .done goes with the
+                                        # acquisition's end.
+                                        folder = os.path.join(copies_dir, str(time_point))
+                                        left = {time_point: new_done(folder, time_point_done(folder, remove=False))}
+                                        widget.ingest.submit_end(
+                                            "aborted", done=new_done(copies_dir, acquisition_done), time_points=left
+                                        )
                                         return
                                     widget.ingest.submit_tile(
                                         MosaicTileUpdate(
@@ -303,11 +443,20 @@ def _child(work_dir: str, seconds: float, seed: int) -> None:
                                     )
                                     counts["frames"] += 1
                             time.sleep(float(rng.choice([0.0, 0.002, 0.02])))
-                widget.ingest.submit_timepoint_end(time_point, run_dir, complete=rng.random() < 0.9)
-                if rng.random() < 0.2:
-                    shutil.rmtree(os.path.join(copies_dir, str(time_point)), ignore_errors=True)
+                folder = os.path.join(copies_dir, str(time_point))
+                done = None
+                if rng.random() < 0.7:  # the folder's .done goes with the end of the time point
+                    done = new_done(folder, time_point_done(folder, remove=rng.random() < 0.5))
+                widget.ingest.submit_timepoint_end(time_point, run_dir, complete=rng.random() < 0.9, done=done)
+                entry["ended"] += 1
+                if done is None and rng.random() < 0.3:
+                    shutil.rmtree(folder, ignore_errors=True)  # taken away with no .done to wait for
                 counts["time_points"] += 1
-            widget.ingest.submit_end()
+            widget.ingest.submit_end(done=new_done(copies_dir, acquisition_done))
+            if rng.random() < 0.3:
+                idle.set()
+                time.sleep(float(rng.uniform(0.2, 1.0)))
+                idle.clear()
 
     rng = np.random.default_rng(seed + 1)
 
@@ -361,6 +510,33 @@ def _child(work_dir: str, seconds: float, seed: int) -> None:
     def pixel_size():
         control._def.MOSAIC_VIEW_TARGET_PIXEL_SIZE_UM = float(rng.choice([2.0, 2.0, 4.0]))
 
+    def restore():
+        """Bring back what the last Clear took away and draw what is shown again, from the records."""
+        state = widget._state
+        if state is None or not idle.is_set() or restoring.is_set():
+            return
+        sources = []
+        for source in list(state.cleared_sources) + list(state.sources):
+            if source not in sources:
+                sources.append(source)
+        if not sources:
+            return
+        sources = sources[-3:]
+        restoring.set()
+        replay = widget.ingest.begin_replay()
+        done_counts["restores"] += 1
+
+        def read_back():
+            try:
+                result = replay_sources(
+                    sources, widget.ingest, lambda f, e, detail: replay_plan(history, e, f, detail), replay=replay
+                )
+                done_counts["restored_tiles"] += result["tiles"] + result["detail_tiles"]
+            finally:
+                restoring.clear()
+
+        threading.Thread(target=read_back, name="soak-restore", daemon=True).start()
+
     def double_click():
         if layers() and widget._layout is not None:
             height, width = widget._layout.shape
@@ -374,7 +550,7 @@ def _child(work_dir: str, seconds: float, seed: int) -> None:
     actions = (
         [pan] * 8 + [zoom] * 6 + [zoom_all_the_way_in] * 3 + [fit] * 2 + [switch_view] * 3 + [hide_or_show] * 2
         + [clear, save_view, save_view, toggle_layer, toggle_layer, contrast, resize, remove_layer, pixel_size]
-        + [double_click] * 2
+        + [double_click] * 2 + [restore] * 4
     )  # fmt: skip
 
     def act():
@@ -440,32 +616,96 @@ def _child(work_dir: str, seconds: float, seed: int) -> None:
         # Every record opens and reads back, and what the recorder says it wrote is in them.
         records_dir = os.path.join(work_dir, "history", "mosaics")
         names = sorted(os.listdir(records_dir)) if os.path.isdir(records_dir) else []
-        leftovers = [name for name in names if not name.endswith(".mosaic.sqlite")]
-        if leftovers:
-            note(f"files left beside the closed records: {leftovers[:4]}")
+        # A record that a Restore was reading when it was closed keeps its write-ahead log beside it until
+        # Squid starts again: it reads back all the same, which is checked below. A working file too, when it
+        # has a time point's only full detail and the Restore read that.
+        logs_left = [name for name in names if name.endswith((".sqlite-wal", ".sqlite-shm"))]
+        leftovers = [
+            name for name in names if name not in logs_left and not name.endswith((".mosaic.sqlite", ".work.sqlite"))
+        ]
+        if leftovers or (logs_left and not done_counts["restores"]):
+            note(f"files left beside the closed records: {(leftovers + logs_left)[:4]}")
+        # A working file stays only while it has the one full-detail copy of a time point.
+        work_left = [name for name in names if name.endswith(".work.sqlite")]
+        for name in work_left:
+            with MosaicRecord(os.path.join(records_dir, name)) as record:
+                if not any(info.kept and info.export in ("failed", "pending") for info in record.time_points()):
+                    note(f"{name} was left though no copy is owed from it")
+        names = [name for name in names if name.endswith(".mosaic.sqlite")]
+        # Every .done that was handed over is written, and only for want of a copy that could not be made.
+        # (Those whose images were still "being saved" when the soak ended are written when they are.)
+        deadline = time.monotonic() + 10.0
+        while any(done.held or (done.released and not done.written) for done in done_files) and (
+            time.monotonic() < deadline
+        ):
+            time.sleep(0.05)
+        unwritten = sum(1 for done in done_files if not done.written)
+        if unwritten:
+            held = sum(1 for done in done_files if not done.written and done.held)
+            asked = sum(1 for done in done_files if not done.written and done.released)
+            note(f"{unwritten} of {len(done_files)} .done files were never written ({held} held, {asked} asked for)")
+        if done_counts["without_copy"] > recorder.exports_failed:
+            note(
+                f"{done_counts['without_copy']} folders got their .done without the mosaic record's copy, "
+                f"{recorder.exports_failed} copies were reported as not made"
+            )
+        for folder in list(let_go):
+            check_untouched(folder)
         in_records = 0
-        for index, name in enumerate(name for name in names if name.endswith(".mosaic.sqlite")):
+        absent = sorted(set(ledger) - {name[: -len(".mosaic.sqlite")] for name in names})
+        if absent:
+            note(f"{len(absent)} acquisition(s) left no record: {absent[:4]}")
+        # Every tile handed in is in its record, with or without pixels, unless one was left out on the way.
+        nothing_left_out = widget.ingest.tiles_dropped == 0 and recorder.tiles_lost == 0
+        few = len(names) <= 400
+        for index, name in enumerate(names):
             beat()  # thousands of records after a long soak: this is not the view hanging
             with MosaicRecord(os.path.join(records_dir, name)) as record:
+                if record.kind != "backup" or not record.meta.get("backup_pixel_size_um"):
+                    if any(info.recorded for info in record.time_points()):
+                        note(f"{name} does not say what pixel size it is kept at")
                 if record.meta.get("finished") is not True:
                     note(f"{name} was not closed as finished")
-                for info in record.time_points():
+                infos = record.time_points()
+                entry = ledger.get(name[: -len(".mosaic.sqlite")])
+                if entry is None:
+                    note(f"{name} is of no acquisition that was run")
+                else:
+                    if len(infos) not in (entry["ended"], entry["ended"] + 1):  # + the one it was stopped in
+                        note(f"{name}: {len(infos)} time points, {entry['ended']} were ended")
+                    for info in infos[: entry["ended"]]:
+                        held = info.recorded + info.missing
+                        if held > entry["tiles"] or (nothing_left_out and held != entry["tiles"]):
+                            note(f"{name}: time point {info.time_point} has {held} of {entry['tiles']} tiles")
+                for info in infos:
                     in_records += info.recorded + info.missing
                     if info.status not in ("complete", "partial"):
                         note(f"{name}: time point {info.time_point} is left as {info.status}")
                     if info.kept:
-                        # Every tile is listed; the pixels are read back for one record in twenty.
-                        count = sum(1 for _ in record.tiles(info.time_point, pixels=index % 20 == 0))
+                        # Every tile is listed; after a long soak the pixels are read back for one record in
+                        # twenty, else for all.
+                        count = sum(1 for _ in record.tiles(info.time_point, pixels=few or index % 20 == 0))
                         if count != info.recorded + info.missing:
                             note(f"{name}: time point {info.time_point} holds {count} tiles, says otherwise")
-        written = recorder.tiles_written + recorder.tiles_without_pixels
-        if recorder.tiles_lost or in_records > written:
+        written = recorder.tiles_written + recorder.tiles_without_pixels + recorder.tiles_after_copy
+        if recorder.tiles_lost or in_records > written or (written and not in_records):
             note(f"the records hold {in_records} tiles, the recorder wrote {written} and lost {recorder.tiles_lost}")
         counts.update(
-            records=len(names) - len(leftovers),
+            records=len(names),
+            working_files_left=len(work_left),
+            records_closed_while_read=len([name for name in logs_left if name.endswith("-wal")]),
             tiles_recorded=recorder.tiles_written,
             tiles_recorded_without_pixels=recorder.tiles_without_pixels,
+            tiles_after_their_folder_was_let_go=recorder.tiles_after_copy,
+            backup_tiles_without_pixels=recorder.backup_tiles_without_pixels,
             copies_not_made=recorder.exports_failed,
+            done_files=len(done_files),
+            done_without_copy=done_counts["without_copy"],
+            folders_taken_away=done_counts["folders_taken"],
+            restores=done_counts["restores"],
+            done_in_a_hurry=done_counts["in_a_hurry"],
+            done_waited_for_images=done_counts["waited_for_images"],
+            restored_tiles=done_counts["restored_tiles"],
         )
     except Exception as error:
         note(f"the final check raised {type(error).__name__}: {error}")

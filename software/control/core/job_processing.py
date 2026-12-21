@@ -809,6 +809,8 @@ class JobRunner(multiprocessing.Process):
         self._ready_event: multiprocessing.Event = multiprocessing.Event()  # Signals subprocess is ready
         # Track jobs in flight (dispatched but not yet completed)
         self._pending_count = multiprocessing.Value("i", 0)
+        # Jobs handed to dispatch() so far. Counted in the main process only; see jobs_dispatched().
+        self._dispatched_count = 0
 
         # Backpressure tracking (shared with BackpressureController)
         self._bp_pending_jobs = bp_pending_jobs
@@ -877,7 +879,31 @@ class JobRunner(multiprocessing.Process):
                     f"Counters may be inconsistent. Original error: {original_exc}"
                 )
             raise original_exc
+        self._dispatched_count += 1  # after the pending count: finished_up_to() then errs on the side of "not yet"
         return True
+
+    def jobs_dispatched(self) -> int:
+        """How many jobs were dispatched so far. With :meth:`finished_up_to`, a mark in the stream of jobs:
+        ``mark = runner.jobs_dispatched()`` after a time point's last image, and ``runner.finished_up_to(mark)``
+        says later whether that time point's images are all saved, whatever was dispatched since."""
+        return self._dispatched_count
+
+    def finished_up_to(self, mark: int) -> bool:
+        """Whether the first ``mark`` jobs dispatched have all run (jobs run one at a time, in the order they
+        were dispatched), or never will: the runner was shut down, or its process has ended. For the main
+        process."""
+        pending = self._pending_count
+        if pending is None:
+            return True  # shut down
+        dispatched = self._dispatched_count  # read before the pending count, never after
+        with pending.get_lock():
+            in_flight = pending.value
+        if dispatched - in_flight >= mark:
+            return True
+        try:
+            return self.exitcode is not None  # it ended (was killed) with jobs left: they will not run
+        except Exception:
+            return False
 
     def output_queue(self) -> multiprocessing.Queue:
         return self._output_queue

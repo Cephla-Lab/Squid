@@ -1200,7 +1200,7 @@ class AcquisitionGalleryWidget(QWidget):
             self.status_label.setText("Wait for the running acquisition to finish")
             return
         target = open_target(entry)
-        self.status_label.setText(f"Showing the mosaic of {target.name}")
+        self.status_label.setText(f"Reading the mosaic of {target.name}")
         self.signal_open_mosaic.emit(target.folder or "", target.id)
 
     def open_selected_in_window(self) -> None:

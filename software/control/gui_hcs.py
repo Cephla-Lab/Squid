@@ -50,8 +50,15 @@ from control.NL5Widget import NL5Widget
 from control.core.contrast_manager import ContrastManager
 from control.core.live_controller import LiveController
 from control.core.multi_point_controller import MultiPointController
-from control.core.mosaic_ingest import MosaicIngest, replay_record
-from control.core.mosaic_record import MosaicRecord, MosaicRecorder, RunInfo, record_for_folder
+from control.core.mosaic_ingest import MosaicIngest, replay_sources
+from control.core.mosaic_record import (
+    DoneFile,
+    MosaicRecorder,
+    RunInfo,
+    plan_for_folder,
+    read_view_file,
+    ViewFileWriter,
+)
 from control.core.mosaic_utils import parse_well_id
 from control.core.multi_point_utils import (
     MultiPointControllerFunctions,
@@ -279,6 +286,8 @@ class QtMultiPointController(MultiPointController, QObject):
                 signal_plate_view_init=self._signal_plate_view_init_fn,
                 signal_acquisition_preparing=self._signal_acquisition_preparing_fn,
                 signal_timepoint_finished=self._signal_timepoint_finished_fn,
+                take_timepoint_done_file=self._take_timepoint_done_file_fn,
+                take_acquisition_done_file=self._take_acquisition_done_file_fn,
                 signal_slack_timepoint_notification=self._signal_slack_timepoint_notification_fn,
                 signal_slack_acquisition_finished=self._signal_slack_acquisition_finished_fn,
                 signal_zarr_frame_written=self._signal_zarr_frame_written_fn,
@@ -308,6 +317,13 @@ class QtMultiPointController(MultiPointController, QObject):
         # The folder of the latest acquisition that a mosaic record was begun for; None when it has none
         # (a snap, nothing to save to, records turned off).
         self.mosaic_record_folder: Optional[str] = None
+        # The .done markers this controller took over from the acquisition (see _take_timepoint_done_file_fn):
+        # of time points whose end is still to be told, of the acquisition's folder, and every one that may
+        # not be written yet.
+        self._done_files_lock = threading.Lock()
+        self._timepoint_done_files: Dict[int, DoneFile] = {}
+        self._acquisition_done_file: Optional[DoneFile] = None
+        self._done_files: List[DoneFile] = []
         # NDViewer push-based API state
         self._ndviewer_fov_labels: list = []  # ["A1:0", "A1:1", "A2:0", ...]
         self._ndviewer_region_fov_offset: dict = {}  # {"A1": 0, "A2": 5, ...} for flat FOV index
@@ -350,6 +366,13 @@ class QtMultiPointController(MultiPointController, QObject):
         save_target = os.path.join(base, exp_id) if (base and exp_id) else None
         self._mosaic_save_target = save_target
         self.signal_acquisition_save_target.emit(save_target)
+        if self.mosaic_ingest is not None:
+            try:
+                # Ahead of the first frame, and not through the GUI thread: a record being read back into
+                # the mosaic stops here, and what the mosaic gets from here on is this acquisition's own.
+                self.mosaic_ingest.submit_run_start()
+            except Exception:
+                self._log.exception("Could not tell the mosaic that an acquisition starts.")
         self._begin_mosaic_record(parameters, save_target)
         # The history id is read now, on the starting thread: a short run clears it before a queued slot runs.
         self.signal_history_run_started.emit(self.history_entry_id, save_target)
@@ -434,15 +457,20 @@ class QtMultiPointController(MultiPointController, QObject):
         self.mosaic_record_folder = None
         if self.mosaic_ingest is None or not save_target or not control._def.SAVE_MOSAIC_RECORD:
             return
+        if getattr(self.mosaic_ingest, "recorder", None) is None:
+            return  # nothing writes records (the recorder could not be made): no folder waits for one
         if self.run_acquisition_current_fov:
             return  # a snap: one field of view, shown in the mosaic and not worth a record
+        if parameters.skip_saving:
+            # Nothing of this acquisition is kept: no images, no entry in the history, and so no record
+            # that nothing would lead to.
+            return
         try:
             fovs = sum(len(c) for c in parameters.scan_position_information.scan_region_fov_coords_mm.values())
             self.mosaic_ingest.submit_begin(
                 RunInfo(
                     entry_id=entry_id_for(save_target),
-                    # With nothing saved there is no folder to put each time point's copy in.
-                    folder=None if parameters.skip_saving else save_target,
+                    folder=save_target,
                     started_at=time.time(),
                     target_pixel_size_um=float(control._def.MOSAIC_VIEW_TARGET_PIXEL_SIZE_UM),
                     z_projection=control._def.MOSAIC_Z_PROJECTION.name,
@@ -456,16 +484,104 @@ class QtMultiPointController(MultiPointController, QObject):
             self._mosaic_recording = True
             self.mosaic_record_folder = save_target
         except Exception:
-            self.log.exception("Could not start the acquisition's mosaic record.")
+            self._log.exception("Could not start the acquisition's mosaic record.")
+
+    def _take_done_file(self, folder: str, images_saved=None) -> Optional[DoneFile]:
+        """The .done of ``folder``, to be written when the mosaic record's copy for the folder is in (that is
+        waited for a limited time) and the folder's images are saved (``images_saved``, a Future; that is
+        waited for however long it takes). None when no record is being made: the acquisition writes it
+        itself."""
+        if self.mosaic_ingest is None or not self._mosaic_recording:
+            return None
+        done = DoneFile(folder)
+        if images_saved is not None:
+            done.wait_for(images_saved)
+        done.write_after(float(control._def.MOSAIC_DONE_FILE_TIMEOUT_S))
+        with self._done_files_lock:
+            self._done_files = [d for d in self._done_files if not d.written] + [done]
+        return done
+
+    @staticmethod
+    def _same_folder(done: Optional[DoneFile], folder: str) -> bool:
+        return done is not None and os.path.normcase(os.path.abspath(done.folder)) == os.path.normcase(
+            os.path.abspath(str(folder))
+        )
+
+    def _take_timepoint_done_file_fn(self, time_point: int, folder: str, images_saved=None) -> bool:
+        with self._done_files_lock:
+            held = self._timepoint_done_files.get(time_point)
+            if self._same_folder(held, folder):
+                if images_saved is not None:
+                    held.wait_for(images_saved)
+                return True  # asked twice: the one marker of that folder is already held
+        done = self._take_done_file(folder, images_saved)
+        if done is None:
+            return False
+        with self._done_files_lock:
+            earlier = self._timepoint_done_files.pop(time_point, None)
+            self._timepoint_done_files[time_point] = done
+        if earlier is not None:
+            earlier.write()
+        return True
+
+    def _take_acquisition_done_file_fn(self, folder: str, images_saved=None) -> bool:
+        with self._done_files_lock:
+            held = self._acquisition_done_file
+            if self._same_folder(held, folder):
+                if images_saved is not None:
+                    held.wait_for(images_saved)
+                return True
+        done = self._take_done_file(folder, images_saved)
+        if done is None:
+            return False
+        with self._done_files_lock:
+            earlier, self._acquisition_done_file = self._acquisition_done_file, done
+        if earlier is not None:
+            earlier.write()
+        return True
+
+    def write_done_files(self, timeout: float = 3.0) -> None:
+        """Write every .done that was taken over and is not written yet. For when Squid closes: nothing more
+        will be put into those folders. Each on a thread of its own, all of them waited for ``timeout``
+        seconds together: a folder on a drive that does not answer holds up neither the others nor the
+        caller."""
+        with self._done_files_lock:
+            pending, self._done_files = [d for d in self._done_files if not d.written], []
+            self._timepoint_done_files.clear()
+            self._acquisition_done_file = None
+        # Forced: an image that is not saved by now will not be.
+        writers = [
+            threading.Thread(target=d.write, kwargs={"force": True}, name="DoneFileAtClose", daemon=True)
+            for d in pending
+        ]
+        for writer in writers:
+            writer.start()
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        for writer in writers:
+            writer.join(max(0.0, deadline - time.monotonic()))
+        if any(writer.is_alive() for writer in writers):
+            self._log.warning("A .done file could not be written before Squid closed: its folder does not answer.")
 
     def _signal_acquisition_finished_fn(self):
+        with self._done_files_lock:
+            done, self._acquisition_done_file = self._acquisition_done_file, None
+            # Of time points whose end was never told (the acquisition broke off in them). They go with the
+            # acquisition's end: each is written when the record's copy of its time point is in the folder.
+            never_told = dict(self._timepoint_done_files)
+            self._timepoint_done_files.clear()
+        handed_over = False
         if self.mosaic_ingest is not None and self._mosaic_recording:
             self._mosaic_recording = False
             try:
                 aborted = getattr(self, "abort_acqusition_requested", False)
-                self.mosaic_ingest.submit_end("aborted" if aborted else "finished")
+                handed_over = self.mosaic_ingest.submit_end(
+                    "aborted" if aborted else "finished", done=done, time_points=never_told or None
+                )
             except Exception:
-                self.log.exception("Could not end the acquisition's mosaic record.")
+                self._log.exception("Could not end the acquisition's mosaic record.")
+        if not handed_over:
+            for left in list(never_told.values()) + ([done] if done is not None else []):
+                left.write()
         # End zarr acquisition if active (before general acquisition_finished)
         if self._ndviewer_mode in (NDViewerMode.ZARR_5D, NDViewerMode.ZARR_6D):
             self.ndviewer_end_zarr_acquisition.emit()
@@ -537,14 +653,14 @@ class QtMultiPointController(MultiPointController, QObject):
                     self.objectiveStore.get_pixel_size_factor() * self.camera.get_pixel_size_binned_um(),
                 )
             except Exception:
-                self.log.exception("Could not hand a frame to the mosaic view.")
+                self._log.exception("Could not hand a frame to the mosaic view.")
 
         # NDViewer push-based API: register image
         # Compute flat FOV index from region and fov within region
         region_offset = self._ndviewer_region_fov_offset.get(info.region_id)
         if region_offset is None:
             # This should not happen if start_acquisition was called correctly
-            self.log.warning(
+            self._log.warning(
                 f"Unknown region_id '{info.region_id}' in NDViewer registration. "
                 f"Available: {list(self._ndviewer_region_fov_offset.keys())}. Skipping."
             )
@@ -587,13 +703,24 @@ class QtMultiPointController(MultiPointController, QObject):
             self.mosaic_ingest.submit_plate_layout(plate_view_init)
 
     def _signal_timepoint_finished_fn(self, time_point: int):
-        if self.mosaic_ingest is not None:
-            # Behind this time point's last frame and ahead of the next one's first: the mosaic is saved
-            # as it is exactly here, whenever the GUI gets to it, and the mosaic record closes the time
-            # point (as incomplete when the acquisition is being stopped).
-            self.mosaic_ingest.submit_timepoint_end(
-                time_point, self._mosaic_save_target, complete=not getattr(self, "abort_acqusition_requested", False)
-            )
+        with self._done_files_lock:
+            done = self._timepoint_done_files.pop(time_point, None)
+        handed_over = False
+        try:
+            if self.mosaic_ingest is not None:
+                # Behind this time point's last frame and ahead of the next one's first: the mosaic is saved
+                # as it is exactly here, whenever the GUI gets to it, and the mosaic record closes the time
+                # point (as incomplete when the acquisition is being stopped). The folder's .done goes with
+                # it, and is written when the record's copy of the time point is in the folder.
+                handed_over = self.mosaic_ingest.submit_timepoint_end(
+                    time_point,
+                    self._mosaic_save_target,
+                    complete=not getattr(self, "abort_acqusition_requested", False),
+                    done=done,
+                )
+        finally:
+            if done is not None and not handed_over:
+                done.write()
         self.timepoint_finished.emit(time_point)
 
     def _signal_slack_timepoint_notification_fn(self, stats: TimepointStats):
@@ -742,6 +869,7 @@ class HighContentScreeningGui(QMainWindow):
     signal_home_stage_finished = Signal(bool, str)
     # (event, details) from the mosaic recorder's threads, delivered on the GUI thread
     signal_mosaic_record_event = Signal(str, object)
+    signal_mosaic_record_shown = Signal(object)  # what came of showing a past acquisition's mosaic (a dict)
 
     def __init__(
         self,
@@ -1435,12 +1563,13 @@ class HighContentScreeningGui(QMainWindow):
             self.mosaicRecorder = None
             try:
                 self.signal_mosaic_record_event.connect(self._on_mosaic_record_event)
+                self.signal_mosaic_record_shown.connect(self._on_mosaic_record_shown)
                 self.mosaicRecorder = MosaicRecorder(
                     history_dir(),
                     listener=self.signal_mosaic_record_event.emit,
-                    budget_bytes=lambda: int(control._def.MOSAIC_RECORD_BUDGET_GB * 1024**3),
+                    backup_pixel_size_um=lambda: float(control._def.MOSAIC_BACKUP_PIXEL_SIZE_UM),
+                    backup_max_bytes=lambda: int(control._def.MOSAIC_BACKUP_MAX_GB_PER_TIME_POINT * 1024**3),
                 )
-                self.mosaicRecorder.check_budget()  # records left over the budget by an earlier Squid
             except Exception:
                 self.log.exception("Mosaic records will not be written.")
             self.mosaicIngest = MosaicIngest(recorder=self.mosaicRecorder, keep_stores=USE_NAPARI_FOR_MOSAIC_DISPLAY)
@@ -1835,6 +1964,16 @@ class HighContentScreeningGui(QMainWindow):
         if self.unifiedMosaicWidget is not None:
             self.unifiedMosaicWidget.signal_coordinates_clicked.connect(self.move_from_click_mm)
             self.unifiedMosaicWidget.signal_clear_viewer.connect(self.navigationViewer.clear_slide)
+            # Only a Clear by hand ends a record that is being read back: the view also drops its layers
+            # by itself (the first tile after the pixel size was changed, say), and goes on.
+            self.unifiedMosaicWidget.signal_user_cleared.connect(self._stop_mosaic_replay)
+            # Which recorded acquisitions the view shows is kept on disk, so that they can be brought back
+            # after a Clear, or after Squid was closed.
+            self.unifiedMosaicWidget.signal_view_sources.connect(self._on_mosaic_view_sources)
+            self.unifiedMosaicWidget.signal_restore_requested.connect(self._restore_mosaic_view)
+            self.multipointController.signal_acquisition_start.connect(self._on_mosaic_acquisition_start)
+            self.multipointController.acquisition_finished.connect(self._on_mosaic_acquisition_finished)
+            self._load_mosaic_view_file()
             if ENABLE_WELLPLATE_MULTIPOINT:  # ROI shape drawing in mosaic mode
                 self.wellplateMultiPointWidget.signal_manual_shape_mode.connect(
                     self.unifiedMosaicWidget.enable_shape_drawing
@@ -3651,6 +3790,22 @@ class HighContentScreeningGui(QMainWindow):
             self.log.debug("FOV click ignored: NDViewer tab not available")
             return
 
+        shown = getattr(self, "_mosaic_record_folder_shown", None)
+        if shown is not None:
+            # The plate on screen is a past acquisition's, shown from its mosaic record: the images to go to
+            # are that acquisition's, not those of whichever dataset the viewer holds.
+            held = getattr(self, "_mosaic_view_shown", [])
+            if len(held) > 1:
+                self.statusBar().showMessage(
+                    "The Mosaic View shows more than one acquisition. Open the one you want from the Gallery.", 8000
+                )
+                return
+            if len(held) == 1:
+                shown = held[0][1]
+            if not shown or not os.path.isdir(shown):
+                self.statusBar().showMessage("The images of this acquisition are not on this computer.", 8000)
+                return
+            self.ndviewerTab.set_dataset_path(shown)
         if not self.ndviewerTab.go_to_fov(well_id, fov_index):
             self.log.debug(f"Could not navigate to FOV well={well_id}, fov={fov_index} - may not exist in dataset")
             return
@@ -3830,12 +3985,6 @@ class HighContentScreeningGui(QMainWindow):
         try:
             if event == "ended":
                 self._on_history_save_reported(self._mosaic_record_token(details.get("entry_id")))
-            elif event == "budget" and details.get("over"):
-                self.statusBar().showMessage(
-                    f"Mosaic records take {details['total'] / 1024**3:.1f} GB on this computer, more than the "
-                    f"{details['budget'] / 1024**3:.1f} GB set in Preferences > Views. None is removed.",
-                    30000,
-                )
             elif event == "low_disk":
                 self.statusBar().showMessage(
                     "Disk nearly full: the mosaic is no longer recorded. The acquisition is not affected.", 30000
@@ -3916,43 +4065,237 @@ class HighContentScreeningGui(QMainWindow):
             available, reason = has_viewer, "The NDViewer tab is off (Settings > Preferences > Views)"
         self.acquisitionGalleryWidget.set_open_in_squid(available, reason, hidden=not has_viewer)
 
+    # Showing recorded mosaics: the Gallery's "Show mosaic" and the Mosaic View's Restore
+
+    def _load_mosaic_view_file(self) -> None:
+        """Restore brings back what the Mosaic View showed when Squid was last closed or, when it showed
+        nothing recorded then, what its last Clear took away."""
+        self._mosaic_view_shown: List[Tuple[str, str]] = []
+        self._mosaic_view_restorable: List[Tuple[str, str]] = []
+        self._mosaic_view_clear_token = 0
+        self._mosaic_acquiring = False
+        self._mosaic_restored: List[Tuple[str, str]] = []  # what the last Restore read back
+        self._mosaic_view_writer = ViewFileWriter()
+        try:
+            shown, restorable = read_view_file(history_dir())
+            self._mosaic_view_restorable = [tuple(source) for source in (shown or restorable)]
+        except Exception:
+            self.log.exception("Could not read what the Mosaic View showed last")
+        self._update_mosaic_restore()
+
+    def _save_mosaic_view_file(self) -> None:
+        """Not written here: by a thread of its own, the latest of what it is given."""
+        try:
+            self._mosaic_view_writer.save(history_dir(), self._mosaic_view_shown, self._mosaic_view_restorable)
+        except Exception:
+            self.log.exception("Could not keep what the Mosaic View shows")
+
+    def _settle_mosaic_restore(self) -> bool:
+        """What a Restore read back, once the view shows it, needs no restoring any more. (Not before: until
+        then the list of what to restore is the only place it is written down.) True when that changed
+        something."""
+        back = [source for source in self._mosaic_restored if source in self._mosaic_view_shown]
+        if not back:
+            return False
+        self._mosaic_restored = [source for source in self._mosaic_restored if source not in back]
+        self._mosaic_view_restorable = [source for source in self._mosaic_view_restorable if source not in back]
+        return True
+
+    def _update_mosaic_restore(self) -> None:
+        widget = self.unifiedMosaicWidget
+        if widget is not None:
+            widget.set_restore_available(bool(self._mosaic_view_restorable) and not self._mosaic_acquiring)
+
+    def _on_mosaic_acquisition_start(self, *_args) -> None:
+        self._mosaic_acquiring = True
+        self._update_mosaic_restore()
+
+    def _on_mosaic_acquisition_finished(self, *_args) -> None:
+        self._mosaic_acquiring = False
+        self._update_mosaic_restore()
+
+    def _on_mosaic_view_sources(self, sources, cleared, clear_token: int) -> None:
+        """The Mosaic View shows other recorded acquisitions than before, or was cleared by hand
+        (``clear_token`` is new: ``cleared`` is what that Clear took away)."""
+        try:
+            sources = [tuple(source) for source in sources]
+            changed = False
+            if clear_token != self._mosaic_view_clear_token:
+                self._mosaic_view_clear_token = clear_token
+                self._mosaic_restored = []
+                if cleared:  # a Clear of a view that showed nothing recorded leaves the last one to restore
+                    self._mosaic_view_restorable = [tuple(source) for source in cleared]
+                    changed = True
+            if sources != self._mosaic_view_shown:
+                self._mosaic_view_shown = sources
+                changed = True
+            changed = self._settle_mosaic_restore() or changed
+            if changed:
+                self._save_mosaic_view_file()
+                self._update_mosaic_restore()
+        except Exception:
+            self.log.exception("Could not keep track of what the Mosaic View shows")
+
+    def _mosaic_replay_allowed(self) -> bool:
+        """Past acquisitions are not read into the mosaic while one runs: the mosaic is the running one's."""
+        running = getattr(self, "_mosaic_acquiring", False) or (
+            self.multipointController is not None and self.multipointController.acquisition_in_progress()
+        )
+        if running:
+            self.statusBar().showMessage("Wait for the running acquisition to finish first.", 8000)
+        return not running
+
     def _open_mosaic_record(self, folder: str, entry_id: str) -> None:
-        """Show a past acquisition's mosaic in the Mosaic View, from the mosaic record it left: the one on this
-        computer, or the copy in its folder. It joins what the view already shows, as a new scan would."""
-        if self.unifiedMosaicWidget is None:
+        """Show a past acquisition's mosaic in the Mosaic View, from the mosaic records it left: the backup on
+        this computer, and the detail in its folder when that is there. It joins what the view already shows,
+        as a new scan would."""
+        if self.unifiedMosaicWidget is None or not self._mosaic_replay_allowed():
             return
-        path = record_for_folder(folder or None, entry_id or None)
-        if path is None:
-            QMessageBox.information(
-                self,
-                "No mosaic to show",
-                "This acquisition left no mosaic record. Records are made by Squid from this version on, with "
-                "the mosaic record turned on.",
-            )
+        try:
+            entry_id = entry_id or (entry_id_for(folder) if folder else "")
+        except Exception:
+            entry_id = ""
+        self._replay_mosaic_sources([(entry_id or "", folder or "")], restore=False)
+
+    def _restore_mosaic_view(self) -> None:
+        """The Mosaic View's Restore: what it showed before its last Clear, or when Squid was last closed, is
+        read back from the mosaic records. What it shows now is drawn again after that, in the order it
+        lies in now, so that it stays on top."""
+        if self.unifiedMosaicWidget is None or not self._mosaic_replay_allowed():
             return
+        sources: List[Tuple[str, str]] = []
+        for source in reversed(self._mosaic_view_restorable + self._mosaic_view_shown):
+            if source not in sources:  # one that is in both keeps the place it has in the view now
+                sources.append(source)
+        sources.reverse()
+        if self._mosaic_view_restorable and sources:
+            self._replay_mosaic_sources(sources, restore=True)
+
+    def _replay_mosaic_sources(self, sources, restore: bool) -> None:
+        """Read recorded acquisitions into the Mosaic View, on a thread of its own (an acquisition's folder
+        may be on a drive that is slow to answer). First quickly from what this computer has, then in full
+        detail; what came of each step is reported by :meth:`_on_mosaic_record_shown`."""
         self._stop_mosaic_replay()
         stop = self._mosaic_replay_stop = threading.Event()
         ingest = self.mosaicIngest
+        replay = ingest.begin_replay()
         target_pixel_size_um = float(control._def.MOSAIC_VIEW_TARGET_PIXEL_SIZE_UM)
+        result = {
+            "sources": list(sources),
+            "restore": restore,
+            "replay": replay,
+            "tiles": 0,
+            "detail_tiles": 0,
+            "shown": [],
+            "plate": False,
+            "stopped": False,
+            "found": False,
+            "finished": False,
+        }
 
-        def replay():
+        def plan_for(folder, entry_id, detail):
+            plan = plan_for_folder(folder, entry_id, detail)
+            result["found"] = result["found"] or bool(plan)
+            return plan
+
+        def report(update: dict, finished: bool) -> None:
             try:
-                with MosaicRecord(path) as record:
-                    time_point = record.best_time_point()
-                    if time_point is not None:
-                        replay_record(record, time_point, ingest, target_pixel_size_um, stop.is_set)
-            except Exception:
-                self.log.exception(f"Could not show the mosaic record {path}")
+                self.signal_mosaic_record_shown.emit({**result, **update, "finished": finished})
+            except RuntimeError:
+                pass  # the window is gone
 
-        threading.Thread(target=replay, name="MosaicReplay", daemon=True).start()
-        self.imageDisplayTabs.setCurrentWidget(self.unifiedMosaicWidget)
+        def read_back():
+            update = {}
+            try:
+                update = replay_sources(
+                    sources, ingest, plan_for, target_pixel_size_um, stop.is_set, replay, lambda u: report(u, False)
+                )
+                if not update.get("stopped"):
+                    # Handed in is not yet shown. It is finished when the mosaic has taken all of it in, and
+                    # nothing else was asked for meanwhile.
+                    taken_in = ingest.flush(timeout=120.0)
+                    update["stopped"] = not taken_in or stop.is_set() or ingest.replay_number() != replay
+            except Exception:
+                self.log.exception("Could not read the mosaic records back")
+                update = {"stopped": stop.is_set()}
+            finally:
+                report(update, True)
+
+        threading.Thread(target=read_back, name="MosaicReplay", daemon=True).start()
+
+    def _on_mosaic_record_shown(self, result: dict) -> None:
+        """What came of reading recorded acquisitions into the Mosaic View (queued from the thread that does
+        it): once when what this computer has of them is in, and once when all of it is."""
+        try:
+            widget, ingest = self.unifiedMosaicWidget, getattr(self, "mosaicIngest", None)
+            if widget is None or ingest is None or result.get("stopped"):
+                return  # an acquisition started, the view was cleared, or something else was asked for
+            if result.get("replay") != ingest.replay_number():
+                return
+            restore, finished = bool(result.get("restore")), bool(result.get("finished"))
+            sources = result.get("sources") or []
+            folder = sources[0][1] if len(sources) == 1 else ""
+            name = os.path.basename(os.path.normpath(folder)) if folder else "the acquisition"
+            gallery = self.acquisitionGalleryWidget
+            tiles = int(result.get("tiles") or 0) + int(result.get("detail_tiles") or 0)
+            if not tiles:
+                if not finished:
+                    return
+                if restore:
+                    # What to restore stays as it is: the records may be on a drive that is away just now.
+                    self.statusBar().showMessage(
+                        "Nothing to restore: the mosaic records of what was shown could not be read.", 10000
+                    )
+                    return
+                reason = (
+                    "Its mosaic record has no image in it."
+                    if result.get("found")
+                    else "It left no mosaic record. Records are made by Squid from this version on, with the "
+                    "mosaic record turned on."
+                )
+                if gallery is not None:
+                    gallery.status_label.setText(f"No mosaic to show for {name}")
+                QMessageBox.information(self, "No mosaic to show", f"{name}: {reason}")
+                return
+            if (
+                getattr(self, "_mosaic_record_folder_shown", None) is None
+            ):  # the first report that has something to show
+                # A double-click in Plate View goes to this acquisition's images, not the viewer's dataset.
+                self._mosaic_record_folder_shown = folder
+                if not result.get("plate"):
+                    widget.show_full_view()  # it has no wells: Plate View would go on showing the plate before
+                if not restore:
+                    self.imageDisplayTabs.setCurrentWidget(widget)
+            more = "" if finished else "; reading the full detail"
+            if restore:
+                back = [tuple(source) for source in result.get("shown") or []]
+                what = "1 acquisition" if len(back) == 1 else f"{len(back)} acquisitions"
+                unread = len(sources) - len(back) if finished else 0
+                if unread:
+                    more = f"; the mosaic record of {unread} more could not be read"
+                self.statusBar().showMessage(f"Mosaic View restored from {what}{more}.", 10000)
+                if finished:
+                    # Those it brought back leave the list of what to restore when the view shows them.
+                    self._mosaic_restored = back
+                    if self._settle_mosaic_restore():
+                        self._save_mosaic_view_file()
+                        self._update_mosaic_restore()
+            elif gallery is not None:
+                gallery.status_label.setText(f"Showing the mosaic of {name} ({result.get('tiles', 0)} tiles{more})")
+        except Exception:
+            self.log.exception("Could not report on showing a mosaic record")
 
     def _stop_mosaic_replay(self) -> None:
         """A record being brought into the Mosaic View stops there: an acquisition starts, or another record
-        is asked for."""
+        is asked for. Whatever of it is still on its way to the mosaic is left out."""
         stop = getattr(self, "_mosaic_replay_stop", None)
         if stop is not None:
             stop.set()
+        ingest = getattr(self, "mosaicIngest", None)
+        if ingest is not None:
+            ingest.cancel_replay()
+        # What the Mosaic View shows from here on is no longer (only) that acquisition.
+        self._mosaic_record_folder_shown = None
 
     def _on_gallery_acquisition_start(self) -> None:
         self._stop_mosaic_replay()
@@ -4190,13 +4533,30 @@ class HighContentScreeningGui(QMainWindow):
 
         # The mosaic's threads: what the acquisition handed in is brought in, and the mosaic record of
         # an acquisition that was still running is closed as interrupted.
-        for name in ("mosaicIngest", "mosaicRecorder"):
+        # Each is waited for a bounded time: a copy to a folder that no longer answers must not hold the
+        # window open. What the recorder has written by then is safe on disk.
+        for name, timeout_s in (("mosaicIngest", 5.0), ("mosaicRecorder", 10.0)):
             worker = getattr(self, name, None)
             if worker is not None:
                 try:
-                    worker.stop()
+                    worker.stop(timeout=timeout_s)
                 except Exception:
                     self.log.exception(f"Error stopping {name} during {context}")
+        # Nothing more goes into the acquisition's folders from here: any .done that was waiting for a copy
+        # of the mosaic record is written now.
+        # On a thread that is waited for a short time only: a folder on a drive that no longer answers must not
+        # hold the window open.
+        if self.multipointController is not None:
+            try:
+                self.multipointController.write_done_files(timeout=3.0)
+            except Exception:
+                self.log.exception(f"Error writing .done files during {context}")
+        view_writer = getattr(self, "_mosaic_view_writer", None)
+        if view_writer is not None:
+            try:
+                view_writer.close(timeout=2.0)  # what the Mosaic View showed last, for Restore next time
+            except Exception:
+                self.log.exception(f"Error writing the Mosaic View's file during {context}")
 
         # Stop the Slack notifier's worker thread. It is a plain daemon thread, so
         # without this it outlives the window (and, in the test suite, the test).

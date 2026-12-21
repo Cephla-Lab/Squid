@@ -3,6 +3,7 @@ import os
 import queue
 import threading
 import time
+from concurrent.futures import Future
 from typing import Callable, Dict, List, NamedTuple, Optional, Tuple, Type
 from datetime import datetime
 
@@ -23,6 +24,7 @@ from control.core.multi_point_utils import (
     OverallProgressUpdate,
     RegionProgressUpdate,
     PlateViewInit,
+    write_done_file_when,
 )
 from control.core.objective_store import ObjectiveStore
 from control.microcontroller import Microcontroller
@@ -258,6 +260,7 @@ class MultiPointWorker:
         self._is_plate_based_scan = is_select_wells or is_loaded_wells
         self._plate_num_rows = acquisition_parameters.plate_num_rows
         self._plate_num_cols = acquisition_parameters.plate_num_cols
+        self._plate_well_spacing_mm = getattr(acquisition_parameters, "plate_well_spacing_mm", None)
         self._overlap_pixels: Optional[Tuple[int, int, int, int]] = None
         self._plate_layout_emitted = False
         self._region_fov_counts: Dict[str, int] = {}  # Track total FOVs per region
@@ -285,6 +288,11 @@ class MultiPointWorker:
         # can all run any job type.  But 1 per is a reasonable arbitrary arrangement while we don't have a lot
         # of job types.  If we have a lot of custom jobs, this could cause problems via resource hogging.
         self._job_runners: List[Tuple[Type[Job], JobRunner]] = []
+        # For the folders' .done files, which wait for the images to be saved (see _images_saved).
+        self._jobs_over = threading.Event()  # the job runners have ended: nothing more is saved
+        self._image_save_waits: List[threading.Thread] = []
+        self._all_images_saved: Future = Future()
+        self._image_saving_concluding = False
         self._log.info(f"Acquisition.USE_MULTIPROCESSING = {Acquisition.USE_MULTIPROCESSING}")
 
         # Get the current log file path to share with subprocess workers
@@ -721,7 +729,90 @@ class MultiPointWorker:
         if not self._image_callback_idle.wait(max(0.0, deadline - time.monotonic())):
             self._log.warning("Timed out waiting for the last image of the time point to process.")
 
+    # --- When the images are saved. A folder's .done waits for it: another program may upload the folder and
+    # take it away on seeing the .done, and the save jobs run behind the acquisition, in other processes. ---
+
+    IMAGE_SAVE_POLL_S = 0.05
+    # After the acquisition's last image the job runners are given 10 s (_finish_jobs) and then ended, so this
+    # is never reached unless something there hangs or fails: the acquisition's .done is not kept back for ever.
+    ALL_IMAGES_SAVED_TIMEOUT_S = 120.0
+
+    def _images_saved(self) -> Future:
+        """A future that is done when every image handed to the save jobs so far is saved, or never will be
+        (its job runner has ended). Asked after a time point's last image; the acquisition goes on meanwhile,
+        and the jobs of later time points, which run behind these, are not waited for."""
+        future: Future = Future()
+        runners = [runner for _, runner in getattr(self, "_job_runners", []) if runner is not None]
+        over = getattr(self, "_jobs_over", None)
+        try:
+            marks = [(runner, runner.jobs_dispatched()) for runner in runners]
+            saved = over is None or over.is_set() or all(runner.finished_up_to(mark) for runner, mark in marks)
+        except Exception:
+            self._log.exception("Could not tell whether the images are saved; not waiting for them.")
+            saved = True
+        if saved:
+            future.set_result(True)
+            return future
+
+        def wait() -> None:
+            try:
+                while not over.wait(self.IMAGE_SAVE_POLL_S):
+                    if all(runner.finished_up_to(mark) for runner, mark in marks):
+                        break
+            except Exception:
+                self._log.exception("Waiting for the images to be saved failed.")
+            finally:
+                future.set_result(True)  # what waits for it (a .done) is written here, on this thread
+
+        thread = threading.Thread(target=wait, name="ImagesSaved", daemon=True)
+        self._image_save_waits.append(thread)
+        thread.start()
+        return future
+
+    def all_images_saved(self) -> Future:
+        """A future that is done when the acquisition's last image is saved and its job runners have ended
+        (they close the files they write), and every future of :meth:`_images_saved` is done with what waited
+        for it. For the .done of the acquisition's folder; asked when the acquisition is over."""
+        future = getattr(self, "_all_images_saved", None)
+        if future is None:
+            future = Future()
+            future.set_result(True)
+        elif not getattr(self, "_image_saving_concluding", True):
+            # The acquisition ended without getting to its job runners (its teardown failed before): there
+            # is nothing more to wait for, and the folder's .done is not kept back.
+            self._conclude_image_saving([])
+        return future
+
+    def _conclude_image_saving(self, shutdown_threads: List[threading.Thread]) -> None:
+        """Complete :meth:`all_images_saved` when the job runners have ended. Not waited for here."""
+        self._image_saving_concluding = True
+        future, over = self._all_images_saved, self._jobs_over
+        waits = self._image_save_waits
+
+        def conclude() -> None:
+            try:
+                deadline = time.monotonic() + self.ALL_IMAGES_SAVED_TIMEOUT_S
+                for thread in shutdown_threads:
+                    thread.join(max(0.0, deadline - time.monotonic()))
+                over.set()
+                for thread in list(waits):  # the time points' .done files are written before the acquisition's
+                    thread.join(max(0.0, deadline - time.monotonic()))
+            finally:
+                over.set()
+                if not future.done():
+                    future.set_result(True)
+
+        threading.Thread(target=conclude, name="AllImagesSaved", daemon=True).start()
+
     def _finish_jobs(self, timeout_s=10):
+        shutdown_threads: List[threading.Thread] = []
+        try:
+            self._finish_jobs_and_shut_down(timeout_s, shutdown_threads)
+        finally:
+            if getattr(self, "_all_images_saved", None) is not None:
+                self._conclude_image_saving(shutdown_threads)
+
+    def _finish_jobs_and_shut_down(self, timeout_s, shutdown_threads: List[threading.Thread]) -> None:
         # Drain and summarize all currently available job results before waiting for completion
         self._summarize_runner_outputs(drain_all=True)
 
@@ -780,6 +871,7 @@ class MultiPointWorker:
         remaining_time = time_left()
         for job_class, job_runner in active_runners:
             t = threading.Thread(target=shutdown_runner, args=(job_runner, remaining_time), daemon=True)
+            shutdown_threads.append(t)
             t.start()
 
         # Final drain of all output queues (should be empty, but check anyway)
@@ -859,12 +951,23 @@ class MultiPointWorker:
                 except Exception as e:
                     self._log.warning(f"Failed to send Slack timepoint notification: {e}")
 
+            # The folder's .done waits until this time point's images are saved; the acquisition does not.
+            images_saved = self._images_saved()
+            # Asked before the end of the time point is told, so that the .done can travel with it.
+            done_file_taken = False
+            try:
+                done_file_taken = (
+                    self.callbacks.take_timepoint_done_file(self.time_point, current_path, images_saved) is True
+                )
+            except Exception:
+                self._log.exception("take_timepoint_done_file callback failed")
             try:
                 self.callbacks.signal_timepoint_finished(self.time_point)
             except Exception:
                 self._log.exception("signal_timepoint_finished callback failed")
 
-            utils.create_done_file(current_path)
+            if not done_file_taken:
+                write_done_file_when(images_saved, current_path, self._log)
             self._log.debug(f"Single time point took: {time.time() - start} [s]")
         finally:
             self.microcontroller.enable_joystick(True)
@@ -1130,6 +1233,7 @@ class MultiPointWorker:
                 fov_grid_shape=fov_grid_shape,
                 well_ids=well_ids,
                 well_slot_size_mm=(well_extent_y_mm, well_extent_x_mm),
+                well_spacing_mm=getattr(self, "_plate_well_spacing_mm", None),
             )
         )
         self._plate_layout_emitted = True

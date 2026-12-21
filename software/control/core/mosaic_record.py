@@ -1,34 +1,46 @@
 """The mosaic an acquisition leaves on disk.
 
 A record is one SQLite file: for each field of view and channel of a time point, the image as the mosaic
-shows it (reduced to the mosaic's pixel size, z planes projected), with where and when it was taken and which
-raw file it came from. The mosaic and plate views are rebuilt from it at any time, whether or not the
-acquisition's own images are still on this computer.
+shows it (reduced to a pixel size, z planes projected), with where and when it was taken and which raw file it
+came from. The mosaic and plate views are rebuilt from records at any time, whether or not the acquisition's
+own images are still on this computer.
 
-- :class:`MosaicRecorder` writes the record of the running acquisition, on its own thread. Nothing an
-  acquisition calls here waits for the disk: when the recorder cannot keep up, a tile is recorded without
-  its pixels, and shows as missing when the record is opened.
-- The record is written on this computer (``<history folder>/mosaics/<entry id>.mosaic.sqlite``), outside
-  the acquisition's folder, so that whatever uploads or removes the acquisition's data never meets a file
-  that is being written. When a time point ends, that time point is copied into the acquisition's folder
-  (``<time point>/mosaic_view/mosaic_record.sqlite``): written under another name, renamed when complete,
-  never opened again by Squid.
-- On this computer the record keeps the latest complete time point, any time point after it, and any time
-  point whose copy could not be written to the acquisition's folder.
-- The records on this computer are held to a budget (:func:`enforce_budget`): over it, the oldest are rewritten
-  at a coarser pixel size. Nothing is ever deleted to meet it.
-- :class:`MosaicRecord` reads a record.
+An acquisition leaves two kinds of record. Each is written once, at a pixel size that is fixed before its
+first tile is written; no record is ever rewritten at another.
+
+- The **backup** (``<history folder>/mosaics/<entry id>.mosaic.sqlite``): every time point, at a coarse pixel
+  size (:func:`backup_pixel_size_for`), on this computer, outside the acquisition's folder. It stays whatever
+  happens to the acquisition's folder, and Squid never removes it.
+- The **detail**, at the mosaic's own pixel size: one file per time point in the acquisition's folder
+  (``<time point>/mosaic_view/mosaic_record.sqlite``). It is written on this computer first, in a working file
+  (``<entry id>.work.sqlite``), so that whatever uploads or removes the acquisition's data never meets a file
+  that is being written; when a time point ends it is copied into the acquisition's folder (written under
+  another name, renamed when complete, never opened again by Squid) and leaves the working file. The working
+  file goes when the acquisition has ended and no copy is owed; a time point whose copy could not be made stays
+  in it.
+
+- :class:`MosaicRecorder` writes both, on its own thread. Nothing an acquisition calls here waits for the
+  disk: when the recorder cannot keep up, a tile's detail is recorded without its pixels (it shows as missing
+  when that record is opened) and the backup still gets them, reduced by the thread that handed the tile in.
+- :class:`DoneFile` is the ``.done`` marker of a folder, for when another program takes the folder away on
+  seeing it: the recorder writes it once the folder's copy is in.
+- :class:`MosaicRecord` reads a record; :func:`replay_plan` says which files show an acquisition best.
+- :func:`read_view_file` and :func:`write_view_file` keep which acquisitions the Mosaic View shows, so that it
+  can be brought back after it was cleared or Squid was closed.
 """
 
+import contextlib
 import json
+import math
 import os
 import queue
 import shutil
 import sqlite3
 import threading
 import time
+import urllib.parse
 import zlib
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable, Dict, Iterator, List, Optional, Tuple
 
@@ -38,7 +50,9 @@ import squid.logging
 
 SCHEMA_VERSION = 1
 LOCAL_DIR_NAME = "mosaics"
-LOCAL_SUFFIX = ".mosaic.sqlite"
+LOCAL_SUFFIX = ".mosaic.sqlite"  # the backup
+WORK_SUFFIX = ".work.sqlite"  # the detail, until it is in the acquisition's folder
+VIEW_FILE_NAME = "view.json"
 EXPORT_DIR_NAME = "mosaic_view"
 EXPORT_FILE_NAME = "mosaic_record.sqlite"
 
@@ -49,7 +63,6 @@ COMMIT_INTERVAL_S = 0.5
 # times faster than with its default (measured); each tile wastes up to a page, so a record of small tiles gets
 # small pages. A record's page size is chosen when its first tile comes (:func:`page_size_for`).
 MAX_PAGE_SIZE = 65536
-COMPACT_PAGE_SIZE = 8192  # of a record rewritten for the budget: space counts there, speed does not
 
 
 def page_size_for(tile_bytes: int) -> int:
@@ -64,7 +77,19 @@ def page_size_for(tile_bytes: int) -> int:
 FREE_SPACE_RESERVE_BYTES = 2 * 1024**3  # below this much free space no more pixels are written
 FREE_SPACE_CHECK_INTERVAL_S = 2.0
 
-COMPACT_PIXEL_SIZE_UM = 8.0  # what records are reduced to when this computer's budget for them is used up
+# The backup's pixel size, unless the recorder is given another: never finer than the mosaic's own, and
+# coarser when a time point of the acquisition, as planned, would take more than the limit below.
+BACKUP_PIXEL_SIZE_UM = 8.0
+BACKUP_MAX_BYTES_PER_TIME_POINT = 512 * 1024**2
+BACKUP_PIXEL_SIZE_STEP_UM = 0.5  # a pixel size made coarser for the limit is rounded up to this
+COMPRESSION_RATIO = 0.5  # camera images compress to about half
+DONE_FILE_TIMEOUT_S = 300.0  # a folder's .done is written this long after it was due, copy or no copy
+READ_BATCH_BYTES = 64 * 1024**2  # images read from a record at a time, when it is read back in parts
+MAX_VIEW_SOURCES = 64  # acquisitions the view file remembers
+# Copies for acquisitions' folders that may wait at once. A folder that stops answering (a network drive)
+# holds up the copies behind it: past this many, a time point's copy is not queued, and it stays on this
+# computer as one that could not be made.
+MAX_QUEUED_EXPORTS = 64
 
 COMPLETE = "complete"
 PARTIAL = "partial"
@@ -92,13 +117,17 @@ CREATE TABLE IF NOT EXISTS tile(
     well_row INTEGER, well_col INTEGER, well_origin_x REAL, well_origin_y REAL,
     z_planes INTEGER, planes_missing INTEGER DEFAULT 0,
     captured REAL, raw_dir TEXT, raw_file_id TEXT,
+    footprint_h_um REAL, footprint_w_um REAL,  -- of a tile kept reduced: what it covered before, NULL otherwise
     codec TEXT, pixels BLOB,                -- NULL pixels: known, not recorded
     UNIQUE(time_point, region, fov, channel)
 );
+-- A time point's tiles in the order they were written, without sorting rows that carry their pixels.
+CREATE INDEX IF NOT EXISTS tile_order ON tile(time_point, seq);
 """
 _TILE_COLUMNS = (
     "time_point, region, fov, channel, x_mm, y_mm, pixel_um, height, width, dtype, trailing, well_row, well_col, "
-    "well_origin_x, well_origin_y, z_planes, planes_missing, captured, raw_dir, raw_file_id, codec, pixels"
+    "well_origin_x, well_origin_y, z_planes, planes_missing, captured, raw_dir, raw_file_id, "
+    "footprint_h_um, footprint_w_um, codec, pixels"
 )
 
 try:  # comes with zarr; ten times faster than zlib on camera images
@@ -169,6 +198,9 @@ class RecordTile:
     seq: int = 0
     # As read from a record: the image's (height, width), also when the pixels were not asked for.
     size_px: Tuple[int, int] = (0, 0)
+    # Of a tile that is kept reduced (in a backup): the (height, width) in um it covered before it was. Its
+    # image, rounded to whole pixels, covers a little more or less; shown again, it is fitted to this.
+    footprint_um: Optional[Tuple[float, float]] = None
 
     @property
     def has_pixels(self) -> bool:
@@ -182,8 +214,10 @@ class TimePointInfo:
     expected: Optional[int]
     recorded: int
     missing: int
+    # How the copy for the acquisition's folder went: pending, done, failed (its detail stays on this
+    # computer), gone (the folder was no longer there), or None when no copy was asked for.
     export: Optional[str]
-    kept: bool
+    kept: bool  # this file still has the time point's tiles
 
     @property
     def complete(self) -> bool:
@@ -219,8 +253,42 @@ def _exported_copies(acquisition_folder: str) -> Dict[int, str]:
     return found
 
 
+def _sqlite_uri(path, mode: str) -> str:
+    """SQLite's URI of a file. Not ``Path.as_uri()``: SQLite takes no server name in front of the path, so a
+    network path (``\\\\server\\share\\...``) is written with an empty one and both of its slashes. The path
+    is not resolved either: that turns a mapped drive into its network path, and asks the network."""
+    text = urllib.parse.quote(os.path.abspath(str(path)).replace("\\", "/"), safe="/:")
+    if not text.startswith("/"):
+        text = "/" + text  # C:/... -> /C:/...
+    return f"file://{text}?mode={mode}"
+
+
 def _read_only_uri(path) -> str:
-    return Path(path).resolve().as_uri() + "?mode=ro"
+    return _sqlite_uri(path, "ro")
+
+
+def _folder_is_gone(folder) -> Optional[bool]:
+    """Whether a folder was taken away. True: it is not there and what it was in can be reached. False: it is
+    there. None: it cannot be told, because nothing above it answers either (a network share that is away,
+    a drive that was unplugged) or it may not be looked at; it may well be back."""
+    path = os.path.abspath(str(folder))
+    try:
+        os.stat(path)
+        return False
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return None
+    parent = os.path.dirname(path)
+    while parent and parent != path:
+        try:
+            os.stat(parent)
+            return True
+        except FileNotFoundError:
+            path, parent = parent, os.path.dirname(parent)
+        except OSError:
+            return None
+    return None
 
 
 def _retry(action, attempts: int = 4, wait_s: float = 0.25):
@@ -234,179 +302,392 @@ def _retry(action, attempts: int = 4, wait_s: float = 0.25):
             time.sleep(wait_s * (attempt + 1))
 
 
-def export_time_point(record_path, time_point: int, target: str, page_size: int = MAX_PAGE_SIZE) -> str:
+class _Handover:
+    """What a copy into an acquisition's folder asks at each step: whether the folder is being handed over
+    (a ``.done`` of it, or of the acquisition it is in, is due or written). ``files``: those markers, or a
+    function that gives them."""
+
+    def __init__(self, files=(), should_stop: Optional[Callable[[], bool]] = None):
+        self._files = files
+        self._should_stop = should_stop
+
+    def files(self) -> List["DoneFile"]:
+        return list(self._files() if callable(self._files) else self._files)
+
+    def due(self) -> bool:
+        """The copy is to be given up: nothing more should be started in the folder."""
+        return (self._should_stop is not None and self._should_stop()) or any(f.due for f in self.files())
+
+    def released(self) -> bool:
+        """A marker is written (or being written): the folder is not touched again, not even to tidy up."""
+        return any(f.released for f in self.files())
+
+    @contextlib.contextmanager
+    def last_step(self):
+        """For the copy's last step, which puts the finished file in place: made inside this, and only when it
+        gives True. No marker of the folder can be written while it lasts."""
+        with contextlib.ExitStack() as stack:
+            for file in self.files():
+                stack.enter_context(file.holding())
+            yield not self.due()
+
+
+def export_time_point(
+    record_path,
+    time_point: int,
+    target: str,
+    page_size: int = MAX_PAGE_SIZE,
+    should_stop: Optional[Callable[[], bool]] = None,
+    handover: Optional[_Handover] = None,
+) -> str:
     """Copy one time point of a record into a file of its own at ``target``. The file appears under its name
     only when it is complete. The folder of the time point must still be there: an acquisition's folder that
-    was moved away is not made again."""
+    was moved away is not made again (:class:`FolderGone`; a folder that cannot be reached is another matter,
+    and an ordinary failure). ``should_stop`` or ``handover``: asked before each step and during the copy;
+    once the folder is being handed over the copy is given up (:class:`CopyAbandoned`) and what was written
+    of it is removed, unless the folder's ``.done`` is out already: then nothing in it is touched."""
     target_dir = os.path.dirname(target)
     time_point_dir = os.path.dirname(target_dir)
-    if not os.path.isdir(time_point_dir):
-        raise FileNotFoundError(f"The time point's folder is gone: {time_point_dir}")
-    os.makedirs(target_dir, exist_ok=True)
-    partial = target + ".partial"
-    if os.path.exists(partial):
-        os.remove(partial)
-    connection = sqlite3.connect(Path(partial).resolve().as_uri() + "?mode=rwc", uri=True)
+    if handover is None:
+        handover = _Handover(should_stop=should_stop)
+
+    def check(when: str) -> None:
+        if handover.due():
+            raise CopyAbandoned(f"The folder was handed over {when}: {time_point_dir}")
+
+    check("before the copy began")
+    gone = _folder_is_gone(time_point_dir)
+    if gone:
+        raise FolderGone(f"The time point's folder is gone: {time_point_dir}")
+    if gone is None:
+        raise OSError(f"The time point's folder cannot be reached: {time_point_dir}")
+    check("before the copy began")
+    made_dir = True
     try:
-        connection.execute(f"PRAGMA page_size={int(page_size)}")
-        connection.execute("PRAGMA journal_mode=DELETE")
-        connection.executescript(_SCHEMA)
-        # Read-only: the copy never writes to, or checkpoints, the record it reads.
-        connection.execute("ATTACH DATABASE ? AS source", (_read_only_uri(record_path),))
+        os.mkdir(target_dir)  # this one folder only: a time point's folder taken away just now stays away
+    except FileExistsError:
+        made_dir = False
+    partial = target + ".partial"
+    try:
+        if os.path.exists(partial):
+            os.remove(partial)
+        check("before the copy began")
+        connection = sqlite3.connect(_sqlite_uri(partial, "rwc"), uri=True)
         try:
-            connection.execute("INSERT INTO meta SELECT key, value FROM source.meta")
-            connection.execute("INSERT INTO channel SELECT id, name FROM source.channel")
-            connection.execute(
-                "INSERT INTO timepoint(time_point, status, expected, recorded, missing, ended) "
-                "SELECT time_point, status, expected, recorded, missing, ended FROM source.timepoint "
-                "WHERE time_point = ?",
-                (int(time_point),),
-            )
-            connection.execute(
-                f"INSERT INTO tile(seq, {_TILE_COLUMNS}) SELECT seq, {_TILE_COLUMNS} FROM source.tile "
-                "WHERE time_point = ? ORDER BY seq",
-                (int(time_point),),
-            )
-            connection.commit()
+            # Asked every so many steps of SQLite's; a non-zero answer ends the statement that is running.
+            connection.set_progress_handler(lambda: 1 if handover.due() else 0, 20000)
+            connection.execute(f"PRAGMA page_size={int(page_size)}")
+            connection.execute("PRAGMA journal_mode=DELETE")
+            connection.executescript(_SCHEMA)
+            # Read-only: the copy never writes to, or checkpoints, the record it reads.
+            connection.execute("ATTACH DATABASE ? AS source", (_read_only_uri(record_path),))
+            try:
+                connection.execute("INSERT INTO meta SELECT key, value FROM source.meta")
+                connection.execute("INSERT INTO channel SELECT id, name FROM source.channel")
+                connection.execute(
+                    "INSERT INTO timepoint(time_point, status, expected, recorded, missing, ended) "
+                    "SELECT time_point, status, expected, recorded, missing, ended FROM source.timepoint "
+                    "WHERE time_point = ?",
+                    (int(time_point),),
+                )
+                connection.execute(
+                    f"INSERT INTO tile(seq, {_TILE_COLUMNS}) SELECT seq, {_TILE_COLUMNS} FROM source.tile "
+                    "WHERE time_point = ? ORDER BY seq",
+                    (int(time_point),),
+                )
+                connection.commit()
+            finally:
+                connection.set_progress_handler(None, 0)
+                try:
+                    connection.rollback()
+                    connection.execute("DETACH DATABASE source")
+                except sqlite3.Error:
+                    pass
         finally:
-            connection.execute("DETACH DATABASE source")
-    finally:
-        connection.close()
-    _retry(lambda: os.replace(partial, target))
+            connection.close()
+        with handover.last_step() as allowed:
+            if not allowed:
+                raise CopyAbandoned(f"The folder was handed over while the copy was made: {time_point_dir}")
+            _retry(lambda: os.replace(partial, target))
+    except BaseException as failure:
+        if not handover.released():
+            try:  # nothing half-made stays in a folder that somebody else may be taking away
+                _retry(lambda: os.remove(partial))
+            except OSError:
+                pass
+            if made_dir:
+                try:
+                    os.rmdir(target_dir)
+                except OSError:
+                    pass
+        if isinstance(failure, sqlite3.OperationalError) and handover.due():
+            raise CopyAbandoned(f"The folder was handed over while the copy was made: {time_point_dir}") from None
+        raise
     return target
 
 
-def compact_record(
-    path, pixel_size_um: float = COMPACT_PIXEL_SIZE_UM, should_stop: Optional[Callable[[], bool]] = None
-) -> bool:
-    """Rewrite a record that nobody is writing with its images reduced to ``pixel_size_um`` (those that are
-    finer). The new file is built beside the record and takes its place only when it is complete and holds
-    every tile. False when there was nothing to do, or it was stopped."""
+BACKUP_ESTIMATE_RATIO = 0.6  # what a backup's tiles are taken to compress to, when its pixel size is decided
+EXPORT_RETRY_WAIT_S = 0.5
+
+
+class FolderGone(FileNotFoundError):
+    """The folder a time point's copy was for is no longer there: the copy can never be made."""
+
+
+class CopyAbandoned(Exception):
+    """A copy was given up: the folder it was for has been handed over (its ``.done`` is written)."""
+
+
+def backup_pixel_size_for(
+    info: RunInfo,
+    tile: "RecordTile",
+    wanted_um: float = BACKUP_PIXEL_SIZE_UM,
+    max_bytes: Optional[int] = BACKUP_MAX_BYTES_PER_TIME_POINT,
+) -> float:
+    """The pixel size an acquisition's backup is kept at. Decided once, from the acquisition's first tile and
+    what it planned, and never changed afterwards: ``wanted_um``, not finer than the tile is, and as much
+    coarser as it takes for a time point (``info.tiles_per_time_point`` tiles like this one) to stay under
+    ``max_bytes``, as far as can be told in advance: the tiles are taken to compress as camera images do. An
+    acquisition that does not say how many tiles it plans gets ``wanted_um``."""
+    pixel = max(float(wanted_um or 0.0), float(tile.pixel_size_um))
+    image, tiles = tile.image, info.tiles_per_time_point
+    if image is None or not tiles or not max_bytes or pixel <= 0:
+        return pixel
+    planned = tiles * image.nbytes * (tile.pixel_size_um / pixel) ** 2 * BACKUP_ESTIMATE_RATIO
+    if planned > max_bytes:
+        pixel *= math.sqrt(planned / max_bytes)
+        pixel = math.ceil(pixel / BACKUP_PIXEL_SIZE_STEP_UM - 1e-9) * BACKUP_PIXEL_SIZE_STEP_UM
+    return pixel
+
+
+def reduce_tile(tile: "RecordTile", pixel_um: Optional[float]) -> "RecordTile":
+    """``tile`` as a backup keeps it: reduced to ``pixel_um``, or itself when it is no finer than that (a
+    backup's tiles are at its pixel size, or as they came when they came coarser). A reduced tile says what
+    it covered before (``footprint_um``): its whole pixels cover a little more or less."""
+    if tile.image is None or not pixel_um or tile.pixel_size_um >= pixel_um * (1 - 1e-6):
+        return tile
     from control.core.mosaic_utils import resample_tile_to_pixel_size
 
-    path = str(path)
-    partial = path + ".compacting"
-    if os.path.exists(partial):
-        os.remove(partial)
-    done = False
-    with MosaicRecord(path) as record:
-        if float(record.meta.get("compacted_pixel_um") or 0) >= pixel_size_um:
-            return False
-        source = record._connection
-        target = sqlite3.connect(partial)
-        try:
-            target.execute(f"PRAGMA page_size={COMPACT_PAGE_SIZE}")
-            target.execute("PRAGMA journal_mode=DELETE")
-            target.executescript(_SCHEMA)
-            meta = dict(record.meta, compacted_pixel_um=pixel_size_um)
-            target.executemany(
-                "INSERT INTO meta(key, value) VALUES(?, ?)", [(k, json.dumps(v)) for k, v in meta.items()]
-            )
-            target.executemany(
-                "INSERT INTO channel(id, name) VALUES(?, ?)", source.execute("SELECT id, name FROM channel")
-            )
-            columns = "time_point, status, expected, recorded, missing, ended, export, export_detail, kept"
-            target.executemany(
-                f"INSERT INTO timepoint({columns}) VALUES({', '.join('?' * 9)})",
-                source.execute(f"SELECT {columns} FROM timepoint"),
-            )
-            names = ["seq"] + [name.strip() for name in _TILE_COLUMNS.split(",")]
-            at = {name: index for index, name in enumerate(names)}
-            count = 0
-            for row in source.execute(f"SELECT seq, {_TILE_COLUMNS} FROM tile ORDER BY seq"):
-                if should_stop is not None and should_stop():
-                    break
-                row = list(row)
-                if row[at["pixels"]] is not None and row[at["pixel_um"]] < pixel_size_um:
-                    trailing = row[at["trailing"]]
-                    shape = (row[at["height"]], row[at["width"]]) + ((trailing,) if trailing else ())
-                    image = decode_pixels(row[at["codec"]], row[at["pixels"]], row[at["dtype"]], shape)
-                    image = resample_tile_to_pixel_size(image, row[at["pixel_um"]], pixel_size_um)
-                    row[at["codec"]], row[at["pixels"]] = encode_pixels(image)
-                    row[at["height"]], row[at["width"]] = int(image.shape[0]), int(image.shape[1])
-                    row[at["pixel_um"]] = float(pixel_size_um)
-                target.execute(f"INSERT INTO tile(seq, {_TILE_COLUMNS}) VALUES({', '.join('?' * len(names))})", row)
-                count += 1
+    image = resample_tile_to_pixel_size(tile.image, tile.pixel_size_um, pixel_um)
+    if image is tile.image:
+        return tile
+    footprint = (tile.image.shape[0] * float(tile.pixel_size_um), tile.image.shape[1] * float(tile.pixel_size_um))
+    return replace(tile, image=image, pixel_size_um=float(pixel_um), footprint_um=footprint)
+
+
+class DoneFile:
+    """The ``.done`` marker of a folder. An acquisition leaves it when it has finished writing there, and
+    another program may upload the folder and take it away on seeing it. So it goes to the recorder with
+    the end of the time point (or of the acquisition), which writes it when the mosaic record's copy for the
+    folder is in or could not be made. From the moment it is written Squid puts nothing more into the folder.
+
+    It does not wait for ever for that copy (:meth:`write_after`). When that time is up, whoever is writing
+    into the folder (it said so: :meth:`claim`) sees that the marker is due, stops, and writes it; were it
+    stuck, the marker is written without it a little later. A marker that could not be written (the folder
+    does not answer) is tried again a few times; one whose folder was taken away has nothing to mark.
+
+    The acquisition's own images are another matter (:meth:`wait_for`): they are saved behind the acquisition,
+    and the marker is not there before they are, however long that takes and whoever asks for it."""
+
+    GRACE_S = 30.0  # for whoever writes into the folder to stop, once the marker is due
+    RETRY_WAITS_S = (2.0, 10.0, 30.0, 60.0, 120.0)  # after a write that failed
+
+    def __init__(self, folder, write: Optional[Callable[[str], None]] = None):
+        self.folder = str(folder)
+        self._key = os.path.normcase(os.path.abspath(self.folder))
+        self._write = write or _write_done_file
+        self._lock = threading.RLock()
+        self._claimed = False
+        self._due = False
+        self._released = False
+        self._writing = False
+        self._written = False
+        self._failures = 0
+        self._timer: Optional[threading.Timer] = None
+        self._holds = 0  # see wait_for
+        self._asked = False  # write() was called while it was held: written when the last hold goes
+
+    @property
+    def written(self) -> bool:
+        """It is there, or its folder is gone: nothing is left to do."""
+        return self._written
+
+    @property
+    def released(self) -> bool:
+        """It is written or being written: nothing more may be put into the folder."""
+        return self._released
+
+    @property
+    def due(self) -> bool:
+        """It should be written now: whoever is writing into the folder stops."""
+        return self._due or self._released
+
+    def claim(self) -> None:
+        """Said by whoever writes into the folder and will call :meth:`write` when through."""
+        with self._lock:
+            self._claimed = True
+
+    def covers(self, path) -> bool:
+        """Whether ``path`` is the marker's folder or in it."""
+        key = os.path.normcase(os.path.abspath(str(path)))
+        return key == self._key or key.startswith(self._key.rstrip("\\/") + os.sep)
+
+    def wait_for(self, future) -> "DoneFile":
+        """Not before ``future`` (a ``concurrent.futures.Future``) is done: the acquisition's images for the
+        folder are still being saved until then. :meth:`write` before that only says that the marker is
+        wanted, and that nothing but those images goes into the folder any more; it is then written when
+        ``future`` is done, on the thread that completes it."""
+        with self._lock:
+            if self._written:
+                return self
+            self._holds += 1
+        gone = []  # a future calls back once; all the same, a hold goes once
+
+        def let_go(_future=None) -> None:
+            with self._lock:
+                if gone:
+                    return
+                gone.append(True)
+                self._holds -= 1
+                write = self._holds == 0 and self._asked
+            if write:
+                self.write()
+
+        future.add_done_callback(let_go)
+        return self
+
+    @property
+    def held(self) -> bool:
+        """The folder's images are still being saved."""
+        return self._holds > 0
+
+    def holding(self):
+        """While held (``with marker.holding():``) the marker is not written. For the last step of a write
+        into the folder, which must not straddle it."""
+        return self._lock
+
+    def _start_timer(self, seconds: float, action) -> threading.Timer:
+        timer = threading.Timer(max(0.0, float(seconds)), action)
+        timer.daemon = True
+        timer.start()
+        return timer
+
+    def write_after(self, seconds: float) -> "DoneFile":
+        """Have it written in ``seconds`` at the latest (and the time :attr:`GRACE_S`, when somebody who
+        writes into the folder has to stop first)."""
+        with self._lock:
+            if not self._released and self._timer is None:
+                self._timer = self._start_timer(seconds, self._fall_due)
+        return self
+
+    def _fall_due(self) -> None:
+        with self._lock:
+            if self._released:
+                return
+            self._due = True
+            if self._claimed:
+                self._timer = self._start_timer(self.GRACE_S, self.write)
+                return
+        self.write()
+
+    def write(self, force: bool = False) -> bool:
+        """Write it now, unless it was written or is being; or, while the folder's images are still being
+        saved (:meth:`wait_for`), when they are. True when it is there after this call. ``force``: now, images
+        or not (Squid is closing: what is not saved by now will not be)."""
+        with self._lock:
+            if self._written or self._writing:
+                return False
+            self._released = True
+            timer, self._timer = self._timer, None
+            waiting = self._holds > 0 and not force
+            if waiting:
+                self._asked = True
             else:
-                target.commit()
-                done = count == source.execute("SELECT COUNT(*) FROM tile").fetchone()[0]
-        finally:
-            target.close()
-    if not done:
-        os.remove(partial)
-        return False
-    try:
-        _retry(lambda: os.replace(partial, path))
-    except OSError:  # somebody is reading the record: it stays as it is, for the next time
-        os.remove(partial)
-        return False
-    for leftover in (path + "-wal", path + "-shm"):  # of a record that was never closed (a crash)
+                self._writing = True
+        if timer is not None:
+            timer.cancel()
+        if waiting:
+            return False
+        log = squid.logging.get_logger(__name__)
+        done, error = False, None
         try:
-            os.remove(leftover)
-        except OSError:
-            pass
-    return True
+            self._write(self.folder)
+            done = True
+        except FileNotFoundError as failure:
+            if _folder_is_gone(self.folder):
+                log.info(f"No .done written in {self.folder}: the folder is gone.")
+                done = True
+            else:
+                error = failure
+        except Exception as failure:
+            error = failure
+        again = None
+        with self._lock:
+            self._writing = False
+            self._written = done
+            if not done:
+                self._failures += 1
+                if self._failures <= len(self.RETRY_WAITS_S):
+                    again = self.RETRY_WAITS_S[self._failures - 1]
+                    self._timer = self._start_timer(again, self.write)
+        if not done:
+            later = f"it is tried again in {again:g} s" if again is not None else "it is not tried again"
+            log.warning(f"Could not write .done in {self.folder} ({type(error).__name__}: {error}); {later}.")
+        return done
 
 
-def enforce_budget(
-    history_directory, budget_bytes: int, skip=(), should_stop: Optional[Callable[[], bool]] = None
-) -> Tuple[int, List[str]]:
-    """Hold the records on this computer to ``budget_bytes``: while they take more, the oldest that is still
-    at full detail is rewritten at :data:`COMPACT_PIXEL_SIZE_UM` (``skip``: records being written). Returns
-    what they take afterwards and the records that were rewritten. No record is deleted: if they still take
-    more than the budget, the caller says so."""
-    log = squid.logging.get_logger(__name__)
-    directory = local_record_dir(history_directory)
-    skip = {os.path.normcase(os.path.abspath(str(path))) for path in skip}
-    records = []
-    try:
-        with os.scandir(directory) as entries:
-            for entry in entries:
-                if entry.is_file() and entry.name.endswith(LOCAL_SUFFIX):
-                    stat = entry.stat()
-                    records.append((stat.st_mtime, stat.st_size, entry.path))
-    except OSError:
-        return 0, []
-    total = sum(size for _, size, _ in records)
-    compacted: List[str] = []
-    for _, size, path in sorted(records):
-        if total <= budget_bytes or (should_stop is not None and should_stop()):
-            break
-        if os.path.normcase(os.path.abspath(path)) in skip:
-            continue
-        try:
-            if compact_record(path, should_stop=should_stop):
-                total += os.path.getsize(path) - size
-                compacted.append(path)
-        except Exception:
-            log.exception(f"Could not reduce the mosaic record {path}")
-    return total, compacted
+def _write_done_file(folder: str) -> None:
+    with open(os.path.join(folder, ".done"), "w"):
+        pass
 
 
-class _Run:
-    """The record of one acquisition, open for writing. Used on the recorder's thread only."""
+class _Plan:
+    """What the backup of an acquisition is reduced to. Made when the acquisition begins; the pixel size is
+    set once (:meth:`decide`), by the first tile with pixels that asks."""
 
-    def __init__(self, path: Path, info: RunInfo):
+    def __init__(self, info: RunInfo, wanted_um: float, max_bytes: Optional[int]):
+        self.info = info
+        self.wanted_um = float(wanted_um)
+        self.max_bytes = max_bytes
+        self.pixel_um: Optional[float] = None
+        self._lock = threading.Lock()
+
+    def decide(self, tile: "RecordTile") -> Optional[float]:
+        """The backup's pixel size, decided here when it was not yet and ``tile`` has pixels. From whichever
+        thread asks first: the recorder's, or (the disk being behind from the start) the one that hands the
+        tiles in. Every tile of the backup is then reduced to the same."""
+        if self.pixel_um is None and tile.image is not None:
+            with self._lock:
+                if self.pixel_um is None:
+                    self.pixel_um = backup_pixel_size_for(self.info, tile, self.wanted_um, self.max_bytes)
+        return self.pixel_um
+
+
+class _File:
+    """One record file, open for writing. Used on the recorder's thread only."""
+
+    # Both of an acquisition's files are in one folder on one disk: a write that fails there ends both.
+
+    def __init__(self, path: Path, info: RunInfo, kind: str):
         self.path = path
         self.info = info
+        self.kind = kind  # "detail" or "backup"
         self.connection: Optional[sqlite3.Connection] = None
         self.channels: Dict[str, int] = {}
         self.counts: Dict[int, List[int]] = {}  # time point -> [recorded, missing]
-        self.pending_exports = 0
-        self.ended = False
-        self.failed = False
+        self.dirty: set = set()  # time points whose counts are not written yet
         self.uncommitted = False
         self.page_size = MAX_PAGE_SIZE
         self.meta_to_come: dict = {}  # said before the file was made
+        self.pruned: set = set()  # time points whose tiles this file no longer keeps
 
     def ensure_open(self, first_tile: Optional["RecordTile"] = None) -> None:
         """Make the file, when the first tile comes (its size decides the file's page size) or, with no tile
         yet, when there is something else to write."""
-        if self.connection is not None or self.failed:
+        if self.connection is not None:
             return
         image = first_tile.image if first_tile is not None else None
-        # Camera images compress to about half.
-        self.open(page_size_for(image.nbytes // 2) if image is not None else 16384)
+        self.open(page_size_for(int(image.nbytes * COMPRESSION_RATIO)) if image is not None else 16384)
         if self.meta_to_come:
             self.set_meta(**self.meta_to_come)
             self.meta_to_come = {}
@@ -414,21 +695,30 @@ class _Run:
     def open(self, page_size: int = MAX_PAGE_SIZE) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         connection = sqlite3.connect(str(self.path), check_same_thread=False)
-        connection.execute(f"PRAGMA page_size={int(page_size)}")  # of a new file; one that exists keeps its own
-        self.page_size = int(connection.execute("PRAGMA page_size").fetchone()[0])
-        mode = connection.execute("PRAGMA journal_mode=WAL").fetchone()[0]
-        if str(mode).lower() != "wal":  # a folder that is not on a local disk
-            connection.execute("PRAGMA journal_mode=DELETE")
-        connection.execute("PRAGMA synchronous=NORMAL")
-        connection.execute("PRAGMA journal_size_limit=67108864")
-        connection.executescript(_SCHEMA)
+        try:
+            connection.execute(f"PRAGMA page_size={int(page_size)}")  # of a new file; one that exists keeps its own
+            self.page_size = int(connection.execute("PRAGMA page_size").fetchone()[0])
+            mode = connection.execute("PRAGMA journal_mode=WAL").fetchone()[0]
+            if str(mode).lower() != "wal":  # a folder that is not on a local disk
+                connection.execute("PRAGMA journal_mode=DELETE")
+            connection.execute("PRAGMA synchronous=NORMAL")
+            connection.execute("PRAGMA journal_size_limit=67108864")
+            connection.executescript(_SCHEMA)
+            channels = {name: cid for cid, name in connection.execute("SELECT id, name FROM channel")}
+            rows = connection.execute("SELECT time_point, recorded, missing, kept FROM timepoint").fetchall()
+        except BaseException:
+            connection.close()  # or the file stays held (on Windows: cannot be removed) until Python lets go
+            raise
         self.connection = connection
-        self.channels = {name: cid for cid, name in connection.execute("SELECT id, name FROM channel")}
-        for time_point, recorded, missing in connection.execute("SELECT time_point, recorded, missing FROM timepoint"):
+        self.channels = channels
+        for time_point, recorded, missing, kept in rows:
             self.counts[int(time_point)] = [int(recorded or 0), int(missing or 0)]
+            if not kept:
+                self.pruned.add(int(time_point))
         info = self.info
         self.set_meta(
             schema_version=SCHEMA_VERSION,
+            kind=self.kind,
             entry_id=info.entry_id,
             folder=info.folder,
             started_at=info.started_at,
@@ -449,6 +739,13 @@ class _Run:
         )
         self.uncommitted = True
 
+    def tell(self, **values) -> None:
+        """Facts for the file's meta, whether or not the file is made yet."""
+        if self.connection is None:
+            self.meta_to_come.update(values)
+        else:
+            self.set_meta(**values)
+
     def channel_id(self, name: str) -> int:
         cid = self.channels.get(name)
         if cid is None:
@@ -466,9 +763,13 @@ class _Run:
             )
         return counts
 
-    def add(self, tile: RecordTile, with_pixels: bool) -> None:
+    def add(self, tile: RecordTile, with_pixels: bool) -> bool:
+        """Take a tile in. False for a tile of a time point this file no longer keeps."""
         connection = self.connection
+        if tile.time_point in self.pruned:
+            return False
         counts = self.touch_time_point(tile.time_point)
+        self.dirty.add(tile.time_point)
         channel = self.channel_id(tile.channel)
         key = (tile.time_point, tile.region, tile.fov, channel)
         before = connection.execute(
@@ -484,7 +785,7 @@ class _Run:
                 (max(1, tile.planes_missing),) + key,
             )
             self.uncommitted = True
-            return
+            return True
         if before is not None:
             counts[0 if before[1] else 1] -= 1
         planes_missing = tile.planes_missing + (int(before[0] or 0) if before is not None else 0)
@@ -494,8 +795,9 @@ class _Run:
             dtype, trailing = image.dtype.str, (int(image.shape[2]) if image.ndim == 3 else 0)
             codec, pixels = encode_pixels(image)
         origin = tile.well_origin_mm or (None, None)
+        footprint = tile.footprint_um if image is not None and tile.footprint_um else (None, None)
         connection.execute(
-            f"INSERT OR REPLACE INTO tile({_TILE_COLUMNS}) VALUES({', '.join('?' * 22)})",
+            f"INSERT OR REPLACE INTO tile({_TILE_COLUMNS}) VALUES({', '.join('?' * 24)})",
             key[:3]
             + (
                 channel,
@@ -515,40 +817,66 @@ class _Run:
                 float(tile.captured_at),
                 tile.raw_dir,
                 tile.raw_file_id,
+                footprint[0],
+                footprint[1],
                 codec,
                 pixels,
             ),
         )
         counts[0 if pixels is not None else 1] += 1
         self.uncommitted = True
+        return True
 
     def write_counts(self, time_point: int) -> None:
         recorded, missing = self.counts.get(time_point, (0, 0))
         self.connection.execute(
             "UPDATE timepoint SET recorded=?, missing=? WHERE time_point=?", (recorded, missing, time_point)
         )
+        self.dirty.discard(time_point)
+
+    def incomplete_tiles(self, time_point: int) -> int:
+        """Tiles of a time point that are not all of their field of view: a plane was left out, or fewer
+        planes came than the acquisition takes of each."""
+        planes = int(self.info.planes_per_tile or 1)
+        return self.connection.execute(
+            "SELECT COUNT(*) FROM tile WHERE time_point=? AND pixels IS NOT NULL "
+            "AND (planes_missing > 0 OR z_planes < ?)",
+            (time_point, planes),
+        ).fetchone()[0]
+
+    def finish_time_point(self, time_point: int, complete: bool) -> str:
+        """A time point is over (``complete``: the acquisition got through it). Returns what this file has of
+        it. Complete: the acquisition got through it, every tile it planned is here with its pixels, and every
+        one of them is all the planes of its field of view."""
+        recorded, missing = self.touch_time_point(time_point)
+        expected = self.info.tiles_per_time_point
+        whole = (
+            complete
+            and missing == 0
+            and (expected is None or recorded >= expected)
+            and self.incomplete_tiles(time_point) == 0
+        )
+        status = COMPLETE if whole else PARTIAL
+        self.write_counts(time_point)
+        self.connection.execute(
+            "UPDATE timepoint SET status=?, ended=? WHERE time_point=?", (status, time.time(), time_point)
+        )
+        self.uncommitted = True
+        return status
+
+    def finish(self, outcome: str) -> None:
+        """The acquisition is over."""
+        for time_point in self.counts:
+            self.write_counts(time_point)
+        self.connection.execute("UPDATE timepoint SET status=? WHERE status=?", (PARTIAL, RUNNING))
+        self.set_meta(finished=True, outcome=outcome, ended_at=time.time())
 
     def commit(self) -> None:
         if self.connection is not None and self.uncommitted:
-            for time_point in self.counts:
+            for time_point in list(self.dirty):
                 self.write_counts(time_point)
             self.connection.commit()
             self.uncommitted = False
-
-    def retain(self) -> None:
-        """Remove the tiles of time points this computer need not keep: those before the latest complete one,
-        unless their copy for the acquisition's folder is still owed."""
-        connection = self.connection
-        rows = connection.execute("SELECT time_point, status, export, kept FROM timepoint").fetchall()
-        complete = [t for t, status, _, _ in rows if status == COMPLETE]
-        if not complete:
-            return
-        latest = max(complete)
-        for time_point, _, export, kept in rows:
-            if kept and time_point < latest and export not in ("pending", "failed"):
-                connection.execute("DELETE FROM tile WHERE time_point=?", (time_point,))
-                connection.execute("UPDATE timepoint SET kept=0 WHERE time_point=?", (time_point,))
-                self.uncommitted = True
 
     def close(self) -> None:
         connection, self.connection = self.connection, None
@@ -564,9 +892,96 @@ class _Run:
         connection.close()
 
 
+class _Run(_File):
+    """The records of one acquisition, open for writing: this file is the detail (the working file), and
+    :attr:`backup` the backup. Used on the recorder's thread only."""
+
+    def __init__(self, directory: Path, info: RunInfo, plan: _Plan):
+        super().__init__(Path(directory) / f"{info.entry_id}{WORK_SUFFIX}", info, "detail")
+        self.backup = _File(Path(directory) / f"{info.entry_id}{LOCAL_SUFFIX}", info, "backup")
+        self.plan = plan
+        self.pending_exports = 0
+        self.ended = False
+        self.failed = False
+        # Time points that were ended, with what was said then: (the acquisition got through it, a copy for
+        # the acquisition's folder was asked for).
+        self.ended_points: Dict[int, Tuple[bool, bool]] = {}
+        # Counted up whenever an ended time point changes: a copy made of an earlier version does not count.
+        self.versions: Dict[int, int] = {}
+        self.reopened: set = set()  # ended time points that got a tile since: to be ended again
+        # Ended time points whose detail has left this file, and whose backup got a tile since.
+        self.backup_reopened: set = set()
+        self.retried: set = set()  # time points whose copy was tried once more after the acquisition ended
+        # Time points whose folder is handed over when their copy is in (their end came with a .done marker):
+        # nothing more goes into that folder, so a frame that comes late for one reaches the backup only.
+        self.sealed: set = set()
+        self.done_at_close: List[DoneFile] = []  # the markers that wait for the acquisition's last copy
+        self.backup_size_told = False  # the backup's meta says what pixel size it is kept at
+
+    def open_files(self, tile: Optional[RecordTile] = None, small: Optional[RecordTile] = None) -> None:
+        """Make both files (``tile`` and ``small``: the first tile as each of them keeps it)."""
+        if self.failed:
+            return
+        self.ensure_open(tile)
+        self.backup.ensure_open(small if small is not None else tile)
+
+    def tell_both(self, **values) -> None:
+        self.tell(**values)
+        self.backup.tell(**values)
+
+    def both(self, sql: str, parameters: tuple = ()) -> None:
+        """A statement about a time point (how its copy went) for both files."""
+        for file in (self, self.backup):
+            if file.connection is not None:
+                file.connection.execute(sql, parameters)
+                file.uncommitted = True
+
+    def commit(self) -> None:
+        super().commit()
+        self.backup.commit()
+
+    def retain(self) -> None:
+        """Remove from the working file the tiles of the time points it need not keep any longer: those that
+        wait for no copy (it is in the acquisition's folder, the folder is gone, or none was asked for), once
+        a later time point has ended or the acquisition has. Until then a frame that comes late can still
+        join its time point, and the copy be made again."""
+        connection = self.connection
+        rows = connection.execute("SELECT time_point, export, kept FROM timepoint").fetchall()
+        last_ended = max(self.ended_points, default=None)
+        for time_point, export, kept in rows:
+            if not kept or export in ("pending", "failed") or time_point in self.reopened:
+                continue
+            if self.ended or (last_ended is not None and time_point < last_ended):
+                connection.execute("DELETE FROM tile WHERE time_point=?", (time_point,))
+                connection.execute("UPDATE timepoint SET kept=0 WHERE time_point=?", (time_point,))
+                self.pruned.add(int(time_point))
+                self.uncommitted = True
+
+    def owes_copies(self) -> bool:
+        """Whether a time point's detail is in this file only: its copy for the acquisition's folder is
+        still to be made, or could not be."""
+        if self.connection is None:
+            return False
+        return bool(
+            self.connection.execute(
+                "SELECT COUNT(*) FROM timepoint WHERE export IN ('pending', 'failed') AND kept"
+            ).fetchone()[0]
+        )
+
+    def take_done_files(self) -> List[DoneFile]:
+        waiting, self.done_at_close = self.done_at_close, []
+        return waiting
+
+    def close(self) -> None:
+        try:
+            super().close()
+        finally:
+            self.backup.close()
+
+
 class _Begin:
-    def __init__(self, info: RunInfo):
-        self.info = info
+    def __init__(self, info: RunInfo, plan: _Plan):
+        self.info, self.plan = info, plan
 
 
 class _Meta:
@@ -574,19 +989,37 @@ class _Meta:
         self.values = values
 
 
+class _Reduced:
+    """A tile whose pixels the detail does not get (the disk is behind), with the tile as the backup keeps
+    it, reduced by the thread that handed it in."""
+
+    def __init__(self, tile: RecordTile, small: RecordTile):
+        self.tile, self.small = tile, small
+
+
 class _TimePointEnd:
-    def __init__(self, time_point: int, complete: bool, export: bool):
+    def __init__(self, time_point: int, complete: bool, export: bool, done: Optional[DoneFile] = None):
         self.time_point, self.complete, self.export = int(time_point), bool(complete), bool(export)
+        self.done = done
 
 
 class _End:
-    def __init__(self, outcome: str):
-        self.outcome = outcome
+    def __init__(self, outcome: str, done: Optional[DoneFile] = None, time_points=None):
+        self.outcome, self.done = outcome, done
+        self.time_points: Dict[int, DoneFile] = dict(time_points or {})  # see MosaicRecorder.end
+
+
+def _done_files_of(item) -> List[DoneFile]:
+    """The markers that came with a message, those of time points ahead of the acquisition's."""
+    files = list(getattr(item, "time_points", {}).values())
+    done = getattr(item, "done", None)
+    return files + ([done] if isinstance(done, DoneFile) else [])
 
 
 class _Exported:
-    def __init__(self, run: _Run, time_point: int, error: Optional[str], final: bool):
-        self.run, self.time_point, self.error, self.final = run, time_point, error, final
+    def __init__(self, run: _Run, time_point: int, error: Optional[str], final: bool, version: int = 0, gone=False):
+        self.run, self.time_point, self.error, self.final, self.version = run, time_point, error, final, version
+        self.gone = gone  # the folder the copy was for is no longer there
 
 
 class _Flush:
@@ -599,8 +1032,11 @@ _STOP = object()
 
 
 class MosaicRecorder:
-    """Writes the record of the running acquisition. Every method may be called from any thread and returns
-    at once; ``listener(event, details)`` is called on the recorder's threads."""
+    """Writes the records of the running acquisition. Every method may be called from any thread and returns
+    at once; ``listener(event, details)`` is called on the recorder's threads.
+
+    ``backup_pixel_size_um`` and ``backup_max_bytes`` (numbers, or functions that say) are what
+    :func:`backup_pixel_size_for` decides an acquisition's backup pixel size from, read when it begins."""
 
     def __init__(
         self,
@@ -608,16 +1044,13 @@ class MosaicRecorder:
         queue_bytes: int = QUEUE_BYTES,
         free_space_reserve_bytes: int = FREE_SPACE_RESERVE_BYTES,
         listener: Optional[Callable[[str, dict], None]] = None,
-        budget_bytes=None,
+        backup_pixel_size_um=None,
+        backup_max_bytes=None,
     ):
         self._log = squid.logging.get_logger(self.__class__.__name__)
         self._directory = local_record_dir(history_directory)
-        # What the records on this computer may take, in bytes (or a function that says): checked whenever a
-        # record is closed, never while an acquisition is being recorded. None: no budget.
-        self.budget_bytes = budget_bytes
-        self._budget_stop = threading.Event()
-        self._budget_thread: Optional[threading.Thread] = None
-        self._acquiring = 0  # acquisitions begun and not yet ended
+        self.backup_pixel_size_um = backup_pixel_size_um
+        self.backup_max_bytes = backup_max_bytes
         self.queue_bytes = int(queue_bytes)
         self.free_space_reserve_bytes = int(free_space_reserve_bytes)
         self._listener = listener
@@ -627,14 +1060,23 @@ class MosaicRecorder:
         self._queued_bytes = 0
         self._queued_tiles = 0
         self._stopped = False
-        self.tiles_written = 0
-        self.tiles_without_pixels = 0
+        self._plan: Optional[_Plan] = None  # of the acquisition that began last
+        self.tiles_written = 0  # into the detail, with their pixels
+        self.tiles_without_pixels = 0  # into the detail, without
+        self.backup_tiles_without_pixels = 0
+        self.tiles_reduced_by_sender = 0  # the detail without pixels, the backup with
+        self.tiles_after_copy = 0  # came when their time point's detail had left: the backup has them
         self.tiles_lost = 0  # not even their place was recorded
         self.exports_failed = 0
+        self._exports_queued = 0
+        self._markers_queued = 0  # .done markers on their way to the thread that writes into folders
+        self._watched: List[DoneFile] = []  # the markers that are not written yet (see watch)
         self._run_now: Optional[_Run] = None
         self._open_runs: List[_Run] = []
         self._low_disk = False
+        self._backup_low_disk = False
         self._last_space_check = 0.0
+        self._exports_open = True  # the thread that writes into acquisitions' folders still takes work
         self._thread = threading.Thread(target=self._run, name="MosaicRecorder", daemon=True)
         self._export_thread = threading.Thread(target=self._run_exports, name="MosaicRecordExport", daemon=True)
         self._thread.start()
@@ -646,51 +1088,27 @@ class MosaicRecorder:
         self._listener = listener
 
     def begin(self, info: RunInfo) -> None:
-        self._budget_stop.set()  # an acquisition has the disk to itself
+        wanted = self.backup_pixel_size_um() if callable(self.backup_pixel_size_um) else self.backup_pixel_size_um
+        limit = self.backup_max_bytes() if callable(self.backup_max_bytes) else self.backup_max_bytes
+        plan = _Plan(
+            info,
+            BACKUP_PIXEL_SIZE_UM if wanted is None else wanted,
+            BACKUP_MAX_BYTES_PER_TIME_POINT if limit is None else limit,
+        )
         with self._lock:
-            self._acquiring += 1  # from this call on, not from when the recorder's thread gets to it
-        if not self._put(_Begin(info)):
-            with self._lock:
-                self._acquiring -= 1
-
-    def check_budget(self) -> None:
-        """Hold the records to the budget, on a thread of its own, unless an acquisition is being recorded."""
-        budget = self.budget_bytes() if callable(self.budget_bytes) else self.budget_bytes
-        with self._lock:
-            busy = self._budget_thread is not None and self._budget_thread.is_alive()
-            if budget is None or busy or self._stopped or self._acquiring:
+            if self._stopped:
                 return
-            skip = [run.path for run in self._open_runs]
-            self._budget_stop = stop = threading.Event()
-            self._budget_thread = thread = threading.Thread(
-                target=self._hold_to_budget, args=(int(budget), skip, stop), name="MosaicRecordBudget", daemon=True
-            )
-        thread.start()
-
-    def _hold_to_budget(self, budget: int, skip, stop: threading.Event) -> None:
-        try:
-            total, compacted = enforce_budget(self._directory.parent, budget, skip, stop.is_set)
-        except Exception:
-            self._log.exception("Could not check the space the mosaic records take.")
-            return
-        if compacted:
-            self._log.info(
-                f"Mosaic records take more than {budget / 1024**3:.1f} GB on this computer: the {len(compacted)} "
-                f"oldest are now kept at {COMPACT_PIXEL_SIZE_UM:g} um."
-            )
-        if total > budget and not stop.is_set():
-            self._log.warning(
-                f"Mosaic records take {total / 1024**3:.1f} GB in {self._directory}, more than the "
-                f"{budget / 1024**3:.1f} GB set for them, and all are already reduced. None is removed."
-            )
-        self._tell("budget", None, total=total, budget=budget, compacted=len(compacted), over=total > budget)
+            self._plan = plan
+            self._queue.put(_Begin(info, plan))
 
     def set_meta(self, **values) -> None:
         """Facts about the acquisition that come after it started (its plate, say)."""
         self._put(_Meta(values))
 
     def add(self, tile: RecordTile) -> bool:
-        """Hand in a tile. False if not even its place could be taken in."""
+        """Hand in a tile. False if not even its place could be taken in. For the thread that makes the tiles
+        (the mosaic's ingestion), not for an acquisition's: when the disk is behind, the tile is reduced to
+        the backup's pixel size here."""
         nbytes = tile.image.nbytes if tile.image is not None else 0
         with self._lock:
             if self._stopped:
@@ -698,22 +1116,85 @@ class MosaicRecorder:
             if self._queued_tiles >= QUEUE_ITEMS:
                 self.tiles_lost += 1
                 return False
-            if nbytes and self._queued_bytes and self._queued_bytes + nbytes > self.queue_bytes:
-                # The disk is not keeping up: the tile's place is recorded, its pixels are not.
-                tile, nbytes = replace(tile, image=None), 0
-            self._queued_bytes += nbytes
+            behind = bool(nbytes and self._queued_bytes and self._queued_bytes + nbytes > self.queue_bytes)
+            far_behind = self._queued_bytes > 2 * self.queue_bytes
+            if not behind:
+                self._queued_bytes += nbytes
             self._queued_tiles += 1
-        self._queue.put(tile)
+            plan = self._plan
+        if not behind:
+            self._queue.put(tile)
+            return True
+        # The disk is not keeping up. The detail gets the tile's place without its pixels; the backup still
+        # gets them, reduced here: they are small, and the disk keeps up with those.
+        bare = replace(tile, image=None)
+        small = tile if far_behind else reduce_tile(tile, plan.decide(tile) if plan is not None else None)
+        if small is tile:
+            self._queue.put(bare)
+            return True
+        with self._lock:
+            self._queued_bytes += small.image.nbytes
+            self.tiles_reduced_by_sender += 1
+        self._queue.put(_Reduced(bare, small))
         return True
 
-    def end_time_point(self, time_point: int, complete: bool = True, export: bool = True) -> None:
-        self._put(_TimePointEnd(time_point, complete, export))
+    def end_time_point(
+        self, time_point: int, complete: bool = True, export: bool = True, done: Optional[DoneFile] = None
+    ) -> None:
+        """A time point is over. ``done``: the ``.done`` marker of the time point's folder, when whoever
+        writes it leaves that to the recorder. It is written when the time point's copy is in the folder or
+        could not be made (or at once, with no copy to wait for), and from this call on nothing but that
+        copy goes into the folder."""
+        self.watch(done)
+        if not self._put(_TimePointEnd(time_point, complete, export, done)) and done is not None:
+            done.write()
 
-    def end(self, outcome: str = "finished") -> None:
-        self._put(_End(outcome))
+    def watch(self, *markers: Optional[DoneFile]) -> None:
+        """Markers that are on their way here with the end of a time point or of the acquisition, said as
+        soon as they exist and from any thread (the mosaic's ingestion does, when it is handed them). From
+        this call on every copy into a marker's folder asks it at each step, and stops when it falls due;
+        and the marker, when it falls due, gives a copy that is being made the time to stop
+        (:attr:`DoneFile.GRACE_S`) before it is written. Without this, a marker that fell due while its
+        message was still waiting behind tiles would be written under a copy."""
+        markers = [marker for marker in markers if marker is not None]
+        if not markers:
+            return
+        for marker in markers:
+            marker.claim()
+        with self._lock:
+            kept = [m for m in self._watched if not m.written and all(m is not marker for marker in markers)]
+            self._watched = kept + markers
 
-    def flush(self, timeout: Optional[float] = 30.0) -> bool:
-        """Wait until everything handed in so far is written and the copies asked for so far are made."""
+    def _handover_for(self, run: "_Run", time_point: int, done: Optional[DoneFile]) -> _Handover:
+        """What a copy of a time point asks at each step: the markers of the folder it writes into and of the
+        folders that one is in."""
+        folder = os.path.dirname(os.path.dirname(export_path(run.info.folder, time_point, run.info.time_point_padding)))
+
+        def markers() -> List[DoneFile]:
+            with self._lock:
+                watched = list(self._watched)
+            files = [marker for marker in watched if marker.covers(folder)]
+            for marker in ([done] if done is not None else []) + list(run.done_at_close):
+                if all(marker is not file for file in files):
+                    files.append(marker)
+            return files
+
+        return _Handover(markers)
+
+    def end(self, outcome: str = "finished", done: Optional[DoneFile] = None, time_points=None) -> None:
+        """The acquisition is over. ``done``: the ``.done`` marker of the acquisition's folder, written when
+        the last of its copies is in or could not be made. ``time_points``: the markers (by time point) of
+        time points' folders whose end was never told, the acquisition having broken off in them: each is
+        written when that time point's copy is in."""
+        item = _End(outcome, done, time_points)
+        self.watch(*_done_files_of(item))
+        if not self._put(item):
+            for left in _done_files_of(item):
+                left.write()
+
+    def flush(self, timeout: Optional[float] = 30.0, copies: bool = True) -> bool:
+        """Wait until everything handed in so far is written and (``copies``) the copies asked for so far are
+        made, with the ``.done`` markers that waited for them."""
         deadline = None if timeout is None else time.monotonic() + timeout
         while True:
             flush = _Flush()
@@ -721,38 +1202,47 @@ class MosaicRecorder:
                 return True
             if not flush.done.wait(None if deadline is None else max(0.0, deadline - time.monotonic())):
                 return False
-            if flush.idle:
+            if flush.idle or not copies:
                 return True
             if deadline is not None and time.monotonic() >= deadline:
                 return False
             time.sleep(0.01)
 
-    def stop(self, timeout: Optional[float] = 30.0) -> None:
-        """Write what was handed in, end the record of an acquisition still running, and end the threads."""
+    def stop(self, timeout: Optional[float] = 30.0) -> bool:
+        """Write what was handed in, end the record of an acquisition still running, and end the threads.
+        Waits ``timeout`` seconds for all of it together. False when a thread was still at work then (a copy
+        to a folder that does not answer, say): what was written is safe, and the thread ends with the
+        program."""
         with self._lock:
             if self._stopped:
-                return
+                return True
             self._stopped = True
-        self._budget_stop.set()
-        self._queue.put(_STOP)
+            self._queue.put(_STOP)  # inside: nothing that was taken in comes after it
         if timeout == 0:
-            return
-        self._thread.join(timeout)
-        self._export_thread.join(timeout)
-        budget_thread = self._budget_thread
-        if budget_thread is not None:
-            budget_thread.join(timeout)
+            return False
+        deadline = None if timeout is None else time.monotonic() + timeout
+        threads = [self._thread, self._export_thread]
+        for thread in threads:
+            thread.join(None if deadline is None else max(0.0, deadline - time.monotonic()))
+        stopped = not any(thread.is_alive() for thread in threads)
+        if not stopped:
+            self._log.warning("The mosaic recorder did not finish in time; what it had written is safe.")
+        return stopped
 
     def _put(self, item) -> bool:
         with self._lock:
             if self._stopped:
                 return False
-        self._queue.put(item)
+            self._queue.put(item)
         return True
 
     # --- The recorder's thread ---
 
     def _run(self) -> None:
+        try:
+            self._tidy()
+        except Exception:
+            self._log.exception(f"Could not look through {self._directory}")
         last_commit = time.monotonic()
         while True:
             try:
@@ -765,16 +1255,22 @@ class MosaicRecorder:
                 if item is not None:
                     self._handle(item)
                 if item is None or isinstance(item, _Flush) or time.monotonic() - last_commit >= COMMIT_INTERVAL_S:
+                    self._end_reopened()
                     self._commit_all()
                     last_commit = time.monotonic()
             except Exception as error:
                 self._fail(error)
+                for done in _done_files_of(item):
+                    # Its record failed under it. The folder is let go all the same, and before the
+                    # acquisition's own, which may follow at once.
+                    self._publish(done)
             if isinstance(item, _Flush):
                 # Said by this thread, which is the one that takes the copies' results in: when it says
                 # nothing is owed, what followed from the last copy (closing the record) is done too.
-                item.idle = not any(run.pending_exports for run in self._open_runs)
+                item.idle = not any(run.pending_exports for run in self._open_runs) and not self._markers_queued
                 item.done.set()
         try:
+            self._end_reopened()
             run = self._run_now
             if run is not None and not run.ended:
                 self._end_run(run, "interrupted")
@@ -782,6 +1278,7 @@ class MosaicRecorder:
         except Exception as error:
             self._fail(error)
         # Copies still to be made are made before the files are closed.
+        self._exports_open = False
         self._exports.put(_STOP)
         self._export_thread.join()
         while True:
@@ -796,133 +1293,319 @@ class MosaicRecorder:
                     self._fail(error)
             elif isinstance(item, _Flush):
                 item.done.set()
+            else:
+                for done in _done_files_of(item):
+                    done.write()
         for run in list(self._open_runs):
             self._close_run(run)
 
+    def _tidy(self) -> None:
+        """At the start: remove the working files an earlier Squid was done with and could not remove
+        (somebody was reading them), and say what the records here take. A working file of an acquisition
+        that did not end, or that still owes a copy, is the only full detail there is of it and stays."""
+        total = owed = 0
+        try:
+            entries = list(os.scandir(self._directory))
+        except OSError:
+            return
+        for entry in entries:
+            if not entry.is_file() or not entry.name.endswith((WORK_SUFFIX, LOCAL_SUFFIX)):
+                continue
+            if entry.name.endswith(WORK_SUFFIX):
+                if _work_file_is_settled(entry.path) and _remove_record_file(entry.path):
+                    continue
+                owed += 1
+            if os.path.exists(entry.path + "-wal"):
+                # Somebody was reading it when it was closed (a Restore, the Gallery), and SQLite left its
+                # log beside it.
+                _make_one_file(entry.path)
+            total += entry.stat().st_size
+        if total:
+            detail = f", {owed} of them full detail that is not in its acquisition's folder" if owed else ""
+            self._log.info(f"The mosaic records in {self._directory} take {total / 1024**3:.2f} GB{detail}.")
+
     def _handle(self, item) -> None:
         run = self._run_now
-        if isinstance(item, RecordTile):
+        if isinstance(item, (RecordTile, _Reduced)):
+            tile = item if isinstance(item, RecordTile) else item.tile
+            small = None if isinstance(item, RecordTile) else item.small
             with self._lock:
                 self._queued_tiles -= 1
-                if item.image is not None:
-                    self._queued_bytes -= item.image.nbytes
+                if tile.image is not None:
+                    self._queued_bytes -= tile.image.nbytes
+                if small is not None:
+                    self._queued_bytes -= small.image.nbytes
             if run is None or run.failed or run.ended:
                 return
-            run.ensure_open(item)
-            with_pixels = item.image is not None and not self._disk_is_low()
-            run.add(item, with_pixels)
-            if with_pixels:
-                self.tiles_written += 1
-            else:
-                self.tiles_without_pixels += 1
+            self._take_tile(run, tile, small)
         elif isinstance(item, _Begin):
             if run is not None and not run.ended:
                 self._end_run(run, "interrupted")
-            run = _Run(local_record_path(self._directory.parent, item.info.entry_id), item.info)
+            run = _Run(self._directory, item.info, item.plan)
             self._run_now = run
             with self._lock:
                 self._open_runs.append(run)
-            # Its folder is made now, so that one that cannot be written is found at the start; the file
-            # itself when the first tile says how large the tiles are.
+            # Its folder is made now, so that one that cannot be written is found at the start; the files
+            # themselves when the first tile says how large the tiles are.
             run.path.parent.mkdir(parents=True, exist_ok=True)
         elif isinstance(item, _Meta):
             if run is not None and not run.failed and not run.ended:
-                if run.connection is None:
-                    run.meta_to_come.update(item.values)
-                else:
-                    run.set_meta(**item.values)
+                run.tell_both(**item.values)
         elif isinstance(item, _TimePointEnd):
             if run is not None and not run.failed and not run.ended:
-                run.ensure_open()
-                self._end_time_point(run, item.time_point, item.complete, item.export)
+                run.open_files()
+                self._end_time_point(run, item.time_point, item.complete, item.export, item.done)
+            elif item.done is not None:
+                self._publish(item.done)  # no record to wait for
         elif isinstance(item, _End):
             if run is not None and not run.ended:
                 if not run.failed:
-                    run.ensure_open()
-                self._end_run(run, item.outcome)
+                    run.open_files()
+                    self._end_reopened()
+                self._end_run(run, item.outcome, item.done, item.time_points)
+            else:
+                for done in _done_files_of(item):
+                    self._publish(done)
         elif isinstance(item, _Exported):
             try:
                 self._exported(item)
             except Exception as error:  # of the record the copy was of, which may not be the one being written
                 self._fail(error, item.run)
 
-    def _end_time_point(self, run: _Run, time_point: int, complete: bool, export: bool) -> None:
-        recorded, missing = run.touch_time_point(time_point)
-        expected = run.info.tiles_per_time_point
-        whole = complete and missing == 0 and (expected is None or recorded >= expected)
+    def _take_tile(self, run: _Run, tile: RecordTile, small: Optional[RecordTile]) -> None:
+        """Write a tile into both files. ``small``: the tile as the backup keeps it, when the thread that
+        handed it in reduced it already (``tile`` then has no pixels)."""
+        plan = run.plan
+        if small is None:
+            # The backup's pixel size is fixed before its first tile is written.
+            small = reduce_tile(tile, plan.decide(tile))
+        if not run.backup_size_told and plan.pixel_um is not None:
+            run.backup_size_told = True
+            run.backup.tell(backup_pixel_size_um=plan.pixel_um)
+            if tile.image is not None and plan.pixel_um > max(plan.wanted_um, tile.pixel_size_um) + 1e-9:
+                self._log.info(
+                    f"The mosaic backup of this acquisition is kept at {plan.pixel_um:g} um per pixel, not "
+                    f"{plan.wanted_um:g}: as planned, a time point would otherwise take more than "
+                    f"{plan.max_bytes / 1024**3:.2f} GB on this computer."
+                )
+        run.open_files(tile, small)
+        low = self._disk_is_low()
+        # The backup first: it is the one that has to be there.
+        backup_pixels = small.image is not None and not self._backup_low_disk
+        run.backup.add(small, backup_pixels)
+        if not backup_pixels:
+            self.backup_tiles_without_pixels += 1
+        with_pixels = tile.image is not None and not low
+        in_detail = tile.time_point not in run.sealed and run.add(tile, with_pixels)
+        if not in_detail:
+            # Of a time point that is over, whose folder was handed over or whose detail has left this
+            # computer for it: the frame was late. The backup has it.
+            self.tiles_after_copy += 1
+            if tile.time_point in run.ended_points:
+                run.backup_reopened.add(tile.time_point)
+            return
+        if with_pixels:
+            self.tiles_written += 1
+        else:
+            self.tiles_without_pixels += 1
+        if tile.time_point in run.ended_points:
+            self._reopen_time_point(run, tile.time_point)
+
+    def _end_time_point(
+        self, run: _Run, time_point: int, complete: bool, export: bool, done: Optional[DoneFile] = None
+    ) -> None:
+        if time_point in run.sealed:
+            # Said to be over once more, after its folder was handed over (or is, when the copy being made is
+            # in): nothing more goes there. A marker that comes with it is written behind that copy.
+            run.backup.finish_time_point(time_point, complete)
+            run.backup_reopened.discard(time_point)
+            run.commit()
+            if done is not None:
+                self._publish(done)
+            return
+        status = run.finish_time_point(time_point, complete)
+        backup_status = run.backup.finish_time_point(time_point, complete)
+        run.ended_points[time_point] = (bool(complete), bool(export))
         export = export and bool(run.info.folder)
-        run.write_counts(time_point)
-        run.connection.execute(
-            "UPDATE timepoint SET status=?, ended=?, export=? WHERE time_point=?",
-            (COMPLETE if whole else PARTIAL, time.time(), "pending" if export else None, time_point),
-        )
-        run.uncommitted = True
+        run.reopened.discard(time_point)
+        run.backup_reopened.discard(time_point)
+        if done is not None:
+            run.sealed.add(time_point)
+        run.both("UPDATE timepoint SET export=? WHERE time_point=?", ("pending" if export else None, time_point))
         run.commit()
-        self._tell("time_point", run, time_point=time_point, status=COMPLETE if whole else PARTIAL)
+        self._tell("time_point", run, time_point=time_point, status=status, backup_status=backup_status)
         if export:
-            with self._lock:
-                run.pending_exports += 1
-            self._exports.put((run, time_point, False))
+            self._queue_export(run, time_point, final=False, done=done)
         else:
             run.retain()
+            if done is not None:
+                self._publish(done)
 
-    def _end_run(self, run: _Run, outcome: str) -> None:
-        run.ended = True
-        with self._lock:
-            self._acquiring = max(0, self._acquiring - 1)
-        if run.failed or run.connection is None:
-            return
-        for time_point in run.counts:
-            run.write_counts(time_point)
-        run.connection.execute("UPDATE timepoint SET status=? WHERE status=?", (PARTIAL, RUNNING))
-        run.set_meta(finished=True, outcome=outcome, ended_at=time.time())
-        run.commit()
-        # A copy that could not be made is tried once more: the folder may have been away for a moment.
-        for (time_point,) in run.connection.execute("SELECT time_point FROM timepoint WHERE export='failed' AND kept"):
+    def _publish(self, done: DoneFile) -> None:
+        """Have a folder's ``.done`` written, by the thread that writes into acquisitions' folders and behind
+        the copies it was given before: a folder that does not answer holds up that thread, not this one."""
+        if self._exports_open:
             with self._lock:
+                self._markers_queued += 1
+            self._exports.put(done)
+        else:
+            done.write()
+
+    def _reopen_time_point(self, run: _Run, time_point: int) -> None:
+        """A tile came for a time point that was ended already (its frame was late). The copy made of the time
+        point, or being made, is not of all of it: until it is ended again and copied again, the time point is
+        owed a copy, and so is kept here."""
+        run.versions[time_point] = run.versions.get(time_point, 0) + 1
+        run.reopened.add(time_point)
+        if run.info.folder:
+            run.both("UPDATE timepoint SET export='pending' WHERE time_point=? AND export IS NOT NULL", (time_point,))
+
+    def _end_reopened(self) -> None:
+        """End again the time points that got late tiles: counted, judged and copied as they now are."""
+        for run in list(self._open_runs):
+            if run.failed or run.connection is None:
+                continue
+            for time_point in sorted(run.reopened):
+                complete, export = run.ended_points.get(time_point, (False, True))
+                self._end_time_point(run, time_point, complete, export)
+            for time_point in sorted(run.backup_reopened):
+                run.backup.finish_time_point(time_point, run.ended_points.get(time_point, (False, True))[0])
+            run.backup_reopened.clear()
+
+    def _queue_export(self, run: _Run, time_point: int, final: bool, done: Optional[DoneFile] = None) -> None:
+        with self._lock:
+            # A copy whose folder waits for it (its .done rides along) is always queued: should the copies
+            # before it not get through, it is given up by itself when the marker falls due.
+            room = self._exports_open and (done is not None or self._exports_queued < MAX_QUEUED_EXPORTS)
+            if room:
+                self._exports_queued += 1
                 run.pending_exports += 1
-            self._exports.put((run, int(time_point), True))
+        if room:
+            if done is not None:
+                done.claim()
+            self._exports.put((run, time_point, final, run.versions.get(time_point, 0), done))
+            return
+        # The copies before this one are not getting through, or Squid is closing. This one is not queued.
+        detail = (
+            f"{MAX_QUEUED_EXPORTS} copies were already waiting for a folder that does not answer"
+            if self._exports_open
+            else "Squid was closed before the copy could be made"
+        )
+        run.both("UPDATE timepoint SET export='failed', export_detail=? WHERE time_point=?", (detail, time_point))
+        run.commit()
+        self._count_failed_export(time_point, detail)
+        if done is not None:
+            self._publish(done)
+
+    def _end_run(self, run: _Run, outcome: str, done: Optional[DoneFile] = None, time_points=None) -> None:
+        run.ended = True
+        left: Dict[int, DoneFile] = dict(time_points or {})  # of time points whose end was never told
+        if done is not None:
+            # Written when the last copy is in (_close_run). Until then every copy asks it too: once it is
+            # due, nothing more is started in the acquisition's folder.
+            done.claim()
+            run.done_at_close.append(done)
+        if run.failed or run.connection is None:
+            for waiting in left.values():  # no copy to wait for; and ahead of the acquisition's own
+                self._publish(waiting)
+        if run.failed:
+            for waiting in run.take_done_files():
+                self._publish(waiting)
+            return
+        if run.connection is None:
+            self._close_run(run)  # nothing was ever written for it
+            return
+        if run.info.folder:
+            # A time point that was never said to be over (the acquisition broke off in it) is over now, and
+            # its copy is made like any other's: what this computer has of it is the only detail there is.
+            for time_point in sorted(set(run.counts) - set(run.ended_points) - run.pruned):
+                self._end_time_point(run, time_point, complete=False, export=True, done=left.pop(time_point, None))
+        for waiting in left.values():  # nothing was recorded of them, or there is no folder to copy into
+            self._publish(waiting)
+        run.finish(outcome)
+        run.backup.finish(outcome)
+        run.retain()
+        run.commit()
+        self._retry_failed(run)
         self._tell("ended", run, outcome=outcome)
         self._maybe_close(run)
+
+    def _retry_failed(self, run: _Run) -> None:
+        """Once the acquisition has ended, a copy that could not be made is tried once more: the folder may
+        have been away for a moment. Also one that fails only after the end, when its failure comes in; and
+        as many at a time as there is room for behind the copies already waiting."""
+        if not run.ended or run.failed or run.connection is None:
+            return
+        if not self._exports_open or any(done.due for done in run.done_at_close):
+            return  # Squid is closing, or the acquisition's folder is being handed over
+        failed = run.connection.execute(
+            "SELECT time_point FROM timepoint WHERE export='failed' AND kept ORDER BY time_point"
+        ).fetchall()
+        for (time_point,) in failed:
+            if time_point in run.retried or time_point in run.sealed:
+                continue  # tried again already, or its folder was handed over: nothing more goes there
+            with self._lock:
+                room = self._exports_queued < MAX_QUEUED_EXPORTS
+            if not room:
+                break
+            run.retried.add(time_point)
+            self._queue_export(run, int(time_point), final=True)
 
     def _exported(self, item: _Exported) -> None:
         run = item.run
         with self._lock:
             run.pending_exports -= 1
-        if run.connection is not None and not run.failed:
-            run.connection.execute(
+        usable = run.connection is not None and not run.failed
+        if usable and item.version != run.versions.get(item.time_point, 0):
+            # A copy of the time point as it was before a late tile came: the copy of what it is now is
+            # queued, or will be when the time point is ended again. This one settles nothing.
+            self._maybe_close(run)
+            return
+        if usable:
+            state = "gone" if item.gone else ("failed" if item.error else "done")
+            run.both(
                 "UPDATE timepoint SET export=?, export_detail=? WHERE time_point=?",
-                ("failed" if item.error else "done", item.error, item.time_point),
+                (state, item.error, item.time_point),
             )
-            run.uncommitted = True
             run.retain()
             run.commit()
         if item.error:
-            self.exports_failed += 1
-            if self.exports_failed == 1 or self.exports_failed % 20 == 0:
-                self._log.warning(
-                    f"The mosaic of time point {item.time_point} could not be copied to the acquisition's folder "
-                    f"({item.error}). It is kept on this computer. ({self.exports_failed} such so far.)"
-                )
+            self._count_failed_export(item.time_point, item.error, item.gone)
         self._tell("exported", run, time_point=item.time_point, error=item.error)
+        self._retry_failed(run)
         self._maybe_close(run)
+
+    def _count_failed_export(self, time_point: int, error: str, gone: bool = False) -> None:
+        self.exports_failed += 1
+        if self.exports_failed == 1 or self.exports_failed % 20 == 0:
+            kept = "Its backup is on this computer." if gone else "Its full detail stays on this computer."
+            self._log.warning(
+                f"The mosaic of time point {time_point} could not be copied to the acquisition's folder "
+                f"({error}). {kept} ({self.exports_failed} such so far.)"
+            )
 
     def _maybe_close(self, run: _Run) -> None:
         if run.ended and run.pending_exports == 0:
             self._close_run(run)
 
     def _close_run(self, run: _Run) -> None:
+        settled = False
         try:
+            settled = run.connection is not None and not run.failed and run.ended and not run.owes_copies()
             run.close()
         except Exception:
             self._log.exception(f"Could not close the mosaic record {run.path}")
+        if settled:
+            # Every time point's detail is where it belongs: the working file has done its work.
+            _remove_record_file(str(run.path))
+        for done in run.take_done_files():
+            self._publish(done)
         with self._lock:
             if run in self._open_runs:
                 self._open_runs.remove(run)
         if run is self._run_now and run.ended:
             self._run_now = None
         self._tell("closed", run)
-        self.check_budget()
 
     def _commit_all(self) -> None:
         for run in list(self._open_runs):
@@ -937,13 +1620,17 @@ class MosaicRecorder:
         if now - self._last_space_check >= FREE_SPACE_CHECK_INTERVAL_S:
             self._last_space_check = now
             try:
-                low = shutil.disk_usage(str(self._directory)).free < self.free_space_reserve_bytes
+                free = shutil.disk_usage(str(self._directory)).free
             except OSError:
-                low = False
+                free = None
+            low = free is not None and free < self.free_space_reserve_bytes
+            # The backup is small and is what has to be there: it goes on into a quarter of the reserve.
+            self._backup_low_disk = free is not None and free < self.free_space_reserve_bytes // 4
             if low and not self._low_disk:
                 self._log.warning(
                     f"Less than {self.free_space_reserve_bytes / 1024**3:.1f} GB is free in {self._directory}: "
-                    "the mosaic is no longer recorded there. The acquisition is not affected."
+                    "the mosaic's full detail is no longer recorded there, and below a quarter of that its "
+                    "backup is not either. The acquisition is not affected."
                 )
                 self._tell("low_disk", self._run_now)
             self._low_disk = low
@@ -958,6 +1645,8 @@ class MosaicRecorder:
                 run.close()
             except Exception:
                 pass
+            for done in run.take_done_files():
+                self._publish(done)
             with self._lock:
                 if run in self._open_runs:
                     self._open_runs.remove(run)
@@ -968,7 +1657,7 @@ class MosaicRecorder:
         if listener is None:
             return
         if run is not None:
-            details.update(path=str(run.path), entry_id=run.info.entry_id, folder=run.info.folder)
+            details.update(path=str(run.backup.path), entry_id=run.info.entry_id, folder=run.info.folder)
         try:
             listener(event, details)
         except Exception:
@@ -981,14 +1670,89 @@ class MosaicRecorder:
             job = self._exports.get()
             if job is _STOP:
                 break
-            run, time_point, final = job
-            error = None
-            try:
-                target = export_path(run.info.folder, time_point, run.info.time_point_padding)
-                export_time_point(run.path, time_point, target, run.page_size)
-            except Exception as failure:  # a slow or missing destination is the destination's problem
-                error = f"{type(failure).__name__}: {failure}"
-            self._queue.put(_Exported(run, time_point, error, final))
+            if isinstance(job, DoneFile):
+                try:
+                    job.write()
+                finally:
+                    with self._lock:
+                        self._markers_queued -= 1
+                continue
+            run, time_point, final, version, done = job
+            # Asked at every step of the copy: the folder's own marker and the acquisition's, from the moment
+            # they exist. A folder that is being handed over is not written into any more.
+            handover = self._handover_for(run, time_point, done)
+            error, gone = None, False
+            for attempt in range(2):
+                error, gone = None, False
+                try:
+                    target = export_path(run.info.folder, time_point, run.info.time_point_padding)
+                    export_time_point(run.path, time_point, target, run.page_size, handover=handover)
+                    break
+                except Exception as failure:  # a slow or missing destination is the destination's problem
+                    error = f"{type(failure).__name__}: {failure}"
+                    gone = isinstance(failure, FolderGone)
+                    # With a .done to follow there is no later: the copy is tried once more now, in case the
+                    # folder was away for a moment. Without, it is tried again when the acquisition ends.
+                    if done is None or attempt or gone or isinstance(failure, CopyAbandoned) or self._stopped:
+                        break
+                    if handover.due():
+                        break
+                    time.sleep(EXPORT_RETRY_WAIT_S)
+            if done is not None:
+                done.write()
+            with self._lock:
+                self._exports_queued -= 1
+            self._queue.put(_Exported(run, time_point, error, final, version, gone))
+
+
+def _work_file_is_settled(path: str) -> bool:
+    """Whether a working file nobody is writing has done its work: its acquisition ended and no time point
+    in it still waits for its copy."""
+    try:
+        connection = sqlite3.connect(_read_only_uri(path), uri=True, timeout=1.0)
+    except sqlite3.Error:
+        return False
+    try:
+        finished = connection.execute("SELECT value FROM meta WHERE key='finished'").fetchone()
+        if finished is None or json.loads(finished[0]) is not True:
+            return False
+        owed = connection.execute(
+            "SELECT COUNT(*) FROM timepoint WHERE export IN ('pending', 'failed') AND kept"
+        ).fetchone()[0]
+        return not owed
+    except (sqlite3.Error, ValueError):
+        return False
+    finally:
+        connection.close()
+
+
+def _make_one_file(path: str) -> None:
+    """A record that was being read when it was closed keeps SQLite's write-ahead log beside it. Everything
+    is in the two files together; this folds the log into the record, whose content does not change."""
+    try:
+        connection = sqlite3.connect(path, timeout=1.0)
+    except sqlite3.Error:
+        return
+    try:
+        connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        connection.execute("PRAGMA journal_mode=DELETE")
+    except sqlite3.Error:
+        pass  # somebody is reading it again: the next start
+    finally:
+        connection.close()
+
+
+def _remove_record_file(path: str) -> bool:
+    """Remove a record file nobody needs any more. False when it could not be (somebody is reading it): it is
+    removed the next time Squid starts."""
+    for suffix in ("", "-wal", "-shm"):
+        try:
+            _retry(lambda: os.remove(path + suffix), attempts=3, wait_s=0.1)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            return False
+    return True
 
 
 class MosaicRecord:
@@ -1005,6 +1769,13 @@ class MosaicRecord:
                 key: json.loads(value) for key, value in self._connection.execute("SELECT key, value FROM meta")
             }
             self._channels = {cid: name for cid, name in self._connection.execute("SELECT id, name FROM channel")}
+            columns = {row[1] for row in self._connection.execute("PRAGMA table_info(tile)")}
+            # A record written before reduced tiles said what they covered.
+            self._tile_columns = (
+                _TILE_COLUMNS
+                if "footprint_h_um" in columns
+                else _TILE_COLUMNS.replace("footprint_h_um, footprint_w_um", "NULL, NULL")
+            )
         except Exception:
             self._connection.close()
             raise
@@ -1025,6 +1796,11 @@ class MosaicRecord:
     @property
     def target_pixel_size_um(self) -> float:
         return float(self.meta.get("target_pixel_size_um") or 0.0)
+
+    @property
+    def kind(self) -> str:
+        """``backup`` (reduced, every time point) or ``detail`` (at the mosaic's pixel size)."""
+        return str(self.meta.get("kind") or "detail")
 
     def time_points(self) -> List[TimePointInfo]:
         rows = self._connection.execute(
@@ -1050,19 +1826,28 @@ class MosaicRecord:
             0
         ]
 
-    def tiles(self, time_point: int, pixels: bool = True) -> Iterator[RecordTile]:
-        """The tiles of a time point in the order they were written. With ``pixels=False`` only where and
-        what they are."""
-        columns = _TILE_COLUMNS if pixels else _TILE_COLUMNS.replace("codec, pixels", "codec, pixels IS NOT NULL")
+    def tiles(
+        self, time_point: int, pixels: bool = True, after_seq: int = 0, seqs: Optional[List[int]] = None
+    ) -> Iterator[RecordTile]:
+        """The tiles of a time point in the order they were written (``after_seq``: those written after the
+        tile with that ``seq``; ``seqs``: only those with these). With ``pixels=False`` only where and what
+        they are."""
+        columns = self._tile_columns
+        if not pixels:
+            columns = columns.replace("codec, pixels", "codec, pixels IS NOT NULL")
+        which, parameters = "", [int(time_point), int(after_seq)]
+        if seqs is not None:
+            which = f" AND seq IN ({', '.join('?' * len(seqs))})"
+            parameters += [int(seq) for seq in seqs]
         cursor = self._connection.execute(
-            f"SELECT seq, {columns} FROM tile WHERE time_point=? ORDER BY seq", (int(time_point),)
+            f"SELECT seq, {columns} FROM tile WHERE time_point=? AND seq>?{which} ORDER BY seq", parameters
         )
         for row in cursor:
             (seq, t, region, fov, channel, x_mm, y_mm, pixel_um, height, width, dtype, trailing) = row[:12]
             (well_row, well_col, origin_x, origin_y, z_planes, planes_missing, captured, raw_dir, raw_file_id) = row[
                 12:21
             ]
-            codec, data = row[21], row[22]
+            footprint_h, footprint_w, codec, data = row[21], row[22], row[23], row[24]
             image = None
             if pixels and data is not None:
                 shape = (height, width, trailing) if trailing else (height, width)
@@ -1086,6 +1871,7 @@ class MosaicRecord:
                 raw_file_id=raw_file_id or "",
                 seq=int(seq),
                 size_px=(int(height or 0), int(width or 0)) if data else (0, 0),
+                footprint_um=(float(footprint_h), float(footprint_w)) if footprint_h and footprint_w else None,
             )
 
 
@@ -1103,11 +1889,201 @@ def record_for_folder(folder: Optional[str], entry_id: Optional[str] = None, tim
         return None
 
 
+def read_tiles(
+    path, time_point: int, after_seq: int = 0, max_bytes: int = READ_BATCH_BYTES
+) -> Tuple[List[RecordTile], dict, bool]:
+    """Some tiles of a time point of the record at ``path``, with their pixels: those after ``after_seq``, up
+    to about ``max_bytes`` of images. Returns them, the record's meta, and whether there are more. The file
+    is open only for this call: a record in an acquisition's folder is never held while its tiles are shown,
+    so whatever takes that folder away is not kept waiting."""
+    tiles: List[RecordTile] = []
+    taken = 0
+    with MosaicRecord(path) as record:
+        for tile in record.tiles(time_point, after_seq=after_seq):
+            if taken >= max_bytes and tiles:
+                return tiles, record.meta, True
+            tiles.append(tile)
+            taken += tile.image.nbytes if tile.image is not None else 0
+        return tiles, record.meta, False
+
+
+def work_record_path(history_directory, entry_id: str) -> Path:
+    """The working file of an acquisition: its detail, as far as it is not in the acquisition's folder."""
+    return local_record_dir(history_directory) / f"{entry_id}{WORK_SUFFIX}"
+
+
+def _time_points_of(path) -> Dict[int, TimePointInfo]:
+    """The time points a record file has tiles of; none when it cannot be read."""
+    try:
+        with MosaicRecord(path) as record:
+            return {info.time_point: info for info in record.time_points() if info.kept}
+    except (sqlite3.Error, OSError, ValueError):
+        return {}
+
+
+def replay_plan(
+    history_directory, entry_id: Optional[str], folder: Optional[str], detail: bool = True
+) -> List[Tuple[int, str]]:
+    """The record files to read back, in order, to show an acquisition as its mosaic last showed it:
+    ``(time point, file)`` pairs, from the latest complete time point on (all of them when none is complete).
+
+    Each time point is read from the backup on this computer first, and then (``detail``) from the file that
+    has its full detail, which goes on top: its copy in the acquisition's folder, or the working file on this
+    computer for a time point whose copy is not there. A tile the detail has no pixels of, or does not have,
+    then still shows as the backup has it. With ``detail=False`` only the backup is used, and the
+    acquisition's folder, which may be on a drive that is slow to answer, is not looked at; unless this
+    computer has no backup of the acquisition (it was made on another one), when the folder is all there is.
+
+    Not for the GUI thread."""
+    backup = work = None
+    if entry_id and history_directory is not None:
+        backup = local_record_path(history_directory, entry_id)
+        work = work_record_path(history_directory, entry_id)
+    in_backup = _time_points_of(backup) if backup is not None and backup.is_file() else {}
+    in_work: Dict[int, TimePointInfo] = {}
+    copies: Dict[int, str] = {}
+    if detail or not in_backup:
+        if work is not None and work.is_file():
+            in_work = _time_points_of(work)
+        if folder:
+            copies = _exported_copies(folder)
+    known = sorted(set(in_backup) | set(in_work) | set(copies))
+    if not known:
+        return []
+    # What each time point came to, from the file that says most about it.
+    status = {t: info.status for t, info in in_work.items()}
+    status.update({t: info.status for t, info in in_backup.items()})
+    for time_point in copies:
+        if time_point not in status:
+            info = _time_points_of(copies[time_point]).get(time_point)
+            status[time_point] = info.status if info is not None else PARTIAL
+    complete = [t for t in known if status.get(t) == COMPLETE]
+    first = max(complete) if complete else known[0]
+    plan: List[Tuple[int, str]] = []
+    for time_point in known:
+        if time_point < first:
+            continue
+        if time_point in in_backup:
+            plan.append((time_point, str(backup)))
+        if time_point in copies:
+            plan.append((time_point, copies[time_point]))
+        elif time_point in in_work:
+            plan.append((time_point, str(work)))
+    return plan
+
+
+def plan_for_folder(
+    folder: Optional[str], entry_id: Optional[str] = None, detail: bool = True
+) -> List[Tuple[int, str]]:
+    """:func:`replay_plan` for an acquisition's folder, with Squid's own history folder. ``entry_id`` when the
+    history knows the acquisition under another id than its folder gives (a folder that was moved)."""
+    from squid.acquisition_history import entry_id_for, history_dir
+
+    try:
+        entry_id = entry_id or (entry_id_for(folder) if folder else None)
+        return replay_plan(history_dir(), entry_id, folder, detail)
+    except Exception:
+        squid.logging.get_logger(__name__).exception(f"Could not look for the mosaic records of {folder}")
+        return []
+
+
+def view_file_path(history_directory) -> Path:
+    return local_record_dir(history_directory) / VIEW_FILE_NAME
+
+
+def _sources(values) -> List[Tuple[str, str]]:
+    sources: List[Tuple[str, str]] = []
+    for value in values if isinstance(values, list) else []:
+        if isinstance(value, (list, tuple)) and len(value) == 2 and isinstance(value[0], str):
+            source = (value[0], value[1] if isinstance(value[1], str) else "")
+            if source not in sources:
+                sources.append(source)
+    return sources[-MAX_VIEW_SOURCES:]
+
+
+def read_view_file(history_directory) -> Tuple[List[Tuple[str, str]], List[Tuple[str, str]]]:
+    """Which acquisitions the Mosaic View showed, as :func:`write_view_file` left it: ``(shown, restorable)``,
+    each a list of ``(entry id, folder)`` in the order they were drawn. Empty lists when nothing was kept."""
+    try:
+        with open(view_file_path(history_directory), encoding="utf-8") as file:
+            values = json.load(file)
+        return _sources(values.get("shown")), _sources(values.get("restorable"))
+    except (OSError, ValueError, AttributeError):
+        return [], []
+
+
+def write_view_file(history_directory, shown, restorable) -> None:
+    """Keep which acquisitions the Mosaic View shows (``shown``) and which a Restore would bring back
+    (``restorable``). A small file, replaced whole."""
+    path = view_file_path(history_directory)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    partial = str(path) + ".partial"
+    with open(partial, "w", encoding="utf-8") as file:
+        json.dump({"version": 1, "shown": _sources(list(shown)), "restorable": _sources(list(restorable))}, file)
+    _retry(lambda: os.replace(partial, path))
+
+
+class ViewFileWriter:
+    """Writes the view file (:func:`write_view_file`) on a thread of its own, the latest of what it was given
+    and nothing older after it: whoever says what the Mosaic View shows (the window) does not wait for a
+    disk."""
+
+    def __init__(self):
+        self._condition = threading.Condition()
+        self._latest: Optional[tuple] = None
+        self._asked = self._written = 0
+        self._closed = False
+        self._thread: Optional[threading.Thread] = None
+        self._log = squid.logging.get_logger(__name__)
+
+    def save(self, history_directory, shown, restorable) -> None:
+        with self._condition:
+            if self._closed:
+                return
+            self._latest = (history_directory, list(shown), list(restorable))
+            self._asked += 1
+            if self._thread is None:
+                self._thread = threading.Thread(target=self._run, name="MosaicViewFile", daemon=True)
+                self._thread.start()
+            self._condition.notify_all()
+
+    def flush(self, timeout: Optional[float] = 5.0) -> bool:
+        """Wait until what was given so far is written (or could not be). False when it was not in time."""
+        with self._condition:
+            asked = self._asked
+            return self._condition.wait_for(lambda: self._written >= asked, timeout)
+
+    def close(self, timeout: Optional[float] = 5.0) -> bool:
+        """Write what is still to be written and end the thread."""
+        written = self.flush(timeout)
+        with self._condition:
+            self._closed = True
+            self._condition.notify_all()
+        return written
+
+    def _run(self) -> None:
+        while True:
+            with self._condition:
+                self._condition.wait_for(lambda: self._closed or self._written < self._asked)
+                if self._written >= self._asked:
+                    return  # closed, with nothing left to write
+                number, (directory, shown, restorable) = self._asked, self._latest
+            try:
+                write_view_file(directory, shown, restorable)
+            except Exception:
+                self._log.exception("Could not keep what the Mosaic View shows")
+            with self._condition:
+                self._written = number
+                self._condition.notify_all()
+
+
 def find_record(
     history_directory, entry_id: Optional[str], folder: Optional[str], time_point: Optional[int] = None
 ) -> Optional[str]:
-    """The record to read for an acquisition: the one on this computer, or the copy of a time point in the
-    acquisition's folder (the latest that has one, unless a time point is asked for)."""
+    """One record to read for an acquisition (for a preview, or what it is of): the backup on this computer,
+    which has every time point, or else the copy of a time point in the acquisition's folder (the latest
+    that has one, unless a time point is asked for). To show the acquisition in full detail see
+    :func:`replay_plan`."""
     if entry_id and history_directory is not None:
         local = local_record_path(history_directory, entry_id)
         if local.is_file():

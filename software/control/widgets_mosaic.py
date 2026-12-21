@@ -11,7 +11,6 @@ directly. This widget is the view: it is told when there is something new, takes
 redraws at its own pace.
 """
 
-import dataclasses
 import enum
 import math
 import os
@@ -150,7 +149,12 @@ class UnifiedMosaicWidget(QWidget):
 
     signal_coordinates_clicked = Signal(float, float)  # x_mm, y_mm (mosaic mode)
     signal_well_fov_clicked = Signal(str, int)  # well_id, fov_index (plate mode)
-    signal_clear_viewer = Signal()
+    signal_clear_viewer = Signal()  # the layers were dropped, by Clear or because what is shown changed
+    signal_user_cleared = Signal()  # Clear was pressed (after signal_clear_viewer)
+    # Which recorded acquisitions the mosaic holds: (entry id, folder) pairs in the order they were drawn, those
+    # the latest Clear by hand took away, and that Clear's number. Sent when any of it changes.
+    signal_view_sources = Signal(object, object, int)
+    signal_restore_requested = Signal()  # the Restore button
     signal_view_saved = Signal(str)  # target dir, once its save is done (or failed); from the save executor's thread
     signal_layers_initialized = Signal()
     signal_shape_drawn = Signal(list)
@@ -177,6 +181,7 @@ class UnifiedMosaicWidget(QWidget):
         self._data_epoch = 0
         self._plate_epoch = 0
         self._clear_token = 0  # of this widget's latest Clear: states from before it are not shown
+        self._sources_told = ((), (), 0)  # what signal_view_sources last said
         self._shut_down = False
         # The images as this widget reads them: channel name -> the latest snapshot of its sparse pyramid,
         # on the stage's pixel grid.
@@ -282,6 +287,15 @@ class UnifiedMosaicWidget(QWidget):
         self.clear_button = QPushButton("Clear")
         self.clear_button.clicked.connect(self.clearAllLayers)
         button_layout.addWidget(self.clear_button)
+
+        self.restore_button = QPushButton("Restore")
+        self.restore_button.setToolTip(
+            "Bring back what the Mosaic View showed when it was last cleared, or when Squid was closed, from "
+            "the mosaic records of those acquisitions. Not while an acquisition is running."
+        )
+        self.restore_button.setEnabled(False)
+        self.restore_button.clicked.connect(lambda: self.signal_restore_requested.emit())
+        button_layout.addWidget(self.restore_button)
 
         self.save_button = QPushButton("Save View")
         self.save_button.clicked.connect(self._on_save_clicked)
@@ -615,6 +629,11 @@ class UnifiedMosaicWidget(QWidget):
             return
         self._set_mode(DisplayMode.MOSAIC)
 
+    def show_full_view(self) -> None:
+        """Show Full View, if Plate View is up: for something that has no wells to show."""
+        if self.mode == DisplayMode.PLATE:
+            self._set_mode(DisplayMode.MOSAIC)
+
     def _switch_mode(self, target: DisplayMode):
         """Set the active display mode in response to a segmented-button click."""
         if self.mode == target:
@@ -680,6 +699,10 @@ class UnifiedMosaicWidget(QWidget):
         only the layers' small top levels are patched from the stores.
         """
         self._state = state
+        told = (tuple(state.sources), tuple(state.cleared_sources), int(state.clear_token))
+        if told != self._sources_told:
+            self._sources_told = told
+            self.signal_view_sources.emit(list(told[0]), list(told[1]), told[2])
         if state.layers_epoch != self._layers_epoch:
             # Everything was cleared in between: the layers on screen are of channels that are gone.
             self._layers_epoch = state.layers_epoch
@@ -1003,6 +1026,11 @@ class UnifiedMosaicWidget(QWidget):
         self._plate_well_origins_mm = {}
         self._plate_well_cells = {}
         self._drop_layers()
+        self.signal_user_cleared.emit()
+
+    def set_restore_available(self, available: bool) -> None:
+        """Whether there is something for Restore to bring back (and nothing in its way)."""
+        self.restore_button.setEnabled(bool(available))
 
     def _drop_layers(self):
         """This widget's half of a clear: the layers, and everything remembered about them."""
@@ -1052,7 +1080,11 @@ class UnifiedMosaicWidget(QWidget):
         # Laid out as the plate only if this acquisition's tiles go in well slots. With Plate View left up
         # for another kind of scan, the plate on screen is an earlier run's: this one is saved as Full View.
         self._dispatch_save(
-            os.path.join(timepoint_dir, "mosaic_view"), plate=state.latest_tile_in_plate, state=state, run_only=True
+            os.path.join(timepoint_dir, "mosaic_view"),
+            plate=state.latest_tile_in_plate,
+            state=state,
+            run_only=True,
+            within=timepoint_dir,
         )
 
     def _on_save_clicked(self) -> None:
@@ -1075,6 +1107,7 @@ class UnifiedMosaicWidget(QWidget):
         state: Optional[MosaicState] = None,
         run_only: bool = False,
         manual: bool = False,
+        within: Optional[str] = None,
     ) -> None:
         """Bundle a state of the mosaic (the one shown, unless given) + metadata on the GUI thread, then
         hand off the actual disk writes to the save executor. ``plate=False`` saves the
@@ -1087,6 +1120,9 @@ class UnifiedMosaicWidget(QWidget):
         if snapshot is None:
             return
         self._log.info(f"Dispatching mosaic-view save → {target_dir}")
+        # ``within``: a folder that is somebody else's to take away (an acquisition's time point, which may be
+        # uploaded and removed while the acquisition runs). The save is not made once it is gone.
+        snapshot["within"] = within
         self._save_executor.submit(self._write_save_snapshot, target_dir, snapshot)
 
     def _snapshot_for_save(
@@ -1101,12 +1137,18 @@ class UnifiedMosaicWidget(QWidget):
         if resolution_um is None or not state.channels:
             self._log.warning("Save skipped: there is nothing in the mosaic.")
             return None
+        if run_only and not state.run_channels:
+            self._log.warning("Save skipped: the mosaic holds nothing of this acquisition.")
+            return None
         channels = []
         for layer in self._image_layers():
             # By the layer, not its name: the user may have renamed it, and the file takes the new name.
-            store = state.channels.get(self._channel_of(layer))
+            channel = self._channel_of(layer)
+            store = state.channels.get(channel)
             if store is None:
                 continue
+            if run_only and channel not in state.run_channels:
+                continue  # a channel of an earlier acquisition: in the view, not in this one's files
             if store.trailing_shape:
                 # Defer RGB save support — see plan R7.
                 self._log.warning(f"Skipping RGB layer '{layer.name}' from save (not supported yet).")
@@ -1116,13 +1158,16 @@ class UnifiedMosaicWidget(QWidget):
             self._log.warning("Save skipped: no monochrome image layers present.")
             return None
         layout = state.plate_layout() if plate and self.mode == DisplayMode.PLATE else None
+        plate_config = state.plate
         well_origins_mm = state.well_origins_mm
-        if layout is not None and run_only and state.plate.well_ids:
-            # An acquisition's own overview: wells an earlier one scanned are in the view, not in its file.
-            well_origins_mm = {k: v for k, v in well_origins_mm.items() if k in state.plate.well_ids}
-            cells = {state.well_cells[k] for k in well_origins_mm}
-            layout = dataclasses.replace(layout, wells=tuple(w for w in layout.wells if (w[0], w[1]) in cells))
         bounds = state.bounds
+        if run_only:
+            # An acquisition's own files. The view keeps what earlier acquisitions left: other wells, and
+            # around a well more than this one scanned of it. Neither is this acquisition's: its plate is
+            # its own wells, each as large as it scanned them, and its full view ends where its tiles end.
+            if layout is not None:
+                layout, plate_config, well_origins_mm = state.run_plate()
+            bounds = state.run_bounds if state.run_bounds is not None else bounds
         if layout is None and bounds is None:
             self._log.warning("Save skipped: no tiles in the view.")
             return None
@@ -1140,7 +1185,6 @@ class UnifiedMosaicWidget(QWidget):
             "max_overview_bytes": SAVE_OVERVIEW_MAX_BYTES,
         }
         if layout is not None:
-            plate_config = state.plate
             slot_shape, margin = plate_slot(plate_config, state.pixel_size_mm)
             snapshot["layout"] = layout
             snapshot["plate"] = {
@@ -1225,6 +1269,10 @@ class UnifiedMosaicWidget(QWidget):
         SAVE_DOWNSAMPLED_OVERVIEW / SAVE_DOWNSAMPLED_WELL_IMAGES. Always writes
         the YAML sidecar so consumers know what (if anything) was produced."""
         try:
+            within = snapshot.get("within")
+            if within and not os.path.isdir(within):
+                self._log.info(f"The view is not saved in {target_dir}: {within} is no longer there.")
+                return
             ensure_directory_exists(target_dir)
             mode = snapshot["mode"]
             channels = snapshot["channels"]
@@ -1232,7 +1280,9 @@ class UnifiedMosaicWidget(QWidget):
             sources = [source for _, source in channels]
             dtype = sources[0].dtype
             sidecar = {
-                k: v for k, v in snapshot.items() if k not in ("channels", "layout", "bounds", "max_overview_bytes")
+                k: v
+                for k, v in snapshot.items()
+                if k not in ("channels", "layout", "bounds", "max_overview_bytes", "within")
             }
             sidecar["channel_names"] = channel_names
 

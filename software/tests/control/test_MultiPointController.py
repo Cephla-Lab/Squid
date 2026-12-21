@@ -1069,8 +1069,80 @@ def test_a_failed_hardware_restore_does_not_skip_the_software_state(tmp_path):
 
     assert tt.finished_count == 1
     assert mpc.last_end_reason == "completed"
-    assert (tmp_path / "acquisition" / ".done").exists()
+    # Written when the processes that save the images have ended, a moment after the acquisition.
+    assert _appears(tmp_path / "acquisition" / ".done")
     assert scope.camera.get_callbacks_enabled() is False
+
+
+def _appears(path, seconds=20.0):
+    deadline = time.monotonic() + seconds
+    while not path.exists() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    return path.exists()
+
+
+def test_the_acquisition_s_done_file_is_left_to_whoever_takes_it_over(tmp_path):
+    """The folder's .done may start its upload and removal: whoever still has something to put into the folder
+    (the mosaic record's last copy) is asked, before the end of the acquisition is told, and then writes it."""
+    scope, tt, mpc = _controller_with_tracker()
+    mpc.scanCoordinates.remove_region("region_grid")
+    mpc.set_base_path(str(tmp_path))
+    asked, futures = [], []
+    finished = mpc.callbacks.signal_acquisition_finished
+    mpc.callbacks = dataclasses.replace(
+        mpc.callbacks,
+        take_acquisition_done_file=lambda folder, images_saved: (asked.append(folder), futures.append(images_saved))
+        and True,
+        signal_acquisition_finished=lambda: (asked.append("finished"), finished())[1],
+    )
+    mpc.start_new_experiment("taken", add_timestamp=False)
+    mpc.run_acquisition()
+    assert tt.finished_event.wait(30)
+    mpc.thread.join(10)
+    assert asked == [str(tmp_path / "taken"), "finished"]
+    # It is told when the images are saved: a future that is done once the processes that save them have ended.
+    assert futures[0].result(20) is True
+    time.sleep(0.2)
+    assert not (tmp_path / "taken" / ".done").exists(), "whoever took it writes it"
+
+    # Asking fails: the .done is written by the acquisition, when the images are saved.
+    tt.finished_event.clear()
+    mpc.callbacks = dataclasses.replace(mpc.callbacks, take_acquisition_done_file=lambda *args: 1 / 0)
+    mpc.start_new_experiment("not_taken", add_timestamp=False)
+    mpc.run_acquisition()
+    assert tt.finished_event.wait(30)
+    mpc.thread.join(10)
+    assert _appears(tmp_path / "not_taken" / ".done")
+
+
+def test_the_acquisition_s_done_file_waits_for_the_processes_that_save_its_images(tmp_path):
+    """Another program may upload the folder and take it away on seeing its .done. The save jobs run in other
+    processes, behind the acquisition: the .done is written when those have ended, and the end of the
+    acquisition is not kept waiting for it."""
+    import threading
+
+    from control.core.multi_point_worker import MultiPointWorker
+
+    scope, tt, mpc = _controller_with_tracker()
+    mpc.scanCoordinates.remove_region("region_grid")
+    mpc.set_base_path(str(tmp_path))
+    still_saving = threading.Event()
+    conclude = MultiPointWorker._conclude_image_saving
+
+    def slow(worker, shutdown_threads):
+        held = threading.Thread(target=still_saving.wait, args=(30,), daemon=True)
+        held.start()
+        return conclude(worker, list(shutdown_threads) + [held])
+
+    with patch.object(MultiPointWorker, "_conclude_image_saving", slow):
+        mpc.start_new_experiment("slow", add_timestamp=False)
+        mpc.run_acquisition()
+        assert tt.finished_event.wait(30), "the acquisition ends without waiting"
+        mpc.thread.join(10)
+        time.sleep(0.3)
+        assert not (tmp_path / "slow" / ".done").exists()
+        still_saving.set()
+        assert _appears(tmp_path / "slow" / ".done")
 
 
 @pytest.mark.parametrize("name", ["FROM BOTTOM", "FROM CENTER", "FROM TOP"])

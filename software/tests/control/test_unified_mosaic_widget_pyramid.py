@@ -495,6 +495,17 @@ class TestFullViewCanvas:
         canvas = widget.canvas_array("BF")
         assert canvas.dtype == np.uint16 and canvas[50, 250] == 65535
 
+    def test_only_a_clear_by_hand_says_so(self, widget):
+        """The view drops its layers by itself too (what is shown changed under it). That must not be taken
+        for Clear: a record that is being read back goes on."""
+        dropped, by_hand = [], []
+        widget.signal_clear_viewer.connect(lambda: dropped.append(True))
+        widget.signal_user_cleared.connect(lambda: by_hand.append(True))
+        widget._drop_layers()
+        assert dropped == [True] and by_hand == []
+        widget.clearAllLayers()
+        assert dropped == [True, True] and by_hand == [True]
+
     def test_clear_drops_everything(self, widget):
         widget.updateTile(_update(_tile(100), 10.0, 10.0))
         widget._sync_display()
@@ -744,11 +755,13 @@ class TestSave:
         widget.mode = DisplayMode.PLATE
         widget.setPlateLayout(_plate_init())
         _scan_wells(widget)
+        (tmp_path / "plate_run" / "0").mkdir(parents=True)  # as the acquisition makes it
         widget.set_acquisition_save_target(str(tmp_path / "plate_run"))
         with qtbot.waitSignal(widget.signal_view_saved, timeout=20000):
             widget.save_for_timepoint(0)
         assert "mosaic_plate_2um.ome.tiff" in os.listdir(tmp_path / "plate_run" / "0" / "mosaic_view")
 
+        (tmp_path / "position_run" / "0").mkdir(parents=True)  # as the acquisition makes it
         widget.set_acquisition_save_target(str(tmp_path / "position_run"))
         widget.updateTile(_update(_tile(4000), 15.0, 15.0))
         with qtbot.waitSignal(widget.signal_view_saved, timeout=20000):
@@ -787,10 +800,11 @@ class TestSave:
         widget.mode = DisplayMode.PLATE
         widget.setPlateLayout(_plate_init())
         _scan_wells(widget)
+        (tmp_path / "run" / "0").mkdir(parents=True)  # as the acquisition makes it
         widget.set_acquisition_save_target(str(tmp_path / "run"))
         widget.save_for_timepoint(0)
         widget._save_executor.submit(lambda: None).result(timeout=20)
-        assert not (tmp_path / "run").exists()
+        assert os.listdir(tmp_path / "run" / "0") == []
 
         monkeypatch.setattr(
             widgets_mosaic.QFileDialog, "getExistingDirectory", lambda *a, **k: str(tmp_path / "picked")
@@ -817,6 +831,7 @@ class TestSave:
         widget.setPlateLayout(_plate_init(well_ids=("A1",)))
         row, col, x0, y0 = WELLS["A1"]
         widget.updateTile(_update(_tile(5000), x0 + 0.1, y0 + 0.1, well_id="A1", well_origin_mm=(x0, y0)))
+        (tmp_path / "run" / "0").mkdir(parents=True)  # as the acquisition makes it
         widget.set_acquisition_save_target(str(tmp_path / "run"))
         with qtbot.waitSignal(widget.signal_view_saved, timeout=20000):
             widget.save_for_timepoint(0)
@@ -830,6 +845,75 @@ class TestSave:
         # Save View saves the view, with both.
         shown = tifffile.imread(os.path.join(self._save(widget, qtbot, tmp_path), "mosaic_plate_2um.ome.tiff"))
         assert shown.squeeze()[SLOT:, :].any()
+
+    def test_a_time_point_is_saved_without_what_an_earlier_scan_left_around_and_under_it(self, widget, qtbot, tmp_path):
+        """A1 is scanned whole in two channels, then its middle in one. The second acquisition's files are of
+        what it scanned: not the rest of the well, and not the channel it did not take."""
+        widget.mode = DisplayMode.PLATE
+        widget.setPlateLayout(_plate_init(well_ids=("A1",)))
+        row, col, x0, y0 = WELLS["A1"]
+        for channel in ("BF", "DAPI"):
+            for fy in range(2):
+                for fx in range(2):
+                    widget.updateTile(
+                        _update(
+                            _tile(700),
+                            x0 + 0.1 + fx * 0.2,
+                            y0 + 0.1 + fy * 0.2,
+                            channel,
+                            well_id="A1",
+                            well_origin_mm=(x0, y0),
+                        )
+                    )
+        widget.ingest.submit_run_start()  # the next acquisition: one field of view in the middle of the well
+        widget.setPlateLayout(_plate_init(well_ids=("A1",), slot_mm=(0.2, 0.2), fov_grid=(1, 1)))
+        widget.updateTile(_update(_tile(5000), x0 + 0.2, y0 + 0.2, well_id="A1", well_origin_mm=(x0 + 0.1, y0 + 0.1)))
+        (tmp_path / "run" / "0").mkdir(parents=True)  # as the acquisition makes it
+        widget.set_acquisition_save_target(str(tmp_path / "run"))
+        with qtbot.waitSignal(widget.signal_view_saved, timeout=20000):
+            widget.save_for_timepoint(0)
+        folder = tmp_path / "run" / "0" / "mosaic_view"
+        small = 100 + 2 * 5  # the slot of the 0.2 mm scan
+        with tifffile.TiffFile(str(folder / "mosaic_plate_2um.ome.tiff")) as tif:
+            saved = tif.asarray().squeeze()
+        assert saved.shape == (2 * small, 3 * small), "one channel, slots the size of this acquisition's scan"
+        assert np.all(saved[5:105, 5:105] == 5000) and set(np.unique(saved)) <= {0, 5000, 700}
+        assert not (saved[:small, :small] == 700)[5:105, 5:105].any()
+        well = tifffile.imread(str(folder / "wells" / "A1_2um.tiff")).squeeze()
+        assert well.shape == (small, small) and np.all(well[5:105, 5:105] == 5000)
+        with open(folder / "mosaic_plate_2um.yaml") as f:
+            sidecar = yaml.safe_load(f)
+        assert sidecar["plate"]["well_slot_shape_px"] == [small, small]
+        assert sidecar["plate"]["well_origins_mm"] == {"A1": pytest.approx([x0 + 0.1, y0 + 0.1])}
+        # The view still holds all of it, and Save View saves the view.
+        shown = tifffile.imread(os.path.join(self._save(widget, qtbot, tmp_path), "mosaic_plate_2um.ome.tiff"))
+        assert shown.shape == (2, 2 * SLOT, 3 * SLOT) and (shown == 700).any() and (shown == 5000).any()
+
+    def test_a_full_view_time_point_ends_where_the_acquisition_s_tiles_end(self, widget, qtbot, tmp_path):
+        widget.updateTile(_update(_tile(700), 5.0, 5.0, "DAPI"))  # an earlier acquisition, somewhere else
+        widget.updateTile(_update(_tile(700), 5.0, 5.0))
+        widget.ingest.submit_run_start()
+        widget.updateTile(_update(_tile(5000), 10.0, 10.0))
+        widget.updateTile(_update(_tile(6000), 10.2, 10.0))
+        (tmp_path / "run" / "0").mkdir(parents=True)  # as the acquisition makes it
+        widget.set_acquisition_save_target(str(tmp_path / "run"))
+        with qtbot.waitSignal(widget.signal_view_saved, timeout=20000):
+            widget.save_for_timepoint(0)
+        folder = tmp_path / "run" / "0" / "mosaic_view"
+        saved = tifffile.imread(str(folder / "mosaic_mosaic_2um.ome.tiff")).squeeze()
+        assert saved.shape == (TILE, 2 * TILE) and np.all(saved[:, :TILE] == 5000) and np.all(saved[:, TILE:] == 6000)
+        with open(folder / "mosaic_mosaic_2um.yaml") as f:
+            assert yaml.safe_load(f)["full"]["top_left_mm"] == pytest.approx([9.9, 9.9])
+
+    def test_a_time_point_s_folder_that_was_taken_away_is_not_made_again(self, widget, qtbot, tmp_path):
+        """A time point's folder may be uploaded and removed while the acquisition runs: a save that gets its
+        turn after that leaves it gone."""
+        widget.ingest.submit_run_start()
+        widget.updateTile(_update(_tile(5000), 10.0, 10.0))
+        widget.set_acquisition_save_target(str(tmp_path / "run"))  # time point 0's folder is not there
+        with qtbot.waitSignal(widget.signal_view_saved, timeout=20000):  # said all the same: nobody waits for it
+            widget.save_for_timepoint(0)
+        assert not (tmp_path / "run").exists()
 
 
 def _look_at(widget, x_mm, y_mm, zoom):
@@ -1023,6 +1107,7 @@ class TestFedFromOtherThreads:
 
         def acquire():
             widget.ingest.submit_tile(_update(_tile(100), 10.0, 10.0), 2.0)
+            (tmp_path / "run" / "0").mkdir(parents=True)  # as the acquisition makes it
             widget.ingest.submit_marker((widgets_mosaic.TIMEPOINT_MARKER, 0, str(tmp_path / "run")))
             widget.ingest.submit_tile(_update(_tile(999), 10.0, 10.0), 2.0)  # time point 1, same place
             widget.ingest.submit_tile(_update(_tile(999), 14.0, 14.0), 2.0)
@@ -1038,6 +1123,7 @@ class TestFedFromOtherThreads:
         """The mark is handed in, and Squid is closed before the event loop delivers it."""
         widget.updateTile(_update(_tile(100), 10.0, 10.0))
         widget.ingest.submit_tile(_update(_tile(300), 10.2, 10.0), 2.0)
+        (tmp_path / "run" / "2").mkdir(parents=True)  # as the acquisition makes it
         widget.ingest.submit_marker((widgets_mosaic.TIMEPOINT_MARKER, 2, str(tmp_path / "run")))
         widget.shutdown()
         saved = tifffile.imread(str(tmp_path / "run" / "2" / "mosaic_view" / "mosaic_mosaic_2um.ome.tiff")).squeeze()

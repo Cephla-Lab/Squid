@@ -5,6 +5,7 @@ import pathlib
 import tempfile
 import time
 import yaml
+from concurrent.futures import Future
 from datetime import datetime
 from enum import Enum
 from threading import Thread
@@ -21,7 +22,9 @@ from control.core.multi_point_utils import (
     MultiPointControllerFunctions,
     ScanPositionInformation,
     AcquisitionParameters,
+    done_future,
     piezo_z_range_problem,
+    write_done_file_when,
 )
 from control.core.scan_coordinates import ScanCoordinates
 from control.core.laser_auto_focus_controller import LaserAutofocusController
@@ -1195,11 +1198,17 @@ class MultiPointController:
         # Determine plate dimensions from wellplate format if available
         plate_num_rows = 8  # Default for 96-well
         plate_num_cols = 12
+        plate_well_spacing_mm = None
         if hasattr(self.scanCoordinates, "format") and self.scanCoordinates.format:
             format_settings = control._def.get_wellplate_settings(self.scanCoordinates.format)
             if format_settings:
                 plate_num_rows = format_settings.get("rows", 8)
                 plate_num_cols = format_settings.get("cols", 12)
+                spacing = format_settings.get("well_spacing_mm")
+                spacing_x = format_settings.get("well_spacing_x_mm", spacing)
+                spacing_y = format_settings.get("well_spacing_y_mm", spacing)
+                if spacing_x and spacing_y:
+                    plate_well_spacing_mm = (float(spacing_x), float(spacing_y))
             else:
                 self._log.debug(
                     f"Unknown wellplate format '{self.scanCoordinates.format}', using default 96-well dimensions"
@@ -1236,6 +1245,7 @@ class MultiPointController:
             skip_saving=self.skip_saving,
             plate_num_rows=plate_num_rows,
             plate_num_cols=plate_num_cols,
+            plate_well_spacing_mm=plate_well_spacing_mm,
             xy_mode=self.xy_mode,
             region_laser_af_offsets=region_laser_af_offsets if region_laser_af_offsets is not None else {},
         )
@@ -1342,7 +1352,23 @@ class MultiPointController:
             Thread(target=_stop_monitor_background, daemon=True).start()
 
         self._log.info(f"total time for acquisition + processing + reset: {time.time() - self.recording_start_time}")
-        utils.create_done_file(os.path.join(self.base_path, self.experiment_ID))
+        acquisition_folder = os.path.join(self.base_path, self.experiment_ID)
+        # The folder's .done waits until the last images are saved and the processes that save them have
+        # ended: another program may upload the folder and take it away on seeing it.
+        images_saved = done_future()
+        try:
+            asked = self.multiPointWorker.all_images_saved() if self.multiPointWorker is not None else None
+            if isinstance(asked, Future):
+                images_saved = asked
+        except Exception:
+            self._log.exception("Could not ask when the acquisition's images are saved; not waiting for them.")
+        done_file_taken = False
+        try:
+            done_file_taken = self.callbacks.take_acquisition_done_file(acquisition_folder, images_saved) is True
+        except Exception:
+            self._log.exception("take_acquisition_done_file callback failed")
+        if not done_file_taken:
+            write_done_file_when(images_saved, acquisition_folder, self._log)
 
         if self.run_acquisition_current_fov:
             self.run_acquisition_current_fov = False

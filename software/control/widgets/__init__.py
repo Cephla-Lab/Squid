@@ -2087,25 +2087,26 @@ class PreferencesDialog(QDialog):
         self.save_mosaic_record_checkbox = QCheckBox()
         self.save_mosaic_record_checkbox.setChecked(control._def.SAVE_MOSAIC_RECORD)
         self.save_mosaic_record_checkbox.setToolTip(
-            "Keep each acquisition's mosaic as it is acquired: on this computer, where the Gallery shows it "
-            "even when the acquisition's folder is gone, and per time point in the acquisition's folder "
-            "(<time point>/mosaic_view/mosaic_record.sqlite). The overview and well TIFFs above are exports "
-            "for other programs."
+            "Keep each acquisition's mosaic as it is acquired: at the target pixel size per time point in "
+            "the acquisition's folder (<time point>/mosaic_view/mosaic_record.sqlite), and as a coarse backup "
+            "of every time point on this computer, which the Mosaic View and the Gallery can show when the "
+            "acquisition's folder is gone. The overview and well TIFFs above are exports for other programs."
         )
         mosaic_layout.addRow("Keep Mosaic Record:", self.save_mosaic_record_checkbox)
 
-        self.mosaic_record_budget_spinbox = QDoubleSpinBox()
-        self.mosaic_record_budget_spinbox.setRange(0.5, 2000.0)
-        self.mosaic_record_budget_spinbox.setDecimals(1)
-        self.mosaic_record_budget_spinbox.setSingleStep(1.0)
-        self.mosaic_record_budget_spinbox.setValue(control._def.MOSAIC_RECORD_BUDGET_GB)
-        self.mosaic_record_budget_spinbox.setSuffix(" GB")
-        self.mosaic_record_budget_spinbox.setToolTip(
-            "What mosaic records may take on this computer. Over it, the oldest are kept at 8 μm per pixel "
-            "instead of the target pixel size. None is deleted, and the copies in the acquisitions' folders "
-            "are not touched."
+        self.mosaic_backup_pixel_size_spinbox = QDoubleSpinBox()
+        self.mosaic_backup_pixel_size_spinbox.setRange(0.5, 100.0)
+        self.mosaic_backup_pixel_size_spinbox.setDecimals(1)
+        self.mosaic_backup_pixel_size_spinbox.setSingleStep(1.0)
+        self.mosaic_backup_pixel_size_spinbox.setValue(control._def.MOSAIC_BACKUP_PIXEL_SIZE_UM)
+        self.mosaic_backup_pixel_size_spinbox.setSuffix(" μm")
+        self.mosaic_backup_pixel_size_spinbox.setToolTip(
+            "Pixel size of the mosaic backup kept on this computer for every time point. It is fixed when an "
+            "acquisition starts and the backup is never rewritten. An acquisition whose time points would take "
+            f"more than about {control._def.MOSAIC_BACKUP_MAX_GB_PER_TIME_POINT:g} GB each at this size gets a "
+            "coarser one. Applies to acquisitions started after the change."
         )
-        mosaic_layout.addRow("Mosaic Records on This Computer:", self.mosaic_record_budget_spinbox)
+        mosaic_layout.addRow("Mosaic Backup Pixel Size:", self.mosaic_backup_pixel_size_spinbox)
 
         # Save Downsampled Per-Well Images (Plate View only)
         self.save_downsampled_checkbox = QCheckBox()
@@ -2648,7 +2649,7 @@ class PreferencesDialog(QDialog):
         self.config.set(
             "VIEWS", "save_mosaic_record", "true" if self.save_mosaic_record_checkbox.isChecked() else "false"
         )
-        self.config.set("VIEWS", "mosaic_record_budget_gb", str(self.mosaic_record_budget_spinbox.value()))
+        self.config.set("VIEWS", "mosaic_backup_pixel_size_um", str(self.mosaic_backup_pixel_size_spinbox.value()))
         self.config.set(
             "VIEWS",
             "enable_ndviewer",
@@ -2797,7 +2798,7 @@ class PreferencesDialog(QDialog):
         control._def.USE_NAPARI_FOR_MOSAIC_DISPLAY = self.display_mosaic_view_checkbox.isChecked()
         control._def.MOSAIC_VIEW_TARGET_PIXEL_SIZE_UM = self.mosaic_pixel_size_spinbox.value()
         control._def.SAVE_MOSAIC_RECORD = self.save_mosaic_record_checkbox.isChecked()
-        control._def.MOSAIC_RECORD_BUDGET_GB = self.mosaic_record_budget_spinbox.value()
+        control._def.MOSAIC_BACKUP_PIXEL_SIZE_UM = self.mosaic_backup_pixel_size_spinbox.value()
         control._def.ENABLE_NDVIEWER = self.enable_ndviewer_checkbox.isChecked()
         control._def.MOSAIC_Z_PROJECTION = control._def.ZProjectionMode.convert_to_enum(
             self.mosaic_z_projection_combo.currentData()
@@ -3211,10 +3212,10 @@ class PreferencesDialog(QDialog):
         if old_val != new_val:
             changes.append(("Keep Mosaic Record", str(old_val), str(new_val), False))
 
-        old_val = control._def.MOSAIC_RECORD_BUDGET_GB
-        new_val = self.mosaic_record_budget_spinbox.value()
+        old_val = control._def.MOSAIC_BACKUP_PIXEL_SIZE_UM
+        new_val = self.mosaic_backup_pixel_size_spinbox.value()
         if not self._floats_equal(old_val, new_val):
-            changes.append(("Mosaic Records on This Computer", f"{old_val} GB", f"{new_val} GB", False))
+            changes.append(("Mosaic Backup Pixel Size", f"{old_val} μm", f"{new_val} μm", False))
 
         old_val = control._def.ENABLE_NDVIEWER
         new_val = self.enable_ndviewer_checkbox.isChecked()
