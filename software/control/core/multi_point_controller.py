@@ -1238,7 +1238,10 @@ class MultiPointController:
             skip_saving=self.skip_saving,
             plate_num_rows=plate_num_rows,
             plate_num_cols=plate_num_cols,
-            xy_mode=self.xy_mode,
+            # A snap is the FOV under the objective: a run at the current position, whatever the wellplate tab
+            # was left at. Handed the tab's scan mode, a snap at Select Wells was treated as a plate: saved in
+            # the plate's folders (as Zarr: every image lost) and laid out in the plate view.
+            xy_mode="Current Position" if self.run_acquisition_current_fov else self.xy_mode,
             region_laser_af_offsets=region_laser_af_offsets if region_laser_af_offsets is not None else {},
         )
 
