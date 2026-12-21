@@ -1041,6 +1041,7 @@ class MultiPointController:
             acquisition_params = self.build_params(
                 scan_position_information=scan_position_information,
                 region_laser_af_offsets=run_region_laser_af_offsets,
+                snap=acquire_current_fov,
             )
 
             # Gather objective and camera info for YAML
@@ -1192,7 +1193,10 @@ class MultiPointController:
         return thread_started
 
     def build_params(
-        self, scan_position_information: ScanPositionInformation, region_laser_af_offsets: Optional[dict] = None
+        self,
+        scan_position_information: ScanPositionInformation,
+        region_laser_af_offsets: Optional[dict] = None,
+        snap: bool = False,
     ) -> AcquisitionParameters:
         # Determine plate dimensions from wellplate format if available
         plate_num_rows = 8  # Default for 96-well
@@ -1241,7 +1245,7 @@ class MultiPointController:
             # A snap is the FOV under the objective: a run at the current position, whatever the wellplate tab
             # was left at. Handed the tab's scan mode, a snap at Select Wells was treated as a plate: saved in
             # the plate's folders (as Zarr: every image lost) and laid out in the plate view.
-            xy_mode="Current Position" if self.run_acquisition_current_fov else self.xy_mode,
+            xy_mode="Current Position" if snap else self.xy_mode,
             region_laser_af_offsets=region_laser_af_offsets if region_laser_af_offsets is not None else {},
         )
 
