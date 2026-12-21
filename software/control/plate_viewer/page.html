@@ -70,7 +70,7 @@ aside section { display: flex; flex-direction: column; gap: 8px; }
 #fovTiles button.imaged { border-color: #3d4b52; }
 #fovTiles button.now { border-color: var(--amber); background: var(--amber-bg); }
 #fovTiles button.sel { outline: 2px solid var(--accent); outline-offset: 1px; }
-#fovTiles canvas { position: absolute; inset: 0; width: 100%; height: 100%; image-rendering: auto; }
+#fovTiles canvas { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; image-rendering: auto; }
 #fovTiles b { position: absolute; left: 3px; top: 3px; min-width: 18px; padding: 0 4px; border-radius: 3px;
   background: var(--bg); font-size: 11.5px; font-weight: 600; }
 /* the whole well: the same tiles at their places in the well, edge to edge */
@@ -126,8 +126,8 @@ aside section { display: flex; flex-direction: column; gap: 8px; }
 #sliders .srow { display: flex; align-items: center; gap: 10px; min-height: 28px; }
 #sliders[hidden], #sliders .srow[hidden] { display: none; }
 #sliders .srow > label { flex: 0 0 34px; font-weight: 700; }
-#sliders .srow > input { flex: 1 1 0; }
-#sliders .srow > .note { flex: 0 0 170px; text-align: right; color: var(--muted); white-space: nowrap; }
+#sliders .srow > input { flex: 1 1 0; min-width: 60px; }
+#sliders .srow > .note { flex: 0 1 170px; min-width: 0; overflow: hidden; text-overflow: ellipsis; text-align: right; color: var(--muted); white-space: nowrap; }
 #sliders .srow > .side { flex: 0 0 32px; height: 26px; }
 #sliders .srow > .rate { flex: 0 0 64px; height: 26px; }
 select { font: inherit; font-size: 12.5px; color: var(--text); background: var(--raised); border: 1px solid var(--line);
@@ -288,7 +288,8 @@ async function start() {
   if (retired) return;
   let plan;
   try { plan = await getJson('/api/plan'); }
-  catch (e) { message('The plate viewer is not running.\nStart a run in Squid, or start the viewer again.'); return setTimeout(start, 2000); }
+  catch (e) { if (retired) return; message('The plate viewer is not running.\nStart a run in Squid, or start the viewer again.'); return setTimeout(start, 2000); }
+  if (retired) return;                           // it retired while the plan was on its way: its message stays
   if (!plan.ready) {
     message((plan.message || 'Waiting for a run.') + (plan.folder ? '\n' + plan.folder : ''));
     S.runId = plan.run_id;
@@ -412,7 +413,9 @@ function renderTexts() {
   $('title').textContent = `${w.name} · FOV ${s.fov + 1} of ${w.fovs.length}`;
   const b = $('badge'), n = S.counts[visitOf(s.t, flatOf(s.well, s.fov))];
   b.className = st === 'now' ? 'now' : st === 'imaged' ? 'imaged' : '';
-  b.textContent = st === 'now' ? 'Newest image' : st === 'imaged' ? 'Imaged' : st === 'part' ? `${n} of ${ppv()} planes` : 'Planned';
+  // 'now' is the FOV being imaged; its newest plane is one z of it, and another z may be on screen
+  b.textContent = st === 'now' ? (S.prog.newest.z === s.z ? 'Newest image' : 'Imaging now')
+    : st === 'imaged' ? 'Imaged' : st === 'part' ? `${n} of ${ppv()} planes` : 'Planned';
   $('frameNote').textContent = S.frame ? `${S.frame.width} × ${S.frame.height} px` + (plan.pixel_size_um ? ` · ${+plan.pixel_size_um.toFixed(3)} µm per px` : '') : '';
   $('zSlider').value = s.z + 1; $('tSlider').value = s.t + 1;
   $('zText').textContent = `${s.z + 1}/${plan.nz}` + (plan.nz > 1 && plan.dz_um ? ` · ${+plan.dz_um.toFixed(2)} µm steps` : '');
@@ -529,12 +532,23 @@ let cacheBytes = 0;
 const keyOf = (s, c, step) => `${s.t}|${s.well}|${s.fov}|${c}|${s.z}|${step}`;
 function touch(e) { cache.delete(e.key); cache.set(e.key, e); }
 function evict() {
-  for (const e of cache.values()) {
-    if (cacheBytes <= CACHE_BYTES) break;
-    if (S.shown.some(x => x.e === e) || e.status === 'loading') continue;
-    if (e.tex) gl.deleteTexture(e.tex);
-    cacheBytes -= e.bytes || 0; cache.delete(e.key);
-  }
+  // Never a plane the selection waits for: it could not come on screen without it. (Its planes alone may be over
+  // the limit: they are kept all the same.)
+  const s = S.sel, step = wantedStep(), wanted = new Set(visibleChannels().map(c => keyOf(s, c, step)));
+  const drop = keep => {
+    for (const e of cache.values()) {
+      if (cacheBytes <= CACHE_BYTES) return;
+      if (e.status === 'loading' || wanted.has(e.key) || keep(e)) continue;
+      if (e.tex) gl.deleteTexture(e.tex);
+      cacheBytes -= e.bytes || 0; cache.delete(e.key);
+    }
+  };
+  drop(e => S.shown.some(x => x.e === e));
+  if (cacheBytes <= CACHE_BYTES || !S.shown.some(x => !wanted.has(x.e.key))) return;
+  // What is on screen and what the selection waits for do not fit together (large frames at full resolution, many
+  // channels): what is on screen goes.
+  S.shown = []; S.shownSel = null; $('empty').textContent = 'Loading the image.'; draw();
+  drop(() => false);
 }
 function wantedStep() {
   const perDevicePx = 1 / S.view.scale;         // image pixels per device pixel
@@ -546,7 +560,10 @@ function requestPlanes() {
   if (!S.plan || !S.frame) return;
   const step = wantedStep(), channels = visibleChannels(), sels = [{ ...S.sel }];
   // While the time points play, the planes of the coming ones are asked for too: they are here when their turn comes.
-  if (S.playing) for (let i = 0, t = S.sel.t; i < PLAY_AHEAD; i++) { t = nextImagedTime(t); if (sels.some(x => x.t === t)) break; sels.push({ ...S.sel, t }); }
+  // Only as many as fit beside what is on screen and the selection (2 bytes a pixel at most).
+  const each = channels.length * Math.ceil(S.frame.width / step) * Math.ceil(S.frame.height / step) * 2;
+  const ahead = Math.min(PLAY_AHEAD, Math.floor(CACHE_BYTES / Math.max(1, each)) - 2);
+  if (S.playing) for (let i = 0, t = S.sel.t; i < ahead; i++) { t = nextImagedTime(t); if (sels.some(x => x.t === t)) break; sels.push({ ...S.sel, t }); }
   const wanted = new Set(sels.flatMap(s => channels.map(c => keyOf(s, c, step))));
   for (const e of cache.values()) if (e.status === 'loading' && !wanted.has(e.key)) { e.ctl.abort(); cache.delete(e.key); }
   for (const s of sels) for (const c of channels) {
@@ -663,7 +680,7 @@ function drawNow() {
 }
 function placeMarks() {                         // what lies over the image: the scale bar
   // A round length, 60 to 150 px long. None without a pixel size and without an image.
-  const d = devicePixelRatio || 1, bar = $('scaleBar');
+  const d = canvasRatio(), bar = $('scaleBar');
   const um = S.shown.length > 0 && S.plan ? S.plan.pixel_size_um * d / S.view.scale : 0;   // µm per pixel of the page
   bar.hidden = !(um > 0 && isFinite(um));
   if (bar.hidden) return;
@@ -701,7 +718,10 @@ function resizeCanvas() {
   canvas.width = W; canvas.height = H;
   if (S.view.fit) fitView(); else viewChanged();
 }
-const devXY = e => { const r = canvas.getBoundingClientRect(), d = devicePixelRatio || 1; return [(e.clientX - r.left) * d, (e.clientY - r.top) * d]; };
+// Pixels of the canvas per pixel of the page, as the canvas is now. Not devicePixelRatio: that changes when the
+// window moves to a screen with another scaling, and the canvas keeps its size until the page is laid out again.
+const canvasRatio = () => canvas.width / (canvas.getBoundingClientRect().width || canvas.width);
+const devXY = e => { const r = canvas.getBoundingClientRect(), d = canvasRatio(); return [(e.clientX - r.left) * d, (e.clientY - r.top) * d]; };
 canvas.addEventListener('wheel', e => { e.preventDefault(); const [x, y] = devXY(e); zoomAt(Math.exp(-e.deltaY * (e.ctrlKey ? 0.01 : 0.0015)), x, y); }, { passive: false });
 let dragFrom = null;
 canvas.onpointerdown = e => { dragFrom = [...devXY(e), S.view.cx, S.view.cy]; canvas.setPointerCapture(e.pointerId); canvas.classList.add('drag'); };
@@ -804,13 +824,20 @@ function wellPicture(t, well) {                 // a canvas with the well's FOVs
   let pic = wellPics.get(key);
   if (pic) return pic;
   const w = S.plan.wells[well], { height: h, width: tw } = e.head;
-  pic = document.createElement('canvas'); pic.width = tw * w.grid[0]; pic.height = h * w.grid[1];
-  const g = pic.getContext('2d');
-  w.fovs.forEach(([gx, gy], f) => { if (e.head.z[f].some(z => z >= 0)) g.putImageData(fovPicture(e, f), gx * tw, gy * h); });
+  // A FOV's place is as large as its thumbnail, or smaller when the well has many grid lines (FOVs at scattered
+  // positions each make their own): the picture is at most WELL_PIC_MOST px a side, not gigabytes.
+  const cw = Math.max(1, Math.min(tw, Math.floor(WELL_PIC_MOST / w.grid[0]))), chh = Math.max(1, Math.min(h, Math.floor(WELL_PIC_MOST / w.grid[1])));
+  pic = document.createElement('canvas'); pic.width = cw * w.grid[0]; pic.height = chh * w.grid[1];
+  const g = pic.getContext('2d'), one = document.createElement('canvas'); one.width = tw; one.height = h;
+  w.fovs.forEach(([gx, gy], f) => {
+    if (!e.head.z[f].some(z => z >= 0)) return;
+    one.getContext('2d').putImageData(fovPicture(e, f), 0, 0); g.drawImage(one, gx * cw, gy * chh, cw, chh);
+  });
   wellPics.set(key, pic); lastPics.set(well, pic);
   return pic;
 }
 const lastPics = new Map();                     // well -> its newest picture, shown while another time point's is on its way
+const WELL_PIC_MOST = 1024;                     // px: the longest side of a well's picture on the plate map
 function setMip(on) {
   // The other kind of thumbnail is asked for anew. Until it comes the plate keeps the pictures it shows (lastPics).
   if (on === S.mip) return;

@@ -90,13 +90,34 @@ class FakeServer:
         return self._shown_s
 
 
+class FakeLater:
+    """In place of a timer: keeps what was asked to be done later, for the test to do it."""
+
+    def __init__(self):
+        self.asked = []  # [delay in seconds, what to do, cancelled]
+
+    def __call__(self, delay_s, fn):
+        entry = [delay_s, fn, False]
+        self.asked.append(entry)
+
+        class Handle:
+            @staticmethod
+            def cancel():
+                entry[2] = True
+
+        return Handle
+
+
 class TestFollowInput:
     def test_each_line_is_a_run_to_open(self):
         server = FakeServer(shown_s=1.0)
         windows = []
 
         cli.follow_input(
-            server, io.BytesIO("/data/run 1\n\n/data/r\u00e9sum\u00e9\r\n".encode("utf-8")), windows.append
+            server,
+            io.BytesIO("/data/run 1\n\n/data/r\u00e9sum\u00e9\r\n".encode("utf-8")),
+            windows.append,
+            later=FakeLater(),
         )
 
         assert server.opened == ["/data/run 1", "/data/r\u00e9sum\u00e9"]
@@ -121,7 +142,9 @@ class TestFollowInput:
             now[0] += 1.0  # a second passes between two looks at the clock
             return now[0]
 
-        cli.follow_input(server, io.BytesIO(b"/data/run_2\n/data/run_3\n"), windows.append, clock=clock)
+        cli.follow_input(
+            server, io.BytesIO(b"/data/run_2\n/data/run_3\n"), windows.append, clock=clock, later=FakeLater()
+        )
 
         assert server.opened == ["/data/run_2", "/data/run_3"] and windows == [server.url]
 
@@ -129,7 +152,14 @@ class TestFollowInput:
         server = FakeServer(shown_s=60.0)
         windows = []
 
-        cli.follow_input(server, io.BytesIO(b"/data/run_2\n"), windows.append, opened_at=99.5, clock=lambda: 100.0)
+        cli.follow_input(
+            server,
+            io.BytesIO(b"/data/run_2\n"),
+            windows.append,
+            opened_at=99.5,
+            clock=lambda: 100.0,
+            later=FakeLater(),
+        )
 
         assert windows == []
 
@@ -147,6 +177,146 @@ class TestFollowInput:
         cli.follow_input(server, io.BytesIO(b"/data/run_2\n"), None)
 
         assert server.opened == ["/data/run_2"]
+
+
+class TestLookingAgainAfterARun:
+    """A page that asked a moment before a run is handed over may be gone a moment after: its window was closed,
+    covered or minimised in between. The viewer looks once more, when a page on screen would have asked again."""
+
+    def follow(self, server, runs, **kw):
+        self.windows, self.later, self.now = [], FakeLater(), [100.0]
+        cli.follow_input(
+            server, io.BytesIO(runs), self.windows.append, clock=lambda: self.now[0], later=self.later, **kw
+        )
+
+    def test_a_window_that_went_away_just_before_the_run_gets_a_new_one(self):
+        server = FakeServer(shown_s=1.0)  # a page on screen asked a second ago
+
+        self.follow(server, b"/data/run_2\n")
+
+        assert self.windows == [] and [a[0] for a in self.later.asked] == [cli.PAGE_GONE_S]
+        self.now[0] += cli.PAGE_GONE_S
+        server._shown_s = 1.0 + cli.PAGE_GONE_S  # and none has asked since
+        self.later.asked[0][1]()
+        assert self.windows == [server.url]
+
+    def test_a_page_that_stays_on_screen_gets_no_second_window(self):
+        server = FakeServer(shown_s=1.0)
+
+        self.follow(server, b"/data/run_2\n")
+
+        self.now[0] += cli.PAGE_GONE_S
+        server._shown_s = 0.3  # it asked again after the run was handed over
+        self.later.asked[0][1]()
+        assert self.windows == []
+
+    def test_a_window_closed_while_it_was_opening_gets_a_new_one(self):
+        """A window was opened 4 s ago and has not asked since: it may still be loading, so none is opened now.
+        When its time to load is over and no page on screen has asked, it is gone."""
+        server = FakeServer(shown_s=60.0)
+
+        self.follow(server, b"/data/run_2\n", opened_at=96.0)
+
+        assert self.windows == [] and [a[0] for a in self.later.asked] == [cli.WINDOW_OPENING_S - 4.0]
+        self.now[0] += cli.WINDOW_OPENING_S - 4.0
+        server._shown_s = 66.0
+        self.later.asked[0][1]()
+        assert self.windows == [server.url]
+
+    def test_a_window_that_did_open_gets_no_second_one(self):
+        server = FakeServer(shown_s=60.0)
+
+        self.follow(server, b"/data/run_2\n", opened_at=96.0)
+
+        self.now[0] += cli.WINDOW_OPENING_S - 4.0
+        server._shown_s = 0.2  # the window that was opening has loaded and asks
+        self.later.asked[0][1]()
+        assert self.windows == []
+
+    def test_only_the_newest_run_is_looked_at_again(self):
+        server = FakeServer(shown_s=1.0)
+
+        self.follow(server, b"/data/run_2\n/data/run_3\n")
+
+        first, second = self.later.asked
+        assert first[2] is True  # the look for the older run was called off
+        self.now[0] += cli.PAGE_GONE_S
+        server._shown_s = 60.0
+        first[1]()  # and does nothing if it runs all the same
+        assert self.windows == []
+        second[1]()
+        assert self.windows == [server.url]
+
+    def test_a_failure_while_looking_again_is_not_raised(self):
+        server = FakeServer(shown_s=1.0)
+        self.windows, later = [], FakeLater()
+
+        def broken(url):
+            raise OSError("no browser")
+
+        cli.follow_input(server, io.BytesIO(b"/data/run_2\n"), broken, clock=lambda: 100.0, later=later)
+
+        server._shown_s = 60.0
+        later.asked[0][1]()  # must not raise: it runs in a thread of its own
+
+
+class TestWindow:
+    def test_an_app_window_when_a_browser_is_found(self):
+        started = []
+
+        used = cli.open_window(
+            "http://127.0.0.1:5075/",
+            popen=lambda argv, **kw: started.append((argv, kw)),
+            find=lambda: "/x/msedge",
+            fallback=lambda url: pytest.fail("the default browser was not wanted"),
+        )
+
+        assert used == "app window"
+        argv, kw = started[0]
+        assert argv[0] == "/x/msedge" and "--app=http://127.0.0.1:5075/" in argv
+        assert kw["stdin"] == subprocess.DEVNULL and kw["stdout"] == subprocess.DEVNULL
+
+    def test_the_default_browser_when_none_is_found(self):
+        opened = []
+
+        used = cli.open_window("http://x/", popen=None, find=lambda: None, fallback=opened.append)
+
+        assert used == "browser" and opened == ["http://x/"]
+
+    def test_the_default_browser_when_the_app_window_cannot_start(self):
+        opened = []
+
+        def failing(argv, **kw):
+            raise OSError("cannot start")
+
+        used = cli.open_window("http://x/", popen=failing, find=lambda: "/x/chrome", fallback=opened.append)
+
+        assert used == "browser" and opened == ["http://x/"]
+
+    def test_nothing_is_raised_when_no_window_can_be_opened(self):
+        def failing(url):
+            raise RuntimeError("no browser")
+
+        assert cli.open_window("http://x/", popen=None, find=lambda: None, fallback=failing) == "none"
+
+    def test_edge_is_found_on_windows_before_chrome(self):
+        env = {"ProgramFiles(x86)": r"C:\Program Files (x86)", "ProgramFiles": r"C:\Program Files"}
+        edge = r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
+        chrome = r"C:\Program Files\Google\Chrome\Application\chrome.exe"
+
+        def find(present):
+            return cli.find_app_browser("win32", exists=lambda p: p in present, which=lambda n: None, env=env)
+
+        assert find({edge, chrome}) == edge
+        assert find({chrome}) == chrome
+        assert find(set()) is None
+
+    def test_a_browser_on_the_path_is_found_on_linux(self):
+        found = cli.find_app_browser(
+            "linux", exists=lambda p: False, which=lambda n: "/usr/bin/chromium" if n == "chromium" else None, env={}
+        )
+
+        assert found == "/usr/bin/chromium"
 
 
 class FakeProcess:
@@ -297,9 +467,21 @@ class TestAllowFront:
                 calls.append(process_id)
                 return 1
 
-        launcher.allow_window_to_front(platform="win32", user32=User32)
+        allowed = launcher.allow_window_to_front(platform="win32", user32=User32)
 
         assert calls == [launcher.ASFW_ANY] and launcher.ASFW_ANY == 0xFFFFFFFF
+        assert allowed is True
+
+    def test_a_refusal_by_windows_is_told(self):
+        """Windows answers 0 when Squid may not pass the right on (it is not in front itself): the viewer's
+        window may then stay behind, and the log should say why."""
+
+        class User32:
+            @staticmethod
+            def AllowSetForegroundWindow(process_id):
+                return 0
+
+        assert launcher.allow_window_to_front(platform="win32", user32=User32) is False
 
     def test_elsewhere_nothing_is_done(self):
         class User32:
@@ -307,5 +489,103 @@ class TestAllowFront:
             def AllowSetForegroundWindow(process_id):
                 raise AssertionError("not on this system")
 
-        launcher.allow_window_to_front(platform="darwin", user32=User32)
-        launcher.allow_window_to_front(platform="linux", user32=User32)
+        assert launcher.allow_window_to_front(platform="darwin", user32=User32) is True
+        assert launcher.allow_window_to_front(platform="linux", user32=User32) is True
+
+
+class TestHandOffThatDoesNotWait:
+    """show_run_later() is what Squid calls when an acquisition starts, from its window's thread. It must return
+    at once, whatever the viewer does: a start that takes long, or a viewer that runs but no longer reads."""
+
+    def test_it_returns_while_the_viewer_is_still_being_started(self, tmp_path):
+        import threading
+
+        release, calls = threading.Event(), []
+
+        def slow_popen(argv, **kw):
+            release.wait(5)
+            calls.append(argv)
+            return FakeProcess()
+
+        viewer = launcher.PlateViewerLauncher(popen=slow_popen, python="/env/python", log_path=str(tmp_path / "v.log"))
+
+        began = time.monotonic()
+        viewer.show_run_later("/data/run_1")
+        waited = time.monotonic() - began
+
+        release.set()
+        assert waited < 1.0
+        assert viewer.wait_until_idle(5) and calls[0][-1] == "/data/run_1"
+
+    def test_the_front_is_allowed_at_once_in_the_callers_thread(self, tmp_path):
+        """Windows lets the program in front pass the right on. That is Squid at the moment a run is started,
+        so it is done then and there, not when the hand-off thread gets to it."""
+        import threading
+
+        release, threads = threading.Event(), []
+
+        def slow_popen(argv, **kw):
+            release.wait(5)
+            return FakeProcess()
+
+        viewer = launcher.PlateViewerLauncher(
+            popen=slow_popen,
+            python="/env/python",
+            log_path=str(tmp_path / "v.log"),
+            allow_front=lambda: threads.append(threading.current_thread()),
+        )
+
+        viewer.show_run_later("/data/run_1")
+        seen = list(threads)
+
+        release.set()
+        assert seen and seen[0] is threading.current_thread()
+        assert viewer.wait_until_idle(5)
+
+    def test_of_the_runs_that_wait_only_the_newest_is_handed_over(self, tmp_path):
+        import threading
+
+        release, processes = threading.Event(), []
+
+        def slow_popen(argv, **kw):
+            release.wait(5)
+            processes.append((argv, FakeProcess()))
+            return processes[-1][1]
+
+        viewer = launcher.PlateViewerLauncher(popen=slow_popen, python="/env/python", log_path=str(tmp_path / "v.log"))
+
+        viewer.show_run_later("/data/run_1")  # the start of the viewer for it is held up
+        time.sleep(0.2)
+        viewer.show_run_later("/data/run_2")
+        viewer.show_run_later("/data/run_3")
+        release.set()
+
+        assert viewer.wait_until_idle(5)
+        assert len(processes) == 1 and processes[0][0][-1] == "/data/run_1"
+        assert processes[0][1].stdin.getvalue() == b"/data/run_3\n"
+
+    def test_a_viewer_that_does_not_read_holds_up_neither_the_caller_nor_the_close(self, viewer, popen):
+        import threading
+
+        viewer.show_run("/data/run_1")
+        process, release, closed_input = popen.processes[0], threading.Event(), []
+        process.stdin.write = lambda data: release.wait(5)  # the pipe is full: the write does not return
+        process.stdin.close = lambda: closed_input.append(1)  # (a real close would wait for that write)
+
+        began = time.monotonic()
+        viewer.show_run_later("/data/run_2")
+        viewer.show_run_later("/data/run_3")
+        time.sleep(0.2)
+        viewer.close()
+        waited = time.monotonic() - began
+
+        release.set()
+        assert waited < 1.5
+        assert process.terminated and not closed_input
+
+    def test_a_failure_in_the_background_is_not_raised_anywhere(self, viewer, popen):
+        popen.error = OSError("no such python")
+
+        viewer.show_run_later("/data/run_1")
+
+        assert viewer.wait_until_idle(5)

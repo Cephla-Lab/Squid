@@ -13,6 +13,7 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import webbrowser
 from typing import Callable, Optional
@@ -84,6 +85,14 @@ def open_window(
         return "none"
 
 
+def call_later(delay_s: float, fn: Callable[[], None]):
+    """Run fn in a thread of its own after delay_s seconds; the answer's cancel() calls it off."""
+    timer = threading.Timer(delay_s, fn)
+    timer.daemon = True
+    timer.start()
+    return timer
+
+
 def follow_input(
     server,
     stream,
@@ -91,24 +100,55 @@ def follow_input(
     *,
     opened_at: float = float("-inf"),
     clock: Callable[[], float] = time.monotonic,
+    later: Callable[[float, Callable[[], None]], object] = call_later,
 ) -> None:
     """Open every run folder that arrives as a UTF-8 line on stream, until the stream ends. A page that is on
     screen shows the new run where it is. When none has asked for progress lately (the window was closed, or
     it is covered or minimised), show(url) opens a window, which comes to the front; a page that is not on
-    screen then leaves the run to the new one and closes (see the page). opened_at: when a window was last
-    opened, by clock."""
+    screen then leaves the run to the new one and closes (see the page).
+
+    A page that asked just before the run came may be gone just after, and a window that was just opened may
+    have been closed before it asked. So where no window is opened at once, the viewer looks once more, when a
+    page on screen would have asked again: if none has asked since the run came, it opens a window then.
+    opened_at: when a window was last opened, by clock. later: how something is done after a delay."""
+    lock = threading.Lock()
+    last = {"opened_at": opened_at, "run": 0, "look": None}
+
+    def open_window_now() -> None:
+        last["opened_at"] = clock()
+        log.info("no window is on screen: opening one (%s)", show(server.url))
+
+    def look_again(run: int, came_at: float) -> None:
+        try:
+            with lock:
+                if run == last["run"] and server.seconds_since_page_shown() > clock() - came_at:
+                    open_window_now()
+        except Exception:
+            log.exception("looking for the viewer's window failed")
+
     for raw in iter(stream.readline, b""):
         folder = raw.decode("utf-8", "replace").strip()
         if not folder:
             continue
         log.info("opening %s", folder)
         server.open_run(folder)
-        if show is None or server.seconds_since_page_shown() <= PAGE_GONE_S:
+        if show is None:
             continue
-        now = clock()
-        if now - opened_at > WINDOW_OPENING_S:
-            log.info("no window is on screen: opening one (%s)", show(server.url))
-            opened_at = now
+        with lock:
+            last["run"] += 1
+            if last["look"] is not None:
+                last["look"].cancel()  # the newer run has its own
+                last["look"] = None
+            now = clock()
+            to_load = last["opened_at"] + WINDOW_OPENING_S - now  # what a window that was just opened still has
+            if to_load <= 0 and server.seconds_since_page_shown() > PAGE_GONE_S:
+                open_window_now()
+            else:
+                # (the values of now, bound here: a later run changes the names)
+                last["look"] = later(max(PAGE_GONE_S, to_load), lambda run=last["run"], at=now: look_again(run, at))
+    with lock:
+        if last["look"] is not None:
+            last["look"].cancel()
 
 
 def wait_forever(sleep: Callable[[float], object] = time.sleep) -> None:
