@@ -3061,6 +3061,43 @@ def test_wellplate_configure_controller_from_ui_reports_a_failed_focus_fit():
     fake.multipointController.set_selected_configurations.assert_not_called()
 
 
+def _wellplate_ui_fake_at_select_wells(selected_wells, xy_checked=True):
+    """selected_wells is what ScanCoordinates.get_selected_wells() answers: the ticked wells, {} when none is
+    ticked, None for a sample without wells (a glass slide)."""
+    fake = _wellplate_ui_fake()
+    fake.checkbox_xy.isChecked.return_value = xy_checked
+    fake.combobox_xy_mode.currentText.return_value = "Select Wells"
+    fake.scanCoordinates.get_selected_wells.return_value = selected_wells
+    return fake
+
+
+def test_wellplate_start_is_refused_at_select_wells_with_no_well_ticked():
+    fake = _wellplate_ui_fake_at_select_wells({})
+
+    problem = control.widgets.WellplateMultiPointWidget.configure_controller_from_ui(fake)
+
+    assert problem is not None and "well" in problem
+    # Refused before anything is handed on: no setting of this start may stay on the controller.
+    assert fake.multipointController.method_calls == []
+    fake.scanCoordinates.sort_coordinates.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "selected_wells, xy_checked",
+    [
+        ({"B2": (10.0, 20.0)}, True),  # a well is ticked
+        (None, True),  # a glass slide has no wells to tick: it is scanned where the stage is
+        ({}, False),  # XY unticked is a run at the current position, whatever the wells are
+    ],
+)
+def test_wellplate_start_at_select_wells_goes_on_when_there_is_something_to_scan(selected_wells, xy_checked):
+    fake = _wellplate_ui_fake_at_select_wells(selected_wells, xy_checked)
+
+    assert control.widgets.WellplateMultiPointWidget.configure_controller_from_ui(fake) is None
+
+    fake.multipointController.set_xy_mode.assert_called_once_with("Select Wells")
+
+
 def test_flexible_set_ui_acquisition_running_marks_the_widget_running():
     fake = SimpleNamespace(
         is_current_acquisition_widget=False,
