@@ -122,7 +122,7 @@ def _save_acquisition_yaml(
             "overlap_percent": overlap_percent,
             "regions": [
                 {
-                    "name": name,
+                    "name": str(name),  # plain text (see the flexible positions below)
                     "center_mm": _serialize_for_yaml(center),
                     "shape": region_shapes.get(name) if region_shapes else None,
                     "fovs": [
@@ -145,7 +145,9 @@ def _save_acquisition_yaml(
             "overlap_percent": overlap_percent,
             "positions": [
                 {
-                    "name": name,
+                    # Plain text: the flexible tab keeps its names in a NumPy array, and PyYAML writes a NumPy
+                    # string as a Python object that no safe reader (the plate viewer, yaml.safe_load) can read.
+                    "name": str(name),
                     "center_mm": _serialize_for_yaml(center),
                     "fovs": [
                         _serialize_for_yaml(c)

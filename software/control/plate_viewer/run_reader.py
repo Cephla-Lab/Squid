@@ -1,4 +1,8 @@
-"""What a plate run's folder says: the plan (acquisition.yaml), the planes, and pictures made from them.
+"""What a run's folder says: the plan (acquisition.yaml), the planes, and pictures made from them.
+
+A run is shown as a plate when its regions are the wells of one, and as a list of regions otherwise (the
+flexible tab's positions; the wellplate tab's regions under other names than wells). Where its planes are is a
+separate matter, read from the disk: Squid has two folder layouts (see fov_dir).
 
 Nothing here writes to the folder, and nothing imports the rest of Squid: the viewer's process starts fast and
 runs without a microscope's configuration.
@@ -10,7 +14,7 @@ import os
 import re
 import threading
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -20,6 +24,9 @@ log = logging.getLogger(__name__)
 
 YAML_NAME = "acquisition.yaml"
 PLATE_NAME = "plate.ome.zarr"
+REGIONS_NAME = "zarr"  # the folder of a run Squid does not save as a plate
+SIX_D_NAME = "acquisition.zarr"  # in a region's folder: every FOV of the region in one array (Squid's 6D option)
+MAX_PLATE = (32, 48)  # rows and columns of the largest plate (1536 wells): a name beyond it is not a well
 # Squid's previews, arrays next to a FOV's images (control.core.zarr_writer): of every time point and channel the
 # middle z plane, and the max over z, several times smaller.
 PREVIEW_MIDDLE = "preview_middle"
@@ -34,7 +41,7 @@ class PlanNotReady(Exception):
 
 
 class PlanError(Exception):
-    """The folder cannot be shown as a plate run. The message is shown on the page."""
+    """The run in the folder cannot be shown. The message is shown on the page."""
 
 
 @dataclass(frozen=True)
@@ -47,10 +54,12 @@ class Fov:
 
 @dataclass(frozen=True)
 class Well:
-    name: str  # as Squid names the region, e.g. "C5"
-    row: int  # 0 for row A
-    col: int  # 0 for column 1
-    path: str  # folder under plate.ome.zarr, e.g. "C/5"
+    """A region of the run: a well of the plate, or a region of a run that is shown as a list."""
+
+    name: str  # as Squid names the region, e.g. "C5", "R0", "manual1"
+    row: Optional[int]  # 0 for row A; None in a list of regions
+    col: Optional[int]  # 0 for column 1; None in a list of regions
+    path: str  # its folder under plate.ome.zarr, e.g. "C/5": the name's letters, then the rest (Squid's split)
     fovs: Tuple[Fov, ...]
     grid: Tuple[int, int]  # (columns, rows) of the FOV grid
 
@@ -65,9 +74,10 @@ class Channel:
 class RunPlan:
     folder: str
     name: str
-    rows: int
+    kind: str  # "plate": the regions are wells, shown on the plate; "regions": shown as a list
+    rows: int  # of the plate; 0 for a list of regions
     cols: int
-    wells: Tuple[Well, ...]  # in the order they are imaged
+    wells: Tuple[Well, ...]  # the regions, in the order they are imaged
     channels: Tuple[Channel, ...]
     nz: int
     nt: int
@@ -80,6 +90,10 @@ class RunPlan:
     @property
     def plate_dir(self) -> str:
         return os.path.join(self.folder, PLATE_NAME)
+
+    @property
+    def regions_dir(self) -> str:
+        return os.path.join(self.folder, REGIONS_NAME)
 
     @property
     def n_fovs(self) -> int:
@@ -98,7 +112,8 @@ class RunPlan:
         return {
             "name": self.name,
             "folder": self.folder,
-            "plate": {"rows": self.rows, "cols": self.cols},
+            "kind": self.kind,
+            "plate": {"rows": self.rows, "cols": self.cols} if self.kind == "plate" else None,
             "wells": [
                 {
                     "name": w.name,
@@ -147,31 +162,50 @@ def _row_index(letters: str) -> int:
     return n - 1
 
 
-def _well(region: dict) -> Well:
-    name = str(region.get("name", ""))
+def _plate_place(name: str) -> Optional[Tuple[int, int]]:
+    """(row, column) from 0 of the well of that name, or None when no plate has such a well."""
     match = _WELL_NAME.match(name)
     if not match:
-        raise PlanError(f"This is not a plate run: the region {name!r} is not a well (a well is named like C5).")
-    letters, digits = match.group(1).upper(), match.group(2)
-    if int(digits) < 1:
-        raise PlanError(f"The well {name!r} has no column number.")
+        return None
+    row, col = _row_index(match.group(1).upper()), int(match.group(2)) - 1
+    return (row, col) if 0 <= row < MAX_PLATE[0] and 0 <= col < MAX_PLATE[1] else None
+
+
+def _plate_path(name: str) -> str:
+    """The region's folder under plate.ome.zarr, as Squid makes it (control.utils.parse_well_id): the name in
+    capitals, its letters, then every other character."""
+    upper = name.upper()
+    return "".join(ch for ch in upper if ch.isalpha()) + "/" + "".join(ch for ch in upper if not ch.isalpha())
+
+
+def is_folder_name(name: str, paths=os.path) -> bool:
+    """Whether a region's name is one folder inside the run: not empty, not . or .., without a separator, and
+    on Windows without a drive (D:sample, joined to a folder, takes that folder's place). In the plate's folders
+    Squid splits a name into its letters and the rest (A/1): a rest of .. is refused too (a.. would be A/..);
+    a rest of . is the letters' own folder (sample.left is SAMPLELEFT)."""
+    if not name or name in (".", "..") or any(ch in name for ch in ("/", chr(92), chr(0))):
+        return False
+    if paths.splitdrive(name)[0]:
+        return False
+    return _plate_path(name).split("/")[1] != ".."
+
+
+def _region(region: dict, as_well: bool) -> Well:
+    name = str(region.get("name", ""))
+    if not is_folder_name(name):
+        raise PlanError(f"The region name {name!r} cannot be a folder's name.")
     try:
         positions = [(float(p[0]), float(p[1])) for p in (region.get("fovs") or [])]
     except (TypeError, ValueError, IndexError) as e:
-        raise PlanError(f"The FOV positions of well {name} cannot be read ({e}).") from e
+        raise PlanError(f"The FOV positions of {name} cannot be read ({e}).") from e
     if not positions:
-        raise PlanError(f"The well {name} has no FOV in {YAML_NAME}.")
+        raise PlanError(f"{name} has no FOV in {YAML_NAME}.")
     xs = _grid_lines([x for x, _ in positions])
     ys = _grid_lines([y for _, y in positions])
     fovs = tuple(Fov(x, y, xs[x], ys[y]) for x, y in positions)
-    return Well(
-        name=name,
-        row=_row_index(letters),
-        col=int(digits) - 1,
-        path=f"{letters}/{digits}",
-        fovs=fovs,
-        grid=(max(xs.values()) + 1, max(ys.values()) + 1),
-    )
+    row, col = _plate_place(name) if as_well else (None, None)
+    grid = (max(xs.values()) + 1, max(ys.values()) + 1)
+    return Well(name=name, row=row, col=col, path=_plate_path(name), fovs=fovs, grid=grid)
 
 
 def _whole(value, least: int, what: str) -> int:
@@ -192,8 +226,8 @@ def _number(value, default: float) -> float:
 
 
 def load_plan(run_folder: str) -> RunPlan:
-    """The plan of the plate run in run_folder. PlanNotReady while the folder has no acquisition.yaml,
-    PlanError when it is not a plate run or cannot be read."""
+    """The plan of the run in run_folder. PlanNotReady while the folder has no acquisition.yaml, PlanError when
+    it cannot be read or shown."""
     folder = os.path.abspath(run_folder)
     path = os.path.join(folder, YAML_NAME)
     try:
@@ -210,12 +244,26 @@ def load_plan(run_folder: str) -> RunPlan:
         value = data.get(key)
         return value if isinstance(value, dict) else {}
 
-    regions = section("wellplate_scan").get("regions")
-    if not isinstance(regions, list) or not regions:
+    def listed(key: str, under: str) -> list:
+        value = section(key).get(under)
+        return [r if isinstance(r, dict) else {} for r in value] if isinstance(value, list) else []
+
+    # The wellplate tab writes its regions (wells, or regions drawn or loaded) as wellplate_scan.regions, the
+    # flexible tab its positions as flexible_scan.positions.
+    of_wellplate_tab = listed("wellplate_scan", "regions")
+    regions = of_wellplate_tab or listed("flexible_scan", "positions")
+    if not regions:
+        raise PlanError(f"{YAML_NAME} lists no well or region to image.")
+    # Squid also lists a region whose every FOV lies outside the stage's travel, without FOVs: nothing is imaged
+    # there, and it is left out here.
+    regions = [r for r in regions if r.get("fovs")] or regions[:1]
+    is_plate = bool(of_wellplate_tab) and all(_plate_place(str(r.get("name", ""))) for r in regions)
+    wells = tuple(_region(r, as_well=is_plate) for r in regions)
+    if os.path.isdir(os.path.join(folder, REGIONS_NAME, wells[0].name, SIX_D_NAME)):
         raise PlanError(
-            "This is not a plate run: acquisition.yaml lists no wells (the plate viewer shows Select Wells runs)."
+            "This run was saved as one array per region (Squid's 6D option). "
+            "The plate viewer shows runs saved as one array per FOV."
         )
-    wells = tuple(_well(r if isinstance(r, dict) else {}) for r in regions)
 
     channels: List[Channel] = []
     for ch in data.get("channels") or []:
@@ -227,9 +275,11 @@ def load_plan(run_folder: str) -> RunPlan:
     if not channels:
         raise PlanError(f"{YAML_NAME} lists no channel.")
 
-    plate = section("plate")
-    rows = max([_whole(plate.get("num_rows") or 0, 0, "the plate's rows")] + [w.row + 1 for w in wells])
-    cols = max([_whole(plate.get("num_cols") or 0, 0, "the plate's columns")] + [w.col + 1 for w in wells])
+    rows = cols = 0
+    if is_plate:
+        plate = section("plate")
+        rows = max([_whole(plate.get("num_rows") or 0, 0, "the plate's rows")] + [w.row + 1 for w in wells])
+        cols = max([_whole(plate.get("num_cols") or 0, 0, "the plate's columns")] + [w.col + 1 for w in wells])
 
     acquisition, objective, z_stack, time_series = (
         section("acquisition"),
@@ -240,6 +290,7 @@ def load_plan(run_folder: str) -> RunPlan:
     return RunPlan(
         folder=folder,
         name=str(acquisition.get("experiment_id") or os.path.basename(folder)),
+        kind="plate" if is_plate else "regions",
         rows=rows,
         cols=cols,
         wells=wells,
@@ -271,6 +322,7 @@ class ArrayLayout:
     tiles: Tuple[int, int]  # files per plane along (y, x)
     preview_step: int = 0  # the run has previews with sides this many times shorter than a plane (0: none)
     preview_mip: bool = False  # and among them the max projections
+    by_region: bool = False  # the FOVs' folders are the regions' ones, not the plate's (see fov_dir)
 
     @property
     def live(self) -> bool:
@@ -329,15 +381,28 @@ def _preview_step(preview_dir: str, height: int, width: int, dtype: str) -> int:
         return 0
 
 
-def array_dir(plan: RunPlan, well_i: int, fov: int, name: str = "0") -> str:
+def fov_dir(plan: RunPlan, by_region: bool, well_i: int, fov: int) -> str:
+    """The folder of a FOV's arrays. Squid has two layouts, and which one a run has is read from the disk:
+
+    - the plate's: plate.ome.zarr/<letters>/<the rest>/<fov>, for a run of selected wells. A run of the flexible
+      tab is saved so too when the wellplate tab's scan mode was left at Select Wells (R0 is then R/0).
+    - the regions': zarr/<region>/fov_<fov>.ome.zarr, for every other run.
+    """
+    well = plan.wells[well_i]
+    if by_region:
+        return os.path.join(plan.regions_dir, well.name, f"fov_{fov}.ome.zarr")
+    return os.path.join(plan.plate_dir, *well.path.split("/"), str(fov))
+
+
+def array_dir(plan: RunPlan, layout: ArrayLayout, well_i: int, fov: int, name: str = "0") -> str:
     """The folder of one of a FOV's arrays: its planes ("0"), or one of its previews."""
-    return os.path.join(plan.plate_dir, *plan.wells[well_i].path.split("/"), str(fov), name)
+    return os.path.join(fov_dir(plan, layout.by_region, well_i, fov), name)
 
 
 def plane_file(plan: RunPlan, layout: ArrayLayout, well_i: int, fov: int, t: int, c: int, z: int) -> str:
     """The file whose existence stands for the plane: the plane's own file, or the last written of its files."""
     return os.path.join(
-        array_dir(plan, well_i, fov),
+        array_dir(plan, layout, well_i, fov),
         "c",
         str(t),
         str(c // layout.c_per_file),
@@ -347,9 +412,9 @@ def plane_file(plan: RunPlan, layout: ArrayLayout, well_i: int, fov: int, t: int
     )
 
 
-def preview_file(plan: RunPlan, name: str, well_i: int, fov: int, t: int, c: int) -> str:
+def preview_file(plan: RunPlan, layout: ArrayLayout, name: str, well_i: int, fov: int, t: int, c: int) -> str:
     """The file of a stack's picture in the preview array of that name."""
-    return os.path.join(array_dir(plan, well_i, fov, name), "c", str(t), str(c), "0", "0", "0")
+    return os.path.join(array_dir(plan, layout, well_i, fov, name), "c", str(t), str(c), "0", "0", "0")
 
 
 class PlaneReader:
@@ -364,7 +429,7 @@ class PlaneReader:
         self._lock = threading.Lock()
 
     def layout(self) -> Optional[ArrayLayout]:
-        """The run's array layout, from the first array found in the plate folder; None before the first image."""
+        """The run's array layout, from the first array found in the run's folder; None before the first image."""
         if self._layout is None:
             self._layout = self._find_layout()
         return self._layout
@@ -376,12 +441,17 @@ class PlaneReader:
             except OSError:
                 return []
 
-        for row in folders(self._plan.plate_dir):
-            for well in folders(row):
-                for fov in folders(well):
-                    layout = read_layout(os.path.join(fov, "0"))
-                    if layout is not None:
-                        return layout
+        plan = self._plan
+        # The plan's first FOV is the first to be imaged; then any FOV on disk, should a run start elsewhere.
+        in_plate = [fov_dir(plan, False, 0, 0)]
+        in_plate += [fov for row in folders(plan.plate_dir) for well in folders(row) for fov in folders(well)]
+        in_regions = [fov_dir(plan, True, 0, 0)]
+        in_regions += [fov for region in folders(plan.regions_dir) for fov in folders(region)]
+        for by_region, fovs in ((False, in_plate), (True, in_regions)):
+            for fov in fovs:
+                layout = read_layout(os.path.join(fov, "0"))
+                if layout is not None:
+                    return replace(layout, by_region=by_region)
         return None
 
     def _array(self, well_i: int, fov: int, name: str = "0"):
@@ -393,7 +463,8 @@ class PlaneReader:
                 return array
         import tensorstore
 
-        spec = {"driver": "zarr3", "kvstore": {"driver": "file", "path": array_dir(self._plan, well_i, fov, name)}}
+        path = array_dir(self._plan, self._layout, well_i, fov, name)
+        spec = {"driver": "zarr3", "kvstore": {"driver": "file", "path": path}}
         array = tensorstore.open(spec, read=True).result()
         with self._lock:
             self._arrays[key] = array
@@ -426,7 +497,7 @@ class PlaneReader:
         return self._read_many(
             [(*stack, 0) for stack in stacks],
             name,
-            lambda well_i, fov, t, c, z: preview_file(self._plan, name, well_i, fov, t, c),
+            lambda well_i, fov, t, c, z: preview_file(self._plan, layout, name, well_i, fov, t, c),
         )
 
     def _read_many(self, planes, name: str, file_of) -> List[Optional[np.ndarray]]:

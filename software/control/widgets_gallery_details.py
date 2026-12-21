@@ -198,7 +198,7 @@ ACTIONS = (
     "locate",
     "remove",
 )
-NOT_A_PLATE_REASON = f"Only a plate run saved as Zarr (with its {YAML_FILE}) opens in the plate viewer"
+NOT_IN_PLATE_VIEWER_REASON = f"Only a run saved as Zarr (with its {YAML_FILE}) opens in the plate viewer"
 NO_SELECTION = {name: ActionState(False, "Select an acquisition first") for name in ACTIONS}
 
 
@@ -221,13 +221,13 @@ def action_states(
     has_settings: bool = False,
     squid: Tuple[bool, str] = (True, ""),
     window: Tuple[bool, str] = (True, ""),
-    is_plate: bool = False,
+    in_plate_viewer: bool = False,
 ) -> Dict[str, ActionState]:
     """Which actions the entry allows, and why not. availability is the entry's folder's; target_availability that
     of open_target(entry)'s folder (the same folder unless it is a protocol run); has_settings whether that folder
     holds an acquisition.yaml; squid / window whether those viewers can open anything at all, and why not;
-    is_plate whether that folder is a plate run saved as Zarr, which the plate viewer opens (also while it runs:
-    that viewer follows a run)."""
+    in_plate_viewer whether that folder is a run saved as Zarr, which the plate viewer opens (also while it
+    runs: that viewer follows a run)."""
     target = open_target(entry)
     target_availability = availability if target_availability is None else target_availability
     running = entry.is_running or target.is_running
@@ -250,7 +250,7 @@ def action_states(
     if target_availability != "online":
         plate_viewer = ActionState(False, _offline_reason(target_availability))
     else:
-        plate_viewer = ActionState(bool(is_plate), "" if is_plate else NOT_A_PLATE_REASON)
+        plate_viewer = ActionState(bool(in_plate_viewer), "" if in_plate_viewer else NOT_IN_PLATE_VIEWER_REASON)
     online = availability == "online"
     return {
         "open_in_squid": opener(squid),
@@ -357,7 +357,7 @@ class GalleryDetailsPane(QWidget):
 
         self.btn_open_in_squid = QPushButton("Open in Squid")
         self.btn_open_in_window = QPushButton("Open in window")
-        self.btn_open_in_plate_viewer = QPushButton("Open in plate viewer")  # shown for a plate run saved as Zarr
+        self.btn_open_in_plate_viewer = QPushButton("Open in plate viewer")  # shown for a run saved as Zarr
         self.btn_open_in_plate_viewer.setStatusTip("Show the run in the plate viewer (a separate window)")
         self.btn_show_folder = QPushButton("Show folder")
         self.btn_load_settings = QPushButton("Load settings")

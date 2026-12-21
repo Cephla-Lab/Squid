@@ -2128,8 +2128,8 @@ class PreferencesDialog(QDialog):
         self.open_plate_viewer_checkbox = QCheckBox()
         self.open_plate_viewer_checkbox.setChecked(control._def.OPEN_PLATE_VIEWER)
         self.open_plate_viewer_checkbox.setToolTip(
-            "When a Select Wells run with Zarr saving starts, open the plate viewer: a separate window that "
-            "shows the run while it is going on (plate map, FOVs, channels, z and time).\n"
+            "When a run with Zarr saving starts, open the plate viewer: a separate window that shows the run "
+            "while it is going on (plate map or list of regions, FOVs, channels, z and time).\n"
             "It reads the saved files and does not slow the acquisition. Closing it does not affect the run."
         )
         plate_viewer_layout.addRow("Open the plate viewer:", self.open_plate_viewer_checkbox)

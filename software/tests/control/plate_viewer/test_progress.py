@@ -25,11 +25,14 @@ class FakeReader:
 class Run:
     """A run folder that grows as the test says."""
 
-    def __init__(self, tmp_path, n_wells=2, fovs_per_well=2, nz=2, nt=2, layout=LIVE):
+    def __init__(self, tmp_path, n_wells=2, fovs_per_well=2, nz=2, nt=2, layout=LIVE, regions=False):
         names = [f"{'ABCDEFGHIJKLMNOP'[i // 24]}{i % 24 + 1}" for i in range(n_wells)]
+        if regions:  # the flexible tab's positions
+            names = [f"R{i}" for i in range(n_wells)]
         wells = {n: [(10.0 + 0.7 * k, 5.0) for k in range(fovs_per_well)] for n in names}
         self.folder = tmp_path / "run"
-        helpers.write_run_yaml(self.folder, wells, nz=nz, nt=nt, plate=(16, 24))
+        section = "flexible_scan" if regions else "wellplate_scan"
+        helpers.write_run_yaml(self.folder, wells, nz=nz, nt=nt, plate=(16, 24), scan_section=section)
         self.plan = run_reader.load_plan(str(self.folder))
         self.layout = layout
         self._tick = 1_700_000_000_000_000_000
@@ -285,3 +288,24 @@ def test_a_run_that_cannot_be_followed_live_is_read_after_its_end(tmp_path):
     snap = run.progress.snapshot(0)
     assert snap["state"] == "ended" and snap["planes_found"] == 4
     assert run.count(0, 0) == 4
+
+
+@pytest.mark.parametrize("by_region", [True, False])
+def test_a_run_of_regions_is_followed_in_either_of_squids_folder_layouts(tmp_path, by_region):
+    """zarr/<region>/fov_<n>.ome.zarr, or the plate's folders when Squid saved the regions as wells."""
+    import dataclasses
+
+    run = Run(
+        tmp_path, n_wells=3, fovs_per_well=2, nt=1, regions=True, layout=dataclasses.replace(LIVE, by_region=by_region)
+    )
+    run.start_time_point(0)
+    for flat in range(5):
+        run.visit(flat, 0)
+    run.plane(5, 0, 0, 0)
+
+    assert run.scans(3) == 21
+    where = os.path.join("zarr", "R2", "fov_1.ome.zarr") if by_region else os.path.join("plate.ome.zarr", "R", "2", "1")
+    assert os.path.isdir(run.folder / where)
+    now = run.progress.snapshot(0)
+    assert (now["planes_found"], now["planes_planned"]) == (21, 24)
+    assert now["newest"]["well"] == 2 and now["newest"]["fov"] == 1

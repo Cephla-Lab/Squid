@@ -22,8 +22,10 @@ def write_run_yaml(
     pixel_size_um: float = 0.376,
     plate: Tuple[object, object] = (8, 12),
     scan_section: str = "wellplate_scan",
+    xy_mode: str = "Select Wells",
 ) -> str:
-    """Write <run_dir>/acquisition.yaml. wells maps a well name to its FOV positions (x, y) in mm."""
+    """Write <run_dir>/acquisition.yaml. wells maps a well name to its FOV positions (x, y) in mm.
+    scan_section "flexible_scan" writes the file as the flexible tab does: its regions are "positions"."""
     os.makedirs(run_dir, exist_ok=True)
     regions = []
     for name, fovs in wells.items():
@@ -37,14 +39,24 @@ def write_run_yaml(
                 "fovs": [[x, y, 1.05] for x, y in fovs],
             }
         )
+    if scan_section == "flexible_scan":
+        for region in regions:
+            del region["shape"]
+        scan = {"nx": 1, "ny": 1, "delta_x_mm": 0.9, "delta_y_mm": 0.9, "overlap_percent": 10.0, "positions": regions}
+    else:
+        scan = {"scan_size_mm": 0.0, "overlap_percent": 10.0, "regions": regions}
     data = {
-        "acquisition": {"experiment_id": os.path.basename(str(run_dir)), "widget_type": "wellplate"},
+        "acquisition": {
+            "experiment_id": os.path.basename(str(run_dir)),
+            "widget_type": "flexible" if scan_section == "flexible_scan" else "wellplate",
+            "xy_mode": xy_mode,
+        },
         "objective": {"name": "20x", "magnification": 20.0, "pixel_size_um": pixel_size_um},
         "sample": {"wellplate_format": "96 well plate"},
         "z_stack": {"nz": nz, "delta_z_mm": dz_mm, "config": "FROM BOTTOM", "order": "CHANNEL FIRST"},
         "time_series": {"nt": nt, "delta_t_s": dt_s},
         "channels": [{"name": n, "enabled": True, "display_color": c} for n, c in channels],
-        scan_section: {"scan_size_mm": 0.0, "overlap_percent": 10.0, "regions": regions},
+        scan_section: scan,
         "plate": {"num_rows": plate[0], "num_cols": plate[1]},
     }
     path = os.path.join(str(run_dir), "acquisition.yaml")
@@ -79,7 +91,10 @@ class PlateWriter:
         compression=None,
         chunk_mode=None,
         previews: bool = False,
+        by_region: bool = False,
     ):
+        """by_region: in the folders of a run Squid does not save as a plate, zarr/<region>/fov_<n>.ome.zarr."""
+        self.by_region = by_region
         self.plan = plan
         self.height, self.width, self.dtype = height, width, np.dtype(dtype)
         self._compression, self._chunk_mode, self._previews = compression, chunk_mode, previews
@@ -87,7 +102,10 @@ class PlateWriter:
         self._seed = 0
 
     def array_dir(self, well_i: int, fov: int) -> str:
-        return os.path.join(self.plan.plate_dir, *self.plan.wells[well_i].path.split("/"), str(fov), "0")
+        well = self.plan.wells[well_i]
+        if self.by_region:
+            return os.path.join(self.plan.folder, "zarr", well.name, f"fov_{fov}.ome.zarr", "0")
+        return os.path.join(self.plan.folder, "plate.ome.zarr", *well.path.split("/"), str(fov), "0")
 
     def write(self, well_i: int, fov: int, t: int, c: int, z: int, image=None) -> np.ndarray:
         from control.core.zarr_writer import ZarrAcquisitionConfig, ZarrWriter

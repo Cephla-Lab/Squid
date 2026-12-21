@@ -146,14 +146,15 @@ class TestPlanAndPage:
         _, plan = client.json("/api/plan")
         assert plan["ready"] is True
 
-    def test_a_run_that_is_not_a_plate_run_gets_a_message(self, server, client, tmp_path):
-        folder = tmp_path / "flexible"
-        helpers.write_run_yaml(folder, WELLS, scan_section="flexible_scan")
+    def test_a_run_that_cannot_be_shown_gets_a_message(self, server, client, tmp_path):
+        folder = tmp_path / "six_d"
+        helpers.write_run_yaml(folder, {"R0": [(1.0, 1.0)]}, scan_section="flexible_scan")
+        (folder / "zarr" / "R0" / "acquisition.zarr").mkdir(parents=True)
         server.open_run(str(folder))
 
         _, plan = client.json("/api/plan")
 
-        assert plan["ready"] is False and "not a plate run" in plan["message"]
+        assert plan["ready"] is False and "one array per region" in plan["message"]
 
     def test_a_second_run_replaces_the_first(self, server, client, run, tmp_path):
         server.open_run(str(run))
@@ -562,6 +563,66 @@ class TestThumbsFromPreviews:
 
         assert client.framed("/api/thumbs?run=1&well=0&t=0&mip=0")[0] == 200
         assert client.framed("/api/thumbs?run=1&well=0&t=0&mip=2")[0] == 400
+
+
+REGIONS = {"R0": helpers.square_fovs(20.0, 16.0), "R1": [(31.0, 16.0)]}
+
+
+class TestRegionRun:
+    """A run that is not a plate (here the flexible tab's, saved in zarr/<region>/fov_<n>.ome.zarr) is answered
+    as a plate run is: the page asks for a region by its index, as it asks for a well."""
+
+    @pytest.fixture
+    def run(self, tmp_path):
+        folder = tmp_path / "run_r"
+        helpers.write_run_yaml(folder, REGIONS, nz=2, nt=1, scan_section="flexible_scan", xy_mode="Current Position")
+        return folder
+
+    def imaged(self, server, client, run):
+        """Every plane of R0's FOV 2 and of R1, with their previews."""
+        os.makedirs(run / "0")
+        writer = helpers.PlateWriter(run_reader.load_plan(str(run)), height=64, width=80, previews=True, by_region=True)
+        images = {
+            (w, f, c, z): writer.write(w, f, 0, c, z) for w, f in ((0, 2), (1, 0)) for c in (0, 1) for z in (0, 1)
+        }
+        writer.close()
+        server.open_run(str(run))
+        found(client, 8)
+        return images
+
+    def test_the_plan_says_that_it_is_a_list_of_regions(self, server, client, run):
+        server.open_run(str(run))
+
+        status, plan = client.json("/api/plan")
+
+        assert status == 200 and plan["ready"] is True
+        assert plan["kind"] == "regions" and plan["plate"] is None
+        assert [(w["name"], w["row"], w["col"], len(w["fovs"])) for w in plan["wells"]] == [
+            ("R0", None, None, 4),
+            ("R1", None, None, 1),
+        ]
+
+    def test_its_planes_are_found_and_given(self, server, client, run):
+        images = self.imaged(server, client, run)
+
+        status, header, pixels = client.framed("/api/plane?run=1&well=1&fov=0&t=0&c=1&z=0&step=1")
+
+        assert status == 200 and (header["height"], header["width"]) == (64, 80)
+        np.testing.assert_array_equal(pixels.reshape(64, 80), images[(1, 0, 1, 0)])
+        assert client.framed("/api/plane?run=1&well=0&fov=0&t=0&c=0&z=0&step=1")[0] == 404  # not imaged
+
+    def test_its_thumbnails(self, server, client, run):
+        images = self.imaged(server, client, run)
+
+        status, header, pixels = client.framed("/api/thumbs?run=1&well=0&t=0&mip=1")
+
+        assert status == 200 and (header["height"], header["width"]) == (8, 10)
+        assert header["z"] == [[-1, -1], [-1, -1], [1, 1], [-1, -1]]
+        pictures = pixels.reshape(4, 2, 8, 10)
+        for c in (0, 1):
+            np.testing.assert_array_equal(
+                pictures[2, c], np.maximum(small(images[(0, 2, c, 0)]), small(images[(0, 2, c, 1)]))
+            )
 
 
 class TestRefusals:

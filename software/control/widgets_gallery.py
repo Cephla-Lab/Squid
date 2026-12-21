@@ -50,7 +50,7 @@ import control._def
 import squid.logging
 from control.gallery_import import ImportResult, image_format_for_saving_option, import_folder, is_acquisition_folder
 from control.gallery_previews import array_to_pixmap, load_thumbnail_array, write_preview_png
-from control.plate_viewer.run_reader import PLATE_NAME
+from control.plate_viewer.run_reader import PLATE_NAME, REGIONS_NAME
 from control.widgets_gallery_details import (
     NO_SELECTION,
     PREVIEW_SIDE,
@@ -81,9 +81,9 @@ class GalleryRow:
     # A protocol run's rounds: round id -> (availability, has_settings); empty for other entries.
     round_states: Dict[str, Tuple[str, bool]] = field(default_factory=dict)
     preview_mtime: Optional[float] = None  # of the entry's preview PNG; None when it has none or it is missing
-    # The folder that the open actions act on (open_target) is a plate run saved as Zarr, with its acquisition.yaml:
+    # The folder that the open actions act on (open_target) is a run saved as Zarr, with its acquisition.yaml:
     # what the plate viewer opens.
-    is_plate: bool = False
+    in_plate_viewer: bool = False
 
 
 def _percent(fraction: float) -> int:
@@ -153,10 +153,13 @@ def _folder_state(entry: HistoryEntry) -> Tuple[str, bool]:
     return availability, has_settings
 
 
-def _holds_plate(entry: HistoryEntry, has_settings: bool) -> bool:
-    """Whether the entry's folder is a plate run saved as Zarr that the plate viewer can open: it reads the plan
-    from acquisition.yaml (has_settings) and the planes from plate.ome.zarr. A path test, for the loading worker."""
-    return bool(has_settings and entry.folder) and os.path.isdir(os.path.join(entry.folder, PLATE_NAME))
+def _opens_in_plate_viewer(entry: HistoryEntry, has_settings: bool) -> bool:
+    """Whether the entry's folder is a run saved as Zarr that the plate viewer can open: it reads the plan from
+    acquisition.yaml (has_settings) and the planes from plate.ome.zarr (selected wells) or zarr (any other run).
+    A path test, for the loading worker."""
+    return bool(has_settings and entry.folder) and any(
+        os.path.isdir(os.path.join(entry.folder, name)) for name in (PLATE_NAME, REGIONS_NAME)
+    )
 
 
 def _preview_mtime(entry: HistoryEntry, previews_dir) -> Optional[float]:
@@ -188,7 +191,7 @@ def build_rows(
                 has_settings=has_settings,
                 round_states=round_states,
                 preview_mtime=_preview_mtime(entry, previews_dir),
-                is_plate=_holds_plate(target, target_settings),
+                in_plate_viewer=_opens_in_plate_viewer(target, target_settings),
             )
         )
     return rows
@@ -455,7 +458,7 @@ class AcquisitionGalleryWidget(QWidget):
 
     signal_open_in_squid = Signal(str)  # an acquisition folder to show in Squid's viewer tab
     signal_open_in_window = Signal(str)  # an acquisition folder to show in a standalone viewer window
-    signal_open_in_plate_viewer = Signal(str)  # a plate run's folder to show in the plate viewer
+    signal_open_in_plate_viewer = Signal(str)  # a run's folder to show in the plate viewer
     signal_load_settings = Signal(str)  # an acquisition folder whose acquisition.yaml to load
     signal_shown = Signal()
 
@@ -1134,7 +1137,7 @@ class AcquisitionGalleryWidget(QWidget):
             has_settings=target_online and target_settings,
             squid=self._squid,
             window=self._window,
-            is_plate=row.is_plate,
+            in_plate_viewer=row.in_plate_viewer,
         )
         self.details.show_entry(
             entry,
@@ -1212,7 +1215,7 @@ class AcquisitionGalleryWidget(QWidget):
             self._open_folder(self.signal_open_in_plate_viewer, open_target(entry).folder)
 
     def open_selected(self) -> None:
-        """Open in Squid when it can, else in a viewer window, else (a plate run saved as Zarr) in the plate viewer,
+        """Open in Squid when it can, else in a viewer window, else (a run saved as Zarr) in the plate viewer,
         else show the folder (double-click and Enter)."""
         if self.selected_entry() is None:
             return
