@@ -62,6 +62,7 @@ import squid.logging
 PLATE_VIEW_MIN_VISIBLE_PIXELS = 50
 PLATE_VIEW_MAX_ZOOM_FACTOR = 50.0
 PLATE_BOUNDARIES_LAYER = "_plate_boundaries"
+DIAG = __import__("os").environ.get("DIAG", "")  # temporary: which variant to try
 MANUAL_ROI_LAYER = "Manual ROI"
 NON_IMAGE_LAYERS = (PLATE_BOUNDARIES_LAYER, MANUAL_ROI_LAYER)
 # The napari layers are brought up to date with the stores at most this often, however fast tiles arrive.
@@ -530,7 +531,11 @@ class UnifiedMosaicWidget(QWidget):
             self._rebuild_needed = False
             for name in self._stores:
                 layer = self._layer_of(name)
-                if layer is not None:
+                if layer is not None and DIAG == "rebuild_images":
+                    self.viewer.layers.remove(layer)
+                    del self._channel_layers[name]
+                    self._create_channel_layer(name)
+                elif layer is not None:
                     self._set_layer_levels(layer, self._build_levels(name, target))
         else:
             for name in self._dirty_layers:
@@ -540,7 +545,11 @@ class UnifiedMosaicWidget(QWidget):
         self._dirty_layers.clear()
 
         if isinstance(self._layout, PlateLayout) and self._image_layers():
-            self._draw_plate_boundaries()
+            if DIAG != "no_lines":
+                self._draw_plate_boundaries()
+                self.viewer.layers[PLATE_BOUNDARIES_LAYER].visible = True
+        elif DIAG == "hide_lines" and PLATE_BOUNDARIES_LAYER in self.viewer.layers:
+            self.viewer.layers[PLATE_BOUNDARIES_LAYER].visible = False
         elif PLATE_BOUNDARIES_LAYER in self.viewer.layers:
             self.viewer.layers.remove(self.viewer.layers[PLATE_BOUNDARIES_LAYER])
 

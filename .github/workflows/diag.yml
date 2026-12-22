@@ -1,0 +1,53 @@
+# Temporary: finds out why the mosaic view's test crashes on Ubuntu 22.04 (PR #948). Not to be merged.
+name: Diagnose the Ubuntu 22.04 crash
+on:
+  push:
+    branches: [diag/ubuntu-2204-crash]
+permissions:
+  contents: read
+jobs:
+  diagnose:
+    name: ${{ matrix.variant }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [unchanged, no_lines, hide_lines, rebuild_images, new_mesa]
+    env:
+      DISPLAY: ":99.0"
+      DIAG: ${{ matrix.variant }}
+      SQUID_PYTEST_HARD_EXIT: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - run: git submodule update --init software/fluidics_v2
+      - name: Setup script
+        run: ./setup_22.04.sh -r=${{ github.workspace }}
+        working-directory: ./software
+      - name: Config
+        run: |
+          cp configurations/configuration_Squid+.ini .
+          sed -i '/^\[GENERAL\]/a enable_memory_profiling = false' configuration_Squid+.ini
+          cp machine_configs/illumination_channel_config.yaml.example machine_configs/illumination_channel_config.yaml
+        working-directory: ./software
+      - name: Packages
+        run: sudo apt-get install -y libxkbcommon-x11-0 xvfb libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 libxcb-xinerama0 libxcb-xfixes0 libegl1 x11-utils mesa-utils gdb
+      - name: Newer Mesa
+        if: matrix.variant == 'new_mesa'
+        run: |
+          for ppa in ppa:kisak/kisak-mesa ppa:kisak/turtle; do
+            sudo add-apt-repository -y $ppa && sudo apt-get update && sudo apt-get install -y libgl1-mesa-dri libglx-mesa0 libegl-mesa0 libgbm1 || true
+            dpkg-query -W -f='${Package} ${Version}\n' libgl1-mesa-dri
+            dpkg-query -W -f='${Version}\n' libgl1-mesa-dri | grep -q kisak && break
+          done
+          true
+      - name: Screen
+        run: |
+          /sbin/start-stop-daemon --start --quiet --pidfile /tmp/custom_xvfb_99.pid --make-pidfile --background --exec /usr/bin/Xvfb -- :99 -screen 0 1920x1200x24 -ac +extension GLX
+          sleep 2
+          python3 -m pip install "tensorstore==0.1.78"
+          glxinfo -B | grep -iE "version|renderer"
+          dpkg-query -W -f='${Package} ${Version}\n' libgl1-mesa-dri libglx-mesa0 libegl-mesa0 | sort
+      - name: Try it
+        run: bash diag_run.sh
+        working-directory: ./software
