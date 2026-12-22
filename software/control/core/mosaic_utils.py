@@ -209,32 +209,41 @@ def _area_average(data: np.ndarray, edges: np.ndarray, axis: int) -> np.ndarray:
     return np.moveaxis(out, 0, axis)
 
 
-def area_average_rows(read, source_shape, factor: float, y0: int, y1: int, width: int, dtype) -> np.ndarray:
+def area_average_rows(
+    read, source_shape, factor: float, y0: int, y1: int, width: int, dtype, window=None
+) -> np.ndarray:
     """Rows ``y0`` to ``y1`` of an image made ``factor`` (1 or more, whole or not) times coarser: pixel
     (y, x) is the mean of the source over the square from (y, x) * factor to (y + 1, x + 1) * factor, as far
     as the source reaches. ``read(a, b)`` gives the full-width source rows a to b; ``source_shape`` is the
     source's (height, width). Only the source rows these rows cover are read, so a large image can be made
-    coarser a strip at a time, and every strip comes out as if the whole image had been done at once."""
+    coarser a strip at a time, and every strip comes out as if the whole image had been done at once.
+
+    ``window``: (top, bottom, left, right) in source pixels, whole or not, when the image is of that part of
+    the source only: its pixel (0, 0) then starts at (top, left), and nothing outside the window counts."""
     source_height, source_width = int(source_shape[0]), int(source_shape[1])
     dtype = np.dtype(dtype)
     out = np.zeros((max(0, y1 - y0), max(0, width)), dtype)
     if out.size == 0 or source_height <= 0 or source_width <= 0:
         return out
-    row_edges = np.clip(np.arange(y0, y1 + 1, dtype=np.float64) * factor, 0, source_height)
+    top, bottom, left, right = (0.0, source_height, 0.0, source_width) if window is None else window
+    top, bottom = max(0.0, float(top)), min(float(source_height), float(bottom))
+    left, right = max(0.0, float(left)), min(float(source_width), float(right))
+    row_edges = np.clip(top + np.arange(y0, y1 + 1, dtype=np.float64) * factor, top, max(top, bottom))
     a, b = int(math.floor(row_edges[0])), int(math.ceil(row_edges[-1]))
     if b <= a:
         return out
-    col_edges = np.clip(np.arange(width + 1, dtype=np.float64) * factor, 0, source_width)
+    col_edges = np.clip(left + np.arange(width + 1, dtype=np.float64) * factor, left, max(left, right))
     averaged = _area_average(_area_average(read(a, b), col_edges, 1), row_edges - a, 0)
     if np.issubdtype(dtype, np.integer):
         info = np.iinfo(dtype)
         np.rint(averaged, out=averaged)
-        if dtype.itemsize <= 2:
-            np.clip(averaged, info.min, info.max, out=averaged)
-        else:
-            # A mean lies between the values it is of; only its rounding in floating point can pass the
-            # type's largest value, which floating point cannot hold exactly either.
-            averaged = np.minimum(averaged, float(np.nextafter(np.float64(info.max), 0)))
+        # A mean lies between the values it is of; only its rounding in floating point can pass the type's
+        # largest value. Where floating point holds that value exactly it is the limit; where it does not
+        # (64-bit integers), the largest it holds below it.
+        highest = averaged.dtype.type(info.max)
+        if int(highest) > info.max:
+            highest = np.nextafter(highest, averaged.dtype.type(0))
+        np.clip(averaged, info.min, highest, out=averaged)
     out[...] = averaged
     return out
 

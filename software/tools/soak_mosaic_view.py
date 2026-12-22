@@ -224,6 +224,7 @@ def _child(work_dir: str, seconds: float, seed: int) -> None:
     # tiles of a time point and the time points that were ended. The records are checked against this.
     ledger = {}
     slowest = {"action": "", "ms": 0.0}
+    limits = {}  # acquisition folder -> the size its overviews were planned to stay under
 
     def on_view_saved(target):
         counts["saved"] += 1
@@ -239,8 +240,12 @@ def _child(work_dir: str, seconds: float, seed: int) -> None:
                 size = os.path.getsize(os.path.join(target, name))
             except OSError:
                 continue
-            if size > widgets_mosaic.SAVE_OVERVIEW_MAX_BYTES + 1024**2:
-                note(f"{name} in {target} is {size / 1e6:.0f} MB: over the limit")
+            # Against what its acquisition planned for, when it said: the limit the pixel size was decided for.
+            limit = limits.get(os.path.normcase(os.path.dirname(os.path.dirname(os.path.abspath(target)))))
+            if limit is None:
+                limit = widgets_mosaic.SAVE_OVERVIEW_MAX_BYTES
+            if size > limit * 1.02 + 256 * 1024:
+                note(f"{name} in {target} is {size / 1e6:.1f} MB: over the limit of {limit / 1e6:.1f} MB")
 
     widget.signal_view_saved.connect(on_view_saved)
     stop = threading.Event()
@@ -432,7 +437,11 @@ def _child(work_dir: str, seconds: float, seed: int) -> None:
                 plate=(8, 12) if plate_scan else None,
                 well_extent_mm=(grid * fov_mm, grid * fov_mm),
             )
-            widget.ingest.submit_run_start(plan if rng.random() < 0.9 else None)
+            if rng.random() < 0.9:
+                limits[os.path.normcase(os.path.abspath(copies_dir))] = plan.max_bytes
+                widget.ingest.submit_run_start(plan)
+            else:
+                widget.ingest.submit_run_start(None)
             widget.ingest.submit_begin(
                 RunInfo(
                     entry_id=f"acquisition_{counts['acquisitions']}",

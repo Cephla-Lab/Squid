@@ -2287,3 +2287,80 @@ def test_an_acquisition_says_what_its_overview_will_cover(qtbot, confirm_exit_ye
 
     coords.clear()
     assert mpc._overview_plan(parameters) is None, "nothing planned: nothing to decide from"
+
+
+def test_an_acquisition_s_done_file_comes_after_those_of_its_time_points(
+    qtbot, confirm_exit_yes, monkeypatch, tmp_path
+):
+    """Another program may take an acquisition's folder away on seeing its .done: the folders in it have
+    theirs by then. While it runs, and when Squid closes."""
+    import os
+    import time
+    from concurrent.futures import Future
+    from types import SimpleNamespace
+
+    from control.core.mosaic_record import DoneFile, RunInfo
+    from squid.acquisition_history import entry_id_for
+
+    monkeypatch.setenv("SQUID_ACQUISITION_HISTORY_DIR", str(tmp_path / "history"))
+    monkeypatch.setattr(control._def, "SAVE_MOSAIC_RECORD", True)
+    scope = control.microscope.Microscope.build_from_global_config(True)
+    win = control.gui_hcs.HighContentScreeningGui(microscope=scope, is_simulation=True)
+    qtbot.add_widget(win)
+    mpc, ingest, recorder = win.multipointController, win.mosaicIngest, win.mosaicRecorder
+    mpc.mosaic_saver = None  # no view is saved here: the markers wait for the images and the record
+    folder = tmp_path / "data" / "run"
+    (folder / "0").mkdir(parents=True)
+
+    # A time point whose images are still being saved when the acquisition is over and its record closed.
+    ingest.submit_run_start()
+    ingest.submit_begin(RunInfo(entry_id=entry_id_for(str(folder)), folder=str(folder), target_pixel_size_um=2.0))
+    mpc._mosaic_recording = True
+    mpc._mosaic_save_target = str(folder)
+    images = Future()
+    assert mpc._take_timepoint_done_file_fn(0, str(folder / "0"), images) is True
+    mpc._signal_timepoint_finished_fn(0)
+    assert mpc._take_acquisition_done_file_fn(str(folder)) is True
+    mpc._signal_acquisition_finished_fn()
+    assert ingest.flush() and recorder.flush()
+    qtbot.wait(500)
+    assert not (folder / "0" / ".done").exists()
+    assert not (folder / ".done").exists(), "the acquisition's would be there before its time point's"
+    images.set_result(True)
+    qtbot.waitUntil(lambda: (folder / ".done").exists(), timeout=10000)
+    assert (folder / "0" / ".done").exists()
+    assert os.path.getmtime(folder / "0" / ".done") <= os.path.getmtime(folder / ".done")
+
+    # When Squid closes the markers still waiting are written at once: the time points' first, however long
+    # one takes, and none into a folder that a copy of the mosaic record is still being written into.
+    closing = tmp_path / "data" / "closing"
+    for name in ("0", "1"):
+        (closing / name).mkdir(parents=True)
+    order = []
+
+    def marker(path, delay=0.0):
+        done = DoneFile(str(path))
+        write = done._write
+
+        def slow(target):
+            time.sleep(delay)
+            write(target)
+            order.append(os.path.basename(str(path)))
+
+        done._write = slow
+        return done
+
+    parent, slow_child, copied_into = marker(closing), marker(closing / "0", 0.4), marker(closing / "1")
+    copied_into.claim()
+    with mpc._done_files_lock:
+        mpc._done_files = [parent, slow_child, copied_into]
+    mpc.write_done_files(timeout=5.0, spare_claimed=True)
+    assert order == ["0"] and not (closing / ".done").exists() and not (closing / "1" / ".done").exists()
+    with mpc._done_files_lock:
+        mpc._done_files = [parent, copied_into]
+    mpc.write_done_files(timeout=5.0)
+    assert order == ["0", "1", "closing"]
+
+    # An acquisition that skips saving keeps nothing: no view of its time points is saved either.
+    assert mpc._view_save_target(SimpleNamespace(skip_saving=True), "somewhere") is None
+    assert mpc._view_save_target(SimpleNamespace(skip_saving=False), "somewhere") == "somewhere"

@@ -209,7 +209,10 @@ class TestRecorder:
             assert recorder.tiles_written + recorder.tiles_without_pixels == 20 and recorder.tiles_without_pixels >= 16
             with MosaicRecord(local_record_path(history, "run_1")) as record:
                 (info,) = record.time_points()
-                assert info.status == PARTIAL and info.recorded + info.missing == 20 and info.missing >= 16
+                # The local copy, at the tiles' own pixel size here, still gets the pixels of a tile the
+                # detail does not, until twice the room for waiting tiles is taken.
+                assert info.status == PARTIAL and info.recorded + info.missing == 20
+                assert 10 <= info.missing < recorder.tiles_without_pixels
                 tiles = list(record.tiles(0))
                 assert len(tiles) == 20 and sum(t.image is None for t in tiles) == info.missing
         finally:
@@ -2086,3 +2089,22 @@ class TestDoneWaitsForTheImages:
         assert done.write(force=True) and done.written and (folder / ".done").exists()
         never.set_result(True)  # nothing more happens
         assert not done.write()
+
+
+class TestTheLocalCopyOfARun:
+    def test_it_starts_from_the_pixel_size_the_acquisition_started_with(self, history, acquisition, monkeypatch):
+        """Not from a setting read later, and not from a fixed 8 um."""
+        monkeypatch.setattr(mosaic_record, "LOCAL_COPY_PIXEL_SIZE_UM", None)
+        recorder = MosaicRecorder(history)
+        try:
+            recorder.begin(_info(acquisition, target_pixel_size_um=5.0, tiles_per_time_point=1))
+            assert recorder.add(_tile(0, 0))  # a tile of 2 um, as one that was handed in finer than the target
+            recorder.end_time_point(0)
+            recorder.end()
+            assert recorder.flush()
+            with MosaicRecord(local_record_path(history, "run_1")) as record:
+                assert record.meta.get("local_copy_pixel_size_um") == 5.0
+                (tile,) = list(record.tiles(0))
+                assert tile.pixel_size_um == 5.0
+        finally:
+            recorder.stop()

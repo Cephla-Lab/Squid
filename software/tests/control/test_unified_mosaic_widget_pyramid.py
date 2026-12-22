@@ -1549,3 +1549,46 @@ class TestWhatCanChangeWhileAnAcquisitionRuns:
             assert np.count_nonzero(widget.canvas_array("BF")) == tiles * TILE * TILE, mode
             on_screen = np.asarray(widget.viewer.layers["BF"].data[0])  # the finest level the layer holds
             assert np.count_nonzero(on_screen) == tiles * TILE * TILE, mode
+
+    def test_a_well_s_slot_that_starts_off_the_level_s_pixels_keeps_its_last_rows(self):
+        """A plate overview made from a coarser level of the pyramid: the slot of a well starts where it
+        starts, on a pixel of that level or not, and all of it is in the well's pixels."""
+        from control.core.mosaic_tile_store import TileStore
+
+        slot = 208
+        results = []
+        for origin in (0, 3):  # on a pixel of level 2 (4 x 4), and off one
+            store = TileStore(np.uint16)
+            tile = np.zeros((slot, slot), np.uint16)
+            tile[-1, :] = 4000  # the slot's last row, and nothing else
+            tile[:, -1] = 4000  # and its last column
+            store.write(origin, origin, tile)
+            layout = PlateLayout.build(1, 1, (slot, slot), [(0, 0, origin, origin)])
+            snapshot = {"resolution_um": 5.0, "layout": layout}
+            height, width, read, level, slot_shape = UnifiedMosaicWidget._overview_reader(snapshot, 20.5, 6)
+            assert level == 2 and slot_shape == (height, width) == (51, 51)
+            image = read(store.snapshot(), 0, height)
+            assert image[-1].min() > 0 and image[:, -1].min() > 0, f"the last row or column is lost at {origin}"
+            assert image[:-2, :-2].max() == 0
+            # And a slot that is evenly bright comes out evenly bright, up to the pixels on its edge, which
+            # the coarser level has mixed with what lies outside the slot.
+            store = TileStore(np.uint16)
+            store.write(origin, origin, np.full((slot, slot), 1000, np.uint16))
+            image = read(store.snapshot(), 0, height)
+            assert np.all(image[1:-1, 1:-1] == 1000) and image.min() >= 500  # a corner has 3 of 4 rows and columns
+            results.append(image)
+        np.testing.assert_array_equal(results[0][1:-1, 1:-1], results[1][1:-1, 1:-1])
+
+    def test_a_time_point_is_saved_though_the_viewer_no_longer_shows_it(self, widget, qtbot, tmp_path):
+        """Clear, pressed between the end of a time point and the save of it: the files are of the mosaic
+        as it was at that end."""
+        widget.updateTile(_update(_tile(1000), 10.0, 10.0))
+        widget._sync_display()
+        state = widget._state
+        run = self._run(widget, tmp_path)
+        widget._drop_layers()  # what Clear does to the viewer
+        assert not widget._image_layers()
+        with qtbot.waitSignal(widget.signal_view_saved, timeout=20000):
+            widget.save_for_timepoint(0, state=state)
+        saved = tifffile.imread(str(run / "0" / "mosaic_view" / "mosaic_mosaic_2um.ome.tiff")).squeeze()
+        assert saved.shape == (TILE, TILE) and np.all(saved == 1000)

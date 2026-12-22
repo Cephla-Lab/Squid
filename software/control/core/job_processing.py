@@ -896,10 +896,15 @@ class JobRunner(multiprocessing.Process):
         if pending is None:
             return True  # shut down
         dispatched = self._dispatched_count  # read before the pending count, never after
-        with pending.get_lock():
-            in_flight = pending.value
-        if dispatched - in_flight >= mark:
-            return True
+        lock = pending.get_lock()
+        # Not waited for without end: a runner's process that was killed holding it never lets go.
+        if lock.acquire(timeout=1.0):
+            try:
+                in_flight = pending.value
+            finally:
+                lock.release()
+            if dispatched - in_flight >= mark:
+                return True
         try:
             return self.exitcode is not None  # it ended (was killed) with jobs left: they will not run
         except Exception:

@@ -1129,6 +1129,8 @@ class UnifiedMosaicWidget(QWidget):
 
     # --- Save (downsampled view) ---
 
+    REMEMBERED_FOLDERS = 65536
+
     def set_acquisition_save_target(self, experiment_path: Optional[str]) -> None:
         """Called from gui_hcs at acquisition start with the run's output dir.
         Cleared (None) on acquisitions without a known path."""
@@ -1137,7 +1139,7 @@ class UnifiedMosaicWidget(QWidget):
             # How the acquisition's overviews are laid out is settled here, with the view that is shown as
             # it starts, and holds for all its time points: each layout has its own pixel size.
             self._run_layouts[self._folder_key(experiment_path)] = self.mode == DisplayMode.PLATE
-            while len(self._run_layouts) > 16:
+            while len(self._run_layouts) > self.REMEMBERED_FOLDERS:
                 del self._run_layouts[next(iter(self._run_layouts))]
 
     @staticmethod
@@ -1157,7 +1159,9 @@ class UnifiedMosaicWidget(QWidget):
             # on before the end of the time point gets here.
             with self._pending_saves_lock:
                 self._declined_saves[key] = True
-                while len(self._declined_saves) > 256:
+                # One goes when the end of its time point gets here, or is called off. The limit is for
+                # those whose end never comes, and far above what can be on its way at a time.
+                while len(self._declined_saves) > self.REMEMBERED_FOLDERS:
                     del self._declined_saves[next(iter(self._declined_saves))]
             return None
         with self._pending_saves_lock:
@@ -1255,7 +1259,9 @@ class UnifiedMosaicWidget(QWidget):
             if state is None:
                 self._catch_up()
                 state = self._state
-            if not self.layers_initialized or state is None:
+                if not self.layers_initialized:
+                    return
+            if state is None:
                 return
             if not save_dir:
                 self._log.warning("Per-timepoint save requested but no acquisition save dir is set; skipping.")
@@ -1343,10 +1349,15 @@ class UnifiedMosaicWidget(QWidget):
         if run_only and not state.run_channels:
             self._log.warning("Save skipped: the mosaic holds nothing of this acquisition.")
             return None
+        # By the layer, not its name: the user may have renamed it, and the file takes the new name.
+        named = [(self._channel_of(layer), layer.name) for layer in self._image_layers()]
+        if run_only:
+            # An acquisition's own files are of the mosaic as it was at ``state``. The viewer may have
+            # moved on (cleared, or not shown that far yet): a channel it has no layer for is still saved.
+            shown = {channel for channel, _name in named}
+            named += [(channel, channel) for channel in state.channels if channel not in shown]
         channels = []
-        for layer in self._image_layers():
-            # By the layer, not its name: the user may have renamed it, and the file takes the new name.
-            channel = self._channel_of(layer)
+        for channel, name in named:
             store = state.channels.get(channel)
             if store is None:
                 continue
@@ -1354,9 +1365,9 @@ class UnifiedMosaicWidget(QWidget):
                 continue  # a channel of an earlier acquisition: in the view, not in this one's files
             if store.trailing_shape:
                 # Defer RGB save support — see plan R7.
-                self._log.warning(f"Skipping RGB layer '{layer.name}' from save (not supported yet).")
+                self._log.warning(f"Skipping RGB layer '{name}' from save (not supported yet).")
                 continue
-            channels.append((layer.name, store))
+            channels.append((name, store))
         if not channels:
             self._log.warning("Save skipped: no monochrome image layers present.")
             return None
@@ -1439,10 +1450,14 @@ class UnifiedMosaicWidget(QWidget):
                     ya, yb = max(y0, well_row * out_h), min(y1, (well_row + 1) * out_h)
                     if ya >= yb:
                         continue
-                    # The well's slot at the level, from where it starts: as many pixels for every well,
-                    # the last of them part outside the slot when the slot does not divide by the level.
-                    rows, cols = -(-slot_h >> level), -(-slot_w >> level)
+                    # The well's slot at the level, exactly from where it starts to where it ends, which
+                    # need not be on a pixel of the level: every well gets as many pixels, and all of its
+                    # slot is in them.
+                    step = 1 << level
                     row, col = origin_row >> level, origin_col >> level
+                    rows = -(-(origin_row + slot_h) >> level) - row
+                    cols = -(-(origin_col + slot_w) >> level) - col
+                    top, left = origin_row / step - row, origin_col / step - col
                     out[ya - y0 : yb - y0, well_col * out_w : (well_col + 1) * out_w] = area_average_rows(
                         lambda a, b, row=row, col=col, cols=cols: source.read(level, row + a, row + b, col, col + cols),
                         (rows, cols),
@@ -1451,6 +1466,7 @@ class UnifiedMosaicWidget(QWidget):
                         yb - well_row * out_h,
                         out_w,
                         source.dtype,
+                        window=(top, top + slot_h / step, left, left + slot_w / step),
                     )
                 return out
 

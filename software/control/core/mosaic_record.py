@@ -78,9 +78,10 @@ def page_size_for(tile_bytes: int) -> int:
 FREE_SPACE_RESERVE_BYTES = 2 * 1024**3  # below this much free space no more pixels are written
 FREE_SPACE_CHECK_INTERVAL_S = 2.0
 
-# The local copy's pixel size, unless the recorder is given another: never finer than the mosaic's own, and
-# coarser when a time point of the acquisition, as planned, would take more than the limit below.
-LOCAL_COPY_PIXEL_SIZE_UM = 8.0
+# The local copy's pixel size, unless the recorder is given another. None: the mosaic's pixel size as the
+# acquisition started with it. Never finer than the tiles are, and coarser when a time point of the
+# acquisition, as planned, would take more than the limit below.
+LOCAL_COPY_PIXEL_SIZE_UM: Optional[float] = None
 LOCAL_COPY_MAX_BYTES_PER_TIME_POINT = 512 * 1024**2
 LOCAL_COPY_PIXEL_SIZE_STEP_UM = 0.5  # a pixel size made coarser for the limit is rounded up to this
 COMPRESSION_RATIO = 0.5  # camera images compress to about half
@@ -525,6 +526,11 @@ class DoneFile:
     def due(self) -> bool:
         """It should be written now: whoever is writing into the folder stops."""
         return self._due or self._released
+
+    @property
+    def claimed(self) -> bool:
+        """Somebody writes into the folder and will write the marker when through."""
+        return self._claimed
 
     def claim(self) -> None:
         """Said by whoever writes into the folder and will call :meth:`write` when through."""
@@ -1103,9 +1109,14 @@ class MosaicRecorder:
             else self.local_copy_pixel_size_um
         )
         limit = self.local_copy_max_bytes() if callable(self.local_copy_max_bytes) else self.local_copy_max_bytes
+        if wanted is None:
+            wanted = LOCAL_COPY_PIXEL_SIZE_UM
+        if wanted is None:
+            # The mosaic's pixel size as the acquisition started with it, whatever the setting is by now.
+            wanted = float(info.target_pixel_size_um or 0.0)
         plan = _Plan(
             info,
-            LOCAL_COPY_PIXEL_SIZE_UM if wanted is None else wanted,
+            wanted,
             LOCAL_COPY_MAX_BYTES_PER_TIME_POINT if limit is None else limit,
         )
         with self._lock:
@@ -1141,13 +1152,15 @@ class MosaicRecorder:
         # The disk is not keeping up. The detail gets the tile's place without its pixels; the local copy still
         # gets them, reduced here: they are small, and the disk keeps up with those.
         bare = replace(tile, image=None)
-        small = tile if far_behind else reduce_tile(tile, plan.decide(tile) if plan is not None else None)
-        if small is tile:
-            self._queue.put(bare)
+        if far_behind:
+            self._queue.put(bare)  # nor is the local copy keeping up: the tile's place only
             return True
+        # As the local copy keeps it: reduced, or the tile itself when the local copy is no coarser.
+        small = reduce_tile(tile, plan.decide(tile) if plan is not None else None)
         with self._lock:
             self._queued_bytes += small.image.nbytes
-            self.tiles_reduced_by_sender += 1
+            if small is not tile:
+                self.tiles_reduced_by_sender += 1
         self._queue.put(_Reduced(bare, small))
         return True
 

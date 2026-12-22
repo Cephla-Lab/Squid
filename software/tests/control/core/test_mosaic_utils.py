@@ -489,5 +489,30 @@ class TestAreaAverageRows:
         top = np.iinfo(dtype).max
         source = np.full((9, 9), top, dtype)
         out = area_average_rows(lambda a, b: source[a:b], source.shape, 1.5, 0, 6, 6, dtype)
-        assert out.dtype == dtype and out.min() > 0
-        assert np.all(out.astype(np.float64) >= float(top) * (1 - 1e-9))
+        assert out.dtype == dtype and np.all(out == top), "not one less"
+
+    def test_an_image_of_part_of_the_source_starts_and_ends_where_that_part_does(self):
+        """The part need not start on a source pixel: a pixel it has half of counts half."""
+        rng = np.random.default_rng(3)
+        fine = rng.integers(0, 4000, (64, 48)).astype(np.float64)
+        # The source is ``fine`` made 4 times coarser; the image is of fine rows 6 to 58 and columns 3 to 43.
+        source = fine.reshape(16, 4, 12, 4).mean(axis=(1, 3))
+        window = (6 / 4, 58 / 4, 3 / 4, 43 / 4)
+        out = area_average_rows(lambda a, b: source[a:b], source.shape, 1.3, 0, 10, 8, np.float64, window=window)
+        assert out.shape == (10, 8)
+        # Every pixel is a weighted mean of the source over its own square, from where the window starts.
+        expected = np.zeros((10, 8))
+        for y in range(10):
+            for x in range(8):
+                r0, r1 = min(window[1], window[0] + y * 1.3), min(window[1], window[0] + (y + 1) * 1.3)
+                c0, c1 = min(window[3], window[2] + x * 1.3), min(window[3], window[2] + (x + 1) * 1.3)
+                rows = np.clip(np.minimum(r1, np.arange(16) + 1) - np.maximum(r0, np.arange(16)), 0, 1)
+                cols = np.clip(np.minimum(c1, np.arange(12) + 1) - np.maximum(c0, np.arange(12)), 0, 1)
+                expected[y, x] = (rows[:, None] * cols[None, :] * source).sum() / (rows.sum() * cols.sum())
+        np.testing.assert_allclose(out, expected, rtol=1e-9)
+        # In strips it is the same image.
+        strips = [
+            area_average_rows(lambda a, b: source[a:b], source.shape, 1.3, y, y + 3, 8, np.float64, window=window)
+            for y in (0, 3, 6)
+        ]
+        np.testing.assert_allclose(np.concatenate(strips), out[:9], rtol=1e-12)
