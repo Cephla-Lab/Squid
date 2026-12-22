@@ -2,12 +2,14 @@
 screen and not the scanned area, and saving from the stores."""
 
 import os
+import platform
 import types
 
 import numpy as np
 import pytest
 import tifffile
 import yaml
+from vispy.gloo import gl
 
 import control._def
 import control.widgets_mosaic as widgets_mosaic
@@ -1174,6 +1176,22 @@ def shown(widget, qtbot):
     return widget
 
 
+def _skip_where_ubuntu_22_04_draws_in_software(widget):
+    """Plate View crashes the process (a segmentation fault in glDrawArrays) where Ubuntu 22.04 draws without a
+    graphics card, as on GitHub's runners; Ubuntu 24.04 does not crash there. The cause is not known. With a
+    graphics card the test runs on 22.04 too: a crash there is one that users would get."""
+    try:
+        system = platform.freedesktop_os_release()
+    except OSError:  # not Linux
+        return
+    if (system.get("ID"), system.get("VERSION_ID")) != ("ubuntu", "22.04"):
+        return
+    widget.viewer.window._qt_viewer.canvas._scene_canvas.set_current()
+    renderer = str(gl.glGetParameter(gl.GL_RENDERER))
+    if any(name in renderer.lower() for name in ("llvmpipe", "softpipe", "swrast")):
+        pytest.skip(f"Plate View crashes the software graphics of Ubuntu 22.04 ({renderer})")
+
+
 class TestOnScreen:
     def test_tiles_between_two_frames_cost_one_redraw(self, shown, qtbot, monkeypatch):
         widget = shown
@@ -1243,6 +1261,7 @@ class TestOnScreen:
     def test_switching_to_a_smaller_canvas_while_zoomed_into_a_far_corner(self, shown, qtbot):
         """The plate canvas is much smaller than the full view here, and the camera sits far outside it."""
         widget = shown
+        _skip_where_ubuntu_22_04_draws_in_software(widget)
         widget.setPlateLayout(_plate_init())
         _scan_wells(widget)
         widget.updateTile(_update(_tile(1500), 95.0, 65.0))  # a far tile: Full View is about 43 000 px wide
