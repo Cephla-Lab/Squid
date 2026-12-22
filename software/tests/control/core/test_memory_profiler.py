@@ -253,8 +253,8 @@ class TestLinuxSamplingDoesNotReadSmaps:
 
 
 class TestWindowsSamplingDoesNotWalkTheWorkingSet:
-    """psutil's memory_full_info() walks every page of the process with the GIL held (130 ms a call at 8 GB):
-    sampled five times a second it slowed acquisitions as the process grew."""
+    """psutil's memory_full_info() walks every working-set page with the GIL held (130 ms a call at 8 GB):
+    sampled every 200 ms it slowed acquisitions as the process grew."""
 
     def test_the_footprint_comes_from_the_process_s_counters(self):
         from control.core import memory_profiler

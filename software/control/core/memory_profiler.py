@@ -191,7 +191,8 @@ def get_memory_footprint_mb(pid: int) -> float:
     read /proc/[pid]/smaps or smaps_rollup (PSS): those walk every resident page under the process's mmap lock,
     which costs ~12 ms per GB resident and stalls every thread of the process that maps memory or page-faults
     meanwhile. statm reads the kernel's page counters and costs microseconds at any size. On Windows it must
-    not call psutil's memory_full_info() for the same reason: see _get_windows_private_mb.
+    not call psutil's memory_full_info(), which holds the GIL longer the more memory the process has: see
+    _get_windows_private_mb.
 
     Args:
         pid: Process ID
@@ -257,7 +258,7 @@ def _get_windows_private_mb(pid: int) -> float:
 
     Not memory_full_info(): for its one extra value (USS) psutil walks every page of the process's working
     set without releasing the GIL. Measured at 130 ms a call for a process of 8 GB, during which no other
-    thread of Squid runs; called five times a second, that slowed an acquisition more and more as the
+    thread that needs the GIL runs; sampled every 200 ms, that slowed an acquisition more and more as the
     process grew. memory_info() reads the same private bytes from the process's counters.
     """
     try:
