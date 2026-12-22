@@ -152,15 +152,13 @@ def check_ram_available_with_error_dialog(
     multi_point_controller: MultiPointController,
     logger: logging.Logger,
     factor_of_safety: float = 1.15,
-    performance_mode: bool = False,
 ) -> bool:
-    """Check if enough RAM is available for mosaic view."""
-    import psutil
+    """Check if enough RAM is available for mosaic view.
 
-    # Skip check if performance mode is enabled (mosaic view is disabled)
-    if performance_mode:
-        logger.info("Performance mode enabled, skipping RAM check for mosaic view")
-        return True
+    In Performance Mode too: that keeps the mosaic from being drawn during the acquisition, but it is still
+    built in memory, and shown when the acquisition ends.
+    """
+    import psutil
 
     ram_required = factor_of_safety * multi_point_controller.get_estimated_mosaic_ram_bytes()
     available_ram = psutil.virtual_memory().available
@@ -173,7 +171,9 @@ def check_ram_available_with_error_dialog(
         error_message = (
             f"This acquisition's mosaic view will require approximately {mb_required:,} MB RAM, "
             f"but only {mb_available:,} MB is currently available.\n\n"
-            f"Consider enabling Performance Mode to disable mosaic view during acquisition."
+            "Use a larger Target Pixel Size for the mosaic (Settings > Preferences > Views), or scan fewer "
+            "fields of view. Performance Mode does not lower this: the mosaic is still built during the "
+            "acquisition, and shown when it ends."
         )
         logger.error(error_message)
         error_dialog(error_message, title="Not Enough RAM")
@@ -8309,9 +8309,7 @@ class FlexibleMultiPointWidget(AcquisitionYAMLDropMixin, _ApplyChannelOffsetMixi
                 self.btn_startAcquisition.setChecked(False)
                 return
 
-            if not check_ram_available_with_error_dialog(
-                self.multipointController, self._log, performance_mode=self.performance_mode
-            ):
+            if not check_ram_available_with_error_dialog(self.multipointController, self._log):
                 self._log.error("Failed to start acquisition.  Not enough RAM available.")
                 self.btn_startAcquisition.setChecked(False)
                 return
@@ -10694,9 +10692,7 @@ class WellplateMultiPointWidget(
                 self._log.error("Failed to start acquisition.  Not enough disk space available.")
                 return
 
-            if not check_ram_available_with_error_dialog(
-                self.multipointController, self._log, performance_mode=self.performance_mode
-            ):
+            if not check_ram_available_with_error_dialog(self.multipointController, self._log):
                 self.btn_startAcquisition.setChecked(False)
                 self._log.error("Failed to start acquisition.  Not enough RAM available.")
                 return
