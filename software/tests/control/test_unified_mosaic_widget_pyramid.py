@@ -580,6 +580,39 @@ class TestDoubleClick:
         def world_to_data(self, position):
             return self._coords
 
+    @pytest.mark.parametrize("mode", [DisplayMode.MOSAIC, DisplayMode.PLATE])
+    def test_a_double_click_moves_the_stage_and_does_not_zoom(self, widget, mode):
+        """napari zooms in on a double click by itself; in the Full View and the Plate View it only moves
+        the stage. Also where there is nothing to move to, and with Alt held (napari's zoom out)."""
+        from napari.utils.interactions import mouse_double_click_callbacks
+
+        widget.mode = DisplayMode.PLATE
+        widget.setPlateLayout(_plate_init())
+        _scan_wells(widget)
+        widget._set_mode(mode)
+        widget._sync_display()
+        clicks, well_clicks = [], []
+        widget.signal_coordinates_clicked.connect(lambda x, y: clicks.append((x, y)))
+        if hasattr(widget, "signal_well_fov_clicked"):
+            widget.signal_well_fov_clicked.connect(lambda *args: well_clicks.append(args))
+        layer = widget.viewer.layers["BF"]
+        widget.viewer.layers.selection.active = layer
+        assert layer.mode == "pan_zoom"
+        zoom, center = widget.viewer.camera.zoom, tuple(widget.viewer.camera.center)
+        # In the first tile of A1, and far outside the canvas.
+        if mode == DisplayMode.MOSAIC:
+            bounds, origin = widget._data_bounds(), widget._layout.origin
+            inside = layer.data_to_world((bounds[0] + 20 - origin[0], bounds[2] + 20 - origin[1]))
+        else:
+            inside = layer.data_to_world((30, 30))
+        for position, modifiers in ((inside, []), (inside, ["Alt"]), ((-1e6, -1e6), [])):
+            event = types.SimpleNamespace(position=tuple(position), modifiers=modifiers, handled=False)
+            # As napari hands a double click on: to the viewer's callbacks, then to the layer's.
+            mouse_double_click_callbacks(widget.viewer, event)
+            mouse_double_click_callbacks(layer, event)
+        assert widget.viewer.camera.zoom == zoom and tuple(widget.viewer.camera.center) == center
+        assert len(clicks) + len(well_clicks) == 2, "the two double clicks on the image moved the stage"
+
     def test_full_view_gives_the_stage_position_and_ignores_the_padding(self, widget):
         widget.updateTile(_update(_tile(100), 10.0, 10.0))
         widget.updateTile(_update(_tile(100), 12.05, 11.03))  # an odd size: the canvas is padded to an even one

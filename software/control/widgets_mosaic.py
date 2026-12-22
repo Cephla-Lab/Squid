@@ -316,6 +316,13 @@ class UnifiedMosaicWidget(QWidget):
         self._clamping_zoom = False
 
         self.viewer = napari.Viewer(show=False)
+        # A double click moves the stage to the place clicked (_on_double_click), in the Full View and in
+        # the Plate View, and does nothing else: napari's own zoom on a double click is taken out.
+        self.viewer.mouse_double_click_callbacks[:] = [
+            callback
+            for callback in self.viewer.mouse_double_click_callbacks
+            if getattr(callback, "__name__", "") != "double_click_to_zoom"
+        ]
         if sys.platform == "darwin":
             self.viewer.window.main_menu.setNativeMenuBar(False)
         self.viewer.window.main_menu.hide()
