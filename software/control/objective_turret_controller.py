@@ -6,6 +6,8 @@ the public API for CI and offline development.
 
 from __future__ import annotations
 
+import functools
+import threading
 import time
 from typing import Optional, Tuple
 
@@ -293,6 +295,31 @@ def find_port(serial_number: str) -> str:
     return matches[0]
 
 
+class TurretBusyError(RuntimeError):
+    """A homing, reset or objective change is already running on another thread."""
+
+
+def _exclusive(method):
+    """One turret operation at a time. An objective change runs on a worker thread while the GUI
+    stays live, so Utils > Reset Objective Turret (or another caller) can arrive mid-rotation:
+    two operations would interleave their drive commands (mode, target, enable) and both move Z.
+    The second caller is refused rather than queued, since what it would do next depends on how
+    the first ended. Re-entrant, because reset() calls home() and move_to_objective()."""
+
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        if not self._busy.acquire(blocking=False):
+            raise TurretBusyError(
+                "The objective turret is busy (homing, resetting or changing objective): try again when it has finished"
+            )
+        try:
+            return method(self, *args, **kwargs)
+        finally:
+            self._busy.release()
+
+    return wrapper
+
+
 class ObjectiveTurret4PosControllerSimulation:
     """In-memory stand-in for ObjectiveTurret4PosController.
 
@@ -318,17 +345,20 @@ class ObjectiveTurret4PosControllerSimulation:
         from control._def import OBJECTIVE_TURRET_POSITIONS
 
         self._is_open = True
+        self._busy = threading.RLock()
         self._current_objective: Optional[str] = None
         self._positions = dict(positions) if positions is not None else dict(OBJECTIVE_TURRET_POSITIONS)
         self._stage = stage
         logger.info("Simulated turret opened (sn=%s)", serial_number)
 
+    @_exclusive
     def home(self, timeout_s: float = DEFAULT_HOME_TIMEOUT_S) -> None:
         self._require_open()
         self._retract_z_if_possible()  # a turret only homes with Z retracted; Z stays there (see the real twin)
         self._current_objective = None
         logger.info("Simulated turret homed")
 
+    @_exclusive
     def reset(self, objective_name: Optional[str] = None, timeout_s: float = DEFAULT_HOME_TIMEOUT_S) -> None:
         """Mirror of the real twin's reset: clear, enable, home, rotate back, restore Z last."""
         self._require_open()
@@ -345,6 +375,7 @@ class ObjectiveTurret4PosControllerSimulation:
         self._require_open()
         logger.info("Simulated turret enabled")
 
+    @_exclusive
     def move_to_objective(
         self, objective_name: str, timeout_s: float = DEFAULT_MOVE_TIMEOUT_S, restore_z: bool = True
     ) -> None:
@@ -481,6 +512,7 @@ class ObjectiveTurret4PosController:
         self._di_invert = di_inv
         self._stage = stage
         self._current_objective: Optional[str] = None
+        self._busy = threading.RLock()
         self._is_open = False
 
         port = find_port(serial_number)
@@ -537,6 +569,7 @@ class ObjectiveTurret4PosController:
             self._modbus.disconnect()
             raise
 
+    @_exclusive
     def home(self, timeout_s: float = DEFAULT_HOME_TIMEOUT_S) -> None:
         """Software homing, ported from SingleMotor HomeSearch.start_homing.
 
@@ -612,6 +645,7 @@ class ObjectiveTurret4PosController:
         self._current_objective = None
         logger.info("Homed at sensor edge (repeatability +/-%d pulses)", HOMING_FINE_STEP)
 
+    @_exclusive
     def reset(self, objective_name: Optional[str] = None, timeout_s: float = DEFAULT_HOME_TIMEOUT_S) -> None:
         """The operator's reset (GUI Utils -> Reset Objective Turret): clear a fault, re-enable,
         re-home so the position tracker matches the physical slot, rotate back to
@@ -633,6 +667,7 @@ class ObjectiveTurret4PosController:
         self._write_control(CW_STARTUP)
         self._write_control(CW_ENABLE)
 
+    @_exclusive
     def move_to_objective(
         self, objective_name: str, timeout_s: float = DEFAULT_MOVE_TIMEOUT_S, restore_z: bool = True
     ) -> None:
@@ -641,13 +676,26 @@ class ObjectiveTurret4PosController:
             self._current_objective = objective_name
             return
 
+        # An unknown name fails here, before Z moves or the selection clears: nothing has turned.
+        _resolve_position(objective_name, self._positions)
         captured_z = self._retract_z_if_possible()
+        # Until the rotation ends the slot is unknown: a failed rotation must not leave the old
+        # objective as current (selecting it again would return without moving).
+        self._current_objective = None
         try:
             self._rotate_to(objective_name, timeout_s)
-            self._current_objective = objective_name
-        finally:
-            if restore_z:
-                self._restore_z_if_captured(captured_z)
+        except Exception:
+            # The turret may stand between slots, or with another objective under the axis: Z
+            # does not go back to the focus height. The next successful change or reset moves Z
+            # from where it is now, so the height is logged for the operator.
+            if restore_z and captured_z is not None:
+                logger.warning(
+                    "Rotation to %s failed: Z stays retracted (it was at %.4f mm)", objective_name, captured_z
+                )
+            raise
+        self._current_objective = objective_name
+        if restore_z:
+            self._restore_z_if_captured(captured_z)
 
     def clear_alarm(self) -> None:
         clear_drive_alarm(self._modbus, self._slave_id)
