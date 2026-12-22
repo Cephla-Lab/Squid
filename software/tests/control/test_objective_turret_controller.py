@@ -1010,15 +1010,20 @@ def test_home_raises_when_the_search_exceeds_one_revolution(monkeypatch, step):
     controller.close()
 
 
-def test_home_raises_when_the_drive_did_not_reach_the_switch_reference(monkeypatch):
-    # The drive re-bases its counter at the switch (62-63 pulses at the stop on the bench);
-    # an idle drive still at a slot position did not run its homing and must not be zeroed.
-    controller, fake = _make_real_controller(monkeypatch)
+@pytest.mark.parametrize("inverted", [False, True], ids=["method-21", "method-19"])
+@pytest.mark.parametrize("position", [6050, 1713, -2754], ids=["slot-3", "ran-back-1713", "ran-back-6046"])
+def test_home_raises_when_the_drive_did_not_stop_at_the_switch_reference(monkeypatch, inverted, position):
+    # The drive re-bases its counter at the switch and stops there (62-63 pulses on the bench with
+    # method 21, 0 with method 19). An idle drive still at a slot position did not run its homing,
+    # and one that ran back by a counter mismatch (1713, field 2026-12-21) is not at the switch:
+    # neither may be zeroed, nor moved "back" to a reference it never set.
+    controller, fake = _make_real_controller(monkeypatch, direction_inverted=inverted)
     fake.homes = False
-    fake._position = 6050  # slot 3 on the bench unit
+    fake._position = position
     with pytest.raises(RuntimeError, match="switch reference"):
         controller.home()
     assert (REG_SET_ZERO, SET_ZERO_MAGIC) not in fake.writes
+    assert fake.target_position_writes() == []
     assert fake.control_word_writes()[-1] == CW_DISABLE
     controller.close()
 
@@ -1028,6 +1033,83 @@ def test_home_accepts_the_bench_edge_counter(monkeypatch):
     fake.edge_counter = 63
     controller.home()
     assert (REG_SET_ZERO, SET_ZERO_MAGIC) in fake.writes
+    controller.close()
+
+
+def test_zero_return_is_off_only_for_the_mirror_method():
+    # Method 19 with zero return on runs back toward the start after the re-base (field traces
+    # 2026-12-21), so inverted machines home with it off; method 21 keeps the bench-verified return.
+    rows = {
+        inverted: {
+            addr: expected
+            for (addr, expected, _l, _k) in otc.homing_params(direction_inverted=inverted, di_invert=False)
+        }
+        for inverted in (False, True)
+    }
+    assert rows[False][REG_ZERO_RETURN] == ZERO_RETURN_ENABLED
+    assert rows[True][REG_ZERO_RETURN] == otc.ZERO_RETURN_DISABLED
+    assert rows[True][REG_HOMING_METHOD] == otc.HOMING_METHOD_SEARCH_POSITIVE
+
+
+def test_home_does_not_move_after_a_method_21_homing(monkeypatch):
+    # Method 21's zero return ends on the edge (+63 on the bench): zero there, no extra move.
+    controller, fake = _make_real_controller(monkeypatch, direction_inverted=False)
+    fake.edge_counter = 63
+    controller.home()
+    assert fake.target_position_writes() == []
+    assert (REG_SET_ZERO, SET_ZERO_MAGIC) in fake.writes
+    controller.close()
+
+
+def test_inverted_home_homes_twice_the_second_time_from_a_standoff(monkeypatch):
+    # Method 19 re-bases on the near side of the switch window, about 60 pulses from the reference,
+    # when the homing starts inside the window or just before it (counter traces 2026-12-21). So
+    # the first pass only finds the switch; the turret then backs off and the second pass arrives
+    # at full speed. Zero return off: both passes stop on the re-base point (counter 0), and the
+    # counter is zeroed once, after the second.
+    controller, fake = _make_real_controller(monkeypatch, direction_inverted=True)
+    fake.edge_counter = 0
+    controller.home()
+    standoff = otc.HOMING_APPROACH_STANDOFF_PULSES
+    assert fake.target_position_writes() == [-standoff]  # physical = -logical on an inverted machine
+    homing_starts = [i for i, w in enumerate(fake.writes) if w == (REG_RUN_MODE, MODE_HOMING)]
+    i_standoff = fake.writes.index((REG_TARGET_POSITION, -standoff))
+    assert len(homing_starts) == 2 and homing_starts[0] < i_standoff < homing_starts[1]
+    assert fake.writes.count((REG_SET_ZERO, SET_ZERO_MAGIC)) == 1
+    assert fake.writes.index((REG_SET_ZERO, SET_ZERO_MAGIC)) > homing_starts[1]
+    controller.close()
+
+
+def test_the_standoff_lets_the_second_pass_reach_full_speed():
+    # 180 pulses of acceleration (2400^2 / (2 x 16000)) after a first pass that can be 60 off.
+    accel_pulses = (otc.HOMING_SEARCH_SPEED * 16) ** 2 / (2 * otc.HOMING_ACCEL * 16)
+    assert otc.HOMING_APPROACH_STANDOFF_PULSES >= 3 * (accel_pulses + 60)
+    assert otc.HOMING_APPROACH_STANDOFF_PULSES < otc.PULSES_PER_SLOT
+
+
+def test_method_21_homes_once(monkeypatch):
+    controller, fake = _make_real_controller(monkeypatch, direction_inverted=False)
+    controller.home()
+    assert fake.writes.count((REG_RUN_MODE, MODE_HOMING)) == 1
+    controller.close()
+
+
+@pytest.mark.parametrize(
+    "stop, rebase",
+    [(129, 0), (372, 0), (8848, 8800), (-269, 0)],
+    ids=["ran-back-129", "ran-back-372", "wrapped", "short-of-the-rebase"],
+)
+def test_inverted_home_moves_back_to_the_rebase_point_before_zeroing(monkeypatch, stop, rebase):
+    # A method-19 drive that stopped a little off the re-base point (it ran back by a small counter
+    # mismatch: zero return on, field 2026-12-21) must not be zeroed where it stopped: move to the
+    # re-base point (the nearest whole revolution of the counter), then SET_ZERO. The first target
+    # is the standoff for the second pass, taken from the first pass's re-base point.
+    controller, fake = _make_real_controller(monkeypatch, direction_inverted=True)
+    fake.edge_counter = -stop  # the fake reports the physical counter; inverted means logical = -physical
+    controller.home()
+    assert fake.target_position_writes() == [-(rebase + otc.HOMING_APPROACH_STANDOFF_PULSES), -rebase]
+    i_target = len(fake.writes) - 1 - fake.writes[::-1].index((REG_TARGET_POSITION, -rebase))
+    assert fake.writes.index((REG_SET_ZERO, SET_ZERO_MAGIC)) > i_target
     controller.close()
 
 

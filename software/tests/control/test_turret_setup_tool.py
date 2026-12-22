@@ -173,4 +173,5 @@ def test_setup_params_follow_the_machine_ini_flags(monkeypatch):
     monkeypatch.setattr(control._def, "OBJECTIVE_TURRET_DI_INVERT", True)
     rows = {addr: expected for (addr, expected, _l, _k) in tool.setup_params()}
     assert rows[REG_HOMING_METHOD] == HOMING_METHOD_SEARCH_POSITIVE
+    assert rows[REG_ZERO_RETURN] == 0  # method 19 homes with zero return off
     assert rows[REG_DI_POLARITY] == 0x0001
