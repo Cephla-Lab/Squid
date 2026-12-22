@@ -8,7 +8,6 @@ import numpy as np
 import pytest
 import tifffile
 import yaml
-from vispy.gloo import gl
 
 import control._def
 import control.widgets_mosaic as widgets_mosaic
@@ -76,6 +75,11 @@ def _plate_init(well_ids=("A1", "B3"), slot_mm=(0.4, 0.4), fov_grid=(2, 2), orig
         well_slot_size_mm=slot_mm,
         well_origins_mm=origins,
     )
+
+
+def _boundaries_shown(w):
+    layers = w.viewer.layers
+    return PLATE_BOUNDARIES_LAYER in layers and layers[PLATE_BOUNDARIES_LAYER].visible
 
 
 def _scan_wells(w, channel="BF", scale=1, shift_mm=0.0):
@@ -148,16 +152,66 @@ class TestOnePixelGridForBothViews:
         np.testing.assert_array_equal(full[-200:, -200:], plate[SLOT + 5 : SLOT + 205, 2 * SLOT + 5 : 2 * SLOT + 205])
         assert np.count_nonzero(full) == np.count_nonzero(plate)
         assert isinstance(widget._layout, FullLayout)
-        assert PLATE_BOUNDARIES_LAYER not in widget.viewer.layers
+        assert not _boundaries_shown(widget)
 
         widget._switch_mode(DisplayMode.PLATE)
         widget._sync_display()
         np.testing.assert_array_equal(widget.canvas_array("BF"), plate)
         assert isinstance(widget._layout, PlateLayout)
-        assert PLATE_BOUNDARIES_LAYER in widget.viewer.layers
+        assert _boundaries_shown(widget)
 
         assert asked == [] and cleared == []  # nothing is lost, so nothing to confirm
         assert modes == [DisplayMode.MOSAIC, DisplayMode.PLATE]
+
+    def test_leaving_plate_view_keeps_the_layer_of_the_well_boundaries(self, widget):
+        """Deleting it crashes the process at the next draw with the software graphics of Ubuntu 22.04."""
+        widget.mode = DisplayMode.PLATE
+        widget.setPlateLayout(_plate_init())
+        _scan_wells(widget)
+        widget._sync_display()
+        layer = widget.viewer.layers[PLATE_BOUNDARIES_LAYER]
+        lines, colors, widths = [np.array(line) for line in layer.data], np.array(layer.edge_color), layer.edge_width
+        assert len(lines) == (2 + 1) + (3 + 1)  # 2 rows, 3 columns
+
+        for _ in range(2):
+            widget._switch_mode(DisplayMode.MOSAIC)
+            widget._sync_display()
+            assert widget.viewer.layers[PLATE_BOUNDARIES_LAYER] is layer and not layer.visible
+            widget._switch_mode(DisplayMode.PLATE)
+            widget._sync_display()
+            assert widget.viewer.layers[PLATE_BOUNDARIES_LAYER] is layer and layer.visible
+            np.testing.assert_array_equal(np.array(layer.data), np.array(lines))
+            np.testing.assert_array_equal(layer.edge_color, colors)
+            assert layer.edge_width == widths
+
+    def test_a_new_plate_gets_its_own_well_boundaries(self, widget):
+        widget.mode = DisplayMode.PLATE
+        widget.setPlateLayout(_plate_init())
+        _scan_wells(widget)
+        widget._sync_display()
+        layer = widget.viewer.layers[PLATE_BOUNDARIES_LAYER]
+        before = np.array(layer.data).max()
+        widget.setPlateLayout(_plate_init(slot_mm=(0.6, 0.6)))
+        _scan_wells(widget)
+        widget._sync_display()
+        layer = widget.viewer.layers[PLATE_BOUNDARIES_LAYER]
+        assert layer.visible and len(layer.data) == (2 + 1) + (3 + 1)
+        assert np.array(layer.data).max() == 3 * widget.well_slot_shape[1] > before
+
+    @pytest.mark.parametrize("hidden_by_the_user", [False, True])
+    def test_full_view_is_fitted_to_the_scan_and_not_to_the_boundaries(self, widget, hidden_by_the_user):
+        """One field of view on a plate: the plate canvas is several times wider than Full View."""
+        widget.mode = DisplayMode.PLATE
+        widget.setPlateLayout(_plate_init())
+        widget.updateTile(_update(_tile(1000), 10.1, 10.1, well_id="A1", well_row=0, well_col=0))
+        widget._sync_display()
+        plate_zoom = widget.viewer.camera.zoom
+        widget.viewer.layers[PLATE_BOUNDARIES_LAYER].visible = not hidden_by_the_user
+        widget._switch_mode(DisplayMode.MOSAIC)
+        widget._sync_display()
+        (top, left), (bottom, right) = widget.viewer.layers["BF"].extent.world
+        assert widget.viewer.camera.center[-2:] == pytest.approx(((top + bottom) / 2, (left + right) / 2), abs=2.0)
+        assert widget.viewer.camera.zoom > 1.5 * plate_zoom
 
     def test_tiles_received_in_full_view_show_in_plate_view(self, widget):
         widget.setPlateLayout(_plate_init())
@@ -1256,44 +1310,18 @@ class TestOnScreen:
         widget.plate_view_button.click()
         qtbot.wait(300)
         assert widget.mode == DisplayMode.PLATE and isinstance(widget._layout, PlateLayout)
-        shot = widget.viewer.screenshot(canvas_only=True, flash=False)[..., :3]
-        assert (shot.max(axis=2) > 20).mean() > 0.05  # the plate, fitted to the view
+        plate = widget.viewer.screenshot(canvas_only=True, flash=False)[..., :3]
+        assert (plate.max(axis=2) > 20).mean() > 0.05  # the plate, fitted to the view
 
         widget.full_view_button.click()
         qtbot.wait(300)
         shot = widget.viewer.screenshot(canvas_only=True, flash=False)[..., :3]
         assert isinstance(widget._layout, FullLayout) and shot.max() > 20
 
-    def test_nothing_is_drawn_from_the_buffers_of_a_removed_layer(self, shown, qtbot):
-        """Leaving Plate View removes the well boundaries, and OpenGL frees their buffers. A vertex attribute that is
-        still switched on for one of those is read by some drivers, and crashes the process."""
-        widget = shown
-        widget.setPlateLayout(_plate_init())
-        _scan_wells(widget)
-        qtbot.wait(200)
         widget.plate_view_button.click()
         qtbot.wait(300)
-        widget.viewer.screenshot(canvas_only=True, flash=False)
-        assert PLATE_BOUNDARIES_LAYER in widget.viewer.layers
-
-        left_on = []
-        canvas = widget.viewer.window._qt_viewer.canvas._scene_canvas
-        draw_visual = canvas.draw_visual
-
-        def draw_and_look(visual, *args, **kwargs):
-            draw_visual(visual, *args, **kwargs)
-            for index in range(gl.glGetParameter(gl.GL_MAX_VERTEX_ATTRIBS)):
-                if gl.glGetVertexAttrib(index, gl.GL_VERTEX_ATTRIB_ARRAY_ENABLED):
-                    buffer = int(gl.glGetVertexAttrib(index, gl.GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING))
-                    left_on.append((index, bool(buffer) and bool(gl.glIsBuffer(buffer))))
-
-        canvas.draw_visual = draw_and_look
-        widget.full_view_button.click()
-        qtbot.wait(300)
-        canvas.draw_visual = draw_visual
-        assert PLATE_BOUNDARIES_LAYER not in widget.viewer.layers
-        assert left_on, "nothing was drawn"
-        assert [index for index, its_buffer_exists in left_on if not its_buffer_exists] == []
+        again = widget.viewer.screenshot(canvas_only=True, flash=False)[..., :3]
+        np.testing.assert_array_equal(again, plate)  # the well boundaries too
 
     def test_tiles_that_arrive_while_hidden_show_when_the_tab_comes_back(self, shown, qtbot):
         widget = shown

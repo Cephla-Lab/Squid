@@ -39,7 +39,6 @@ from qtpy.QtWidgets import (
 import napari
 from napari.utils import Colormap
 from napari.utils.colormaps import AVAILABLE_COLORMAPS
-from vispy.gloo import gl
 
 import control._def
 from control._def import CHANNEL_COLORS_MAP, FILE_ID_PADDING
@@ -321,9 +320,7 @@ class UnifiedMosaicWidget(QWidget):
             self.viewer.window.main_menu.setNativeMenuBar(False)
         self.viewer.window.main_menu.hide()
 
-        canvas = self.viewer.window._qt_viewer.canvas
-        canvas._scene_canvas.events.draw.connect(self._switch_off_vertex_attributes, position="first")
-        canvas_widget = canvas.native
+        canvas_widget = self.viewer.window._qt_viewer.canvas.native
         canvas_widget.wheelEvent = self._custom_wheel_event
         self.viewer.camera.events.zoom.connect(self._on_zoom_changed)
 
@@ -499,15 +496,6 @@ class UnifiedMosaicWidget(QWidget):
             # viewer would go on fitting the view to the old canvas.
             layer._clear_extent()
 
-    @staticmethod
-    def _switch_off_vertex_attributes(_event):
-        """At the start of each frame. vispy switches on the vertex attributes a visual needs and leaves them on. When
-        a layer is removed (the well boundaries, on leaving Plate View), its buffers are freed and the attributes
-        that only it used stay on without one: the next draw crashed the process on Ubuntu 22.04. vispy switches
-        on what it needs again before each draw."""
-        for index in range(gl.glGetParameter(gl.GL_MAX_VERTEX_ATTRIBS)):
-            gl.glDisableVertexAttribArray(index)
-
     def _schedule_display(self):
         """Ask for a redraw. Hidden, nothing is scheduled: showEvent redraws."""
         if self.isVisible() and not self._display_timer.isActive():
@@ -541,8 +529,8 @@ class UnifiedMosaicWidget(QWidget):
 
         if isinstance(self._layout, PlateLayout) and self._image_layers():
             self._draw_plate_boundaries()
-        elif PLATE_BOUNDARIES_LAYER in self.viewer.layers:
-            self.viewer.layers.remove(self.viewer.layers[PLATE_BOUNDARIES_LAYER])
+        else:
+            self._take_away_plate_boundaries()
 
         if self._pending_view_reset:
             self._pending_view_reset = False
@@ -806,8 +794,7 @@ class UnifiedMosaicWidget(QWidget):
         if state.plate_epoch != self._plate_epoch:
             self._plate_epoch = state.plate_epoch
             # Boundaries depend on slot dims — drop so they get redrawn with the next redraw.
-            if PLATE_BOUNDARIES_LAYER in self.viewer.layers:
-                self.viewer.layers.remove(self.viewer.layers[PLATE_BOUNDARIES_LAYER])
+            self._take_away_plate_boundaries()
             if self.mode == DisplayMode.PLATE:
                 self._pending_view_reset = True
         if state.data_epoch != self._data_epoch:
@@ -1060,13 +1047,29 @@ class UnifiedMosaicWidget(QWidget):
 
     # --- Plate grid lines ---
 
+    def _plate_boundaries(self):
+        """The layer of the well boundary lines, or None."""
+        layers = self.viewer.layers
+        return layers[PLATE_BOUNDARIES_LAYER] if PLATE_BOUNDARIES_LAYER in layers else None
+
+    def _take_away_plate_boundaries(self):
+        """Empty and hide the layer of the lines, and keep it: deleting it crashes the process at the next draw with
+        the software graphics of Ubuntu 22.04 (Mesa 23.2.1; 25.0.7 does not crash). Hiding it is not enough:
+        napari fits the view to hidden layers too."""
+        boundaries = self._plate_boundaries()
+        if boundaries is not None and len(boundaries.data):
+            boundaries.data = []
+            boundaries.visible = False
+            boundaries._clear_extent()  # as in _set_layer_levels: a hidden layer keeps its old extent
+
     def _draw_plate_boundaries(self):
         """Draw grid lines at well boundaries (plate mode only). Drawn once."""
         if self.num_rows == 0 or self.num_cols == 0:
             return
         if self.well_slot_shape[0] == 0 or self.well_slot_shape[1] == 0:
             return
-        if PLATE_BOUNDARIES_LAYER in self.viewer.layers:
+        boundaries = self._plate_boundaries()
+        if boundaries is not None and len(boundaries.data):
             return
 
         lines = []
@@ -1083,18 +1086,19 @@ class UnifiedMosaicWidget(QWidget):
 
         if not lines:
             return
+        style = dict(edge_color="white", edge_width=2)
         # Image layers carry scale=(um, um) so their world coords are µm. The
         # boundary lines were generated in canvas-pixel coordinates — match the
         # image-layer scale so they align in world space.
         scale_um = (self.viewer_pixel_size_mm or 0.0) * 1000
-        self.viewer.add_shapes(
-            lines,
-            shape_type="line",
-            edge_color="white",
-            edge_width=2,
-            name=PLATE_BOUNDARIES_LAYER,
-            scale=(scale_um, scale_um) if scale_um else (1, 1),
-        )
+        scale = (scale_um, scale_um) if scale_um else (1, 1)
+        if boundaries is not None:  # emptied by _take_away_plate_boundaries
+            boundaries.scale = scale
+            boundaries.add_lines(lines, **style)
+            boundaries.selected_data = set()
+            boundaries.visible = True
+            return
+        self.viewer.add_shapes(lines, shape_type="line", name=PLATE_BOUNDARIES_LAYER, scale=scale, **style)
         boundaries = self.viewer.layers[PLATE_BOUNDARIES_LAYER]
         boundaries.mouse_pan = False
         boundaries.mouse_zoom = False
