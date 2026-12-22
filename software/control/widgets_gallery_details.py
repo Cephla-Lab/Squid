@@ -190,7 +190,17 @@ class ActionState:
     reason: str = ""  # why not, shown as the tooltip and in the status line when tried anyway
 
 
-ACTIONS = ("open_in_squid", "open_in_window", "show_folder", "load_settings", "copy_path", "locate", "remove")
+ACTIONS = (
+    "open_in_squid",
+    "open_in_window",
+    "open_in_plate_viewer",
+    "show_folder",
+    "load_settings",
+    "copy_path",
+    "locate",
+    "remove",
+)
+NOT_IN_PLATE_VIEWER_REASON = f"Only a run saved as Zarr (with its {YAML_FILE}) opens in the plate viewer"
 NO_SELECTION = {name: ActionState(False, "Select an acquisition first") for name in ACTIONS}
 
 
@@ -213,10 +223,13 @@ def action_states(
     has_settings: bool = False,
     squid: Tuple[bool, str] = (True, ""),
     window: Tuple[bool, str] = (True, ""),
+    in_plate_viewer: bool = False,
 ) -> Dict[str, ActionState]:
     """Which actions the entry allows, and why not. availability is the entry's folder's; target_availability that
     of open_target(entry)'s folder (the same folder unless it is a protocol run); has_settings whether that folder
-    holds an acquisition.yaml; squid / window whether those viewers can open anything at all, and why not."""
+    holds an acquisition.yaml; squid / window whether those viewers can open anything at all, and why not;
+    in_plate_viewer whether that folder is a run saved as Zarr, which the plate viewer opens (also while it
+    runs: that viewer follows a run)."""
     target = open_target(entry)
     target_availability = availability if target_availability is None else target_availability
     running = entry.is_running or target.is_running
@@ -236,10 +249,15 @@ def action_states(
         settings = ActionState(False, f"This folder has no {YAML_FILE}")
     else:
         settings = ActionState(True)
+    if target_availability != "online":
+        plate_viewer = ActionState(False, _offline_reason(target_availability))
+    else:
+        plate_viewer = ActionState(bool(in_plate_viewer), "" if in_plate_viewer else NOT_IN_PLATE_VIEWER_REASON)
     online = availability == "online"
     return {
         "open_in_squid": opener(squid),
         "open_in_window": opener(window),
+        "open_in_plate_viewer": plate_viewer,
         "show_folder": ActionState(online, "" if online else _offline_reason(availability)),
         "load_settings": settings,
         "copy_path": ActionState(bool(entry.folder), "" if entry.folder else "No folder recorded"),
@@ -341,6 +359,8 @@ class GalleryDetailsPane(QWidget):
 
         self.btn_open_in_squid = QPushButton("Open in Squid")
         self.btn_open_in_window = QPushButton("Open in window")
+        self.btn_open_in_plate_viewer = QPushButton("Open in plate viewer")  # shown for a run saved as Zarr
+        self.btn_open_in_plate_viewer.setStatusTip("Show the run in the plate viewer (a separate window)")
         self.btn_show_folder = QPushButton("Show folder")
         self.btn_load_settings = QPushButton("Load settings")
         self.btn_load_settings.setStatusTip("Load the acquisition's settings into the acquisition tab")
@@ -357,6 +377,7 @@ class GalleryDetailsPane(QWidget):
         layout.addWidget(self.preview_label)
         layout.addLayout(self._chips_layout)
         layout.addLayout(open_row)
+        layout.addWidget(self.btn_open_in_plate_viewer)
         layout.addLayout(other_row)
         layout.addWidget(self.metadata_label)
         layout.addWidget(self.rounds_table)
@@ -530,6 +551,8 @@ class GalleryDetailsPane(QWidget):
         self._apply(self.btn_show_folder, states["show_folder"])
         self._apply(self.btn_load_settings, states["load_settings"])
         self.btn_open_in_squid.setHidden(squid_hidden)
+        self._apply(self.btn_open_in_plate_viewer, states["open_in_plate_viewer"])
+        self.btn_open_in_plate_viewer.setHidden(not states["open_in_plate_viewer"].enabled)
 
     def set_rounds(
         self,

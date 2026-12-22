@@ -1485,7 +1485,71 @@ class TestZarrWriterEmptyDataset:
         assert "attributes" in zarr_json
         attrs = zarr_json["attributes"]
         assert "_squid" in attrs
-        assert attrs["_squid"]["acquisition_complete"] is True
+        # No planned plane was written, so the dataset is not complete.
+        assert attrs["_squid"]["acquisition_complete"] is False
+
+
+class TestCompleteMark:
+    """acquisition_complete says that every planned plane was written."""
+
+    @staticmethod
+    def _writer(path, shape):
+        from control.core.zarr_writer import ZarrAcquisitionConfig, ZarrWriter
+
+        writer = ZarrWriter(
+            ZarrAcquisitionConfig(output_path=str(path), shape=shape, dtype=np.uint16, pixel_size_um=1.0)
+        )
+        writer.initialize()
+        return writer
+
+    @staticmethod
+    def _marked_complete(path) -> bool:
+        with open(os.path.join(str(path), "zarr.json")) as f:
+            return json.load(f)["attributes"]["_squid"]["acquisition_complete"]
+
+    @staticmethod
+    def _planes(t_size, c_size, z_size):
+        return [(t, c, z) for t in range(t_size) for c in range(c_size) for z in range(z_size)]
+
+    def test_complete_when_every_plane_was_written(self, tmp_path):
+        writer = self._writer(tmp_path / "all.zarr", (2, 2, 2, 32, 32))
+        for t, c, z in self._planes(2, 2, 2):
+            writer.write_frame(np.full((32, 32), 7, dtype=np.uint16), t=t, c=c, z=z)
+        assert writer.planes_written == writer.planes_expected == 8
+        writer.finalize()
+        assert self._marked_complete(tmp_path / "all.zarr") is True
+
+    def test_not_complete_when_a_plane_is_missing(self, tmp_path):
+        writer = self._writer(tmp_path / "partial.zarr", (2, 2, 2, 32, 32))
+        for t, c, z in self._planes(2, 2, 2)[:-1]:
+            writer.write_frame(np.full((32, 32), 7, dtype=np.uint16), t=t, c=c, z=z)
+        writer.finalize()
+        assert self._marked_complete(tmp_path / "partial.zarr") is False
+
+    def test_a_plane_written_twice_counts_once(self, tmp_path):
+        writer = self._writer(tmp_path / "twice.zarr", (2, 2, 2, 32, 32))
+        planes = self._planes(2, 2, 2)[:-1]
+        for t, c, z in planes + planes[:1]:  # eight writes, seven different planes
+            writer.write_frame(np.full((32, 32), 7, dtype=np.uint16), t=t, c=c, z=z)
+        assert writer.planes_written == 7
+        writer.finalize()
+        assert self._marked_complete(tmp_path / "twice.zarr") is False
+
+    def test_6d_complete_needs_every_fov(self, tmp_path):
+        shape = (2, 1, 2, 1, 32, 32)  # FOV, T, C, Z, Y, X
+        one_fov = self._writer(tmp_path / "one_fov.zarr", shape)
+        for c in range(2):
+            one_fov.write_frame(np.full((32, 32), 7, dtype=np.uint16), t=0, c=c, z=0, fov=0)
+        one_fov.finalize()
+        assert self._marked_complete(tmp_path / "one_fov.zarr") is False
+
+        both_fovs = self._writer(tmp_path / "both_fovs.zarr", shape)
+        for fov in range(2):
+            for c in range(2):
+                both_fovs.write_frame(np.full((32, 32), 7, dtype=np.uint16), t=0, c=c, z=0, fov=fov)
+        assert both_fovs.planes_expected == 4
+        both_fovs.finalize()
+        assert self._marked_complete(tmp_path / "both_fovs.zarr") is True
 
 
 class TestZarrWriterDtypeAutoConversion:
@@ -2171,3 +2235,456 @@ def test_save_zarr_job_uses_the_settings_it_carries(tmp_path, monkeypatch):
         written = json.load(f)["attributes"]["_squid"]
     assert written["chunk_mode"] == ZarrChunkMode.TILED_256.value
     assert written["compression"] == ZarrCompression.BEST.value
+
+
+class TestPreviews:
+    """The two small arrays a 5D dataset can get next to its images (<group>/0): for every time point and channel
+    the middle z plane (<group>/preview_middle) and the max over z (<group>/preview_mip), each 8 times smaller."""
+
+    @pytest.fixture
+    def group(self, tmp_path):
+        return str(tmp_path / "fov_0.ome.zarr")
+
+    @staticmethod
+    def config(group, shape=(2, 2, 3, 48, 40), dtype=np.uint16, **kwargs):
+        from control.core.zarr_writer import ZarrAcquisitionConfig
+
+        return ZarrAcquisitionConfig(
+            output_path=os.path.join(group, "0"), shape=shape, dtype=dtype, pixel_size_um=0.5, z_step_um=1.5, **kwargs
+        )
+
+    @staticmethod
+    def array(group, name):
+        import tensorstore as ts
+
+        return ts.open({"driver": "zarr3", "kvstore": {"driver": "file", "path": os.path.join(group, name)}}).result()
+
+    @staticmethod
+    def file(group, name, t, c):
+        """The one file of a time point and channel in a preview array."""
+        return os.path.join(group, name, "c", str(t), str(c), "0", "0", "0")
+
+    @staticmethod
+    def datasets(group):
+        with open(os.path.join(group, "zarr.json")) as f:
+            return json.load(f)["attributes"]["ome"]["multiscales"][0]["datasets"]
+
+    @staticmethod
+    def frame(seed, shape=(48, 40), dtype=np.uint16):
+        return np.random.default_rng(seed).integers(0, np.iinfo(dtype).max, shape, dtype=dtype)
+
+    def test_blocks_of_8_by_8_are_averaged_and_rounded(self):
+        from control.core.zarr_writer import preview_of
+
+        image = np.random.default_rng(0).integers(0, 65535, (50, 43), dtype=np.uint16)
+        expected = np.floor(image[:48, :40].reshape(6, 8, 5, 8).mean(axis=(1, 3)) + 0.5)  # edge blocks are dropped
+
+        small = preview_of(image)
+
+        assert small.dtype == np.uint16
+        assert np.array_equal(small, expected)
+
+    def test_an_8_bit_image_stays_8_bit(self):
+        from control.core.zarr_writer import preview_of
+
+        image = np.full((16, 16), 255, dtype=np.uint8)
+        image[:8, :8] = 3
+
+        small = preview_of(image)
+
+        assert small.dtype == np.uint8
+        assert small.tolist() == [[3, 255], [255, 255]]
+
+    def test_a_stack_gets_its_middle_plane_and_its_max_projection_at_one_eighth_size(self, group):
+        from control.core.zarr_writer import ZarrWriter, preview_of
+
+        rng = np.random.default_rng(1)
+        # In the order Squid images with "Z FIRST": every channel at a z, then the next z.
+        frames = {
+            (t, c, z): rng.integers(0, 65535, (48, 40), dtype=np.uint16)
+            for t in range(2)
+            for z in range(3)
+            for c in range(2)
+        }
+        writer = ZarrWriter(self.config(group, previews=True))
+        writer.initialize()
+        for (t, c, z), frame in frames.items():
+            writer.write_frame(frame, t=t, c=c, z=z)
+        writer.finalize()
+
+        middle, mip = self.array(group, "preview_middle"), self.array(group, "preview_mip")
+        assert tuple(middle.shape) == tuple(mip.shape) == (2, 2, 1, 6, 5)
+        for t in range(2):
+            for c in range(2):
+                small = [preview_of(frames[t, c, z]) for z in range(3)]
+                assert np.array_equal(middle[t, c, 0].read().result(), small[1])
+                assert np.array_equal(
+                    mip[t, c, 0].read().result(), np.maximum(np.maximum(small[0], small[1]), small[2])
+                )
+        for (t, c, z), frame in frames.items():
+            assert np.array_equal(self.array(group, "0")[t, c, z].read().result(), frame)
+
+    def test_the_max_projection_is_written_with_the_last_plane_whatever_their_order(self, group):
+        from control.core.zarr_writer import ZarrWriter, preview_of
+
+        frames = {z: self.frame(10 + z) for z in range(3)}
+        writer = ZarrWriter(self.config(group, shape=(1, 1, 3, 48, 40), previews=True))
+        writer.initialize()
+        there = []
+        for z in (2, 0, 1):
+            writer.write_frame(frames[z], t=0, c=0, z=z)
+            there.append(os.path.isfile(self.file(group, "preview_mip", 0, 0)))
+        writer.finalize()
+
+        assert there == [False, False, True]
+        expected = np.maximum(np.maximum(preview_of(frames[0]), preview_of(frames[1])), preview_of(frames[2]))
+        assert np.array_equal(self.array(group, "preview_mip")[0, 0, 0].read().result(), expected)
+        assert np.array_equal(self.array(group, "preview_middle")[0, 0, 0].read().result(), preview_of(frames[1]))
+
+    def test_a_plane_written_twice_does_not_finish_a_stack(self, group):
+        from control.core.zarr_writer import ZarrWriter
+
+        writer = ZarrWriter(self.config(group, shape=(1, 1, 2, 48, 40), previews=True))
+        writer.initialize()
+        writer.write_frame(self.frame(1), t=0, c=0, z=0)
+        writer.write_frame(self.frame(2), t=0, c=0, z=0)
+        writer.finalize()
+
+        assert not os.path.exists(self.file(group, "preview_mip", 0, 0))
+
+    def test_a_stack_that_is_not_finished_has_its_middle_plane_and_no_max_projection(self, group):
+        from control.core.zarr_writer import ZarrWriter, preview_of
+
+        writer = ZarrWriter(self.config(group, shape=(1, 2, 3, 48, 40), previews=True))
+        writer.initialize()
+        for z in range(3):
+            writer.write_frame(self.frame(z), t=0, c=0, z=z)
+        writer.write_frame(self.frame(7), t=0, c=1, z=0)
+        writer.write_frame(self.frame(8), t=0, c=1, z=1)  # the run is aborted before this channel's last plane
+        writer.finalize()
+
+        assert os.path.isfile(self.file(group, "preview_mip", 0, 0))
+        assert not os.path.exists(self.file(group, "preview_mip", 0, 1))
+        assert np.array_equal(self.array(group, "preview_middle")[0, 1, 0].read().result(), preview_of(self.frame(8)))
+
+    def test_a_dataset_with_one_z_plane_gets_that_plane_and_no_max_projection(self, group):
+        """The max over one plane is that plane: it is not written twice."""
+        from control.core.zarr_writer import ZarrWriter, preview_of
+
+        writer = ZarrWriter(self.config(group, shape=(1, 2, 1, 48, 40), previews=True))
+        writer.initialize()
+        writer.write_frame(self.frame(3), t=0, c=1, z=0)
+        writer.finalize()
+
+        assert sorted(os.listdir(group)) == ["0", "preview_middle", "zarr.json"]
+        assert np.array_equal(self.array(group, "preview_middle")[0, 1, 0].read().result(), preview_of(self.frame(3)))
+
+    def test_a_preview_is_one_file_of_its_own(self, group):
+        """What lets a viewer read it while the run goes on, whatever the compression of the images themselves."""
+        from control.core.zarr_writer import ZarrWriter
+
+        writer = ZarrWriter(
+            self.config(group, shape=(1, 3, 2, 48, 40), previews=True, compression=ZarrCompression.BALANCED)
+        )
+        writer.initialize()
+        writer.write_frame(np.ones((48, 40), dtype=np.uint16), t=0, c=2, z=0)
+        writer.write_frame(np.ones((48, 40), dtype=np.uint16), t=0, c=2, z=1)
+        writer.finalize()
+
+        for name in ("preview_middle", "preview_mip"):
+            assert os.path.isfile(self.file(group, name, 0, 2))
+            with open(os.path.join(group, name, "zarr.json")) as f:
+                meta = json.load(f)
+            assert meta["shape"] == [1, 3, 1, 6, 5]
+            assert meta["chunk_grid"]["configuration"]["chunk_shape"] == [1, 1, 1, 6, 5]
+            assert all(codec["name"] != "sharding_indexed" for codec in meta["codecs"])
+            assert meta["dimension_names"] == ["t", "c", "z", "y", "x"]
+
+    def test_the_previews_are_not_levels_of_the_image(self, group):
+        """They do not hold every z, so a reader of the image must not take them for a smaller copy of it."""
+        from control.core.zarr_writer import ZarrWriter
+
+        writer = ZarrWriter(self.config(group, previews=True))
+        writer.initialize()
+        writer.finalize()
+
+        assert sorted(os.listdir(group)) == ["0", "preview_middle", "preview_mip", "zarr.json"]
+        assert self.datasets(group) == [
+            {"path": "0", "coordinateTransformations": [{"type": "scale", "scale": [1.0, 1.0, 1.5, 0.5, 0.5]}]}
+        ]
+
+    @pytest.mark.parametrize(
+        "nz, expected",
+        [
+            (3, {"step": 8, "middle_plane": "preview_middle", "middle_z": 1, "max_projection": "preview_mip"}),
+            (1, {"step": 8, "middle_plane": "preview_middle", "middle_z": 0}),
+        ],
+    )
+    def test_the_groups_metadata_says_where_the_previews_are(self, group, nz, expected):
+        from control.core.zarr_writer import ZarrWriter
+
+        writer = ZarrWriter(self.config(group, shape=(1, 1, nz, 48, 40), previews=True))
+        writer.initialize()
+        writer.finalize()
+
+        with open(os.path.join(group, "zarr.json")) as f:
+            assert json.load(f)["attributes"]["_squid"]["previews"] == expected
+
+    def test_a_dataset_without_previews_does_not_mention_them(self, group):
+        from control.core.zarr_writer import ZarrWriter
+
+        writer = ZarrWriter(self.config(group))
+        writer.initialize()
+        writer.finalize()
+
+        with open(os.path.join(group, "zarr.json")) as f:
+            assert "previews" not in json.load(f)["attributes"]["_squid"]
+
+    def test_a_preview_is_there_before_the_plane_that_completes_it(self, group):
+        """A reader that finds the middle plane's file can count on the middle preview, and one that finds every
+        plane of a stack on its max projection."""
+        from control.core.zarr_writer import ZarrWriter
+
+        writer = ZarrWriter(self.config(group, shape=(2, 1, 3, 48, 40), previews=True))
+        writer.initialize()
+        seen = []
+
+        class Watched:
+            def __init__(self, dataset):
+                self._dataset = dataset
+
+            def __getitem__(self, index):
+                seen.append(
+                    tuple(os.path.isfile(TestPreviews.file(group, n, 1, 0)) for n in ("preview_middle", "preview_mip"))
+                )
+                return self._dataset[index]
+
+        writer._dataset = Watched(writer._dataset)
+        for z in range(3):
+            writer.write_frame(np.ones((48, 40), dtype=np.uint16), t=1, c=0, z=z)
+        writer.finalize()
+
+        assert seen == [(False, False), (True, False), (True, True)]
+
+    def test_the_preview_arrays_are_made_before_the_images_array(self, group, monkeypatch):
+        """A reader works out a run's layout once, when it finds the images' array: the previews must be there by
+        then, or it goes without them for the whole run."""
+        import tensorstore
+
+        import control.core.zarr_writer as zarr_writer
+
+        made = []
+        real_open = tensorstore.open
+
+        def recording_open(spec, *args, **kwargs):
+            made.append(spec["kvstore"])
+            return real_open(spec, *args, **kwargs)
+
+        monkeypatch.setattr(tensorstore, "open", recording_open)
+        writer = zarr_writer.ZarrWriter(self.config(group, previews=True))
+        writer.initialize()
+        writer.finalize()
+
+        assert [os.path.basename(kvstore["path"]) for kvstore in made] == ["preview_middle", "preview_mip", "0"]
+
+    def test_only_the_previews_are_written_without_waiting_for_the_disk(self, group, monkeypatch):
+        """A preview that a power cut loses is made again from its plane by a reader; waiting for the disk to
+        confirm each one would cost every plane of a run without z-stacks a second flush. The images wait."""
+        import tensorstore
+
+        import control.core.zarr_writer as zarr_writer
+
+        made = {}
+        real_open = tensorstore.open
+
+        def recording_open(spec, *args, **kwargs):
+            made[os.path.basename(spec["kvstore"]["path"])] = spec["kvstore"]
+            return real_open(spec, *args, **kwargs)
+
+        monkeypatch.setattr(tensorstore, "open", recording_open)
+        writer = zarr_writer.ZarrWriter(self.config(group, shape=(1, 1, 2, 48, 40), previews=True))
+        writer.initialize()
+        low, high = self.frame(1), self.frame(2)
+        writer.write_frame(low, t=0, c=0, z=0)
+        writer.write_frame(high, t=0, c=0, z=1)
+        writer.finalize()
+
+        assert made["preview_middle"]["file_io_sync"] is False and made["preview_mip"]["file_io_sync"] is False
+        assert "file_io_sync" not in made["0"]  # TensorStore's own setting for the images: it waits
+        from control.core.zarr_writer import preview_of
+
+        np.testing.assert_array_equal(self.array(group, "preview_middle")[0, 0, 0].read().result(), preview_of(high))
+        np.testing.assert_array_equal(
+            self.array(group, "preview_mip")[0, 0, 0].read().result(), np.maximum(preview_of(low), preview_of(high))
+        )
+
+    def test_no_previews_unless_asked_for(self, group):
+        from control.core.zarr_writer import ZarrWriter
+
+        writer = ZarrWriter(self.config(group))
+        writer.initialize()
+        writer.write_frame(np.ones((48, 40), dtype=np.uint16), t=0, c=0, z=0)
+        writer.finalize()
+
+        assert sorted(os.listdir(group)) == ["0", "zarr.json"]
+
+    def test_no_previews_for_a_6d_dataset(self, tmp_path):
+        from control.core.zarr_writer import ZarrAcquisitionConfig, ZarrWriter
+
+        store = tmp_path / "region" / "acquisition.zarr"
+        writer = ZarrWriter(
+            ZarrAcquisitionConfig(
+                output_path=str(store),
+                shape=(2, 1, 1, 1, 48, 40),
+                dtype=np.uint16,
+                pixel_size_um=0.5,
+                is_hcs=False,
+                previews=True,
+            )
+        )
+        writer.initialize()
+        writer.write_frame(np.ones((48, 40), dtype=np.uint16), t=0, c=0, z=0, fov=1)
+        writer.finalize()
+
+        assert os.listdir(tmp_path / "region") == ["acquisition.zarr"]
+        assert not any(name.startswith("preview") for name in os.listdir(store))
+
+    @pytest.mark.parametrize(
+        "shape, dtype", [((1, 1, 1, 7, 40), np.uint16), ((1, 1, 1, 48, 5), np.uint16), ((1, 1, 1, 48, 40), np.float32)]
+    )
+    def test_no_previews_of_an_image_they_cannot_be_made_of(self, group, shape, dtype):
+        """An image with a side shorter than one block, or one that is not 8-bit or 16-bit counts."""
+        from control.core.zarr_writer import ZarrWriter
+
+        writer = ZarrWriter(self.config(group, shape=shape, dtype=dtype, previews=True))
+        writer.initialize()
+        writer.write_frame(np.ones(shape[-2:], dtype=dtype), t=0, c=0, z=0)
+        writer.finalize()
+
+        assert sorted(os.listdir(group)) == ["0", "zarr.json"]
+        assert writer.planes_written == 1
+
+    @pytest.mark.parametrize("broken", ["preview_middle", "preview_mip"])
+    def test_a_preview_that_cannot_be_written_does_not_stop_the_images(self, group, caplog, broken):
+        from control.core.zarr_writer import ZarrWriter
+
+        class Broken:
+            asked = 0
+
+            def __getitem__(self, index):
+                Broken.asked += 1
+                raise OSError("no space left on device")
+
+        writer = ZarrWriter(self.config(group, shape=(1, 2, 2, 48, 40), previews=True))
+        writer.initialize()
+        writer._previews[broken] = Broken()
+        frames = {(c, z): self.frame(10 * c + z) for c in range(2) for z in range(2)}
+        with caplog.at_level("ERROR"):
+            for (c, z), frame in frames.items():
+                writer.write_frame(frame, t=0, c=c, z=z)
+        writer.finalize()
+
+        assert writer.planes_written == 4
+        for (c, z), frame in frames.items():
+            assert np.array_equal(self.array(group, "0")[0, c, z].read().result(), frame)
+        assert Broken.asked == 1  # not tried again for every stack of the dataset
+        assert [r.getMessage() for r in caplog.records if r.levelname == "ERROR"] == [
+            f"Previews of {os.path.join(group, '0')} stopped: no space left on device"
+        ]
+
+    @pytest.mark.parametrize("in_the_way", ["preview_middle", "preview_mip"])
+    def test_a_preview_array_that_cannot_be_made_does_not_stop_the_dataset(self, group, caplog, in_the_way):
+        from control.core.zarr_writer import ZarrWriter
+
+        os.makedirs(group)
+        with open(os.path.join(group, in_the_way), "w") as f:  # a file where the array's folder would go
+            f.write("in the way")
+        writer = ZarrWriter(self.config(group, previews=True))
+        with caplog.at_level("ERROR"):
+            writer.initialize()
+        for z in range(3):
+            writer.write_frame(np.ones((48, 40), dtype=np.uint16), t=0, c=0, z=z)
+        writer.finalize()
+
+        assert writer.planes_written == 3
+        assert not any(os.path.isfile(self.file(group, name, 0, 0)) for name in ("preview_middle", "preview_mip"))
+        errors = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
+        assert len(errors) == 1 and errors[0].startswith(f"No previews of {os.path.join(group, '0')}: ")
+
+    def test_previews_do_not_count_as_planes(self, group):
+        from control.core.zarr_writer import ZarrWriter
+
+        writer = ZarrWriter(self.config(group, shape=(1, 1, 2, 48, 40), previews=True))
+        writer.initialize()
+        writer.write_frame(np.ones((48, 40), dtype=np.uint16), t=0, c=0, z=0)
+
+        assert (writer.planes_written, writer.planes_expected) == (1, 2)
+        writer.finalize()
+
+    def test_a_finished_stack_is_no_longer_kept_in_memory(self, group):
+        """A time-lapse of many time points must not grow the save process."""
+        from control.core.zarr_writer import ZarrWriter
+
+        writer = ZarrWriter(self.config(group, shape=(3, 2, 2, 48, 40), previews=True))
+        writer.initialize()
+        kept = []
+        for t in range(3):
+            for z in range(2):
+                for c in range(2):
+                    writer.write_frame(np.ones((48, 40), dtype=np.uint16), t=t, c=c, z=z)
+            kept.append(len(writer._stacks))
+        writer.finalize()
+
+        assert kept == [0, 0, 0]
+
+
+@pytest.mark.parametrize("previews", [True, False])
+def test_save_zarr_job_writes_previews_when_its_settings_say_so(tmp_path, monkeypatch, previews):
+    """The setting travels with the job, like the other saving settings (the subprocess's control._def can be old)."""
+    import control._def
+
+    monkeypatch.setattr(control._def, "ZARR_PREVIEWS", not previews)
+    SaveZarrJob.clear_writers()
+
+    job = SaveZarrJob(
+        capture_info=make_test_capture_info(),
+        capture_image=JobImage(image_array=np.ones((64, 64), dtype=np.uint16)),
+        save_settings=SaveSettings(zarr_previews=previews),
+    )
+    job.zarr_writer_info = ZarrWriterInfo(
+        base_path=str(tmp_path), t_size=1, c_size=1, z_size=1, channel_names=["BF"], pixel_size_um=1.0
+    )
+    try:
+        job.run()
+    finally:
+        SaveZarrJob.clear_writers()
+
+    group = tmp_path / "zarr" / "A1" / "fov_0.ome.zarr"
+    assert (group / "0" / "c" / "0" / "0" / "0" / "0" / "0").is_file()
+    assert (group / "preview_middle" / "c" / "0" / "0" / "0" / "0" / "0").is_file() == previews
+
+
+@pytest.mark.parametrize("configured", [True, False])
+def test_a_runs_save_settings_take_the_previews_from_the_configuration(monkeypatch, configured):
+    """Whatever this machine's .ini says (`zarr_previews` under [GENERAL]; on unless it says False)."""
+    import control._def
+
+    monkeypatch.setattr(control._def, "ZARR_PREVIEWS", configured)
+
+    assert SaveSettings().zarr_previews is configured
+
+
+def test_previews_are_on_when_the_configuration_does_not_mention_them():
+    """Read from the source, so that a machine whose .ini turns them off does not fail this."""
+    import ast
+
+    import control._def
+
+    with open(control._def.__file__, encoding="utf-8") as f:
+        tree = ast.parse(f.read())
+    values = [
+        node.value.value
+        for node in tree.body
+        if isinstance(node, ast.Assign) and any(getattr(t, "id", None) == "ZARR_PREVIEWS" for t in node.targets)
+    ]
+    assert values == [True]

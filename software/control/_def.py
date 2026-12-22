@@ -1249,6 +1249,8 @@ LIVE_ONLY_MODE = False
 ENABLE_NDVIEWER = False
 # Location of a standalone ndviewer_light (file, folder holding ndviewer_light/, or command line); empty = auto-detect
 NDVIEWER_LIGHT_COMMAND = ""
+# Open the plate viewer (a separate window, control/plate_viewer) when a run with Zarr saving starts
+OPEN_PLATE_VIEWER = False
 # Also record Snap images in the acquisition history
 RECORD_SNAPS_IN_HISTORY = False
 # The mosaic's pixel size: what the Mosaic View shows, and what an acquisition's mosaic record keeps as
@@ -1963,6 +1965,13 @@ def tiff_compression_level_from_config(value) -> int:
 # Zarr v3 saving configuration
 ZARR_CHUNK_MODE = ZarrChunkMode.FULL_FRAME
 ZARR_COMPRESSION = ZarrCompression.FAST  # Safe for 10-20 fps, ~1000 MB/s encode
+# Also write previews of every FOV, time point and channel: its middle z plane and its max over z, 8 times
+# smaller (<fov>/preview_middle and <fov>/preview_mip), so that a viewer of the whole plate need not read the full
+# planes. Per plane: its 8 x 8 averages (about 4 ms for 2084 x 2084, 17 ms for 5472 x 3648, in the save process).
+# Per z-stack: two small files (one for a run without z-stacks), written without a disk flush. Per-FOV (5D)
+# datasets only.
+# Turn off in the .ini with `zarr_previews = False` under [GENERAL].
+ZARR_PREVIEWS = True
 
 # Use 6D array with FOV dimension for non-HCS acquisitions (non-standard, not OME-NGFF compliant)
 # When False (default): creates per-FOV 5D zarr files (OME-NGFF compliant)
@@ -2281,6 +2290,8 @@ if CACHED_CONFIG_FILE_PATH and os.path.exists(CACHED_CONFIG_FILE_PATH):
                     pass
             if _views_config.has_option("VIEWS", "enable_ndviewer"):
                 ENABLE_NDVIEWER = _views_config.get("VIEWS", "enable_ndviewer").lower() in ("true", "1", "yes")
+            if _views_config.has_option("VIEWS", "open_plate_viewer"):
+                OPEN_PLATE_VIEWER = _views_config.get("VIEWS", "open_plate_viewer").lower() in ("true", "1", "yes")
             if _views_config.has_option("VIEWS", "ndviewer_light_command"):
                 NDVIEWER_LIGHT_COMMAND = _views_config.get("VIEWS", "ndviewer_light_command").strip()
             if _views_config.has_option("VIEWS", "record_snaps_in_history"):
