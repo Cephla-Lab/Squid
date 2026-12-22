@@ -475,6 +475,92 @@ def test_home_failure_leaves_z_retracted(monkeypatch):
     controller.close()
 
 
+def test_a_failed_rotation_leaves_z_retracted_and_no_objective_current(monkeypatch):
+    # A rotation that times out or faults can leave the turret between slots, or with another
+    # objective under the axis: Z must not come back to the focus height, and the objective that
+    # was selected before is no longer where the turret is.
+    monkeypatch.setattr(control._def, "HOMING_ENABLED_Z", True)
+    stage = FakeStage(z_mm=3.5)
+    controller, fake = _make_real_controller(monkeypatch, stage=stage)
+    controller.move_to_objective("10x")
+    assert stage.z_moves == [OBJECTIVE_RETRACTED_POS_MM, 3.5]
+    stage.z_moves.clear()
+
+    def failing_rotation(objective_name, timeout_s):
+        raise TimeoutError("turret did not reach the slot")
+
+    monkeypatch.setattr(controller, "_rotate_to", failing_rotation)
+    with pytest.raises(TimeoutError):
+        controller.move_to_objective("20x")
+    assert stage.z_moves == [OBJECTIVE_RETRACTED_POS_MM]  # retracted, not restored
+    assert controller.current_objective is None
+
+    # Selecting the objective it came from must rotate, not return as "already there".
+    monkeypatch.undo()
+    monkeypatch.setattr(control._def, "HOMING_ENABLED_Z", True)
+    fake.writes.clear()
+    controller.move_to_objective("10x")
+    assert any(address == REG_TARGET_POSITION for (address, _) in fake.writes)
+    assert controller.current_objective == "10x"
+    controller.close()
+
+
+def test_an_unknown_objective_name_moves_nothing(monkeypatch):
+    # The name is resolved before Z retracts or the selection clears: the turret has not turned,
+    # so Z stays at the focus height and the current objective stays current.
+    monkeypatch.setattr(control._def, "HOMING_ENABLED_Z", True)
+    stage = FakeStage(z_mm=3.5)
+    controller, fake = _make_real_controller(monkeypatch, stage=stage)
+    controller.move_to_objective("10x")
+    stage.z_moves.clear()
+    fake.writes.clear()
+    with pytest.raises(KeyError):
+        controller.move_to_objective("no such objective")
+    assert stage.z_moves == []
+    assert fake.writes == []
+    assert controller.current_objective == "10x"
+    controller.close()
+
+
+@pytest.mark.parametrize("second", ["reset", "home", "move_to_objective"])
+def test_a_second_turret_operation_is_refused_while_one_runs(monkeypatch, second):
+    # The GUI runs an objective change on a worker thread and stays live, so a reset can arrive
+    # mid-rotation. Two operations would interleave drive commands and both move Z.
+    import threading
+
+    controller, fake = _make_real_controller(monkeypatch)
+    in_rotation, release = threading.Event(), threading.Event()
+    real_rotate = controller._rotate_to
+
+    def slow_rotation(objective_name, timeout_s):
+        in_rotation.set()
+        assert release.wait(5)
+        real_rotate(objective_name, timeout_s)
+
+    monkeypatch.setattr(controller, "_rotate_to", slow_rotation)
+    worker = threading.Thread(target=controller.move_to_objective, args=("10x",))
+    worker.start()
+    assert in_rotation.wait(5)
+    writes_before = list(fake.writes)
+    args = {"reset": ("10x",), "home": (), "move_to_objective": ("20x",)}[second]
+    with pytest.raises(otc.TurretBusyError):
+        getattr(controller, second)(*args)
+    assert fake.writes == writes_before  # the refused call sent nothing to the drive
+    release.set()
+    worker.join(5)
+    assert controller.current_objective == "10x"
+    controller.close()
+
+
+def test_reset_may_home_and_rotate_within_its_own_claim(monkeypatch):
+    # reset() calls home() and move_to_objective() on the same thread: the claim is re-entrant.
+    sim = _make_sim()
+    sim.reset("10x")
+    assert sim.current_objective == "10x"
+    sim.home()  # and it is released afterwards
+    sim.close()
+
+
 class _FakeTime:
     """Deterministic stand-in for the controller module's `time`: sleep advances the clock."""
 
