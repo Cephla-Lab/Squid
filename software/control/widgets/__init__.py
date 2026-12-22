@@ -4987,8 +4987,16 @@ class ObjectivesWidget(QWidget):
             self.objectiveStore.set_current_objective(objective_name)
             self.signal_objective_changed.emit()
         else:
+            unknown_note = (
+                "\n\nThe objective in place is unknown: select one, or reset the turret "
+                "(Utils > Reset Objective Turret)."
+                if self._objective_in_place_unknown()
+                else ""
+            )
             QMessageBox.warning(
-                self, "Objective Change Failed", f"Failed to switch to '{objective_name}':\n{error_msg}"
+                self,
+                "Objective Change Failed",
+                f"Failed to switch to '{objective_name}':\n{error_msg}{unknown_note}",
             )
             # Revert the dropdown so it matches the store / actual changer state.
             self._revert_dropdown()
@@ -5180,10 +5188,25 @@ class ObjectivesWidget(QWidget):
         self.signal_swap_active.emit(False)
         self._release_lift()
 
+    def _objective_in_place_unknown(self) -> bool:
+        """The turret has no current objective after a rotation or homing that failed: it may stand between slots.
+        (The Xeryon changer does not report one.)"""
+        return getattr(self.objective_changer, "current_objective", "") is None
+
     def _revert_dropdown(self):
         self.dropdown.blockSignals(True)
-        self.dropdown.setCurrentText(self.objectiveStore.current_objective)
+        if self._objective_in_place_unknown():
+            # None shown: picking any objective, the store's included, is then a change that moves the changer.
+            self.dropdown.setCurrentIndex(-1)
+        else:
+            self.dropdown.setCurrentText(self.objectiveStore.current_objective)
         self.dropdown.blockSignals(False)
+
+    def show_objective_in_place(self):
+        """Update the dropdown after something else moved the changer (a turret reset), without moving it again."""
+        # Disabled by a switch that is still running: its end reads the target from the dropdown, then updates it.
+        if self.dropdown.isEnabledTo(self):
+            self._revert_dropdown()
 
 
 def set_spinbox_range_from_exposure_limits(camera: AbstractCamera, spinbox: QDoubleSpinBox):
@@ -14598,7 +14621,8 @@ class SampleSettingsWidget(QFrame):
         """Save current objective and wellplate format to cache"""
         os.makedirs("cache", exist_ok=True)
         data = {
-            "objective": self.objectivesWidget.dropdown.currentText(),
+            # The store's, not the dropdown's: that shows none when the objective in place is unknown.
+            "objective": self.objectivesWidget.objectiveStore.current_objective,
             "wellplate_format": self.wellplateFormatWidget.wellplate_format,
         }
 
