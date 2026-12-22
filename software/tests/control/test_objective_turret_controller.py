@@ -1590,3 +1590,24 @@ def test_the_unhomed_mark_is_on_the_drive_before_its_homing_setup_is_rewritten(m
     assert (REG_RUN_MODE, MODE_HOMING) not in fake.writes
     assert third.homing_unfinished is False
     third.close()
+
+
+def test_a_failed_set_zero_write_after_a_correction_leaves_the_homing_unfinished(monkeypatch):
+    # The correction move leaves the drive in position mode. If the SET_ZERO write then fails, the
+    # counter is not a finished homing's, and the next process must read homing mode on the drive.
+    class _ZeroRejecting(_FakeModbus):
+        def write_register(self, slave_id, address, value):
+            if address == REG_SET_ZERO:
+                raise ModbusError("reply lost")
+            super().write_register(slave_id, address, value)
+
+    controller, fake = _make_real_controller(monkeypatch, fake=_ZeroRejecting(), direction_inverted=True)
+    fake.edge_counter = -129  # second pass stopped off the re-base point: a correction move runs
+    with pytest.raises(ModbusError):
+        controller.home()
+    assert fake.target_position_writes()[-1] == 0  # the correction ran, in position mode
+    assert fake._run_mode == MODE_HOMING
+    assert fake.control_word_writes()[-1] == CW_DISABLE
+    with pytest.raises(RuntimeError, match="Reset Objective Turret"):
+        controller.move_to_objective("10x")
+    controller.close()

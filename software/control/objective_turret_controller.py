@@ -766,9 +766,11 @@ class ObjectiveTurret4PosController:
                     # side of the window): a restart must home.
                     self._mark_homing_unfinished()
                     raise
-            # The drive is on the switch reference: make that the counter's zero.
-            self._write_holding(REG_SET_ZERO, SET_ZERO_MAGIC)
+            # The drive is on the switch reference: make that the counter's zero. A write that
+            # fails is marked like a zero that does not read back: after a correction move the
+            # drive is in position mode, and a restart must not trust the counter.
             try:
+                self._write_holding(REG_SET_ZERO, SET_ZERO_MAGIC)
                 self._confirm_zeroed()
             except Exception:
                 self._mark_homing_unfinished()
