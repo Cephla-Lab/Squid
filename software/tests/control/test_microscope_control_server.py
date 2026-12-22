@@ -4,8 +4,12 @@ Unit tests for control/microscope_control_server.py
 Tests for the _cmd_run_acquisition_from_yaml command.
 """
 
-import pytest
+import threading
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
+
+import pytest
+from qtpy.QtCore import QObject, Slot
 
 from squid.stage.reservation import StageMotionReservation
 
@@ -372,6 +376,63 @@ class TestRunAcquisitionFromYAMLOverrides:
 
         # Verify piezo was set to True (from YAML) through the setter
         mock_server.multipoint_controller.set_use_piezo.assert_called_with(True)
+
+
+class TestGuiInvocation:
+    """The server thread calls into the GUI with a real QMetaObject.invokeMethod."""
+
+    @staticmethod
+    def _call_from_server_thread(qtbot, call):
+        # BlockingQueuedConnection needs a caller off the widget's thread, and that thread's event loop running
+        thread = threading.Thread(target=call, daemon=True)
+        thread.start()
+        qtbot.waitUntil(lambda: not thread.is_alive(), timeout=5000)
+
+    def test_successful_calls_log_no_failure(self, qtbot):
+        calls = []
+
+        class Widget(QObject):
+            @Slot(str)
+            def load_acquisition_yaml_slot(self, path):
+                calls.append(("load", path))
+
+            @Slot(bool, int, float)
+            def set_acquisition_running_state(self, is_running, nz, delta_z_um):
+                calls.append(("state", is_running, nz, delta_z_um))
+
+        widget = Widget()
+        server = create_mock_server()
+        server.gui = SimpleNamespace(wellplateMultiPointWidget=widget)
+        yaml_data = SimpleNamespace(widget_type="wellplate", nz=3, delta_z_um=1.5)
+
+        def call():
+            server._update_gui_from_yaml(yaml_data, "acquisition.yaml")
+            server._set_gui_acquisition_state(yaml_data, is_running=True)
+
+        self._call_from_server_thread(qtbot, call)
+
+        assert calls == [("load", "acquisition.yaml"), ("state", True, 3, 1.5)]
+        server._log.warning.assert_not_called()
+        server._log.error.assert_not_called()
+
+    def test_calls_that_cannot_be_made_are_logged(self, qtbot):
+        class NotASlot(QObject):
+            # Present for hasattr, but unknown to Qt's meta-object system, so invokeMethod cannot call them
+            load_acquisition_yaml_slot = None
+            set_acquisition_running_state = None
+
+        widget = NotASlot()
+        server = create_mock_server()
+        server.gui = SimpleNamespace(wellplateMultiPointWidget=widget)
+        yaml_data = SimpleNamespace(widget_type="wellplate", nz=3, delta_z_um=1.5)
+
+        def call():
+            server._update_gui_from_yaml(yaml_data, "acquisition.yaml")
+            server._set_gui_acquisition_state(yaml_data, is_running=True)
+
+        self._call_from_server_thread(qtbot, call)
+
+        assert server._log.error.call_count == 2
 
 
 class TestHelperMethods:
