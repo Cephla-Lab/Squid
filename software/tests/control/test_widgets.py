@@ -3433,6 +3433,39 @@ def test_flexible_configure_controller_from_ui_pushes_the_per_stack_rule():
     fake.multipointController.set_laser_af_per_stack.assert_called_once_with(True)
 
 
+def test_flexible_configure_controller_from_ui_hands_on_its_own_scan_mode():
+    """The controller's scan mode is otherwise what the wellplate tab last handed on. Left at Select Wells, it
+    made a run of this tab a scan of wells: saved as Zarr in the plate's folders (R0 as row R, column 0), and a
+    region named by hand lost every image."""
+    fake = _flexible_ui_fake()
+    control.widgets.FlexibleMultiPointWidget.configure_controller_from_ui(fake)
+    fake.multipointController.set_xy_mode.assert_called_once_with("Flexible")
+
+
+@pytest.mark.parametrize(
+    "tab_mode, sample, handed_on",
+    [
+        ("Select Wells", "96 well plate", "Select Wells"),
+        # A sample without wells is scanned where the stage is, as one region named "current": no scan of wells
+        ("Select Wells", "glass slide", "Current Position"),
+        ("Current Position", "glass slide", "Current Position"),
+        ("Manual", "glass slide", "Manual"),
+        ("Load Coordinates", "glass slide", "Load Coordinates"),
+        ("Load Coordinates", "96 well plate", "Load Coordinates"),
+    ],
+)
+def test_wellplate_configure_controller_from_ui_says_select_wells_only_for_a_sample_with_wells(
+    tab_mode, sample, handed_on
+):
+    fake = _wellplate_ui_fake()
+    fake.combobox_xy_mode.currentText.return_value = tab_mode
+    fake.scanCoordinates.format = sample
+
+    assert control.widgets.WellplateMultiPointWidget.configure_controller_from_ui(fake) is None
+
+    fake.multipointController.set_xy_mode.assert_called_once_with(handed_on)
+
+
 def _per_stack_widgets(qtbot, cls):
     """Real widgets on a parent kept in the namespace, with the mixin's methods bound (the _wellplate_dz_row
     pattern); cls picks the tab whose _z_row_shown rule applies."""

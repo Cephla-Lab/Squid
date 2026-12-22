@@ -298,15 +298,9 @@ class MultiPointWorker:
         zarr_writer_info = None
         if use_zarr_v3:
             # Detect HCS mode using well-based acquisition state.
-            # is_loaded_wells already reflects the result of _is_well_based_acquisition().
-            # Select Wells is only what the wellplate tab was left at: a snap, a scan of a glass slide (both a
-            # region named "current") and a run of the flexible tab keep it, and their regions need not be wells.
-            # A name that is not letters then digits has no column for the plate's folders
-            # (plate.ome.zarr/<row>/<column>): saved there, every image of the run was lost.
-            names_are_wells = len(self.scan_region_names) > 0 and all(
-                utils.looks_like_well_id(name) for name in self.scan_region_names
-            )
-            is_hcs = is_loaded_wells or (is_select_wells and names_are_wells)
+            # is_loaded_wells already reflects the result of _is_well_based_acquisition(),
+            # so we only need to combine it with is_select_wells here.
+            is_hcs = is_select_wells or is_loaded_wells
 
             # Pre-compute FOV counts per region (needed for 6D shape calculation in non-HCS mode)
             region_fov_counts = {}

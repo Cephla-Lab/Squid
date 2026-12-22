@@ -74,7 +74,9 @@ class AcquisitionParameters:
     plate_num_cols: int = 12  # For 96-well plate
 
     # XY mode for determining scan type
-    xy_mode: str = "Current Position"  # "Current Position", "Select Wells", "Manual", "Load Coordinates"
+    # What the regions of the run are, said by whoever starts it: the Wellplate tab's "Current Position",
+    # "Select Wells" (the plate's wells), "Manual" or "Load Coordinates", or the Flexible tab's "Flexible".
+    xy_mode: str = "Current Position"
 
     # Per-region laser-AF target offsets (µm from the global laser-AF reference plane),
     # keyed by region_id. Empty unless the focus-map + laser-AF combined mode is active,
