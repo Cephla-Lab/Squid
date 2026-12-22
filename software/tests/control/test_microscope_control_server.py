@@ -416,10 +416,15 @@ class TestGuiInvocation:
         server._log.error.assert_not_called()
 
     def test_calls_that_cannot_be_made_are_logged(self, qtbot):
+        calls = []
+
         class NotASlot(QObject):
-            # Present for hasattr, but unknown to Qt's meta-object system, so invokeMethod cannot call them
-            load_acquisition_yaml_slot = None
-            set_acquisition_running_state = None
+            # Methods without @Slot: hasattr finds them, but Qt's meta-object system does not know them
+            def load_acquisition_yaml_slot(self, path):
+                calls.append("load")
+
+            def set_acquisition_running_state(self, is_running, nz, delta_z_um):
+                calls.append("state")
 
         widget = NotASlot()
         server = create_mock_server()
@@ -432,7 +437,10 @@ class TestGuiInvocation:
 
         self._call_from_server_thread(qtbot, call)
 
-        assert server._log.error.call_count == 2
+        assert calls == []
+        load_error, state_error = [c.args[0] for c in server._log.error.call_args_list]
+        assert "Could not run the acquisition YAML load on NotASlot" in load_error
+        assert "Failed to update GUI acquisition state on NotASlot" in state_error
 
 
 class TestHelperMethods:
