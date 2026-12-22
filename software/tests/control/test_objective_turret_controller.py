@@ -644,6 +644,7 @@ def test_the_move_back_to_the_reference_must_end_on_it(monkeypatch, stopped_shor
     else:
         with pytest.raises(RuntimeError, match="homing reference"):
             controller.home()
+        assert fake._run_mode == MODE_HOMING  # the correction ran in position mode: marked for a restart
     assert ((REG_SET_ZERO, SET_ZERO_MAGIC) in fake.writes) is zeroed
     controller.close()
 
@@ -1168,6 +1169,7 @@ def test_inverted_home_homes_twice_the_second_time_from_a_standoff(monkeypatch):
     # counter is zeroed once, after the second.
     controller, fake = _make_real_controller(monkeypatch, direction_inverted=True)
     fake.edge_counter = 0
+    fake.writes.clear()  # the connection itself marks a blank drive as unhomed (a MODE_HOMING write)
     controller.home()
     standoff = otc.HOMING_APPROACH_STANDOFF_PULSES
     assert fake.target_position_writes() == [-standoff]  # physical = -logical on an inverted machine
@@ -1196,6 +1198,9 @@ def test_a_failed_standoff_move_leaves_the_homing_unfinished(monkeypatch):
     with pytest.raises(RuntimeError, match="alarm"):
         controller.home()
     assert (REG_SET_ZERO, SET_ZERO_MAGIC) not in fake.writes
+    # On the drive itself, which is what the next process reads: this connection's own
+    # "setup rewritten" flag would make homing_unfinished true whatever the drive says.
+    assert fake._run_mode == MODE_HOMING
     assert controller.homing_unfinished
     assert fake.control_word_writes()[-1] == CW_DISABLE
     controller.close()
@@ -1210,6 +1215,7 @@ def test_the_standoff_lets_the_second_pass_reach_full_speed():
 
 def test_method_21_homes_once(monkeypatch):
     controller, fake = _make_real_controller(monkeypatch, direction_inverted=False)
+    fake.writes.clear()  # the connection itself marks a blank drive as unhomed (a MODE_HOMING write)
     controller.home()
     assert fake.writes.count((REG_RUN_MODE, MODE_HOMING)) == 1
     controller.close()
@@ -1438,3 +1444,63 @@ def test_a_rewritten_homing_setup_counts_as_an_unfinished_homing(monkeypatch):
     controller, _ = _make_real_controller(monkeypatch, fake=fake, direction_inverted=True)
     assert controller.homing_unfinished is True
     controller.close()
+
+
+def test_late_status_reads_do_not_reset_the_runaway_guard(monkeypatch):
+    # A status read that times out and is retried arrives about 0.5 s late, 1300 pulses further on
+    # at search speed: more than the re-base threshold. Counted as a re-base it reset the travel,
+    # and a dead switch with a flaky line span the turret until the 30 s deadline.
+    clock = _deterministic_clock(monkeypatch)
+
+    class _LateReads(_RunawayModbus):
+        def read_input_registers(self, slave_id, address, count):
+            if self.snapshot_reads % 50 == 49:  # every 50th poll takes 0.55 s to come back
+                clock.now += 0.55
+                self._position += 1300 - self.step
+            return super().read_input_registers(slave_id, address, count)
+
+    controller, fake = _make_real_controller(monkeypatch, fake=_LateReads(160))
+    with pytest.raises(RuntimeError, match="one revolution"):
+        controller.home()
+    assert clock.now < 10  # stopped by the travel, long before the deadline
+    assert (REG_SET_ZERO, SET_ZERO_MAGIC) not in fake.writes
+    controller.close()
+
+
+def test_no_homing_step_is_triggered_once_the_time_is_up(monkeypatch):
+    # Every step gets what is left of one deadline. With nothing left the step used to send its
+    # trigger and only then time out in the wait.
+    _deterministic_clock(monkeypatch)
+    controller, fake = _make_real_controller(monkeypatch)
+    fake.writes.clear()
+    with pytest.raises(TimeoutError):
+        controller.home(timeout_s=0.0)
+    assert CW_TRIGGER_ABSOLUTE not in fake.control_word_writes()
+    assert fake.control_word_writes()[-1] == CW_DISABLE
+    controller.close()
+
+
+def test_the_unhomed_mark_is_on_the_drive_before_its_homing_setup_is_rewritten(monkeypatch):
+    # A process that rewrites the setup and exits before it homes leaves registers that match the
+    # .ini: the next --skip-init start rewrites nothing, so only a mark on the drive tells it that
+    # the counter is from the old setup.
+    fake = _FakeModbus()
+    fake._run_mode = otc.MODE_POSITION  # a drive that finished a homing under its old setup
+    first, _ = _make_real_controller(monkeypatch, fake=fake)
+    i_mark = fake.writes.index((REG_RUN_MODE, MODE_HOMING))
+    assert i_mark < min(i for i, (address, _) in enumerate(fake.writes) if address == REG_HOMING_METHOD)
+    first.close()  # exits without homing
+
+    fake.writes.clear()
+    second, _ = _make_real_controller(monkeypatch, fake=fake)
+    assert (REG_RUN_MODE, MODE_HOMING) not in fake.writes  # nothing to rewrite this time
+    assert second.homing_unfinished is True
+    second.home()
+    second.close()
+
+    # A homed drive with a matching setup is trusted, and gets no mark.
+    fake.writes.clear()
+    third, _ = _make_real_controller(monkeypatch, fake=fake)
+    assert (REG_RUN_MODE, MODE_HOMING) not in fake.writes
+    assert third.homing_unfinished is False
+    third.close()

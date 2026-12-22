@@ -191,6 +191,11 @@ HOMING_MAX_TRAVEL = 11000  # pulses per leg
 # counter did not match the turret (turned by hand: a 3600-pulse jump after an 8000-pulse search
 # used to be added to the travel and refused). It starts the second leg.
 HOMING_REBASE_JUMP_PULSES = 1000
+# ... unless the time since the last good read explains it as travel: a status read that timed
+# out and was retried arrives 0.5 s late, 1200 pulses further on at search speed. A change within
+# this factor of what the search speed covers in that time is counted as travel, so a late read
+# cannot reset a runaway search's count.
+HOMING_TRAVEL_SPEED_MARGIN = 1.5
 # At the end of a homing the drive has re-based its counter at the switch: method 21 stops on the
 # edge, 62-63 pulses from a slot and about -10 from inside the switch window (bench 2026-10-10),
 # a revolution more when the search wrapped through the switch (8848, bench 2026-10-11); method 19
@@ -688,7 +693,11 @@ class ObjectiveTurret4PosController:
         deadline = started + timeout_s  # one deadline for the whole homing, however many steps
 
         def left() -> float:
-            return max(deadline - time.monotonic(), 0.0)
+            # Asked before every step: a step must not send its trigger once the time is up.
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"Timed out after {timeout_s:.1f}s before the turret homing finished")
+            return remaining
 
         # The start sequence is inside the try: a lost reply to the trigger write may still have
         # started the homing, and a failed start must end with the motor disabled like a move.
@@ -700,29 +709,30 @@ class ObjectiveTurret4PosController:
                 rebase = edge_counter - _wrap_to_revolution(edge_counter)
                 try:
                     self._run_absolute_move(rebase + HOMING_APPROACH_STANDOFF_PULSES, left())
+                    edge_counter = self._run_drive_homing(left())
+                    # The reference is the drive's re-base point, a whole revolution of the counter.
+                    edge = _wrap_to_revolution(edge_counter)
+                    if edge != 0:
+                        rebase = edge_counter - edge
+                        logger.warning(
+                            "Turret homing stopped at %d, not on the drive's re-base point %d (zero return "
+                            "on?): moving back to it before zeroing",
+                            edge_counter,
+                            rebase,
+                        )
+                        self._run_absolute_move(rebase, left())
+                        stopped = self.current_position_pulses
+                        if abs(stopped - rebase) > HOMING_REFERENCE_TOLERANCE_PULSES:
+                            raise RuntimeError(
+                                f"The move back to the turret's homing reference stopped at {stopped} pulses, not "
+                                f"at {rebase} (within {HOMING_REFERENCE_TOLERANCE_PULSES}): not zeroing there"
+                            )
                 except Exception:
-                    # The move put the drive in position mode, but the counter is the first
-                    # pass's, possibly on the wrong side of the window: a restart must home.
+                    # The moves put the drive in position mode, but the counter is not a finished
+                    # homing's (after the standoff it is the first pass's, possibly on the wrong
+                    # side of the window): a restart must home.
                     self._mark_homing_unfinished()
                     raise
-                edge_counter = self._run_drive_homing(left())
-                # The reference is the drive's re-base point, a whole revolution of the counter.
-                edge = _wrap_to_revolution(edge_counter)
-                if edge != 0:
-                    rebase = edge_counter - edge
-                    logger.warning(
-                        "Turret homing stopped at %d, not on the drive's re-base point %d (zero return "
-                        "on?): moving back to it before zeroing",
-                        edge_counter,
-                        rebase,
-                    )
-                    self._run_absolute_move(rebase, left())
-                    stopped = self.current_position_pulses
-                    if abs(stopped - rebase) > HOMING_REFERENCE_TOLERANCE_PULSES:
-                        raise RuntimeError(
-                            f"The move back to the turret's homing reference stopped at {stopped} pulses, not "
-                            f"at {rebase} (within {HOMING_REFERENCE_TOLERANCE_PULSES}): not zeroing there"
-                        )
             # The drive is on the switch reference: make that the counter's zero.
             self._write_holding(REG_SET_ZERO, SET_ZERO_MAGIC)
             try:
@@ -995,10 +1005,22 @@ class ObjectiveTurret4PosController:
         # The per-machine rows come from the .ini and win over whatever the drive carried (a
         # polarity or method set on the drive by another tool is overwritten and persisted),
         # so a rewrite is said out loud rather than buried in the per-register INFO lines.
+        rows = homing_params(direction_inverted=self._direction_inverted, di_invert=self._di_invert)
+        stale = False
+        for addr, expected, label, kwargs in rows:
+            current, desired, _ = calibrate_register(
+                self._modbus, self._slave_id, addr, expected, label, write=False, **kwargs
+            )
+            stale = stale or current != desired
+        if stale:
+            # The counter was planted under the setup about to be replaced. The mark goes on the
+            # drive first, and not best-effort: a process that exits between the rewrite and the
+            # homing leaves a drive whose registers match, so only the mark tells the next
+            # --skip-init start to home.
+            self._write_control(CW_DISABLE)
+            self._write_holding(REG_RUN_MODE, MODE_HOMING)
         rewritten = []
-        for addr, expected, label, kwargs in homing_params(
-            direction_inverted=self._direction_inverted, di_invert=self._di_invert
-        ):
+        for addr, expected, label, kwargs in rows:
             if self._calibrate_one(addr, expected, label, **kwargs):
                 rewritten.append(label)
         if rewritten:
@@ -1059,7 +1081,9 @@ class ObjectiveTurret4PosController:
         deadline = started + timeout_s
         seen_running = False
         last_pos: Optional[int] = None
+        last_read = started
         travelled = 0
+        search_speed_pps = HOMING_SEARCH_SPEED * self._microstep
         while time.monotonic() < deadline:
             status, pos, alarm = self._read_status_snapshot()
             self._check_fault(status)
@@ -1068,10 +1092,16 @@ class ObjectiveTurret4PosController:
             # HOMING_EDGE_COUNTER_MAX): a jump between two polls is that re-base, not travel, and
             # what follows is the return leg, bounded on its own. A runaway search never re-bases
             # and adds up past a revolution.
+            # Only a change larger than the search could have travelled since the last good read
+            # is one (see HOMING_TRAVEL_SPEED_MARGIN: a late read looks like a jump too).
+            now = time.monotonic()
             if last_pos is not None:
                 delta = abs(pos - last_pos)
-                travelled = travelled + delta if delta < HOMING_REBASE_JUMP_PULSES else 0
+                reachable = search_speed_pps * (now - last_read) * HOMING_TRAVEL_SPEED_MARGIN
+                rebased = delta >= HOMING_REBASE_JUMP_PULSES and delta > reachable
+                travelled = 0 if rebased else travelled + delta
             last_pos = pos
+            last_read = now
             if max_travel_pulses is not None and travelled > max_travel_pulses:
                 raise RuntimeError(
                     f"The {what} found no sensor within one revolution ({travelled} pulses travelled): "
