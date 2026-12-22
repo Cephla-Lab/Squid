@@ -185,12 +185,13 @@ def get_memory_footprint_mb(pid: int) -> float:
     This returns the most accurate "memory usage" metric for each platform:
     - macOS: Physical footprint (Activity Monitor's "Memory" column)
     - Linux: RSS (Resident Set Size) from /proc/[pid]/statm, as in htop's RES column
-    - Windows: Private bytes from memory_full_info()
+    - Windows: Private bytes from memory_info()
 
     This is called every 200 ms by MemoryMonitor and every second by the RAM display, so on Linux it must not
     read /proc/[pid]/smaps or smaps_rollup (PSS): those walk every resident page under the process's mmap lock,
     which costs ~12 ms per GB resident and stalls every thread of the process that maps memory or page-faults
-    meanwhile. statm reads the kernel's page counters and costs microseconds at any size.
+    meanwhile. statm reads the kernel's page counters and costs microseconds at any size. On Windows it must
+    not call psutil's memory_full_info() for the same reason: see _get_windows_private_mb.
 
     Args:
         pid: Process ID
@@ -249,20 +250,20 @@ def _get_linux_rss_mb(pid: int) -> float:
 
 
 def _get_windows_private_mb(pid: int) -> float:
-    """Get Windows private bytes using psutil.memory_full_info().
+    """Get Windows private bytes using psutil.memory_info().
 
     Private bytes represent memory that cannot be shared with other processes,
     which is closest to the "footprint" concept.
+
+    Not memory_full_info(): for its one extra value (USS) psutil walks every page of the process's working
+    set without releasing the GIL. Measured at 130 ms a call for a process of 8 GB, during which no other
+    thread of Squid runs; called five times a second, that slowed an acquisition more and more as the
+    process grew. memory_info() reads the same private bytes from the process's counters.
     """
     try:
-        proc = psutil.Process(pid)
-        # memory_full_info() gives us private bytes on Windows
-        mem_info = proc.memory_full_info()
-        # Use 'private' if available, otherwise fall back to 'uss'
+        mem_info = psutil.Process(pid).memory_info()
         if hasattr(mem_info, "private"):
             return mem_info.private / (1024 * 1024)
-        elif hasattr(mem_info, "uss"):
-            return mem_info.uss / (1024 * 1024)
     except (psutil.NoSuchProcess, psutil.AccessDenied, AttributeError):
         # Process may have terminated or memory info unavailable on this platform.
         # Fall back to reporting 0.0 MB.

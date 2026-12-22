@@ -252,6 +252,37 @@ class TestLinuxSamplingDoesNotReadSmaps:
         assert not [p for p in opened if "smaps" in p], opened
 
 
+class TestWindowsSamplingDoesNotWalkTheWorkingSet:
+    """psutil's memory_full_info() walks every page of the process with the GIL held (130 ms a call at 8 GB):
+    sampled five times a second it slowed acquisitions as the process grew."""
+
+    def test_the_footprint_comes_from_the_process_s_counters(self):
+        from control.core import memory_profiler
+
+        class _Counters:
+            private = 3 * 1024 * 1024
+
+        class _Process:
+            def __init__(self, pid):
+                pass
+
+            def memory_info(self):
+                return _Counters()
+
+            def memory_full_info(self):
+                raise AssertionError("memory_full_info() must not be called when sampling")
+
+        with patch.object(memory_profiler.psutil, "Process", _Process):
+            assert memory_profiler._get_windows_private_mb(1234) == 3.0
+
+    @pytest.mark.skipif(platform.system() != "Windows", reason="Windows-specific test")
+    def test_it_is_the_private_bytes_of_the_process(self):
+        with patch.object(psutil.Process, "memory_full_info", side_effect=AssertionError("not when sampling")):
+            footprint_mb = get_memory_footprint_mb(os.getpid())
+        private_mb = psutil.Process().memory_info().private / (1024 * 1024)
+        assert footprint_mb > 0 and abs(footprint_mb - private_mb) < 0.2 * private_mb
+
+
 class TestGetAllPythonProcessesMb:
     """Tests for get_all_python_processes_mb function."""
 
