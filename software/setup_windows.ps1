@@ -11,13 +11,18 @@
 
     Run it from PowerShell (no administrator rights needed; installing Git or Python with winget may ask):
         powershell -ExecutionPolicy Bypass -File .\setup_windows.ps1
-    Run as administrator to also install the Toupcam USB camera driver.
+    Run as administrator to also install the camera drivers: the Daheng Galaxy camera SDK (downloaded, 127 MB)
+    and the Toupcam USB camera driver.
 
 .PARAMETER RepoPath
     Where the repository is cloned when the script is not run from inside a checkout. Default: Desktop\Squid.
+
+.PARAMETER SkipDahengSdk
+    Do not download and install the Daheng Galaxy camera SDK (for a microscope without Daheng cameras).
 #>
 param(
-    [string]$RepoPath = (Join-Path ([Environment]::GetFolderPath("Desktop")) "Squid")
+    [string]$RepoPath = (Join-Path ([Environment]::GetFolderPath("Desktop")) "Squid"),
+    [switch]$SkipDahengSdk
 )
 
 $ErrorActionPreference = "Stop"
@@ -84,6 +89,76 @@ function Find-Python {
         if (Test-Path $candidate) { return $candidate }
     }
     return $null
+}
+
+function Find-GalaxySdk {
+    # The Daheng Galaxy SDK's 64-bit GxIAPI.dll, or $null. Looks in the folder its installer recorded (its uninstall
+    # key, and GALAXY_IMAVISION_MER_SETUP_PATH, DAHENG_... in older versions, which points at its uninstaller),
+    # then on the machine PATH, where control\gxipy finds it.
+    $folders = @()
+    foreach ($key in @("HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Galaxy SDK_is1",
+            "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Galaxy SDK_is1")) {
+        $entry = Get-ItemProperty -Path $key -ErrorAction SilentlyContinue
+        if ($entry -and $entry.PSObject.Properties["InstallLocation"]) { $folders += "$(([string]$entry.InstallLocation).TrimEnd('\'))\APIDll\Win64" }
+    }
+    foreach ($name in @("GALAXY_IMAVISION_MER_SETUP_PATH", "DAHENG_IMAVISION_MER_SETUP_PATH")) {
+        $uninstaller = [Environment]::GetEnvironmentVariable($name, "Machine")
+        if ($uninstaller) { $folders += "$(Split-Path -Parent $uninstaller)\APIDll\Win64" }
+    }
+    $folders += ([string][Environment]::GetEnvironmentVariable("Path", "Machine")).Split(";")
+    foreach ($folder in $folders) {
+        # [IO.File]::Exists, unlike Test-Path, does not throw on a malformed PATH entry.
+        if ($folder -and [IO.File]::Exists("$($folder.TrimEnd('\'))\GxIAPI.dll")) { return "$($folder.TrimEnd('\'))\GxIAPI.dll" }
+    }
+    return $null
+}
+
+function Get-VerifiedDownload {
+    # Download the first of $Urls whose file has SHA-256 $Sha256 to $OutFile. Returns $true on success.
+    param([string[]]$Urls, [string]$Sha256, [string]$OutFile)
+    # Windows PowerShell 5.1 on an older .NET may not offer TLS 1.2 by default.
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    # Invoke-WebRequest's progress bar slows a big download down a lot in Windows PowerShell 5.1.
+    $ProgressPreference = "SilentlyContinue"
+    foreach ($url in $Urls) {
+        Write-Host "Downloading $url"
+        try {
+            Invoke-WebRequest -Uri $url -OutFile $OutFile -UseBasicParsing
+        } catch {
+            Write-Host "  failed ($($_.Exception.Message)); trying the next source."
+            continue
+        }
+        $hash = (Get-FileHash -LiteralPath $OutFile -Algorithm SHA256).Hash
+        if ($hash -eq $Sha256) { return $true }
+        Write-Host "  its SHA-256 is $hash, not $Sha256 (an error page, or a different file); trying the next source."
+        Remove-Item -LiteralPath $OutFile -Force
+    }
+    return $false
+}
+
+function Install-GalaxySdk {
+    # Run the Galaxy SDK installer (Inno Setup) unattended and return its exit code: 0 done, 3010 done but Windows
+    # wants a restart, 1 it did not start (it refuses to while a Galaxy SDK is installed).
+    param([string]$Installer, [string]$LogFile)
+    # /TASKS=desktopicon keeps its GalaxyView desktop icon and leaves out its other default task, "Enable NIC
+    # JumboPacket", which changes the settings of every network adapter (only GigE cameras need it).
+    $arguments = @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/SP-", "/TASKS=desktopicon",
+        "/RESTARTEXITCODE=3010", "/LOG=`"$LogFile`"")
+    $process = Start-Process -FilePath $Installer -ArgumentList $arguments -PassThru
+    # Wait for the installer itself: Start-Process -Wait would also wait for any program it leaves running.
+    $null = $process.Handle  # keeps ExitCode readable after the process exits
+    $process.WaitForExit()
+    return $process.ExitCode
+}
+
+function Update-SessionEnvironment {
+    # Pick up what the Galaxy SDK installer set for the machine (GENICAM_GENTL64_PATH, GALAXY_*, PATH), so this
+    # session and the programs it starts see it. Windows opened before the install still do not.
+    $machine = [Environment]::GetEnvironmentVariables("Machine")
+    foreach ($name in $machine.Keys) {
+        if ($name -match '^(GENICAM_|GALAXY_)') { [Environment]::SetEnvironmentVariable($name, $machine[$name], "Process") }
+    }
+    Update-SessionPath
 }
 
 # --- Git and Python 3.12 -----------------------------------------------------------------------------------------
@@ -170,6 +245,70 @@ if ($IsAdmin) {
     Write-Host "    pnputil /add-driver `"$ToupcamInf`" /install"
 }
 
+# --- Daheng Galaxy camera SDK (needs administrator rights) -----------------------------------------------------
+# Squid's Daheng camera support (control\gxipy; the laser autofocus camera and most main cameras) needs the Galaxy
+# SDK: GxIAPI.dll on PATH, and GENICAM_GENTL64_PATH. Its installer is too big for the repository (127 MB), so it is
+# downloaded from the first of these sources that works, and run only if its SHA-256 matches (it is not signed).
+$GalaxySdkVersion = "2.3.2412.9241"
+$GalaxySdkSha256 = "46ADD4C13E67A427B235B0206134B1408985F66C8B85E52FC8195F91DC5C4E84"
+$GalaxySdkUrls = @(
+    # A release asset of this repository (Daheng's license allows redistributing the SDK). Until that release
+    # exists, this source fails and the next one is used.
+    "https://github.com/Cephla-Lab/Squid/releases/download/daheng-galaxy-sdk-$GalaxySdkVersion/Galaxy_Windows_EN_32bits-64bits_$GalaxySdkVersion.exe",
+    # The Google Drive folder README.md links to: the installer, then a byte-identical copy of it named .txt.
+    # confirm=t skips the page Google shows instead of a file too big to scan for viruses.
+    "https://drive.usercontent.google.com/download?id=1EaLCMzza9TQU4UEWAr2xm0264XeJ2vg4&export=download&confirm=t",
+    "https://drive.usercontent.google.com/download?id=1ivpTa98h3rep0rr5lM7RwuQc--aKpfYt&export=download&confirm=t"
+)
+$GalaxySdkManualUrl = "https://drive.google.com/drive/folders/1wq0QocIqeD-ZyYgHUPIJ1efOPiPq-fom"
+$GalaxyDll = Find-GalaxySdk
+if ($GalaxyDll) {
+    Write-Host "The Daheng Galaxy camera SDK is already installed ($GalaxyDll)."
+} elseif ($SkipDahengSdk) {
+    Write-Host "Not installing the Daheng Galaxy camera SDK (-SkipDahengSdk)."
+} elseif (-not $IsAdmin) {
+    Write-Host "Not running as administrator, so the Daheng Galaxy camera SDK was not installed. Most Squids have Daheng"
+    Write-Host "cameras (the laser autofocus camera, and often the main camera); to download and install it, run this script"
+    Write-Host "again from an administrator PowerShell."
+} else {
+    $GalaxyDir = Join-Path $env:TEMP "squid-galaxy-sdk"
+    New-Item -ItemType Directory -Force -Path $GalaxyDir | Out-Null
+    $GalaxyInstaller = Join-Path $GalaxyDir "Galaxy_Windows_EN_32bits-64bits_$GalaxySdkVersion.exe"
+    $GalaxyLog = Join-Path $GalaxyDir "install.log"
+    if (-not (Get-VerifiedDownload $GalaxySdkUrls $GalaxySdkSha256 $GalaxyInstaller)) {
+        Remove-Item -LiteralPath $GalaxyDir -Recurse -Force -ErrorAction SilentlyContinue
+        Write-Warning "Could not download the Daheng Galaxy camera SDK. Install it by hand from $GalaxySdkManualUrl, then restart the computer."
+    } else {
+        Write-Host "Installing the Daheng Galaxy camera SDK $GalaxySdkVersion (a few minutes)..."
+        try {
+            $GalaxyExitCode = Install-GalaxySdk $GalaxyInstaller $GalaxyLog
+        } catch {
+            Write-Warning "Could not start the Galaxy SDK installer: $($_.Exception.Message)"
+            $GalaxyExitCode = -1
+        }
+        if ($GalaxyExitCode -ne 0 -and $GalaxyExitCode -ne 3010) {
+            if ($GalaxyExitCode -eq 1) {
+                Write-Warning "The Galaxy SDK installer did not start; it refuses to while another Galaxy SDK is installed. Uninstall that in Settings > Apps, then run this script again."
+            }
+            Write-Warning "Installing the Daheng Galaxy camera SDK failed (exit code $GalaxyExitCode); see $GalaxyLog. To install it by hand, run $GalaxyInstaller."
+        } else {
+            # Check that Python can load the SDK the way Squid does, in a new process that has its environment.
+            Update-SessionEnvironment
+            $GalaxyDll = Find-GalaxySdk
+            Invoke-Quiet $Python @("-c", "import control.gxipy") | Out-Null
+            if ($GalaxyDll -and $LASTEXITCODE -eq 0) {
+                Write-Host "Installed the Daheng Galaxy camera SDK ($GalaxyDll)."
+                Remove-Item -LiteralPath $GalaxyDir -Recurse -Force -ErrorAction SilentlyContinue
+            } else {
+                Write-Warning "The Daheng Galaxy camera SDK installer finished, but Python cannot load GxIAPI.dll; see $GalaxyLog. Restart the computer and try Squid; if it still fails, run $GalaxyInstaller."
+            }
+            Write-Host "Installing its driver restarts the USB cameras. If a Daheng camera is not found, plug it into a USB 3 port"
+            Write-Host "(blue, or marked SS) and check that GalaxyView sees it. Start Squid from a new PowerShell window or the desktop"
+            Write-Host "shortcut: windows opened before the install do not see the SDK."
+        }
+    }
+}
+
 # --- Desktop shortcut --------------------------------------------------------------------------------------------
 # python.exe rather than pythonw.exe: the console window shows Squid's log, as the Linux shortcut's terminal does.
 $Shortcut = Join-Path ([Environment]::GetFolderPath("Desktop")) "Squid.lnk"
@@ -202,5 +341,6 @@ if ($DefaultPy -and ((Resolve-Path $DefaultPy).Path -eq (Resolve-Path $Python).P
 Write-Host ""
 Write-Host "Done. Before the first start:"
 Write-Host "  1. Copy this microscope's configuration_*.ini from $Software\configurations into $Software."
-Write-Host "  2. Install the drivers for this microscope's cameras (see README.md), then restart the computer."
+Write-Host "  2. Make sure this microscope's camera drivers are installed (Daheng and Toupcam: run this script as administrator;"
+Write-Host "     other cameras: see README.md), then restart the computer."
 Write-Host "To try Squid without hardware: $RunCommand main_hcs.py --simulation (from $Software)"
