@@ -149,6 +149,20 @@ def downsample_tile(
     return downsampled
 
 
+def pixels_to_cover(length: float) -> int:
+    """The whole pixels a tile gets for ``length`` mosaic pixels, a frame's height or width: rounded up, and
+    at least one.
+
+    A tile rounded to the nearest pixel can be up to half a pixel shorter than the frame it shows. Tiles a
+    frame apart (a scan with no overlap) land on the pixel grid that distance rounded down or up from each
+    other, and where it is up, the shorter tiles leave a row or column between them unwritten: a frame of
+    313.43 pixels made tiles of 313 rows, 313 or 314 apart. The length is first rounded to a millionth of a
+    pixel, as ``mosaic_tile_store.nearest_pixel`` does, because a whole number of pixels comes out of the
+    division a hair off.
+    """
+    return max(1, int(math.ceil(round(float(length), 6))))
+
+
 def resample_tile_to_pixel_size(
     tile: np.ndarray,
     source_pixel_size_um: float,
@@ -158,8 +172,9 @@ def resample_tile_to_pixel_size(
 
     Unlike :func:`downsample_tile` (integer downsample factors only), this resamples
     to an exact target so tiles acquired at different magnifications all land on one
-    shared grid in Full View. Output dims are ``round(dim * source / target)``, so the
-    rendered pixel size matches the target to within integer-dimension rounding.
+    shared grid in Full View. Output dims are ``dim * source / target`` rounded up
+    (:func:`pixels_to_cover`), so a tile covers all of its frame and the rendered pixel
+    size matches the target to within a pixel of the tile's size.
 
     Shrinking (source < target) reuses the fast pyrDown chain; enlarging (objective
     coarser than target) uses INTER_LINEAR. Returns the tile unchanged when the output
@@ -169,8 +184,8 @@ def resample_tile_to_pixel_size(
         return tile
 
     scale = source_pixel_size_um / target_pixel_size_um
-    new_width = max(1, int(round(tile.shape[1] * scale)))
-    new_height = max(1, int(round(tile.shape[0] * scale)))
+    new_width = pixels_to_cover(tile.shape[1] * scale)
+    new_height = pixels_to_cover(tile.shape[0] * scale)
 
     if new_width == tile.shape[1] and new_height == tile.shape[0]:
         return tile

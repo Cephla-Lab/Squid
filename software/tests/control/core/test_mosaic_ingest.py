@@ -14,8 +14,10 @@ from control.core.mosaic_ingest import (
     MosaicModel,
     OverviewPlan,
     TileInput,
+    _input_from,
     overview_pixel_sizes_for,
 )
+from control.core.mosaic_record import RecordTile, reduce_tile
 from control.core.multi_point_utils import MosaicTileUpdate, PlateViewInit
 
 TILE = 100  # tile side in pixels; at the 2 um target that is 0.2 mm
@@ -378,6 +380,43 @@ class TestModel:
         assert second.channels["A"] is first.channels["A"] and second.channels["B"] is not first.channels["B"]
         assert list(rects) == ["B"] and second.revision == first.revision + 1
         assert np.all(_region(first, "B") == 100) and np.all(_region(second, "B") == 200)
+
+    def test_fields_of_view_one_frame_apart_leave_nothing_unwritten_between_them(self):
+        # A scan with no overlap: 2084 x 3104 frames of 0.752 um, each a frame's height or width from the
+        # next, in a 5 um mosaic. A frame is 313.43 x 466.84 mosaic pixels, so on the pixel grid the tiles
+        # are 313 or 314 rows apart.
+        model = MosaicModel()
+        height, width, pixel_um = 2084, 3104, 0.752
+        for i in range(6):
+            for j in range(3):
+                model.add_tile(
+                    TileInput(
+                        image=np.full((height, width), 1000, np.uint16),
+                        x_mm=20.0 + j * width * pixel_um / 1000,
+                        y_mm=10.0 + i * height * pixel_um / 1000,
+                        channel_name="BF",
+                        source_pixel_size_um=pixel_um,
+                        target_pixel_size_um=5.0,
+                    )
+                )
+        state, _ = model.publish()
+        written = state.channels["BF"].read(0, *state.bounds) > 0
+        assert written.all(), (
+            f"unwritten rows {np.flatnonzero(~written.any(axis=1)).tolist()}, "
+            f"columns {np.flatnonzero(~written.any(axis=0)).tolist()}"
+        )
+
+    def test_a_tile_kept_reduced_is_shown_over_the_pixels_its_full_detail_covers(self):
+        # A local copy keeps the frame at 7.5 um; shown again in a 5 um mosaic it lies where the frame
+        # itself would, 313.43 mosaic pixels high.
+        full = RecordTile(0, "A1", 0, "BF", 20.0, 10.0, 0.752, np.full((2084, 3104), 1000, np.uint16))
+
+        def bounds(tile):
+            model = MosaicModel()
+            model.add_tile(_input_from(tile, 5.0))
+            return model.publish()[0].bounds
+
+        assert bounds(reduce_tile(full, 7.5)) == bounds(full)
 
 
 class TestTheOverviewPixelSize:

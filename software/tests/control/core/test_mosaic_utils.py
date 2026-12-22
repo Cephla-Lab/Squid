@@ -421,6 +421,19 @@ class TestResampleTileToPixelSize:
         out = resample_tile_to_pixel_size(tile, 4.0, 2.0)  # scale 2.0
         assert out.shape == (200, 200)
 
+    def test_a_part_of_a_pixel_is_a_whole_one_so_the_tile_covers_what_it_shows(self):
+        # 2084 x 3104 camera pixels of 0.752 um are 313.43 x 466.84 pixels of 5 um. A tile of 313 rows, a
+        # frame's height from the next, leaves a row between them unwritten wherever the step is 314.
+        tile = np.full((2084, 3104), 100, dtype=np.uint16)
+        out = resample_tile_to_pixel_size(tile, 0.752, 5.0)
+        assert out.shape == (314, 467)
+
+    def test_a_whole_number_of_pixels_stays_that_number(self):
+        # 3000 pixels of 0.1 um are 1000 of 0.3 um; floating point makes it 1000.0000000000001.
+        tile = np.full((3000, 30), 100, dtype=np.uint16)
+        out = resample_tile_to_pixel_size(tile, 0.1, 0.3)
+        assert out.shape == (1000, 10)
+
     def test_identity_when_source_equals_target(self):
         tile = np.full((100, 100), 100, dtype=np.uint16)
         out = resample_tile_to_pixel_size(tile, 2.0, 2.0)

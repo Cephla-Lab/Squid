@@ -18,6 +18,7 @@ from control import utils, utils_acquisition
 import control._def
 from control.core.auto_focus_controller import AutoFocusController
 from control.core.mosaic_tile_store import BLOCK, count_blocks, tile_origin
+from control.core.mosaic_utils import pixels_to_cover
 from control.core.multi_point_utils import (
     MultiPointControllerFunctions,
     ScanPositionInformation,
@@ -768,8 +769,8 @@ class MultiPointController:
         crop_width, crop_height = self.camera.get_crop_size()
         if crop_width is None or crop_height is None:
             crop_width, crop_height = self.camera.get_resolution()
-        tile_width = max(1, int(round(crop_width * pixel_size_um / target_pixel_size_um)))
-        tile_height = max(1, int(round(crop_height * pixel_size_um / target_pixel_size_um)))
+        tile_width = pixels_to_cover(crop_width * pixel_size_um / target_pixel_size_um)
+        tile_height = pixels_to_cover(crop_height * pixel_size_um / target_pixel_size_um)
 
         tile_rects = []
         for coords in self.scanCoordinates.region_fov_coordinates.values():

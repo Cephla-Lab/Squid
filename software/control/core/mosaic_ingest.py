@@ -26,7 +26,7 @@ import control._def
 import squid.logging
 from control.core.mosaic_record import DoneFile, MosaicRecord, MosaicRecorder, RecordTile, RunInfo, read_tiles
 from control.core.mosaic_tile_store import PlateLayout, Rect, StoreSnapshot, TileStore, nearest_pixel, tile_origin
-from control.core.mosaic_utils import parse_well_id, resample_tile_to_pixel_size
+from control.core.mosaic_utils import parse_well_id, pixels_to_cover, resample_tile_to_pixel_size
 
 # A well's slot is this much larger, on every side, than the planned scan of the well: the stage is read back a few
 # micrometres off the planned position, and a tile must not lose its edge to the slot boundary.
@@ -1348,8 +1348,8 @@ def _input_from(tile: RecordTile, target_pixel_size_um: float) -> TileInput:
 def _fit_to_footprint(image: np.ndarray, footprint_um: Tuple[float, float], target_pixel_size_um: float) -> np.ndarray:
     """A tile that was kept reduced, at the mosaic's pixel size and covering exactly what it covered when it was
     acquired: the same pixels its full detail covers, so that the one can lie over the other."""
-    height = max(1, int(round(footprint_um[0] / target_pixel_size_um)))
-    width = max(1, int(round(footprint_um[1] / target_pixel_size_um)))
+    height = pixels_to_cover(footprint_um[0] / target_pixel_size_um)
+    width = pixels_to_cover(footprint_um[1] / target_pixel_size_um)
     if (height, width) == tuple(image.shape[:2]):
         return image
     enlarging = height >= image.shape[0] and width >= image.shape[1]

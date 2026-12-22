@@ -5,10 +5,13 @@ import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import numpy as np
 import pytest
 
 import control._def
 import control.microscope
+from control.core import multi_point_controller
+from control.core.mosaic_utils import resample_tile_to_pixel_size
 from control.core.multi_point_controller import MultiPointController
 from control.core.multi_point_utils import MultiPointControllerFunctions, AcquisitionParameters
 
@@ -176,6 +179,35 @@ def test_multi_point_controller_mosaic_ram_estimate():
     finally:
         # Restore original value
         control._def.USE_NAPARI_FOR_MOSAIC_DISPLAY = original_use_napari
+
+
+def test_the_mosaic_ram_estimate_plans_a_tile_as_large_as_the_mosaic_makes_it(monkeypatch):
+    """The estimate counts the blocks the planned tiles touch, so it plans each tile at the size the mosaic
+    resamples a frame to: a part of a pixel is a whole one."""
+    scope = control.microscope.Microscope.build_from_global_config(True)
+    mpc = ts.get_test_multi_point_controller(microscope=scope)
+    monkeypatch.setattr(control._def, "USE_NAPARI_FOR_MOSAIC_DISPLAY", True)
+    pixel_size_um = mpc.objectiveStore.get_pixel_size_factor() * mpc.camera.get_pixel_size_binned_um()
+    frame_width, frame_height = mpc.camera.get_crop_size()
+    # A mosaic pixel size at which a frame is 100.25 pixels high.
+    target_um = frame_height * pixel_size_um / 100.25
+    monkeypatch.setattr(control._def, "MOSAIC_VIEW_TARGET_PIXEL_SIZE_UM", target_um)
+
+    x_min = mpc.stage.get_config().X_AXIS.MIN_POSITION + 0.01
+    y_min = mpc.stage.get_config().Y_AXIS.MIN_POSITION + 0.01
+    z_mid = (mpc.stage.get_config().Z_AXIS.MAX_POSITION - mpc.stage.get_config().Z_AXIS.MIN_POSITION) / 2.0
+    mpc.scanCoordinates.clear_regions()
+    mpc.scanCoordinates.add_flexible_region(1, x_min, y_min, z_mid, 1, 1, 0)
+    channels = mpc.liveController.get_channels(mpc.objectiveStore.current_objective)
+    mpc.set_selected_configurations([channels[0].name])
+
+    planned = []
+    monkeypatch.setattr(multi_point_controller, "count_blocks", lambda rects: planned.extend(rects) or 1)
+    assert mpc.get_estimated_mosaic_ram_bytes() > 0
+    ((row0, row1, col0, col1),) = planned
+
+    frame = np.zeros((frame_height, frame_width), np.uint16)
+    assert (row1 - row0, col1 - col0) == resample_tile_to_pixel_size(frame, pixel_size_um, target_um).shape
 
 
 def test_multi_point_controller_mosaic_ram_disabled():

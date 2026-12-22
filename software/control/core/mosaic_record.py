@@ -201,7 +201,7 @@ class RecordTile:
     # As read from a record: the image's (height, width), also when the pixels were not asked for.
     size_px: Tuple[int, int] = (0, 0)
     # Of a tile that is kept reduced (in a local copy): the (height, width) in um it covered before it was. Its
-    # image, rounded to whole pixels, covers a little more or less; shown again, it is fitted to this.
+    # image, rounded up to whole pixels, covers a little more; shown again, it is fitted to this.
     footprint_um: Optional[Tuple[float, float]] = None
 
     @property
@@ -465,7 +465,7 @@ def local_copy_pixel_size_for(
 def reduce_tile(tile: "RecordTile", pixel_um: Optional[float]) -> "RecordTile":
     """``tile`` as a local copy keeps it: reduced to ``pixel_um``, or itself when it is no finer than that (a
     local copy's tiles are at its pixel size, or as they came when they came coarser). A reduced tile says what
-    it covered before (``footprint_um``): its whole pixels cover a little more or less."""
+    it covered before (``footprint_um``): its whole pixels cover a little more."""
     if tile.image is None or not pixel_um or tile.pixel_size_um >= pixel_um * (1 - 1e-6):
         return tile
     from control.core.mosaic_utils import resample_tile_to_pixel_size
