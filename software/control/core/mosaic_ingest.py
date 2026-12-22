@@ -16,7 +16,7 @@ import queue
 import sqlite3
 import threading
 import time
-from dataclasses import asdict, dataclass, is_dataclass, replace
+from dataclasses import asdict, dataclass, field, is_dataclass, replace
 from typing import Callable, Dict, List, Mapping, Optional, Tuple
 
 import cv2
@@ -51,6 +51,7 @@ MAX_DIRTY_RECTS = 64
 # record back never takes room from an acquisition's frames.
 REPLAY_BACKLOG_BYTES = 64 * 1024**2
 MAX_SOURCES = 64  # acquisitions a mosaic remembers holding
+OVERVIEW_PIXEL_SIZE_STEP_UM = 0.5  # an overview's pixel size made coarser for its limit is rounded up to this
 
 
 def convert_image_dtype(image: np.ndarray, target_dtype) -> np.ndarray:
@@ -120,6 +121,74 @@ def plate_slot(plate: Optional[PlateConfig], pixel_size_mm: float) -> Tuple[Tupl
     return (int(plate.slot_shape_given[0]), int(plate.slot_shape_given[1])), 0
 
 
+@dataclass(frozen=True)
+class OverviewPlan:
+    """What an acquisition says of itself when it starts, as far as the size of the overview that is saved of
+    each of its time points follows from it."""
+
+    pixel_size_um: float  # the mosaic's: an overview is never finer
+    max_bytes: Optional[int]  # the most one overview may take; None or 0 for no limit
+    channels: int
+    itemsize: int  # bytes per pixel of the camera's images
+    extent_mm: Optional[Tuple[float, float]] = None  # (height, width) of the rectangle around all its tiles
+    # Of a scan of wells: the plate's (rows, columns), and the (height, width) of the largest scan of a well.
+    plate: Optional[Tuple[int, int]] = None
+    well_extent_mm: Optional[Tuple[float, float]] = None
+
+
+def overview_shape(shape: Tuple[int, int], scale: float) -> Tuple[int, int]:
+    """The (height, width) that a canvas or a well's slot of mosaic pixels has in an overview whose pixels
+    are ``scale`` times as large."""
+    return (max(1, int(math.ceil(shape[0] / scale - 1e-9))), max(1, int(math.ceil(shape[1] / scale - 1e-9))))
+
+
+def overview_pixel_sizes_for(plan: OverviewPlan, itemsize: Optional[int] = None) -> Dict[str, float]:
+    """The pixel size of the overviews an acquisition saves, in um: ``{"full": ..., "plate": ...}``, one for
+    each way an overview is laid out, as far as the plan says how large it gets. Decided once, when the
+    acquisition starts, and the same for all its time points: the mosaic's pixel size, and as much coarser
+    (rounded up to OVERVIEW_PIXEL_SIZE_STEP_UM) as it takes for the planned canvas, all channels, to stay
+    under ``plan.max_bytes``. ``itemsize``: the bytes per pixel of the mosaic, when it holds images already
+    and the acquisition's are converted to theirs."""
+    base_um = float(plan.pixel_size_um)
+    if base_um <= 0:
+        return {}
+    per_pixel = max(1, int(plan.channels)) * max(1, int(itemsize or plan.itemsize))
+    canvases = {}
+    if plan.extent_mm:
+        # The rectangle around the tiles, in mosaic pixels. Two pixels spare: where it starts and ends on the
+        # pixel grid is only known when the tiles are in.
+        shape = tuple(int(math.ceil(mm * 1000 / base_um)) for mm in plan.extent_mm)
+        canvases["full"] = (shape, lambda scale, shape=shape: tuple(n + 2 for n in overview_shape(shape, scale)))
+    if plan.plate and plan.well_extent_mm and min(plan.plate) > 0:
+        rows, cols = int(plan.plate[0]), int(plan.plate[1])
+        scan = PlateConfig(rows, cols, (1, 1), tuple(float(mm) for mm in plan.well_extent_mm), (0, 0), frozenset())
+        slot, _ = plate_slot(scan, base_um / 1000)
+
+        def plate_canvas(scale, slot=slot, rows=rows, cols=cols):
+            height, width = overview_shape(slot, scale)
+            return (rows * height, cols * width)
+
+        canvases["plate"] = ((rows * slot[0], cols * slot[1]), plate_canvas)
+    sizes = {}
+    for name, (shape, canvas_at) in canvases.items():
+
+        def nbytes_at(scale, canvas_at=canvas_at):
+            height, width = canvas_at(scale)
+            return per_pixel * height * width
+
+        pixel_um = base_um
+        if plan.max_bytes and nbytes_at(1.0) > plan.max_bytes:
+            step = OVERVIEW_PIXEL_SIZE_STEP_UM
+            steps = int(math.ceil(base_um * math.sqrt(nbytes_at(1.0) / plan.max_bytes) / step - 1e-9))
+            # A canvas is whole pixels, so the square root can come out a step short. Past a pixel as
+            # large as the canvas there is nothing more to gain.
+            while nbytes_at(steps * step / base_um) > plan.max_bytes and steps * step < base_um * max(shape):
+                steps += 1
+            pixel_um = max(base_um, steps * step)
+        sizes[name] = pixel_um
+    return sizes
+
+
 def build_plate_layout(
     plate: Optional[PlateConfig],
     well_origins_mm: Mapping[str, Tuple[float, float]],
@@ -174,6 +243,9 @@ class MosaicState:
     # acquisitions too; an acquisition's own files are made of these.
     run_channels: frozenset = frozenset()
     run_bounds: Optional[Rect] = None
+    # The pixel size, in um, of the overviews saved of the latest acquisition, as decided when it started
+    # (overview_pixel_sizes_for). Empty when it did not say what it planned.
+    run_overview_um: Mapping[str, float] = field(default_factory=dict)
     # The recorded acquisitions the mosaic holds tiles of, (entry id, folder) in the order they were last drawn
     # in; and what that was when the mosaic was last cleared by hand (with ``clear_token``: the clear it was).
     sources: Tuple[Tuple[str, str], ...] = ()
@@ -224,7 +296,7 @@ class TileInput:
     from_record: bool = False  # read back from a record: shown, and not recorded again
     replay: Optional[int] = None  # which reading back it belongs to (MosaicIngest.begin_replay)
     source: Optional[Tuple[str, str]] = None  # read back from the record of this acquisition (entry id, folder)
-    # Read back from a backup, where it is kept reduced: the (height, width) in um it covered when acquired.
+    # Read back from a local copy, where it is kept reduced: the (height, width) in um it covered when acquired.
     footprint_um: Optional[Tuple[float, float]] = None
 
 
@@ -262,6 +334,7 @@ class MosaicModel:
         self._unnamed_tiles = 0
         self.run_channels: set = set()
         self.run_bounds: Optional[Rect] = None
+        self.run_overview_um: Dict[str, float] = {}
         # The recorded acquisitions whose tiles the stores hold, in the order they were last drawn in; the
         # one being recorded now; and what the stores held when they were last cleared by hand.
         self.sources: List[Tuple[str, str]] = []
@@ -377,11 +450,29 @@ class MosaicModel:
                 # Its tiles are the ones on top now.
                 self.sources = [s for s in self.sources if s != source][-(MAX_SOURCES - 1) :] + [source]
 
-    def start_run(self) -> None:
-        """An acquisition starts: what is written from here on is its own."""
+    def start_run(self, overview_plan: Optional[OverviewPlan] = None) -> None:
+        """An acquisition starts: what is written from here on is its own. ``overview_plan``: what it plans,
+        from which the pixel size of its saved overviews is decided here, before its first tile."""
         self.finish_tiles()
         self.run_channels = set()
         self.run_bounds = None
+        self.run_overview_um = {}
+        if overview_plan is None:
+            return
+        try:
+            # Tiles that join images the mosaic holds are converted to their type. (At another pixel size
+            # the mosaic is emptied first, and takes the type of the acquisition's images.)
+            joins = (
+                bool(self.stores)
+                and self.dtype is not None
+                and self.pixel_size_mm is not None
+                and math.isclose(self.pixel_size_mm, float(overview_plan.pixel_size_um) / 1000)
+            )
+            # The larger of the two: a mosaic emptied during the run takes the type of the next tile.
+            itemsize = max(int(overview_plan.itemsize), np.dtype(self.dtype).itemsize) if joins else None
+            self.run_overview_um = overview_pixel_sizes_for(overview_plan, itemsize)
+        except Exception:
+            self._log.exception("Could not decide the pixel size of the acquisition's overviews.")
 
     def _add_plane(self, tile: TileInput, image: np.ndarray, pixel_size_um: float) -> _Stack:
         """Bring a plane into the projection of its field of view, starting a new one when it is not a later
@@ -629,6 +720,7 @@ class MosaicModel:
             latest_tile_in_plate=self.latest_tile_in_plate,
             run_channels=frozenset(self.run_channels),
             run_bounds=self.run_bounds,
+            run_overview_um=dict(self.run_overview_um),
             sources=tuple(self.sources),
             cleared_sources=self.cleared_sources,
         )
@@ -682,7 +774,7 @@ class _PlateLayout:
 
 @dataclass
 class _RunStart:
-    pass
+    overview_plan: Optional[OverviewPlan] = None
 
 
 @dataclass
@@ -951,15 +1043,20 @@ class MosaicIngest:
         self._queue.put(replace(tile, reduced=False, from_record=True, replay=replay))
         return True
 
-    def submit_run_start(self) -> None:
+    def submit_run_start(self, overview_plan: Optional[OverviewPlan] = None) -> None:
         """An acquisition starts, with or without a record: whatever is being read back from a record stops
         there (none of it comes between the acquisition's frames), and what is written from here on is the
-        acquisition's own (``MosaicState.run_channels``, ``run_bounds``)."""
+        acquisition's own (``MosaicState.run_channels``, ``run_bounds``). ``overview_plan``: what it plans,
+        which decides the pixel size of its saved overviews here and now (``MosaicState.run_overview_um``)."""
         with self._lock:
             if self._stopped:
                 return
             self._replay += 1
-            self._queue.put(_RunStart())
+            # The pixel size its tiles are brought to holds from here, whatever the setting is changed to
+            # while it runs: its overviews' pixel size was decided for it. (A recorded acquisition says the
+            # same again when its record begins, and lets go of it when that ends.)
+            self._run_target_um = float(overview_plan.pixel_size_um) if overview_plan is not None else None
+            self._queue.put(_RunStart(overview_plan))
 
     def submit_begin(self, info: RunInfo) -> None:
         """An acquisition starts: from here to :meth:`submit_end` the tiles go to its record."""
@@ -1157,7 +1254,7 @@ class MosaicIngest:
             if self._recording:
                 self.recorder.set_meta(plate=plate_init_to_dict(item.init))
         elif isinstance(item, _RunStart):
-            self._model.start_run()
+            self._model.start_run(item.overview_plan)
         elif isinstance(item, _Clear):
             self._model.clear(by_hand=True)
             self._model.clear_token = item.token
@@ -1341,7 +1438,7 @@ def replay_file(
 
 
 def replay_with_detail(
-    backup_path,
+    local_copy_path,
     detail_path,
     time_point: int,
     ingest: MosaicIngest,
@@ -1351,7 +1448,7 @@ def replay_with_detail(
     source: Optional[Tuple[str, str]] = None,
 ) -> Tuple[int, dict]:
     """Bring a time point into a mosaic from its two records at once: the tiles in the order they were
-    written, each with its full detail when ``detail_path`` has its pixels and as the backup keeps it
+    written, each with its full detail when ``detail_path`` has its pixels and as the local copy keeps it
     otherwise (the disk was behind when it was recorded, or its frame came after the time point's folder had
     been handed over). So a tile always lies over the ones acquired before it, whichever file it is read
     from. Neither file is kept open. Returns the number of tiles handed in and the record's meta."""
@@ -1361,30 +1458,30 @@ def replay_with_detail(
 
     with MosaicRecord(detail_path) as record:
         in_detail = {key(tile) for tile in record.tiles(time_point, pixels=False) if tile.has_pixels}
-    with MosaicRecord(backup_path) as record:
+    with MosaicRecord(local_copy_path) as record:
         order = [(tile.seq, key(tile)) for tile in record.tiles(time_point, pixels=False) if tile.has_pixels]
-        backup_meta = record.meta
+        local_copy_meta = record.meta
     position = {tile_key: index for index, (_, tile_key) in enumerate(order)}
-    backup_only = [(index, seq) for index, (seq, tile_key) in enumerate(order) if tile_key not in in_detail]
+    local_copy_only = [(index, seq) for index, (seq, tile_key) in enumerate(order) if tile_key not in in_detail]
     reader = _ReadBack(ingest, target_pixel_size_um, should_stop, replay, source)
-    taken = 0  # of backup_only
+    taken = 0  # of local_copy_only
 
-    def from_backup(before: int) -> bool:
-        """Hand in, from the backup, the tiles only it has that were written before the one at ``before``."""
+    def from_local_copy(before: int) -> bool:
+        """Hand in, from the local copy, the tiles only it has that were written before the one at ``before``."""
         nonlocal taken
-        while taken < len(backup_only) and backup_only[taken][0] < before:
+        while taken < len(local_copy_only) and local_copy_only[taken][0] < before:
             seqs = []
-            while taken < len(backup_only) and backup_only[taken][0] < before and len(seqs) < 32:
-                seqs.append(backup_only[taken][1])
+            while taken < len(local_copy_only) and local_copy_only[taken][0] < before and len(seqs) < 32:
+                seqs.append(local_copy_only[taken][1])
                 taken += 1
-            with MosaicRecord(backup_path) as record:
+            with MosaicRecord(local_copy_path) as record:
                 tiles = list(record.tiles(time_point, seqs=seqs))
             for tile in tiles:
-                if not reader.hand_in(tile, backup_meta):
+                if not reader.hand_in(tile, local_copy_meta):
                     return False
         return True
 
-    after, more, meta = 0, True, backup_meta
+    after, more, meta = 0, True, local_copy_meta
     while more:
         tiles, meta, more = read_tiles(detail_path, time_point, after)
         for tile in tiles:
@@ -1392,11 +1489,11 @@ def replay_with_detail(
             if tile.image is None:
                 continue
             at = position.get(key(tile))
-            if at is not None and not from_backup(at):
+            if at is not None and not from_local_copy(at):
                 return reader.count, meta
             if not reader.hand_in(tile, meta):
                 return reader.count, meta
-    from_backup(len(order))
+    from_local_copy(len(order))
     return reader.count, meta
 
 
@@ -1413,7 +1510,7 @@ def replay_sources(
     they were drawn in, ``plan_for(folder, entry_id, detail)`` says which record files show one
     (:func:`control.core.mosaic_record.plan_for_folder`). It joins what the mosaic holds, as new scans would.
 
-    Twice over: first from what this computer has of each (the backups), which is quick and asks nothing of
+    Twice over: first from what this computer has of each (the local copies), which is quick and asks nothing of
     the acquisitions' folders; then, from the first acquisition that has more than that, again with the full
     detail (:func:`replay_with_detail`). Until the second pass is through, a detailed acquisition can lie
     over a later one where they overlap; at the end each lies as it was drawn. Waits for the mosaic to keep
@@ -1478,7 +1575,7 @@ def replay_sources(
     first = next((i for i, plan in enumerate(full) if plan != quick[i]), None) if len(full) == len(sources) else None
     for index in range(first if first is not None else len(sources), len(sources)):
         source = sources[index]
-        files: Dict[int, List[str]] = {}  # time point -> its backup (when this computer has one), its detail
+        files: Dict[int, List[str]] = {}  # time point -> its local copy (when this computer has one), its detail
         for time_point, path in full[index]:
             files.setdefault(time_point, []).append(path)
         for time_point, paths in files.items():

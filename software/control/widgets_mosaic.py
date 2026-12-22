@@ -15,9 +15,10 @@ import enum
 import math
 import os
 import sys
+import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
-from typing import Dict, Optional, Tuple
+from concurrent.futures import Future, InvalidStateError, ThreadPoolExecutor
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import tifffile
@@ -48,10 +49,11 @@ from control.core.mosaic_ingest import (
     MosaicIngest,
     MosaicState,
     PlateConfig,
+    overview_shape,
     plate_slot,
 )
 from control.core.mosaic_tile_store import EmptyLayout, FullLayout, LazyLevel, PlateLayout, patch_top
-from control.core.mosaic_utils import format_well_id, parse_well_id
+from control.core.mosaic_utils import area_average_rows, format_well_id, parse_well_id
 from control.utils import ensure_directory_exists, serialize_for_yaml
 from control.utils_channel import extract_wavelength_from_config_name
 import squid.logging
@@ -65,10 +67,81 @@ NON_IMAGE_LAYERS = (PLATE_BOUNDARIES_LAYER, MANUAL_ROI_LAYER)
 DISPLAY_REFRESH_INTERVAL_MS = 33
 # A saved overview larger than this is written from a coarser pyramid level instead (twice the pixel size per level).
 # The file covers the bounding box of everything imaged, which for a few wells far apart is mostly empty.
+# This is the limit of the Save View button. The overview saved for each time point of an acquisition has the
+# smaller one of Preferences (control._def.MOSAIC_OVERVIEW_MAX_GB_PER_TIME_POINT), and that one is kept another
+# way: the acquisition's overviews get a pixel size when it starts, from what it plans to scan
+# (control.core.mosaic_ingest.overview_pixel_sizes_for), and are written at it.
 SAVE_OVERVIEW_MAX_BYTES = 8 * 1024**3
 SAVE_STRIP_BYTES = 16 * 1024**2
 # Same cache/ YAML pattern other widget state uses (see e.g. cache/multipoint_widget_config.yaml).
 LAST_VIEW_MODE_CACHE = "cache/last_view_mode.yaml"
+
+
+def timepoint_overview_max_bytes() -> int:
+    """The most the overview saved for one time point may take: what an acquisition's overview pixel size is
+    decided from when it starts."""
+    limit_gb = float(getattr(control._def, "MOSAIC_OVERVIEW_MAX_GB_PER_TIME_POINT", 0.0) or 0.0)
+    return min(SAVE_OVERVIEW_MAX_BYTES, int(limit_gb * 1024**3)) if limit_gb > 0 else SAVE_OVERVIEW_MAX_BYTES
+
+
+class SaveGivenUp(Exception):
+    """The folder's .done no longer waits for this save: it puts nothing more into the folder."""
+
+
+class PendingSave:
+    """The save of a time point's view into its folder, which the folder's .done waits for.
+
+    ``future`` is done when the save is made, has failed or turns out not to be needed (:meth:`finish`), or
+    when it has been waited for long enough (:meth:`give_up`). The .done may be written, and the folder
+    uploaded and removed, from that moment: nothing in the folder changes afterwards. So all that a save
+    does in the folder is done between :meth:`begin_write` and :meth:`end_write`, it asks :meth:`check`
+    before each step and stops when that says so, and giving up waits for a save that is at work to have
+    stopped. That takes as long as the step it is in (one strip of a TIFF; longer only on a drive that does
+    not answer, where the .done could not be written either): a late .done is better than one that is there
+    while a file is still being written. A save that stops leaves no file half written; a file it had
+    finished stays."""
+
+    def __init__(self, timeout_s: float):
+        self.future: Future = Future()
+        self.gave_up = False
+        self.taken = False  # the end of the time point has reached the view: the save is made, or is not
+        self._writing = False
+        self._changed = threading.Condition()
+        self._timer = threading.Timer(max(0.0, float(timeout_s)), self.give_up)
+        self._timer.daemon = True
+        self._timer.start()
+
+    def give_up(self) -> None:
+        with self._changed:
+            self.gave_up = not self.future.done()
+            while self._writing:
+                self._changed.wait()
+        self._settle()
+
+    def finish(self) -> None:
+        self._timer.cancel()
+        self._settle()
+
+    def check(self) -> None:
+        if self.gave_up:
+            raise SaveGivenUp()
+
+    def begin_write(self) -> None:
+        """The save starts to work in the folder; SaveGivenUp when it was given up already."""
+        with self._changed:
+            self.check()
+            self._writing = True
+
+    def end_write(self) -> None:
+        with self._changed:
+            self._writing = False
+            self._changed.notify_all()
+
+    def _settle(self) -> None:
+        try:
+            self.future.set_result(None)  # the .done is written from here, when this was all it waited for
+        except InvalidStateError:
+            pass
 
 
 class DisplayMode(enum.Enum):
@@ -224,6 +297,13 @@ class UnifiedMosaicWidget(QWidget):
         # never block the GUI. Acquisition path is set at acquisition start.
         self._save_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="UnifiedMosaicSave")
         self._acquisition_save_dir: Optional[str] = None
+        # The saves that time-point folders' .done files wait for (expect_timepoint_save), by folder.
+        self._pending_saves: Dict[str, PendingSave] = {}
+        # Time points' folders (by key) for which no save was expected when they ended: saving was off.
+        self._declined_saves: Dict[str, bool] = {}
+        # Acquisitions' folders (by key) -> whether their overviews are laid out as the plate.
+        self._run_layouts: Dict[str, bool] = {}
+        self._pending_saves_lock = threading.Lock()
 
         self.shapes_mm: list = []
         self.shape_layer = None
@@ -1053,6 +1133,95 @@ class UnifiedMosaicWidget(QWidget):
         """Called from gui_hcs at acquisition start with the run's output dir.
         Cleared (None) on acquisitions without a known path."""
         self._acquisition_save_dir = experiment_path
+        if experiment_path:
+            # How the acquisition's overviews are laid out is settled here, with the view that is shown as
+            # it starts, and holds for all its time points: each layout has its own pixel size.
+            self._run_layouts[self._folder_key(experiment_path)] = self.mode == DisplayMode.PLATE
+            while len(self._run_layouts) > 16:
+                del self._run_layouts[next(iter(self._run_layouts))]
+
+    @staticmethod
+    def _folder_key(folder) -> str:
+        return os.path.normcase(os.path.abspath(str(folder)))
+
+    def expect_timepoint_save(self, timepoint_dir: str, timeout_s: float) -> Optional[Future]:
+        """Said by an acquisition when a time point ends, before that end is handed to the ingestion: the
+        view of the time point will be saved into ``timepoint_dir``, and the folder's .done should wait for
+        it. Returns a future that is done when the save is (or is not made after all), and after
+        ``timeout_s`` at the latest; None when no save is made automatically. From any thread."""
+        if self._shut_down:
+            return None
+        key = self._folder_key(timepoint_dir)
+        if not (control._def.SAVE_DOWNSAMPLED_OVERVIEW or control._def.SAVE_DOWNSAMPLED_WELL_IMAGES):
+            # None is made, and the folder's .done will not wait: so none is made either if saving is turned
+            # on before the end of the time point gets here.
+            with self._pending_saves_lock:
+                self._declined_saves[key] = True
+                while len(self._declined_saves) > 256:
+                    del self._declined_saves[next(iter(self._declined_saves))]
+            return None
+        with self._pending_saves_lock:
+            self._declined_saves.pop(key, None)
+            pending = self._pending_saves.get(key)
+            if pending is not None and not pending.future.done():
+                return pending.future  # asked twice: the one save of that folder
+            pending = self._pending_saves[key] = PendingSave(timeout_s)
+        pending.future.add_done_callback(lambda _future: self._forget_pending_save(key, pending))
+        return pending.future
+
+    def timepoint_saves_pending(self, within: Optional[str] = None) -> List[Future]:
+        """The futures of the time-point saves that are expected or under way; ``within``: only those into
+        folders inside that one (an acquisition's). From any thread."""
+        inside = self._folder_key(within).rstrip("\\/") + os.sep if within else ""
+        with self._pending_saves_lock:
+            return [
+                pending.future
+                for key, pending in self._pending_saves.items()
+                if not pending.future.done() and key.startswith(inside)
+            ]
+
+    def _forget_pending_save(self, key: str, pending: PendingSave) -> None:
+        # One that was given up before the end of its time point got here stays: it is what tells the save,
+        # when it does come, that the folder is no longer to be written into.
+        with self._pending_saves_lock:
+            if pending.taken and self._pending_saves.get(key) is pending:
+                del self._pending_saves[key]
+
+    def _take_pending_save(self, folder: Optional[str]) -> Optional[PendingSave]:
+        if not folder:
+            return None
+        key = self._folder_key(folder)
+        with self._pending_saves_lock:
+            pending = self._pending_saves.get(key)
+            if pending is not None:
+                pending.taken = True
+                if pending.future.done():
+                    del self._pending_saves[key]
+            return pending
+
+    def forget_timepoint_save(self, timepoint_dir: str) -> None:
+        """The end of that time point will not come (the acquisition broke off in it), and with it no save
+        of its view: the folder's .done does not wait for one. Nothing happens when the save is already
+        being made. From any thread."""
+        key = self._folder_key(timepoint_dir)
+        with self._pending_saves_lock:
+            self._declined_saves.pop(key, None)
+            pending = self._pending_saves.get(key)
+            if pending is None or pending.taken:
+                return
+            pending.taken = True
+            del self._pending_saves[key]
+        pending.finish()
+
+    def _finish_unsaved(self, pending: Optional[PendingSave]) -> None:
+        """The save that ``pending`` stands for is not made. Said from the save thread: behind the saves
+        already queued, and the .done that may follow is not written on the GUI thread."""
+        if pending is None:
+            return
+        try:
+            self._save_executor.submit(pending.finish)
+        except RuntimeError:  # shut down
+            pending.finish()
 
     def save_for_timepoint(
         self, time_point: int, state: Optional[MosaicState] = None, save_dir: Optional[str] = None
@@ -1065,27 +1234,49 @@ class UnifiedMosaicWidget(QWidget):
         made here from ``state``, the mosaic exactly as it was at that mark, into ``save_dir``. Called
         without them, on the GUI thread, it saves everything handed in so far.
         """
-        if not (control._def.SAVE_DOWNSAMPLED_OVERVIEW or control._def.SAVE_DOWNSAMPLED_WELL_IMAGES):
-            return
-        if state is None:
-            self._catch_up()
-            state = self._state
-        if not self.layers_initialized or state is None:
-            return
         save_dir = save_dir or self._acquisition_save_dir
-        if not save_dir:
-            self._log.warning("Per-timepoint save requested but no acquisition save dir is set; skipping.")
-            return
-        timepoint_dir = os.path.join(save_dir, f"{time_point:0{FILE_ID_PADDING}}")
-        # Laid out as the plate only if this acquisition's tiles go in well slots. With Plate View left up
-        # for another kind of scan, the plate on screen is an earlier run's: this one is saved as Full View.
-        self._dispatch_save(
-            os.path.join(timepoint_dir, "mosaic_view"),
-            plate=state.latest_tile_in_plate,
-            state=state,
-            run_only=True,
-            within=timepoint_dir,
-        )
+        timepoint_dir = os.path.join(save_dir, f"{time_point:0{FILE_ID_PADDING}}") if save_dir else None
+        # The folder's .done may be waiting for this save: it is told when the save is done, and here when
+        # there is none to make.
+        pending = self._take_pending_save(timepoint_dir)
+        with self._pending_saves_lock:
+            declined = bool(timepoint_dir) and self._declined_saves.pop(self._folder_key(timepoint_dir), False)
+        dispatched = False
+        try:
+            if not (control._def.SAVE_DOWNSAMPLED_OVERVIEW or control._def.SAVE_DOWNSAMPLED_WELL_IMAGES):
+                return
+            if declined:
+                # Saving was off when the time point ended, and its folder's .done did not wait.
+                self._log.info(f"The view is not saved in {timepoint_dir}: saving was turned on after its time point.")
+                return
+            if pending is not None and pending.gave_up:
+                self._log.warning(f"The view is not saved in {timepoint_dir}: the folder's .done did not wait longer.")
+                return
+            if state is None:
+                self._catch_up()
+                state = self._state
+            if not self.layers_initialized or state is None:
+                return
+            if not save_dir:
+                self._log.warning("Per-timepoint save requested but no acquisition save dir is set; skipping.")
+                return
+            # Laid out as the plate only if this acquisition's tiles go in well slots. With Plate View left up
+            # for another kind of scan, the plate on screen is an earlier run's: this one is saved as Full View.
+            # And as the view was when the acquisition started, whichever is shown now.
+            as_plate = self._run_layouts.get(self._folder_key(save_dir), self.mode == DisplayMode.PLATE)
+            dispatched = self._dispatch_save(
+                os.path.join(timepoint_dir, "mosaic_view"),
+                plate=bool(state.latest_tile_in_plate and as_plate),
+                state=state,
+                run_only=True,
+                within=timepoint_dir,
+                # The pixel size the acquisition's overviews were given when it started.
+                overview_um=state.run_overview_um,
+                pending=pending,
+            )
+        finally:
+            if not dispatched:
+                self._finish_unsaved(pending)
 
     def _on_save_clicked(self) -> None:
         """Manual Save View button: always prompt for a save directory, and always write the overview. The
@@ -1103,30 +1294,42 @@ class UnifiedMosaicWidget(QWidget):
     def _dispatch_save(
         self,
         target_dir: str,
-        plate: bool = True,
+        plate: Optional[bool] = None,
         state: Optional[MosaicState] = None,
         run_only: bool = False,
         manual: bool = False,
         within: Optional[str] = None,
-    ) -> None:
+        overview_um=None,
+        pending: Optional[PendingSave] = None,
+    ) -> bool:
         """Bundle a state of the mosaic (the one shown, unless given) + metadata on the GUI thread, then
-        hand off the actual disk writes to the save executor. ``plate=False`` saves the
-        Full View whichever view is shown. ``run_only`` leaves out of a plate the wells that the latest
-        acquisition did not scan. ``manual``: asked for by the user, so the overview is written whatever
-        the automatic save is set to."""
+        hand off the actual disk writes to the save executor. ``plate``: laid out as the plate (True) or as
+        the Full View (False) whichever view is shown; None for the view that is shown. ``run_only`` leaves
+        out of a plate the wells that the latest acquisition did not scan. ``manual``: asked for by the
+        user, so the overview is written whatever the automatic save is set to. ``overview_um``: the pixel
+        size to write the overview at, by how it is laid out ({"full": um, "plate": um}); without one it is
+        written at the mosaic's. ``pending``: the folder's .done waits for this save, which says when it is
+        done. True when the save was handed off."""
         snapshot = self._snapshot_for_save(plate=plate, state=state, run_only=run_only)
         if snapshot is not None and manual:
             snapshot["save_overview"] = True
         if snapshot is None:
-            return
+            return False
+        snapshot["overview_um"] = (overview_um or {}).get("plate" if "layout" in snapshot else "full")
         self._log.info(f"Dispatching mosaic-view save → {target_dir}")
         # ``within``: a folder that is somebody else's to take away (an acquisition's time point, which may be
         # uploaded and removed while the acquisition runs). The save is not made once it is gone.
         snapshot["within"] = within
-        self._save_executor.submit(self._write_save_snapshot, target_dir, snapshot)
+        snapshot["pending"] = pending
+        try:
+            self._save_executor.submit(self._write_save_snapshot, target_dir, snapshot)
+        except RuntimeError:  # shut down
+            self._log.warning(f"The view is not saved in {target_dir}: the widget is closed.")
+            return False
+        return True
 
     def _snapshot_for_save(
-        self, plate: bool = True, state: Optional[MosaicState] = None, run_only: bool = False
+        self, plate: Optional[bool] = None, state: Optional[MosaicState] = None, run_only: bool = False
     ) -> Optional[dict]:
         """Bundle everything the worker thread needs, from one state of the mosaic (the one shown, unless
         given). A state's stores are snapshots: they share the pixel blocks with the live stores, and a block
@@ -1157,7 +1360,9 @@ class UnifiedMosaicWidget(QWidget):
         if not channels:
             self._log.warning("Save skipped: no monochrome image layers present.")
             return None
-        layout = state.plate_layout() if plate and self.mode == DisplayMode.PLATE else None
+        if plate is None:
+            plate = self.mode == DisplayMode.PLATE
+        layout = state.plate_layout() if plate else None
         plate_config = state.plate
         well_origins_mm = state.well_origins_mm
         bounds = state.bounds
@@ -1209,17 +1414,72 @@ class UnifiedMosaicWidget(QWidget):
         return snapshot
 
     @staticmethod
-    def _overview_reader(snapshot: dict, level: int):
-        """(height, width, read) for the overview at a pyramid level; ``read(source, y0, y1)`` gives full-width
-        rows of one channel."""
+    def _overview_reader(snapshot: dict, overview_um: float, num_levels: int):
+        """(height, width, read, level, slot shape) for the overview at a pixel size; ``read(source, y0, y1)``
+        gives full-width rows of one channel. At the mosaic's pixel size times a power of two the overview
+        is that level of the pyramid as it is, and the slot shape is None. At any other it is the level
+        below, made coarser by area averaging (a factor between 1 and 2): of a plate each well's slot on
+        its own, so that every slot has the same whole number of pixels, (height, width) ``slot shape``."""
+        scale = max(1.0, float(overview_um) / snapshot["resolution_um"])
+        level = min(num_levels - 1, int(math.floor(math.log2(scale) + 1e-9)))
+        factor = scale / (1 << level)
+        exact = abs(factor - 1.0) < 1e-9
         layout = snapshot.get("layout")
-        if layout is not None:
+        if layout is not None and exact:
             height, width = layout.exact_shape[0] >> level, layout.exact_shape[1] >> level
-            return height, width, lambda source, y0, y1: layout.read(source, level, y0, y1, 0, width)
+            return height, width, lambda source, y0, y1: layout.read(source, level, y0, y1, 0, width), level, None
+        if layout is not None:
+            slot_h, slot_w = layout.slot_shape
+            out_h, out_w = overview_shape(layout.slot_shape, scale)
+            width = layout.num_cols * out_w
+
+            def read_plate(source, y0, y1):
+                out = np.zeros((y1 - y0, width), source.dtype)
+                for well_row, well_col, origin_row, origin_col in layout.wells:
+                    ya, yb = max(y0, well_row * out_h), min(y1, (well_row + 1) * out_h)
+                    if ya >= yb:
+                        continue
+                    # The well's slot at the level, from where it starts: as many pixels for every well,
+                    # the last of them part outside the slot when the slot does not divide by the level.
+                    rows, cols = -(-slot_h >> level), -(-slot_w >> level)
+                    row, col = origin_row >> level, origin_col >> level
+                    out[ya - y0 : yb - y0, well_col * out_w : (well_col + 1) * out_w] = area_average_rows(
+                        lambda a, b, row=row, col=col, cols=cols: source.read(level, row + a, row + b, col, col + cols),
+                        (rows, cols),
+                        factor,
+                        ya - well_row * out_h,
+                        yb - well_row * out_h,
+                        out_w,
+                        source.dtype,
+                    )
+                return out
+
+            return layout.num_rows * out_h, width, read_plate, level, (out_h, out_w)
         r0, r1, c0, c1 = snapshot["bounds"]
         row, col = r0 >> level, c0 >> level
         height, width = -(-r1 >> level) - row, -(-c1 >> level) - col
-        return height, width, lambda source, y0, y1: source.read(level, row + y0, row + y1, col, col + width)
+        if exact:
+            return (
+                height,
+                width,
+                lambda source, y0, y1: source.read(level, row + y0, row + y1, col, col + width),
+                level,
+                None,
+            )
+        out_height, out_width = overview_shape((height, width), factor)
+
+        def read_full(source, y0, y1):
+            return area_average_rows(
+                lambda a, b: source.read(level, row + a, row + b, col, col + width),
+                (height, width),
+                factor,
+                y0,
+                y1,
+                out_width,
+                source.dtype,
+            )
+
+        return out_height, out_width, read_full, level, None
 
     @staticmethod
     def _resolution_tag(resolution_um: float) -> str:
@@ -1228,47 +1488,76 @@ class UnifiedMosaicWidget(QWidget):
 
     @staticmethod
     def _write_tiff_strips(
-        path: str, sources, height: int, width: int, read, dtype, resolution_um: float, names, ome=None, extra=None
+        path: str,
+        sources,
+        height: int,
+        width: int,
+        read,
+        dtype,
+        resolution_um: float,
+        names,
+        ome=None,
+        extra=None,
+        pending: Optional[PendingSave] = None,
+        strip_bytes: int = SAVE_STRIP_BYTES,
     ) -> int:
         """Write a (channel, y, x) TIFF a strip at a time, each strip read when it is needed: the file is the
         size of the canvas, and this way memory is not. ``read(source, y0, y1)`` gives full-width rows of one
-        channel. The file appears under its name only once it is complete."""
+        channel. The file appears under its name only once it is complete. ``pending``: the folder's .done
+        waits for this save; once it no longer does, the file is left unwritten (SaveGivenUp)."""
         nbytes = len(sources) * height * width * dtype.itemsize
-        rows_per_strip = int(max(1, min(height, SAVE_STRIP_BYTES // max(1, width * dtype.itemsize))))
+        rows_per_strip = int(max(1, min(height, strip_bytes // max(1, width * dtype.itemsize))))
 
         def strips():
             for source in sources:
                 for y in range(0, height, rows_per_strip):
+                    if pending is not None:
+                        pending.check()
                     yield read(source, y, min(height, y + rows_per_strip))
 
         partial = path + ".partial"
-        tifffile.imwrite(
-            partial,
-            strips(),
-            shape=(len(sources), height, width),
-            dtype=dtype,
-            rowsperstrip=rows_per_strip,
-            photometric="minisblack",
-            metadata={
-                "axes": "CYX",
-                "PhysicalSizeX": resolution_um,
-                "PhysicalSizeXUnit": "µm",
-                "PhysicalSizeY": resolution_um,
-                "PhysicalSizeYUnit": "µm",
-                "Channel": {"Name": list(names)},
-                **(extra or {}),
-            },
-            bigtiff=nbytes > 2_000_000_000,
-            ome=ome,
-        )
-        os.replace(partial, path)
+        try:
+            tifffile.imwrite(
+                partial,
+                strips(),
+                shape=(len(sources), height, width),
+                dtype=dtype,
+                rowsperstrip=rows_per_strip,
+                photometric="minisblack",
+                metadata={
+                    "axes": "CYX",
+                    "PhysicalSizeX": resolution_um,
+                    "PhysicalSizeXUnit": "µm",
+                    "PhysicalSizeY": resolution_um,
+                    "PhysicalSizeYUnit": "µm",
+                    "Channel": {"Name": list(names)},
+                    **(extra or {}),
+                },
+                bigtiff=nbytes > 2_000_000_000,
+                ome=ome,
+            )
+            if pending is not None:
+                pending.check()
+            os.replace(partial, path)
+        except BaseException:  # given up, or failed: nothing half written stays
+            try:
+                os.remove(partial)
+            except OSError:
+                pass  # never begun, or the folder is gone already
+            raise
         return nbytes
 
     def _write_save_snapshot(self, target_dir: str, snapshot: dict) -> None:
         """Worker-thread entrypoint. Writes whichever outputs are enabled by
         SAVE_DOWNSAMPLED_OVERVIEW / SAVE_DOWNSAMPLED_WELL_IMAGES. Always writes
         the YAML sidecar so consumers know what (if anything) was produced."""
+        pending = snapshot.get("pending")
+        writing = False
         try:
+            if pending is not None:
+                # From here to the end the save is at work in the folder: its .done is not written meanwhile.
+                pending.begin_write()
+                writing = True
             within = snapshot.get("within")
             if within and not os.path.isdir(within):
                 self._log.info(f"The view is not saved in {target_dir}: {within} is no longer there.")
@@ -1282,7 +1571,7 @@ class UnifiedMosaicWidget(QWidget):
             sidecar = {
                 k: v
                 for k, v in snapshot.items()
-                if k not in ("channels", "layout", "bounds", "max_overview_bytes", "within")
+                if k not in ("channels", "layout", "bounds", "max_overview_bytes", "overview_um", "within", "pending")
             }
             sidecar["channel_names"] = channel_names
 
@@ -1294,32 +1583,58 @@ class UnifiedMosaicWidget(QWidget):
             res_tag = self._resolution_tag(base_um)
 
             if save_overview:
-                # The overview is the whole canvas, empty parts included. Too large, it is written from a
-                # coarser level of the pyramid.
-                level = 0
-                height, width, read = self._overview_reader(snapshot, level)
+                # The overview is the whole canvas, empty parts included. An acquisition's is written at the
+                # pixel size it was given when it started. One that is still too large for a file (the Save
+                # View button's has no pixel size decided for it) is written twice as coarse until it fits.
+                num_levels = sources[0].num_levels
+                overview_um = max(base_um, float(snapshot.get("overview_um") or base_um))
+                height, width, read, level, slot_shape = self._overview_reader(snapshot, overview_um, num_levels)
                 while (
                     len(channels) * height * width * dtype.itemsize > snapshot["max_overview_bytes"]
-                    and level < sources[0].num_levels - 1
+                    and level < num_levels - 1
                     and min(height, width) > 1
                 ):
-                    level += 1
-                    height, width, read = self._overview_reader(snapshot, level)
-                overview_um = base_um * (1 << level)
+                    overview_um *= 2
+                    height, width, read, level, slot_shape = self._overview_reader(snapshot, overview_um, num_levels)
+                exact = math.isclose(overview_um, base_um * (1 << level))
                 res_tag = self._resolution_tag(overview_um)
                 whole_path = os.path.join(target_dir, f"mosaic_{mode}_{res_tag}.ome.tiff")
                 nbytes = self._write_tiff_strips(
-                    whole_path, sources, height, width, read, dtype, overview_um, channel_names, ome=True
+                    whole_path,
+                    sources,
+                    height,
+                    width,
+                    read,
+                    dtype,
+                    overview_um,
+                    channel_names,
+                    ome=True,
+                    pending=pending,
+                    # Made coarser from a finer level, a strip takes several times its size while it is made.
+                    strip_bytes=SAVE_STRIP_BYTES if exact else SAVE_STRIP_BYTES // 4,
                 )
                 sidecar["whole_view_file"] = os.path.basename(whole_path)
-                sidecar["overview"] = {
-                    "resolution_um": overview_um,
-                    # Pixel (y, x) of the overview is the mean of the 2**level square of mosaic pixels at
-                    # (y, x) << level. In a plate overview, slot (row, col) starts at
-                    # (row * slot height) >> level, (col * slot width) >> level.
-                    "pyramid_level": level,
-                    "shape_px": [height, width],
-                }
+                if exact:
+                    sidecar["overview"] = {
+                        "resolution_um": overview_um,
+                        # Pixel (y, x) of the overview is the mean of the 2**level square of mosaic pixels at
+                        # (y, x) << level. In a plate overview, slot (row, col) starts at
+                        # (row * slot height) >> level, (col * slot width) >> level.
+                        "pyramid_level": level,
+                        "shape_px": [height, width],
+                    }
+                else:
+                    sidecar["overview"] = {
+                        "resolution_um": overview_um,
+                        # Pixel (y, x) of the overview is the mean of the mosaic over the square from
+                        # (y, x) * scale to (y + 1, x + 1) * scale mosaic pixels, where scale is
+                        # resolution_um / the mosaic's; counted from top_left_mm, or in a plate overview
+                        # from where the well's slot starts.
+                        "shape_px": [height, width],
+                    }
+                    if slot_shape is not None:
+                        # Slot (row, col) starts at (row * slot height, col * slot width).
+                        sidecar["overview"]["well_slot_shape_px"] = list(slot_shape)
                 if "bounds" in snapshot:
                     bounds = snapshot["bounds"]
                     sidecar["overview"]["top_left_mm"] = [
@@ -1328,7 +1643,7 @@ class UnifiedMosaicWidget(QWidget):
                     ]
                 self._log.info(
                     f"Saved whole view: {whole_path} ({(len(channels), height, width)}, {nbytes/1e6:.1f} MB"
-                    + (f", pyramid level {level}" if level else "")
+                    + (f", {overview_um:g} um per pixel" if overview_um != base_um else "")
                     + ")"
                 )
 
@@ -1336,11 +1651,26 @@ class UnifiedMosaicWidget(QWidget):
                 self._write_per_well_tiffs(target_dir, snapshot)
                 sidecar["per_well_dir"] = "wells"
 
-            with open(os.path.join(target_dir, f"mosaic_{mode}_{res_tag}.yaml"), "w") as f:
-                yaml.safe_dump(serialize_for_yaml(sidecar), f, sort_keys=False)
+            sidecar_text = yaml.safe_dump(serialize_for_yaml(sidecar), sort_keys=False)
+
+            def write_sidecar():
+                with open(os.path.join(target_dir, f"mosaic_{mode}_{res_tag}.yaml"), "w") as f:
+                    f.write(sidecar_text)
+
+            if pending is not None:
+                pending.check()
+            write_sidecar()
+        except SaveGivenUp:
+            self._log.warning(
+                f"The view is not saved, or not all of it, in {target_dir}: the folder's .done did not wait longer."
+            )
         except Exception:
             self._log.exception(f"Mosaic-view save failed for {target_dir}")
         finally:
+            if pending is not None:
+                if writing:
+                    pending.end_write()
+                pending.finish()
             self.signal_view_saved.emit(target_dir)
 
     def _write_per_well_tiffs(self, target_dir: str, snapshot: dict) -> None:
@@ -1353,6 +1683,8 @@ class UnifiedMosaicWidget(QWidget):
             return
         res_tag = self._resolution_tag(snapshot["resolution_um"])
         wells_dir = os.path.join(target_dir, "wells")
+        if snapshot.get("pending") is not None:
+            snapshot["pending"].check()
         ensure_directory_exists(wells_dir)
         channel_names = [name for name, _ in snapshot["channels"]]
         sources = [source for _, source in snapshot["channels"]]
@@ -1381,6 +1713,7 @@ class UnifiedMosaicWidget(QWidget):
                 snapshot["resolution_um"],
                 channel_names,
                 extra={"well_id": well_id},
+                pending=snapshot.get("pending"),
             )
             written += 1
         self._log.info(f"Saved {written} per-well TIFFs → {wells_dir}")
@@ -1402,6 +1735,11 @@ class UnifiedMosaicWidget(QWidget):
                     self._log.exception("Could not save the mosaic of a time point at shutdown.")
             self._shut_down = True
         self._save_executor.shutdown(wait=True, cancel_futures=False)
+        # Saves that were expected and will not be made now: their folders' .done files stop waiting.
+        with self._pending_saves_lock:
+            unsaved = list(self._pending_saves.values())
+        for pending in unsaved:
+            pending.finish()
 
     def closeEvent(self, event):  # noqa: N802 (Qt naming)
         self.shutdown()

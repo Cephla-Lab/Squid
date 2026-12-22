@@ -11,6 +11,7 @@ import yaml
 
 import control._def
 import control.widgets_mosaic as widgets_mosaic
+from control.core.mosaic_ingest import OverviewPlan
 from control.core.mosaic_tile_store import TOP_LEVEL_MAX_PX, FullLayout, LazyLevel, PlateLayout
 from control.core.multi_point_utils import MosaicTileUpdate, PlateViewInit
 from control.widgets_mosaic import MANUAL_ROI_LAYER, PLATE_BOUNDARIES_LAYER, DisplayMode, UnifiedMosaicWidget
@@ -923,6 +924,236 @@ def _look_at(widget, x_mm, y_mm, zoom):
     widget.viewer.camera.zoom = zoom
 
 
+class TestTheOverviewOfATimePoint:
+    """Saved by default, under a size limit, and before its folder's .done."""
+
+    def _run(self, widget, tmp_path, name="run"):
+        (tmp_path / name / "0").mkdir(parents=True)  # as the acquisition makes it
+        widget.set_acquisition_save_target(str(tmp_path / name))
+        return str(tmp_path / name / "0")
+
+    def test_it_is_saved_by_default_and_the_well_images_are_not(self):
+        # As the file says it, whatever a machine's saved preferences have made of the values.
+        source = open(control._def.__file__, encoding="utf-8").read()
+        assert "\nSAVE_DOWNSAMPLED_OVERVIEW = True" in source
+        assert "\nSAVE_DOWNSAMPLED_WELL_IMAGES = False" in source
+        assert "\nMOSAIC_OVERVIEW_MAX_GB_PER_TIME_POINT = 0.5" in source
+
+    def test_it_is_written_at_the_pixel_size_decided_when_the_acquisition_started(
+        self, widget, qtbot, tmp_path, monkeypatch
+    ):
+        """An acquisition whose overview would pass the limit at the mosaic's pixel size gets a coarser one
+        when it starts, from what it plans to scan: every time point is written at it, whatever the limit
+        is changed to meanwhile. Save View is not held to it."""
+        monkeypatch.setattr(control._def, "SAVE_DOWNSAMPLED_OVERVIEW", True)
+        # Two tiles 2 mm and 1 mm apart: 600 x 1100 px, 1.3 MB at the mosaic's 2 um.
+        widget.ingest.submit_run_start(
+            OverviewPlan(pixel_size_um=2.0, max_bytes=200_000, channels=1, itemsize=2, extent_mm=(1.2, 2.2))
+        )
+        monkeypatch.setattr(control._def, "MOSAIC_OVERVIEW_MAX_GB_PER_TIME_POINT", 1000 / 1024**3)  # too late
+        widget.updateTile(_update(_tile(1000), 10.0, 10.0))
+        widget.updateTile(_update(_tile(1000), 12.0, 11.0))
+        (tmp_path / "run" / "1").mkdir(parents=True)
+        folder = self._run(widget, tmp_path)
+        for time_point in (0, 1):
+            with qtbot.waitSignal(widget.signal_view_saved, timeout=20000):
+                widget.save_for_timepoint(time_point)
+            saved = os.path.join(os.path.dirname(folder), str(time_point), "mosaic_view")
+            assert sorted(os.listdir(saved)) == ["mosaic_mosaic_5.5um.ome.tiff", "mosaic_mosaic_5.5um.yaml"]
+        path = os.path.join(saved, "mosaic_mosaic_5.5um.ome.tiff")
+        assert 150_000 < os.path.getsize(path) < 200_000 + 4096, "under the limit, and not far under"
+        image = tifffile.imread(path).squeeze()
+        assert image.shape == (219, 400)  # 600 x 1100 px of 2 um, in 5.5 um pixels
+        # A tile is 200 um: 36 pixels of 5.5 um, the ones on its edge part empty.
+        assert np.all(image[1:35, 1:35] == 1000) and np.all(image[-35:-2, -35:-2] == 1000)
+        assert np.all(image[:36, 40:] == 0) and image.max() == 1000
+        # As bright in all as the mosaic: nothing is lost or counted twice. (The pixels on the canvas's last
+        # row and column are the mean of what the canvas has of them, which makes it a little more.)
+        assert image.sum() * 2.75**2 == pytest.approx(2 * TILE * TILE * 1000, rel=0.02)
+        with tifffile.TiffFile(path) as tif:
+            assert 'PhysicalSizeX="5.5"' in tif.ome_metadata
+        with open(os.path.join(saved, "mosaic_mosaic_5.5um.yaml")) as f:
+            sidecar = yaml.safe_load(f)
+        assert sidecar["resolution_um"] == 2.0  # the mosaic's own pixel size
+        assert sidecar["overview"] == {
+            "resolution_um": 5.5,
+            "shape_px": [219, 400],
+            "top_left_mm": pytest.approx([9.9, 9.9]),
+        }
+
+        target = str(tmp_path / "by_hand")
+        with qtbot.waitSignal(widget.signal_view_saved, timeout=20000):
+            widget._dispatch_save(target)
+        assert "mosaic_mosaic_2um.ome.tiff" in os.listdir(target)
+
+    def test_in_many_strips_it_is_the_same_image(self, widget, qtbot, tmp_path, monkeypatch):
+        plan = OverviewPlan(pixel_size_um=2.0, max_bytes=110_000, channels=1, itemsize=2, extent_mm=(0.75, 0.6))
+        rng = np.random.default_rng(0)
+
+        def scan(name):
+            widget.ingest.submit_run_start(plan)
+            for x_mm in (10.0, 10.2, 10.4):
+                for y_mm in (10.0, 10.2, 10.4, 10.55):
+                    widget.updateTile(_update(rng.integers(1, 4000, (TILE, TILE), dtype=np.uint16), x_mm, y_mm))
+            folder = self._run(widget, tmp_path, name)
+            with qtbot.waitSignal(widget.signal_view_saved, timeout=20000):
+                widget.save_for_timepoint(0)
+            (name,) = [n for n in os.listdir(os.path.join(folder, "mosaic_view")) if n.endswith(".tiff")]
+            return os.path.join(folder, "mosaic_view", name)
+
+        rng = np.random.default_rng(0)
+        whole = scan("whole")
+        assert os.path.basename(whole) == "mosaic_mosaic_3um.ome.tiff"
+        monkeypatch.setattr(widgets_mosaic, "SAVE_STRIP_BYTES", 12_000)
+        rng = np.random.default_rng(0)
+        strips = scan("strips")
+        with tifffile.TiffFile(strips) as tif:
+            assert len(tif.pages[0].dataoffsets) > 5
+        np.testing.assert_array_equal(tifffile.imread(strips), tifffile.imread(whole))
+        # And it is the mosaic, each pixel the mean of the 1.5 x 1.5 mosaic pixels under it.
+        import cv2
+
+        mosaic = widget.canvas_array("BF")[:375, :300]
+        expected = cv2.resize(mosaic, (200, 250), interpolation=cv2.INTER_AREA)
+        assert np.abs(tifffile.imread(whole).squeeze().astype(int) - expected.astype(int)).max() <= 1
+
+    def test_a_plate_s_wells_each_get_a_whole_number_of_pixels(self, widget, qtbot, tmp_path):
+        widget.mode = DisplayMode.PLATE
+        widget.ingest.submit_run_start(
+            OverviewPlan(
+                pixel_size_um=2.0,
+                max_bytes=100_000,
+                channels=1,
+                itemsize=2,
+                extent_mm=(9.4, 18.4),
+                plate=(2, 3),
+                well_extent_mm=(0.4, 0.4),
+            )
+        )
+        widget.setPlateLayout(_plate_init())
+        _scan_wells(widget)
+        folder = self._run(widget, tmp_path)
+        with qtbot.waitSignal(widget.signal_view_saved, timeout=20000):
+            widget.save_for_timepoint(0)
+        saved = os.path.join(folder, "mosaic_view")
+        assert sorted(os.listdir(saved)) == ["mosaic_plate_5um.ome.tiff", "mosaic_plate_5um.yaml", "wells"]
+        image = tifffile.imread(os.path.join(saved, "mosaic_plate_5um.ome.tiff")).squeeze()
+        assert image.shape == (2 * 84, 3 * 84) and image.nbytes <= 100_000  # a 210 px slot of 2 um: 84 px of 5 um
+        with open(os.path.join(saved, "mosaic_plate_5um.yaml")) as f:
+            sidecar = yaml.safe_load(f)
+        assert sidecar["overview"] == {"resolution_um": 5.0, "shape_px": [168, 252], "well_slot_shape_px": [84, 84]}
+        assert sidecar["plate"]["well_slot_shape_px"] == [SLOT, SLOT]  # at the mosaic's pixel size
+        # Slot (1, 2) is B3 and starts where the sidecar says; the slot above it was not scanned. Each of
+        # its four fields of view is 40 px, behind a 2 px margin.
+        y, x = 1 * 84, 2 * 84
+        assert np.all(image[y + 3 : y + 41, x + 3 : x + 41] == 500) and np.all(
+            image[y + 43 : y + 81, x + 43 : x + 81] == 800
+        )
+        assert not image[:84, x:].any() and np.all(image[3:41, 3:41] == 100)
+        assert sorted(os.listdir(os.path.join(saved, "wells"))) == ["A1_2um.tiff", "B3_2um.tiff"]
+
+    def test_no_limit_of_its_own_leaves_the_widget_s(self, monkeypatch):
+        monkeypatch.setattr(control._def, "MOSAIC_OVERVIEW_MAX_GB_PER_TIME_POINT", 0.0)
+        assert widgets_mosaic.timepoint_overview_max_bytes() == widgets_mosaic.SAVE_OVERVIEW_MAX_BYTES
+        monkeypatch.setattr(control._def, "MOSAIC_OVERVIEW_MAX_GB_PER_TIME_POINT", 0.5)
+        assert widgets_mosaic.timepoint_overview_max_bytes() == 512 * 1024**2
+        monkeypatch.setattr(control._def, "MOSAIC_OVERVIEW_MAX_GB_PER_TIME_POINT", 100.0)
+        assert widgets_mosaic.timepoint_overview_max_bytes() == widgets_mosaic.SAVE_OVERVIEW_MAX_BYTES
+
+    def test_the_folder_is_told_when_its_view_is_saved(self, widget, qtbot, tmp_path, monkeypatch):
+        monkeypatch.setattr(control._def, "SAVE_DOWNSAMPLED_OVERVIEW", True)
+        widget.updateTile(_update(_tile(1000), 10.0, 10.0))
+        folder = self._run(widget, tmp_path)
+        saved = widget.expect_timepoint_save(folder, 60.0)
+        assert saved is not None and not saved.done()
+        assert widget.expect_timepoint_save(folder, 60.0) is saved  # asked twice: the one save
+        assert widget.timepoint_saves_pending() == [saved]
+        seen = []
+        saved.add_done_callback(lambda _f: seen.append(sorted(os.listdir(os.path.join(folder, "mosaic_view")))))
+        with qtbot.waitSignal(widget.signal_view_saved, timeout=20000):
+            widget.save_for_timepoint(0)
+        saved.result(timeout=20)
+        qtbot.waitUntil(lambda: bool(seen), timeout=5000)  # the callbacks follow the result by a moment
+        # Everything was in the folder when the future was done: nothing follows the .done.
+        assert seen == [["mosaic_mosaic_2um.ome.tiff", "mosaic_mosaic_2um.yaml"]]
+        assert widget.timepoint_saves_pending() == [] and widget._pending_saves == {}
+
+    def test_the_folder_does_not_wait_for_a_save_that_is_not_made(self, widget, qtbot, tmp_path, monkeypatch):
+        monkeypatch.setattr(control._def, "SAVE_DOWNSAMPLED_OVERVIEW", False)
+        monkeypatch.setattr(control._def, "SAVE_DOWNSAMPLED_WELL_IMAGES", False)
+        folder = self._run(widget, tmp_path)
+        assert widget.expect_timepoint_save(folder, 60.0) is None  # nothing is saved automatically
+
+        monkeypatch.setattr(control._def, "SAVE_DOWNSAMPLED_OVERVIEW", True)
+        saved = widget.expect_timepoint_save(folder, 60.0)
+        widget.save_for_timepoint(0)  # nothing in the mosaic: there is no view to save
+        saved.result(timeout=20)
+        assert os.listdir(folder) == [] and widget._pending_saves == {}
+
+        # Turned off between the end of the time point and its save.
+        widget.updateTile(_update(_tile(1000), 10.0, 10.0))
+        saved = widget.expect_timepoint_save(folder, 60.0)
+        monkeypatch.setattr(control._def, "SAVE_DOWNSAMPLED_OVERVIEW", False)
+        widget.save_for_timepoint(0)
+        saved.result(timeout=20)
+        assert os.listdir(folder) == []
+
+    def test_a_save_that_was_waited_for_long_enough_puts_nothing_into_the_folder(
+        self, widget, qtbot, tmp_path, monkeypatch
+    ):
+        monkeypatch.setattr(control._def, "SAVE_DOWNSAMPLED_OVERVIEW", True)
+        widget.updateTile(_update(_tile(1000), 10.0, 10.0))
+        folder = self._run(widget, tmp_path)
+        saved = widget.expect_timepoint_save(folder, 0.05)
+        saved.result(timeout=20)  # given up: the .done is written, the folder may go
+        assert widget.timepoint_saves_pending() == []
+        widget.save_for_timepoint(0)  # the end of the time point reaches the view only now
+        widget._save_executor.submit(lambda: None).result(timeout=20)
+        assert os.listdir(folder) == [] and widget._pending_saves == {}
+
+    @pytest.mark.parametrize("when", ["before the first strip", "before the file gets its name"])
+    def test_a_save_given_up_while_it_is_written_leaves_no_file(self, widget, qtbot, tmp_path, monkeypatch, when):
+        import threading
+        import time
+
+        monkeypatch.setattr(control._def, "SAVE_DOWNSAMPLED_OVERVIEW", True)
+        widget.updateTile(_update(_tile(1000), 10.0, 10.0))
+        folder = self._run(widget, tmp_path)
+        saved = widget.expect_timepoint_save(folder, 600.0)
+        pending = widget._pending_saves[widget._folder_key(folder)]
+        real_imwrite = widgets_mosaic.tifffile.imwrite
+
+        def time_runs_out():
+            threading.Thread(target=pending.give_up, daemon=True).start()  # as its timer does
+            while not pending.gave_up:
+                time.sleep(0.005)
+
+        def imwrite(path, data, **kwargs):
+            if when == "before the first strip":
+                time_runs_out()
+            real_imwrite(path, data, **kwargs)
+            time_runs_out()
+
+        monkeypatch.setattr(widgets_mosaic.tifffile, "imwrite", imwrite)
+        seen = []
+        # What is in the folder when the .done may be written: the write has stopped and left nothing.
+        saved.add_done_callback(lambda _f: seen.append(os.listdir(os.path.join(folder, "mosaic_view"))))
+        with qtbot.waitSignal(widget.signal_view_saved, timeout=20000):
+            widget.save_for_timepoint(0)
+        saved.result(timeout=20)
+        qtbot.waitUntil(lambda: bool(seen), timeout=5000)  # the callbacks follow the result by a moment
+        assert seen == [[]]
+        assert os.listdir(os.path.join(folder, "mosaic_view")) == []  # neither the TIFF, nor its part, nor the YAML
+
+    def test_closing_lets_go_of_the_folders_that_still_wait(self, widget, qtbot, tmp_path, monkeypatch):
+        monkeypatch.setattr(control._def, "SAVE_DOWNSAMPLED_OVERVIEW", True)
+        folder = self._run(widget, tmp_path)
+        saved = widget.expect_timepoint_save(folder, 600.0)
+        widget.shutdown()
+        saved.result(timeout=20)
+        assert widget.expect_timepoint_save(folder, 600.0) is None
+
+
 @pytest.fixture
 def shown(widget, qtbot):
     """The widget on screen, with a canvas that really paints (skipped where it does not)."""
@@ -1154,3 +1385,167 @@ class TestFedFromOtherThreads:
         self._from_another_thread(lambda: widget.ingest.submit_tile(_update(_tile(100), 10.0, 10.0), 4.0))
         qtbot.waitUntil(lambda: "BF" in widget._stores)
         assert widget.canvas_array("BF").shape == (2 * TILE, 2 * TILE)
+
+
+class TestWhatCanChangeWhileAnAcquisitionRuns:
+    """The files of an acquisition are what was settled when it started and when each time point ended."""
+
+    def _run(self, widget, tmp_path, name="run", time_points=1):
+        for time_point in range(time_points):
+            (tmp_path / name / str(time_point)).mkdir(parents=True)  # as the acquisition makes them
+        widget.set_acquisition_save_target(str(tmp_path / name))
+        return tmp_path / name
+
+    def test_the_layout_of_its_overviews_is_the_view_shown_when_it_started(self, widget, qtbot, tmp_path):
+        """Each layout has its own pixel size, so a run does not change layout between its time points."""
+        widget.mode = DisplayMode.PLATE
+        widget.setPlateLayout(_plate_init())
+        run = self._run(widget, tmp_path, time_points=2)
+        widget.ingest.submit_run_start()
+        _scan_wells(widget)
+        with qtbot.waitSignal(widget.signal_view_saved, timeout=20000):
+            widget.save_for_timepoint(0)
+        widget.mode = DisplayMode.MOSAIC  # the user looks at the Full View meanwhile
+        with qtbot.waitSignal(widget.signal_view_saved, timeout=20000):
+            widget.save_for_timepoint(1)
+        for time_point in (0, 1):
+            assert "mosaic_plate_2um.ome.tiff" in os.listdir(run / str(time_point) / "mosaic_view")
+
+        # A run that starts with the Full View shown is saved as that, whatever is shown later; and the
+        # end of an earlier run's time point that comes late is still saved as that run's.
+        other = self._run(widget, tmp_path, "other")
+        widget.mode = DisplayMode.PLATE
+        with qtbot.waitSignal(widget.signal_view_saved, timeout=20000):
+            widget.save_for_timepoint(0)
+        assert "mosaic_mosaic_2um.ome.tiff" in os.listdir(other / "0" / "mosaic_view")
+        os.remove(run / "1" / "mosaic_view" / "mosaic_plate_2um.ome.tiff")
+        with qtbot.waitSignal(widget.signal_view_saved, timeout=20000):
+            widget.save_for_timepoint(1, save_dir=str(run))
+        assert "mosaic_plate_2um.ome.tiff" in os.listdir(run / "1" / "mosaic_view")
+
+    def test_saving_turned_on_after_a_time_point_ended_does_not_save_it(self, widget, qtbot, tmp_path, monkeypatch):
+        """The folder's .done did not wait for a save (none was to be made), and may be there already."""
+        monkeypatch.setattr(control._def, "SAVE_DOWNSAMPLED_OVERVIEW", False)
+        monkeypatch.setattr(control._def, "SAVE_DOWNSAMPLED_WELL_IMAGES", False)
+        widget.updateTile(_update(_tile(1000), 10.0, 10.0))
+        run = self._run(widget, tmp_path, time_points=2)
+        assert widget.expect_timepoint_save(str(run / "0"), 60.0) is None
+        monkeypatch.setattr(control._def, "SAVE_DOWNSAMPLED_OVERVIEW", True)
+        widget.save_for_timepoint(0)
+        widget._save_executor.submit(lambda: None).result(timeout=10)
+        assert os.listdir(run / "0") == []
+        # The next time point ends with saving on, and is saved.
+        saved = widget.expect_timepoint_save(str(run / "1"), 60.0)
+        widget.save_for_timepoint(1)
+        saved.result(timeout=20)
+        assert "mosaic_mosaic_2um.ome.tiff" in os.listdir(run / "1" / "mosaic_view")
+
+    def test_an_acquisition_waits_for_its_own_saves_only(self, widget, tmp_path):
+        first, second = self._run(widget, tmp_path, "first"), self._run(widget, tmp_path, "second")
+        a = widget.expect_timepoint_save(str(first / "0"), 60.0)
+        b = widget.expect_timepoint_save(str(second / "0"), 60.0)
+        assert widget.timepoint_saves_pending(str(first)) == [a]
+        assert widget.timepoint_saves_pending(str(second)) == [b]
+        assert sorted(map(id, widget.timepoint_saves_pending())) == sorted(map(id, [a, b]))
+        assert widget.timepoint_saves_pending(str(tmp_path / "fir")) == [], "not a folder that only begins alike"
+        widget.forget_timepoint_save(str(first / "0"))
+        widget.forget_timepoint_save(str(second / "0"))
+
+    def test_giving_a_save_up_waits_until_it_has_stopped_working_in_the_folder(self):
+        import threading
+
+        pending = widgets_mosaic.PendingSave(timeout_s=3600)
+        pending.begin_write()
+        giving_up = threading.Thread(target=pending.give_up, daemon=True)
+        giving_up.start()
+        giving_up.join(0.3)
+        assert giving_up.is_alive() and not pending.future.done(), "the .done would be written under the save"
+        with pytest.raises(widgets_mosaic.SaveGivenUp):
+            pending.check()  # the save is told at its next step
+        pending.end_write()
+        giving_up.join(5)
+        assert pending.future.done()
+        with pytest.raises(widgets_mosaic.SaveGivenUp):
+            pending.begin_write()  # and one that had not begun does not begin
+        pending.finish()
+
+    def test_a_tiff_that_fails_part_way_leaves_nothing_behind(self, widget, tmp_path):
+        def read(source, y0, y1):
+            if y0:
+                raise OSError("the disk is full")
+            return np.zeros((y1 - y0, 50), np.uint16)
+
+        path = str(tmp_path / "overview.ome.tiff")
+        with pytest.raises(OSError):
+            widget._write_tiff_strips(path, [None], 100, 50, read, np.dtype(np.uint16), 2.0, ["BF"], strip_bytes=1000)
+        assert os.listdir(tmp_path) == []
+
+    def test_every_well_of_a_plate_overview_is_made_of_as_many_pixels(self, widget, qtbot, tmp_path):
+        """A slot that does not divide by the pyramid level the overview is made from: the wells still
+        come out alike, none short of its last row or column."""
+        widget.mode = DisplayMode.PLATE
+        run = self._run(widget, tmp_path)
+        widget.ingest.submit_run_start(
+            OverviewPlan(
+                pixel_size_um=2.0,
+                max_bytes=27_000,
+                channels=1,
+                itemsize=2,
+                extent_mm=(9.4, 18.4),
+                plate=(2, 3),
+                well_extent_mm=(0.4, 0.4),
+            )
+        )
+        widget.setPlateLayout(_plate_init())
+        for well_id, (row, col, x0, y0) in WELLS.items():
+            for fy in range(2):
+                for fx in range(2):
+                    widget.updateTile(
+                        _update(
+                            _tile(1000),
+                            x0 + 0.1 + fx * 0.2,
+                            y0 + 0.1 + fy * 0.2,
+                            well_id=well_id,
+                            well_row=row,
+                            well_col=col,
+                            well_origin_mm=(x0, y0),
+                        )
+                    )
+        with qtbot.waitSignal(widget.signal_view_saved, timeout=20000):
+            widget.save_for_timepoint(0)
+        image = tifffile.imread(str(run / "0" / "mosaic_view" / "mosaic_plate_9um.ome.tiff")).squeeze()
+        assert image.shape == (2 * 47, 3 * 47)  # 210 px slots of 2 um, made from the 8 um level (52.5 px each)
+        a1, b3 = image[:47, :47], image[47:, 94:]
+        assert a1.max() == 1000
+        np.testing.assert_array_equal(a1, b3)
+
+    def test_the_limit_on_saved_overviews_leaves_what_is_shown_as_it_is(self, widget, qtbot, tmp_path):
+        """The limit is for the files: the Full View and the Plate View on screen keep the mosaic's pixel
+        size and every pixel of the tiles, while the files of the same run are written coarser."""
+        widget.mode = DisplayMode.PLATE
+        widget.setPlateLayout(_plate_init())
+        run = self._run(widget, tmp_path)
+        widget.ingest.submit_run_start(
+            OverviewPlan(
+                pixel_size_um=2.0,
+                max_bytes=20_000,
+                channels=1,
+                itemsize=2,
+                extent_mm=(9.4, 18.4),
+                plate=(2, 3),
+                well_extent_mm=(0.4, 0.4),
+            )
+        )
+        _scan_wells(widget)
+        with qtbot.waitSignal(widget.signal_view_saved, timeout=20000):
+            widget.save_for_timepoint(0)
+        saved = [name for name in os.listdir(run / "0" / "mosaic_view") if name.endswith(".ome.tiff")]
+        assert saved and "mosaic_plate_2um.ome.tiff" not in saved, "the file is coarser than the mosaic"
+        tiles = len(WELLS) * 4
+        for mode in (DisplayMode.PLATE, DisplayMode.MOSAIC):
+            widget._set_mode(mode)
+            widget._sync_display()
+            assert widget.viewer_pixel_size_mm == pytest.approx(0.002), mode
+            assert np.count_nonzero(widget.canvas_array("BF")) == tiles * TILE * TILE, mode
+            on_screen = np.asarray(widget.viewer.layers["BF"].data[0])  # the finest level the layer holds
+            assert np.count_nonzero(on_screen) == tiles * TILE * TILE, mode

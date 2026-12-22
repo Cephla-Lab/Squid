@@ -1927,12 +1927,20 @@ def test_the_plate_layout_reaches_the_mosaic_view_with_where_each_well_is_scanne
             order.append("viewer closed")
         return close_viewer(viewer)
 
+    write_done_files = controller.write_done_files
     monkeypatch.setattr(mosaic, "shutdown", lambda: (order.append("mosaic saves finished"), shutdown())[1])
+    monkeypatch.setattr(
+        controller,
+        "write_done_files",
+        lambda **kwargs: (order.append(".done files written"), write_done_files(**kwargs))[1],
+    )
     monkeypatch.setattr(viewer_class, "close", close)
     win.close()
     win.deleteLater()
     QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
-    assert order == ["mosaic saves finished", "viewer closed"]
+    # The view of a time point that has just ended is saved before its folder's .done is written for good:
+    # the .done may start the folder's upload and removal.
+    assert order == ["mosaic saves finished", ".done files written", "mosaic saves finished", "viewer closed"]
 
 
 def _recorded_scan(win, tmp_path, name, x_mm, value):
@@ -1975,7 +1983,6 @@ def test_the_mosaic_view_is_restored_after_a_clear_and_after_a_restart(qtbot, co
     monkeypatch.setattr(control.gui_hcs, "USE_NAPARI_FOR_MOSAIC_DISPLAY", True)
     monkeypatch.setattr(control._def, "SAVE_MOSAIC_RECORD", True)
     monkeypatch.setattr(control._def, "MOSAIC_VIEW_TARGET_PIXEL_SIZE_UM", 2.0)
-    monkeypatch.setattr(control._def, "MOSAIC_BACKUP_PIXEL_SIZE_UM", 2.0)
     scope = control.microscope.Microscope.build_from_global_config(True)
     win = control.gui_hcs.HighContentScreeningGui(microscope=scope, is_simulation=True)
     qtbot.add_widget(win)
@@ -2062,6 +2069,88 @@ def test_the_mosaic_view_is_restored_after_a_clear_and_after_a_restart(qtbot, co
     qtbot.waitUntil(lambda: "Nothing to restore" in win.statusBar().currentMessage(), timeout=10000)
     assert win._mosaic_view_restorable == [first, second] and mosaic.restore_button.isEnabled()
     assert win._mosaic_view_writer.flush() and read_view_file(history) == ([], [first, second])
+
+
+def test_a_folder_s_done_file_waits_for_the_view_saved_into_it(qtbot, confirm_exit_yes, monkeypatch, tmp_path):
+    """The overview of a time point is saved by the view, behind the acquisition. The folder's .done, which
+    may start its upload and removal, is not there before that file is; with a mosaic record or without."""
+    import os
+    from concurrent.futures import Future
+
+    from control.core.mosaic_record import RunInfo
+    from squid.acquisition_history import entry_id_for
+
+    monkeypatch.setenv("SQUID_ACQUISITION_HISTORY_DIR", str(tmp_path / "history"))
+    monkeypatch.setattr(control._def, "SAVE_MOSAIC_RECORD", True)
+    scope = control.microscope.Microscope.build_from_global_config(True)
+    win = control.gui_hcs.HighContentScreeningGui(microscope=scope, is_simulation=True)
+    qtbot.add_widget(win)
+    mpc, ingest, recorder = win.multipointController, win.mosaicIngest, win.mosaicRecorder
+    assert mpc.mosaic_saver is win.unifiedMosaicWidget is not None
+    folder = tmp_path / "data" / "run"
+    for time_point in range(4):
+        (folder / str(time_point)).mkdir(parents=True)
+
+    class Saver:
+        """Stands for the view: says which saves it will make, and they are finished here by hand."""
+
+        def __init__(self):
+            self.expected, self.forgotten = {}, []
+
+        def expect_timepoint_save(self, timepoint_dir, timeout_s):
+            assert timeout_s == control._def.MOSAIC_DONE_FILE_TIMEOUT_S
+            return self.expected.setdefault(os.path.basename(timepoint_dir), Future())
+
+        def timepoint_saves_pending(self, within=None):
+            return [future for future in self.expected.values() if not future.done()]
+
+        def forget_timepoint_save(self, timepoint_dir):
+            self.forgotten.append(os.path.basename(timepoint_dir))
+            self.expected[os.path.basename(timepoint_dir)].set_result(None)
+
+    saver = mpc.mosaic_saver = Saver()
+
+    # Nowhere to save to (a snap): no view is saved, and nothing waits for one.
+    assert mpc._take_timepoint_done_file_fn(0, str(folder / "0")) is False and saver.expected == {}
+
+    # Without a mosaic record: the controller still takes the .done over, for the view's sake.
+    mpc._mosaic_save_target = str(folder)
+    images_saved = Future()
+    assert mpc._take_timepoint_done_file_fn(0, str(folder / "0"), images_saved) is True
+    mpc._signal_timepoint_finished_fn(0)
+    images_saved.set_result(True)
+    qtbot.wait(300)
+    assert not (folder / "0" / ".done").exists(), "the images are saved; the view is not"
+    saver.expected["0"].set_result(None)
+    qtbot.waitUntil(lambda: (folder / "0" / ".done").exists(), timeout=10000)
+
+    # With one: the record's copy is in, and the .done still waits for the view.
+    ingest.submit_begin(RunInfo(entry_id=entry_id_for(str(folder)), folder=str(folder), target_pixel_size_um=2.0))
+    mpc._mosaic_recording = True
+    assert mpc._take_timepoint_done_file_fn(1, str(folder / "1")) is True
+    mpc._signal_timepoint_finished_fn(1)
+    assert recorder.flush()
+    qtbot.wait(300)
+    assert not (folder / "1" / ".done").exists()
+
+    # The acquisition's own .done comes after the views of its time points, and after their .done files.
+    assert mpc._take_timepoint_done_file_fn(2, str(folder / "2")) is True
+    mpc._signal_timepoint_finished_fn(2)
+    assert mpc._take_timepoint_done_file_fn(3, str(folder / "3")) is True  # its end is never told
+    assert mpc._take_acquisition_done_file_fn(str(folder)) is True
+    mpc._signal_acquisition_finished_fn()
+    assert saver.forgotten == ["3"], "no view is saved of a time point that the acquisition broke off in"
+    assert recorder.flush()
+    qtbot.waitUntil(lambda: (folder / "3" / ".done").exists(), timeout=10000)
+    qtbot.wait(300)
+    assert not (folder / ".done").exists() and not (folder / "2" / ".done").exists()
+    saver.expected["1"].set_result(None)
+    qtbot.waitUntil(lambda: (folder / "1" / ".done").exists(), timeout=10000)
+    qtbot.wait(300)
+    assert not (folder / ".done").exists(), "time point 2's view is still on its way"
+    saver.expected["2"].set_result(None)
+    qtbot.waitUntil(lambda: (folder / ".done").exists(), timeout=10000)
+    assert os.path.getmtime(folder / "2" / ".done") <= os.path.getmtime(folder / ".done")
 
 
 def test_a_folder_s_done_file_waits_for_the_mosaic_record(qtbot, confirm_exit_yes, monkeypatch, tmp_path):
@@ -2166,3 +2255,35 @@ def test_a_folder_s_done_file_waits_for_the_mosaic_record(qtbot, confirm_exit_ye
     assert time.perf_counter() - started < 3
     assert (folder / "2" / ".done").exists() and not stuck.written
     never.set()
+
+
+def test_an_acquisition_says_what_its_overview_will_cover(qtbot, confirm_exit_yes, monkeypatch):
+    """The pixel size of an acquisition's saved overviews is decided when it starts, from what it plans to
+    scan: the rectangle around all its fields of view, and for a plate the largest scan of a well."""
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(control._def, "MOSAIC_VIEW_TARGET_PIXEL_SIZE_UM", 5.0)
+    monkeypatch.setattr(control._def, "MOSAIC_OVERVIEW_MAX_GB_PER_TIME_POINT", 0.25)
+    scope = control.microscope.Microscope.build_from_global_config(True)
+    win = control.gui_hcs.HighContentScreeningGui(microscope=scope, is_simulation=True)
+    qtbot.add_widget(win)
+    mpc = win.multipointController
+    width, height = scope.camera.get_crop_size()
+    pixel_um = mpc.objectiveStore.get_pixel_size_factor() * scope.camera.get_pixel_size_binned_um()
+    tile_h_mm, tile_w_mm = height * pixel_um / 1000, width * pixel_um / 1000
+    coords = {"A1": [(10.0, 20.0, 1.0), (11.0, 20.0, 1.0), (10.0, 21.5, 1.0)], "B2": [(19.0, 29.0, 1.0)], "C3": []}
+    parameters = SimpleNamespace(
+        scan_position_information=SimpleNamespace(scan_region_fov_coords_mm=coords),
+        plate_num_rows=8,
+        plate_num_cols=12,
+        selected_configurations=[object()] * 3,
+    )
+    plan = mpc._overview_plan(parameters)
+    assert (plan.pixel_size_um, plan.max_bytes, plan.channels) == (5.0, 256 * 1024**2, 3)
+    mono8 = scope.camera.get_pixel_format() == squid.config.CameraPixelFormat.MONO8
+    assert plan.itemsize == (1 if mono8 else 2)
+    assert plan.extent_mm == pytest.approx((9.0 + tile_h_mm, 9.0 + tile_w_mm))
+    assert plan.plate == (8, 12) and plan.well_extent_mm == pytest.approx((1.5 + tile_h_mm, 1.0 + tile_w_mm))
+
+    coords.clear()
+    assert mpc._overview_plan(parameters) is None, "nothing planned: nothing to decide from"

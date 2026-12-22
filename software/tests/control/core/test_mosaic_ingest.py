@@ -8,7 +8,14 @@ import numpy as np
 import pytest
 
 import control._def
-from control.core.mosaic_ingest import ChannelSource, MosaicIngest, MosaicModel, TileInput
+from control.core.mosaic_ingest import (
+    ChannelSource,
+    MosaicIngest,
+    MosaicModel,
+    OverviewPlan,
+    TileInput,
+    overview_pixel_sizes_for,
+)
 from control.core.multi_point_utils import MosaicTileUpdate, PlateViewInit
 
 TILE = 100  # tile side in pixels; at the 2 um target that is 0.2 mm
@@ -371,3 +378,113 @@ class TestModel:
         assert second.channels["A"] is first.channels["A"] and second.channels["B"] is not first.channels["B"]
         assert list(rects) == ["B"] and second.revision == first.revision + 1
         assert np.all(_region(first, "B") == 100) and np.all(_region(second, "B") == 200)
+
+
+class TestTheOverviewPixelSize:
+    """Decided when an acquisition starts, from what it plans to scan, and not changed afterwards."""
+
+    def _plan(self, **changes):
+        # Tiles over 1.2 x 2.2 mm: 600 x 1100 mosaic pixels of 2 um.
+        values = dict(pixel_size_um=2.0, max_bytes=None, channels=1, itemsize=2, extent_mm=(1.2, 2.2))
+        return OverviewPlan(**{**values, **changes})
+
+    def test_the_mosaic_s_pixel_size_when_that_fits(self):
+        assert overview_pixel_sizes_for(self._plan()) == {"full": 2.0}
+        assert overview_pixel_sizes_for(self._plan(max_bytes=0)) == {"full": 2.0}
+        assert overview_pixel_sizes_for(self._plan(max_bytes=2_000_000)) == {"full": 2.0}
+        assert overview_pixel_sizes_for(self._plan(extent_mm=None)) == {}, "no plan: nothing is decided"
+
+    @pytest.mark.parametrize(
+        "changes, pixel_um",
+        [
+            ({}, 5.5),
+            ({"itemsize": 1}, 4.0),  # 8-bit images: half the bytes
+            ({"channels": 4}, 10.5),
+            ({"max_bytes": 20_000}, 17.0),
+            ({"pixel_size_um": 5.0, "extent_mm": (70.0, 110.0), "max_bytes": 512 * 1024**2, "channels": 6}, 13.5),
+        ],
+    )
+    def test_as_much_coarser_as_the_limit_takes_to_half_a_micron(self, changes, pixel_um):
+        plan = self._plan(**{"max_bytes": 200_000, **changes})
+        assert overview_pixel_sizes_for(plan) == {"full": pixel_um}
+        # It fits at that pixel size and would not at half a micron finer.
+        scale = pixel_um / plan.pixel_size_um
+        height, width = (plan.extent_mm[0] * 1000 / plan.pixel_size_um, plan.extent_mm[1] * 1000 / plan.pixel_size_um)
+        per_pixel = plan.channels * plan.itemsize
+        assert per_pixel * (height / scale) * (width / scale) <= plan.max_bytes
+        finer = (pixel_um - 0.5) / plan.pixel_size_um
+        assert per_pixel * (height / finer + 2) * (width / finer + 2) > plan.max_bytes
+
+    def test_a_plate_is_sized_by_its_slots(self):
+        # 2 x 3 wells, each scanned over 0.4 mm: slots of 210 px with their margin, 529 kB in all.
+        plan = self._plan(max_bytes=100_000, extent_mm=(9.4, 18.4), plate=(2, 3), well_extent_mm=(0.4, 0.4))
+        sizes = overview_pixel_sizes_for(plan)
+        assert sizes["plate"] == 5.0  # 84 px slots: 85 kB
+        assert sizes["full"] > 20  # the rectangle around wells far apart is mostly empty, and much larger
+        assert overview_pixel_sizes_for(self._plan(plate=(2, 3)))["full"] == 2.0  # no size of a well: no plate
+
+    def test_a_limit_nothing_can_meet_ends_at_one_pixel(self):
+        sizes = overview_pixel_sizes_for(self._plan(max_bytes=1))
+        assert 2200 <= sizes["full"] < 2400
+
+    def test_the_model_decides_it_at_the_start_of_the_run(self):
+        model = MosaicModel()
+        assert model.publish()[0].run_overview_um == {}
+        model.start_run(self._plan(max_bytes=200_000))
+        assert model.publish()[0].run_overview_um == {"full": 5.5}
+        model.add_tile(
+            TileInput(
+                image=np.full((TILE, TILE), 7, np.uint8),
+                x_mm=10.0,
+                y_mm=10.0,
+                channel_name="BF",
+                source_pixel_size_um=2.0,
+                target_pixel_size_um=2.0,
+            )
+        )
+        model.clear(by_hand=True)
+        assert model.publish()[0].run_overview_um == {"full": 5.5}, "nothing changes it while the run goes on"
+        model.start_run()
+        assert model.publish()[0].run_overview_um == {}, "a run that says nothing of its plan"
+
+    def test_it_is_sized_for_the_larger_of_the_mosaic_s_pixels_and_the_camera_s(self):
+        """A run's tiles are converted to the type of the images the mosaic holds; emptied during the run,
+        the mosaic takes the type of the next tile. Whichever is larger is what the overview may come to."""
+
+        def model_holding(dtype):
+            model = MosaicModel()
+            model.add_tile(
+                TileInput(
+                    image=np.full((TILE, TILE), 7, dtype),
+                    x_mm=10.0,
+                    y_mm=10.0,
+                    channel_name="BF",
+                    source_pixel_size_um=2.0,
+                    target_pixel_size_um=2.0,
+                )
+            )
+            return model
+
+        for held, camera_itemsize, pixel_um in ((np.uint8, 2, 5.5), (np.uint16, 1, 5.5), (np.uint8, 1, 4.0)):
+            model = model_holding(held)
+            model.start_run(self._plan(max_bytes=200_000, itemsize=camera_itemsize))
+            assert model.publish()[0].run_overview_um == {"full": pixel_um}, (held, camera_itemsize)
+
+    def test_the_run_s_tiles_stay_at_the_pixel_size_it_started_with(self, ingest, monkeypatch):
+        ingest.submit_run_start(self._plan(max_bytes=200_000))
+        monkeypatch.setattr(control._def, "MOSAIC_VIEW_TARGET_PIXEL_SIZE_UM", 4.0)  # in Preferences, mid-run
+        ingest.submit_tile(_update(5), 2.0)
+        assert ingest.flush()
+        state, _, _ = ingest.take()
+        assert state.pixel_size_mm == pytest.approx(0.002) and state.run_overview_um == {"full": 5.5}
+        ingest.submit_run_start()  # the next one, which says nothing of its plan, takes the setting as it is
+        ingest.submit_tile(_update(5), 2.0)
+        assert ingest.flush()
+        assert ingest.take()[0].pixel_size_mm == pytest.approx(0.004)
+
+    def test_it_comes_with_the_state_of_the_run(self, ingest):
+        ingest.submit_run_start(self._plan(max_bytes=200_000))
+        ingest.submit_tile(_update(5), 2.0)
+        assert ingest.flush()
+        state, _, _ = ingest.take()
+        assert state.run_overview_um == {"full": 5.5}

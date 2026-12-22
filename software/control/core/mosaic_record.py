@@ -8,8 +8,8 @@ own images are still on this computer.
 An acquisition leaves two kinds of record. Each is written once, at a pixel size that is fixed before its
 first tile is written; no record is ever rewritten at another.
 
-- The **backup** (``<history folder>/mosaics/<entry id>.mosaic.sqlite``): every time point, at a coarse pixel
-  size (:func:`backup_pixel_size_for`), on this computer, outside the acquisition's folder. It stays whatever
+- The **local copy** (``<history folder>/mosaics/<entry id>.mosaic.sqlite``): every time point, at a coarse pixel
+  size (:func:`local_copy_pixel_size_for`), on this computer, outside the acquisition's folder. It stays whatever
   happens to the acquisition's folder, and Squid never removes it.
 - The **detail**, at the mosaic's own pixel size: one file per time point in the acquisition's folder
   (``<time point>/mosaic_view/mosaic_record.sqlite``). It is written on this computer first, in a working file
@@ -21,7 +21,7 @@ first tile is written; no record is ever rewritten at another.
 
 - :class:`MosaicRecorder` writes both, on its own thread. Nothing an acquisition calls here waits for the
   disk: when the recorder cannot keep up, a tile's detail is recorded without its pixels (it shows as missing
-  when that record is opened) and the backup still gets them, reduced by the thread that handed the tile in.
+  when that record is opened) and the local copy still gets them, reduced by the thread that handed the tile in.
 - :class:`DoneFile` is the ``.done`` marker of a folder, for when another program takes the folder away on
   seeing it: the recorder writes it once the folder's copy is in.
 - :class:`MosaicRecord` reads a record; :func:`replay_plan` says which files show an acquisition best.
@@ -40,6 +40,7 @@ import threading
 import time
 import urllib.parse
 import zlib
+from concurrent.futures import Future, InvalidStateError
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable, Dict, Iterator, List, Optional, Tuple
@@ -50,7 +51,7 @@ import squid.logging
 
 SCHEMA_VERSION = 1
 LOCAL_DIR_NAME = "mosaics"
-LOCAL_SUFFIX = ".mosaic.sqlite"  # the backup
+LOCAL_SUFFIX = ".mosaic.sqlite"  # the local copy
 WORK_SUFFIX = ".work.sqlite"  # the detail, until it is in the acquisition's folder
 VIEW_FILE_NAME = "view.json"
 EXPORT_DIR_NAME = "mosaic_view"
@@ -77,11 +78,11 @@ def page_size_for(tile_bytes: int) -> int:
 FREE_SPACE_RESERVE_BYTES = 2 * 1024**3  # below this much free space no more pixels are written
 FREE_SPACE_CHECK_INTERVAL_S = 2.0
 
-# The backup's pixel size, unless the recorder is given another: never finer than the mosaic's own, and
+# The local copy's pixel size, unless the recorder is given another: never finer than the mosaic's own, and
 # coarser when a time point of the acquisition, as planned, would take more than the limit below.
-BACKUP_PIXEL_SIZE_UM = 8.0
-BACKUP_MAX_BYTES_PER_TIME_POINT = 512 * 1024**2
-BACKUP_PIXEL_SIZE_STEP_UM = 0.5  # a pixel size made coarser for the limit is rounded up to this
+LOCAL_COPY_PIXEL_SIZE_UM = 8.0
+LOCAL_COPY_MAX_BYTES_PER_TIME_POINT = 512 * 1024**2
+LOCAL_COPY_PIXEL_SIZE_STEP_UM = 0.5  # a pixel size made coarser for the limit is rounded up to this
 COMPRESSION_RATIO = 0.5  # camera images compress to about half
 DONE_FILE_TIMEOUT_S = 300.0  # a folder's .done is written this long after it was due, copy or no copy
 READ_BATCH_BYTES = 64 * 1024**2  # images read from a record at a time, when it is read back in parts
@@ -198,7 +199,7 @@ class RecordTile:
     seq: int = 0
     # As read from a record: the image's (height, width), also when the pixels were not asked for.
     size_px: Tuple[int, int] = (0, 0)
-    # Of a tile that is kept reduced (in a backup): the (height, width) in um it covered before it was. Its
+    # Of a tile that is kept reduced (in a local copy): the (height, width) in um it covered before it was. Its
     # image, rounded to whole pixels, covers a little more or less; shown again, it is fitted to this.
     footprint_um: Optional[Tuple[float, float]] = None
 
@@ -426,7 +427,7 @@ def export_time_point(
     return target
 
 
-BACKUP_ESTIMATE_RATIO = 0.6  # what a backup's tiles are taken to compress to, when its pixel size is decided
+LOCAL_COPY_ESTIMATE_RATIO = 0.6  # what a local copy's tiles are taken to compress to, when its pixel size is decided
 EXPORT_RETRY_WAIT_S = 0.5
 
 
@@ -438,13 +439,13 @@ class CopyAbandoned(Exception):
     """A copy was given up: the folder it was for has been handed over (its ``.done`` is written)."""
 
 
-def backup_pixel_size_for(
+def local_copy_pixel_size_for(
     info: RunInfo,
     tile: "RecordTile",
-    wanted_um: float = BACKUP_PIXEL_SIZE_UM,
-    max_bytes: Optional[int] = BACKUP_MAX_BYTES_PER_TIME_POINT,
+    wanted_um: float = LOCAL_COPY_PIXEL_SIZE_UM,
+    max_bytes: Optional[int] = LOCAL_COPY_MAX_BYTES_PER_TIME_POINT,
 ) -> float:
-    """The pixel size an acquisition's backup is kept at. Decided once, from the acquisition's first tile and
+    """The pixel size an acquisition's local copy is kept at. Decided once, from the acquisition's first tile and
     what it planned, and never changed afterwards: ``wanted_um``, not finer than the tile is, and as much
     coarser as it takes for a time point (``info.tiles_per_time_point`` tiles like this one) to stay under
     ``max_bytes``, as far as can be told in advance: the tiles are taken to compress as camera images do. An
@@ -453,16 +454,16 @@ def backup_pixel_size_for(
     image, tiles = tile.image, info.tiles_per_time_point
     if image is None or not tiles or not max_bytes or pixel <= 0:
         return pixel
-    planned = tiles * image.nbytes * (tile.pixel_size_um / pixel) ** 2 * BACKUP_ESTIMATE_RATIO
+    planned = tiles * image.nbytes * (tile.pixel_size_um / pixel) ** 2 * LOCAL_COPY_ESTIMATE_RATIO
     if planned > max_bytes:
         pixel *= math.sqrt(planned / max_bytes)
-        pixel = math.ceil(pixel / BACKUP_PIXEL_SIZE_STEP_UM - 1e-9) * BACKUP_PIXEL_SIZE_STEP_UM
+        pixel = math.ceil(pixel / LOCAL_COPY_PIXEL_SIZE_STEP_UM - 1e-9) * LOCAL_COPY_PIXEL_SIZE_STEP_UM
     return pixel
 
 
 def reduce_tile(tile: "RecordTile", pixel_um: Optional[float]) -> "RecordTile":
-    """``tile`` as a backup keeps it: reduced to ``pixel_um``, or itself when it is no finer than that (a
-    backup's tiles are at its pixel size, or as they came when they came coarser). A reduced tile says what
+    """``tile`` as a local copy keeps it: reduced to ``pixel_um``, or itself when it is no finer than that (a
+    local copy's tiles are at its pixel size, or as they came when they came coarser). A reduced tile says what
     it covered before (``footprint_um``): its whole pixels cover a little more or less."""
     if tile.image is None or not pixel_um or tile.pixel_size_um >= pixel_um * (1 - 1e-6):
         return tile
@@ -506,6 +507,9 @@ class DoneFile:
         self._timer: Optional[threading.Timer] = None
         self._holds = 0  # see wait_for
         self._asked = False  # write() was called while it was held: written when the last hold goes
+        # Done when nothing more will be done about the marker: it is written, its folder is gone, or it
+        # could not be written and is not tried again. The marker of the folder above waits for this one's.
+        self.settled: Future = Future()
 
     @property
     def written(self) -> bool:
@@ -633,6 +637,11 @@ class DoneFile:
         if not done:
             later = f"it is tried again in {again:g} s" if again is not None else "it is not tried again"
             log.warning(f"Could not write .done in {self.folder} ({type(error).__name__}: {error}); {later}.")
+        if done or again is None:
+            try:
+                self.settled.set_result(done)
+            except InvalidStateError:
+                pass
         return done
 
 
@@ -642,7 +651,7 @@ def _write_done_file(folder: str) -> None:
 
 
 class _Plan:
-    """What the backup of an acquisition is reduced to. Made when the acquisition begins; the pixel size is
+    """What the local copy of an acquisition is reduced to. Made when the acquisition begins; the pixel size is
     set once (:meth:`decide`), by the first tile with pixels that asks."""
 
     def __init__(self, info: RunInfo, wanted_um: float, max_bytes: Optional[int]):
@@ -653,13 +662,13 @@ class _Plan:
         self._lock = threading.Lock()
 
     def decide(self, tile: "RecordTile") -> Optional[float]:
-        """The backup's pixel size, decided here when it was not yet and ``tile`` has pixels. From whichever
+        """The local copy's pixel size, decided here when it was not yet and ``tile`` has pixels. From whichever
         thread asks first: the recorder's, or (the disk being behind from the start) the one that hands the
-        tiles in. Every tile of the backup is then reduced to the same."""
+        tiles in. Every tile of the local copy is then reduced to the same."""
         if self.pixel_um is None and tile.image is not None:
             with self._lock:
                 if self.pixel_um is None:
-                    self.pixel_um = backup_pixel_size_for(self.info, tile, self.wanted_um, self.max_bytes)
+                    self.pixel_um = local_copy_pixel_size_for(self.info, tile, self.wanted_um, self.max_bytes)
         return self.pixel_um
 
 
@@ -671,7 +680,7 @@ class _File:
     def __init__(self, path: Path, info: RunInfo, kind: str):
         self.path = path
         self.info = info
-        self.kind = kind  # "detail" or "backup"
+        self.kind = kind  # "detail" or "local_copy"
         self.connection: Optional[sqlite3.Connection] = None
         self.channels: Dict[str, int] = {}
         self.counts: Dict[int, List[int]] = {}  # time point -> [recorded, missing]
@@ -894,11 +903,11 @@ class _File:
 
 class _Run(_File):
     """The records of one acquisition, open for writing: this file is the detail (the working file), and
-    :attr:`backup` the backup. Used on the recorder's thread only."""
+    :attr:`local_copy` the local copy. Used on the recorder's thread only."""
 
     def __init__(self, directory: Path, info: RunInfo, plan: _Plan):
         super().__init__(Path(directory) / f"{info.entry_id}{WORK_SUFFIX}", info, "detail")
-        self.backup = _File(Path(directory) / f"{info.entry_id}{LOCAL_SUFFIX}", info, "backup")
+        self.local_copy = _File(Path(directory) / f"{info.entry_id}{LOCAL_SUFFIX}", info, "local_copy")
         self.plan = plan
         self.pending_exports = 0
         self.ended = False
@@ -909,36 +918,36 @@ class _Run(_File):
         # Counted up whenever an ended time point changes: a copy made of an earlier version does not count.
         self.versions: Dict[int, int] = {}
         self.reopened: set = set()  # ended time points that got a tile since: to be ended again
-        # Ended time points whose detail has left this file, and whose backup got a tile since.
-        self.backup_reopened: set = set()
+        # Ended time points whose detail has left this file, and whose local copy got a tile since.
+        self.local_copy_reopened: set = set()
         self.retried: set = set()  # time points whose copy was tried once more after the acquisition ended
         # Time points whose folder is handed over when their copy is in (their end came with a .done marker):
-        # nothing more goes into that folder, so a frame that comes late for one reaches the backup only.
+        # nothing more goes into that folder, so a frame that comes late for one reaches the local copy only.
         self.sealed: set = set()
         self.done_at_close: List[DoneFile] = []  # the markers that wait for the acquisition's last copy
-        self.backup_size_told = False  # the backup's meta says what pixel size it is kept at
+        self.local_copy_size_told = False  # the local copy's meta says what pixel size it is kept at
 
     def open_files(self, tile: Optional[RecordTile] = None, small: Optional[RecordTile] = None) -> None:
         """Make both files (``tile`` and ``small``: the first tile as each of them keeps it)."""
         if self.failed:
             return
         self.ensure_open(tile)
-        self.backup.ensure_open(small if small is not None else tile)
+        self.local_copy.ensure_open(small if small is not None else tile)
 
     def tell_both(self, **values) -> None:
         self.tell(**values)
-        self.backup.tell(**values)
+        self.local_copy.tell(**values)
 
     def both(self, sql: str, parameters: tuple = ()) -> None:
         """A statement about a time point (how its copy went) for both files."""
-        for file in (self, self.backup):
+        for file in (self, self.local_copy):
             if file.connection is not None:
                 file.connection.execute(sql, parameters)
                 file.uncommitted = True
 
     def commit(self) -> None:
         super().commit()
-        self.backup.commit()
+        self.local_copy.commit()
 
     def retain(self) -> None:
         """Remove from the working file the tiles of the time points it need not keep any longer: those that
@@ -976,7 +985,7 @@ class _Run(_File):
         try:
             super().close()
         finally:
-            self.backup.close()
+            self.local_copy.close()
 
 
 class _Begin:
@@ -990,7 +999,7 @@ class _Meta:
 
 
 class _Reduced:
-    """A tile whose pixels the detail does not get (the disk is behind), with the tile as the backup keeps
+    """A tile whose pixels the detail does not get (the disk is behind), with the tile as the local copy keeps
     it, reduced by the thread that handed it in."""
 
     def __init__(self, tile: RecordTile, small: RecordTile):
@@ -1035,8 +1044,8 @@ class MosaicRecorder:
     """Writes the records of the running acquisition. Every method may be called from any thread and returns
     at once; ``listener(event, details)`` is called on the recorder's threads.
 
-    ``backup_pixel_size_um`` and ``backup_max_bytes`` (numbers, or functions that say) are what
-    :func:`backup_pixel_size_for` decides an acquisition's backup pixel size from, read when it begins."""
+    ``local_copy_pixel_size_um`` and ``local_copy_max_bytes`` (numbers, or functions that say) are what
+    :func:`local_copy_pixel_size_for` decides an acquisition's local copy pixel size from, read when it begins."""
 
     def __init__(
         self,
@@ -1044,13 +1053,13 @@ class MosaicRecorder:
         queue_bytes: int = QUEUE_BYTES,
         free_space_reserve_bytes: int = FREE_SPACE_RESERVE_BYTES,
         listener: Optional[Callable[[str, dict], None]] = None,
-        backup_pixel_size_um=None,
-        backup_max_bytes=None,
+        local_copy_pixel_size_um=None,
+        local_copy_max_bytes=None,
     ):
         self._log = squid.logging.get_logger(self.__class__.__name__)
         self._directory = local_record_dir(history_directory)
-        self.backup_pixel_size_um = backup_pixel_size_um
-        self.backup_max_bytes = backup_max_bytes
+        self.local_copy_pixel_size_um = local_copy_pixel_size_um
+        self.local_copy_max_bytes = local_copy_max_bytes
         self.queue_bytes = int(queue_bytes)
         self.free_space_reserve_bytes = int(free_space_reserve_bytes)
         self._listener = listener
@@ -1063,9 +1072,9 @@ class MosaicRecorder:
         self._plan: Optional[_Plan] = None  # of the acquisition that began last
         self.tiles_written = 0  # into the detail, with their pixels
         self.tiles_without_pixels = 0  # into the detail, without
-        self.backup_tiles_without_pixels = 0
-        self.tiles_reduced_by_sender = 0  # the detail without pixels, the backup with
-        self.tiles_after_copy = 0  # came when their time point's detail had left: the backup has them
+        self.local_copy_tiles_without_pixels = 0
+        self.tiles_reduced_by_sender = 0  # the detail without pixels, the local copy with
+        self.tiles_after_copy = 0  # came when their time point's detail had left: the local copy has them
         self.tiles_lost = 0  # not even their place was recorded
         self.exports_failed = 0
         self._exports_queued = 0
@@ -1074,7 +1083,7 @@ class MosaicRecorder:
         self._run_now: Optional[_Run] = None
         self._open_runs: List[_Run] = []
         self._low_disk = False
-        self._backup_low_disk = False
+        self._local_copy_low_disk = False
         self._last_space_check = 0.0
         self._exports_open = True  # the thread that writes into acquisitions' folders still takes work
         self._thread = threading.Thread(target=self._run, name="MosaicRecorder", daemon=True)
@@ -1088,12 +1097,16 @@ class MosaicRecorder:
         self._listener = listener
 
     def begin(self, info: RunInfo) -> None:
-        wanted = self.backup_pixel_size_um() if callable(self.backup_pixel_size_um) else self.backup_pixel_size_um
-        limit = self.backup_max_bytes() if callable(self.backup_max_bytes) else self.backup_max_bytes
+        wanted = (
+            self.local_copy_pixel_size_um()
+            if callable(self.local_copy_pixel_size_um)
+            else self.local_copy_pixel_size_um
+        )
+        limit = self.local_copy_max_bytes() if callable(self.local_copy_max_bytes) else self.local_copy_max_bytes
         plan = _Plan(
             info,
-            BACKUP_PIXEL_SIZE_UM if wanted is None else wanted,
-            BACKUP_MAX_BYTES_PER_TIME_POINT if limit is None else limit,
+            LOCAL_COPY_PIXEL_SIZE_UM if wanted is None else wanted,
+            LOCAL_COPY_MAX_BYTES_PER_TIME_POINT if limit is None else limit,
         )
         with self._lock:
             if self._stopped:
@@ -1108,7 +1121,7 @@ class MosaicRecorder:
     def add(self, tile: RecordTile) -> bool:
         """Hand in a tile. False if not even its place could be taken in. For the thread that makes the tiles
         (the mosaic's ingestion), not for an acquisition's: when the disk is behind, the tile is reduced to
-        the backup's pixel size here."""
+        the local copy's pixel size here."""
         nbytes = tile.image.nbytes if tile.image is not None else 0
         with self._lock:
             if self._stopped:
@@ -1125,7 +1138,7 @@ class MosaicRecorder:
         if not behind:
             self._queue.put(tile)
             return True
-        # The disk is not keeping up. The detail gets the tile's place without its pixels; the backup still
+        # The disk is not keeping up. The detail gets the tile's place without its pixels; the local copy still
         # gets them, reduced here: they are small, and the disk keeps up with those.
         bare = replace(tile, image=None)
         small = tile if far_behind else reduce_tile(tile, plan.decide(tile) if plan is not None else None)
@@ -1373,36 +1386,36 @@ class MosaicRecorder:
                 self._fail(error, item.run)
 
     def _take_tile(self, run: _Run, tile: RecordTile, small: Optional[RecordTile]) -> None:
-        """Write a tile into both files. ``small``: the tile as the backup keeps it, when the thread that
+        """Write a tile into both files. ``small``: the tile as the local copy keeps it, when the thread that
         handed it in reduced it already (``tile`` then has no pixels)."""
         plan = run.plan
         if small is None:
-            # The backup's pixel size is fixed before its first tile is written.
+            # The local copy's pixel size is fixed before its first tile is written.
             small = reduce_tile(tile, plan.decide(tile))
-        if not run.backup_size_told and plan.pixel_um is not None:
-            run.backup_size_told = True
-            run.backup.tell(backup_pixel_size_um=plan.pixel_um)
+        if not run.local_copy_size_told and plan.pixel_um is not None:
+            run.local_copy_size_told = True
+            run.local_copy.tell(local_copy_pixel_size_um=plan.pixel_um)
             if tile.image is not None and plan.pixel_um > max(plan.wanted_um, tile.pixel_size_um) + 1e-9:
                 self._log.info(
-                    f"The mosaic backup of this acquisition is kept at {plan.pixel_um:g} um per pixel, not "
+                    f"The mosaic local copy of this acquisition is kept at {plan.pixel_um:g} um per pixel, not "
                     f"{plan.wanted_um:g}: as planned, a time point would otherwise take more than "
                     f"{plan.max_bytes / 1024**3:.2f} GB on this computer."
                 )
         run.open_files(tile, small)
         low = self._disk_is_low()
-        # The backup first: it is the one that has to be there.
-        backup_pixels = small.image is not None and not self._backup_low_disk
-        run.backup.add(small, backup_pixels)
-        if not backup_pixels:
-            self.backup_tiles_without_pixels += 1
+        # The local copy first: it is the one that has to be there.
+        local_copy_pixels = small.image is not None and not self._local_copy_low_disk
+        run.local_copy.add(small, local_copy_pixels)
+        if not local_copy_pixels:
+            self.local_copy_tiles_without_pixels += 1
         with_pixels = tile.image is not None and not low
         in_detail = tile.time_point not in run.sealed and run.add(tile, with_pixels)
         if not in_detail:
             # Of a time point that is over, whose folder was handed over or whose detail has left this
-            # computer for it: the frame was late. The backup has it.
+            # computer for it: the frame was late. The local copy has it.
             self.tiles_after_copy += 1
             if tile.time_point in run.ended_points:
-                run.backup_reopened.add(tile.time_point)
+                run.local_copy_reopened.add(tile.time_point)
             return
         if with_pixels:
             self.tiles_written += 1
@@ -1417,23 +1430,23 @@ class MosaicRecorder:
         if time_point in run.sealed:
             # Said to be over once more, after its folder was handed over (or is, when the copy being made is
             # in): nothing more goes there. A marker that comes with it is written behind that copy.
-            run.backup.finish_time_point(time_point, complete)
-            run.backup_reopened.discard(time_point)
+            run.local_copy.finish_time_point(time_point, complete)
+            run.local_copy_reopened.discard(time_point)
             run.commit()
             if done is not None:
                 self._publish(done)
             return
         status = run.finish_time_point(time_point, complete)
-        backup_status = run.backup.finish_time_point(time_point, complete)
+        local_copy_status = run.local_copy.finish_time_point(time_point, complete)
         run.ended_points[time_point] = (bool(complete), bool(export))
         export = export and bool(run.info.folder)
         run.reopened.discard(time_point)
-        run.backup_reopened.discard(time_point)
+        run.local_copy_reopened.discard(time_point)
         if done is not None:
             run.sealed.add(time_point)
         run.both("UPDATE timepoint SET export=? WHERE time_point=?", ("pending" if export else None, time_point))
         run.commit()
-        self._tell("time_point", run, time_point=time_point, status=status, backup_status=backup_status)
+        self._tell("time_point", run, time_point=time_point, status=status, local_copy_status=local_copy_status)
         if export:
             self._queue_export(run, time_point, final=False, done=done)
         else:
@@ -1468,9 +1481,9 @@ class MosaicRecorder:
             for time_point in sorted(run.reopened):
                 complete, export = run.ended_points.get(time_point, (False, True))
                 self._end_time_point(run, time_point, complete, export)
-            for time_point in sorted(run.backup_reopened):
-                run.backup.finish_time_point(time_point, run.ended_points.get(time_point, (False, True))[0])
-            run.backup_reopened.clear()
+            for time_point in sorted(run.local_copy_reopened):
+                run.local_copy.finish_time_point(time_point, run.ended_points.get(time_point, (False, True))[0])
+            run.local_copy_reopened.clear()
 
     def _queue_export(self, run: _Run, time_point: int, final: bool, done: Optional[DoneFile] = None) -> None:
         with self._lock:
@@ -1523,7 +1536,7 @@ class MosaicRecorder:
         for waiting in left.values():  # nothing was recorded of them, or there is no folder to copy into
             self._publish(waiting)
         run.finish(outcome)
-        run.backup.finish(outcome)
+        run.local_copy.finish(outcome)
         run.retain()
         run.commit()
         self._retry_failed(run)
@@ -1578,7 +1591,7 @@ class MosaicRecorder:
     def _count_failed_export(self, time_point: int, error: str, gone: bool = False) -> None:
         self.exports_failed += 1
         if self.exports_failed == 1 or self.exports_failed % 20 == 0:
-            kept = "Its backup is on this computer." if gone else "Its full detail stays on this computer."
+            kept = "Its local copy is on this computer." if gone else "Its full detail stays on this computer."
             self._log.warning(
                 f"The mosaic of time point {time_point} could not be copied to the acquisition's folder "
                 f"({error}). {kept} ({self.exports_failed} such so far.)"
@@ -1624,13 +1637,13 @@ class MosaicRecorder:
             except OSError:
                 free = None
             low = free is not None and free < self.free_space_reserve_bytes
-            # The backup is small and is what has to be there: it goes on into a quarter of the reserve.
-            self._backup_low_disk = free is not None and free < self.free_space_reserve_bytes // 4
+            # The local copy is small and is what has to be there: it goes on into a quarter of the reserve.
+            self._local_copy_low_disk = free is not None and free < self.free_space_reserve_bytes // 4
             if low and not self._low_disk:
                 self._log.warning(
                     f"Less than {self.free_space_reserve_bytes / 1024**3:.1f} GB is free in {self._directory}: "
                     "the mosaic's full detail is no longer recorded there, and below a quarter of that its "
-                    "backup is not either. The acquisition is not affected."
+                    "local copy is not either. The acquisition is not affected."
                 )
                 self._tell("low_disk", self._run_now)
             self._low_disk = low
@@ -1657,7 +1670,7 @@ class MosaicRecorder:
         if listener is None:
             return
         if run is not None:
-            details.update(path=str(run.backup.path), entry_id=run.info.entry_id, folder=run.info.folder)
+            details.update(path=str(run.local_copy.path), entry_id=run.info.entry_id, folder=run.info.folder)
         try:
             listener(event, details)
         except Exception:
@@ -1799,7 +1812,7 @@ class MosaicRecord:
 
     @property
     def kind(self) -> str:
-        """``backup`` (reduced, every time point) or ``detail`` (at the mosaic's pixel size)."""
+        """``local_copy`` (reduced, every time point) or ``detail`` (at the mosaic's pixel size)."""
         return str(self.meta.get("kind") or "detail")
 
     def time_points(self) -> List[TimePointInfo]:
@@ -1927,32 +1940,32 @@ def replay_plan(
     """The record files to read back, in order, to show an acquisition as its mosaic last showed it:
     ``(time point, file)`` pairs, from the latest complete time point on (all of them when none is complete).
 
-    Each time point is read from the backup on this computer first, and then (``detail``) from the file that
+    Each time point is read from the local copy on this computer first, and then (``detail``) from the file that
     has its full detail, which goes on top: its copy in the acquisition's folder, or the working file on this
     computer for a time point whose copy is not there. A tile the detail has no pixels of, or does not have,
-    then still shows as the backup has it. With ``detail=False`` only the backup is used, and the
+    then still shows as the local copy has it. With ``detail=False`` only the local copy is used, and the
     acquisition's folder, which may be on a drive that is slow to answer, is not looked at; unless this
-    computer has no backup of the acquisition (it was made on another one), when the folder is all there is.
+    computer has no local copy of the acquisition (it was made on another one), when the folder is all there is.
 
     Not for the GUI thread."""
-    backup = work = None
+    local_copy = work = None
     if entry_id and history_directory is not None:
-        backup = local_record_path(history_directory, entry_id)
+        local_copy = local_record_path(history_directory, entry_id)
         work = work_record_path(history_directory, entry_id)
-    in_backup = _time_points_of(backup) if backup is not None and backup.is_file() else {}
+    in_local_copy = _time_points_of(local_copy) if local_copy is not None and local_copy.is_file() else {}
     in_work: Dict[int, TimePointInfo] = {}
     copies: Dict[int, str] = {}
-    if detail or not in_backup:
+    if detail or not in_local_copy:
         if work is not None and work.is_file():
             in_work = _time_points_of(work)
         if folder:
             copies = _exported_copies(folder)
-    known = sorted(set(in_backup) | set(in_work) | set(copies))
+    known = sorted(set(in_local_copy) | set(in_work) | set(copies))
     if not known:
         return []
     # What each time point came to, from the file that says most about it.
     status = {t: info.status for t, info in in_work.items()}
-    status.update({t: info.status for t, info in in_backup.items()})
+    status.update({t: info.status for t, info in in_local_copy.items()})
     for time_point in copies:
         if time_point not in status:
             info = _time_points_of(copies[time_point]).get(time_point)
@@ -1963,8 +1976,8 @@ def replay_plan(
     for time_point in known:
         if time_point < first:
             continue
-        if time_point in in_backup:
-            plan.append((time_point, str(backup)))
+        if time_point in in_local_copy:
+            plan.append((time_point, str(local_copy)))
         if time_point in copies:
             plan.append((time_point, copies[time_point]))
         elif time_point in in_work:
@@ -2080,7 +2093,7 @@ class ViewFileWriter:
 def find_record(
     history_directory, entry_id: Optional[str], folder: Optional[str], time_point: Optional[int] = None
 ) -> Optional[str]:
-    """One record to read for an acquisition (for a preview, or what it is of): the backup on this computer,
+    """One record to read for an acquisition (for a preview, or what it is of): the local copy on this computer,
     which has every time point, or else the copy of a time point in the acquisition's folder (the latest
     that has one, unless a time point is asked for). To show the acquisition in full detail see
     :func:`replay_plan`."""

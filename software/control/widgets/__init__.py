@@ -2078,35 +2078,38 @@ class PreferencesDialog(QDialog):
         self.save_downsampled_overview_checkbox = QCheckBox()
         self.save_downsampled_overview_checkbox.setChecked(control._def.SAVE_DOWNSAMPLED_OVERVIEW)
         self.save_downsampled_overview_checkbox.setToolTip(
-            "Save the whole-canvas downsampled view as an OME-TIFF on acquisition end "
-            "(mosaic_view/mosaic_<mode>_<N>um.ome.tiff)."
+            "Save the whole view as an OME-TIFF at the end of each time point "
+            "(<time point>/mosaic_view/mosaic_<mode>_<N>um.ome.tiff). Other programs can open it."
         )
         mosaic_layout.addRow("Save Downsampled Overview:", self.save_downsampled_overview_checkbox)
+
+        self.mosaic_overview_max_gb_spinbox = QDoubleSpinBox()
+        self.mosaic_overview_max_gb_spinbox.setRange(0.0, 64.0)
+        self.mosaic_overview_max_gb_spinbox.setDecimals(2)
+        self.mosaic_overview_max_gb_spinbox.setSingleStep(0.25)
+        self.mosaic_overview_max_gb_spinbox.setValue(control._def.MOSAIC_OVERVIEW_MAX_GB_PER_TIME_POINT)
+        self.mosaic_overview_max_gb_spinbox.setSuffix(" GB")
+        self.mosaic_overview_max_gb_spinbox.setSpecialValueText("No limit")
+        self.mosaic_overview_max_gb_spinbox.setToolTip(
+            "The largest overview saved for one time point. When an acquisition starts, the pixel size of its "
+            "overviews is decided from what it plans to scan: the target pixel size, or as much coarser as it "
+            "takes to stay under this. The file name says which. Does not apply to the Save View button."
+        )
+        mosaic_layout.addRow("Overview Size Limit:", self.mosaic_overview_max_gb_spinbox)
 
         # Mosaic record: what Squid and the Gallery read an acquisition's mosaic from
         self.save_mosaic_record_checkbox = QCheckBox()
         self.save_mosaic_record_checkbox.setChecked(control._def.SAVE_MOSAIC_RECORD)
         self.save_mosaic_record_checkbox.setToolTip(
             "Keep each acquisition's mosaic as it is acquired: at the target pixel size per time point in "
-            "the acquisition's folder (<time point>/mosaic_view/mosaic_record.sqlite), and as a coarse backup "
+            "the acquisition's folder (<time point>/mosaic_view/mosaic_record.sqlite), and as a local copy "
             "of every time point on this computer, which the Mosaic View and the Gallery can show when the "
-            "acquisition's folder is gone. The overview and well TIFFs above are exports for other programs."
+            "acquisition's folder is gone. The local copy is at the target pixel size too, unless a time point "
+            f"would then take more than about {control._def.MOSAIC_LOCAL_COPY_MAX_GB_PER_TIME_POINT:g} GB: its "
+            "pixel size is then made coarser, once, when the acquisition starts. The overview and well TIFFs "
+            "are the files for other programs."
         )
         mosaic_layout.addRow("Keep Mosaic Record:", self.save_mosaic_record_checkbox)
-
-        self.mosaic_backup_pixel_size_spinbox = QDoubleSpinBox()
-        self.mosaic_backup_pixel_size_spinbox.setRange(0.5, 100.0)
-        self.mosaic_backup_pixel_size_spinbox.setDecimals(1)
-        self.mosaic_backup_pixel_size_spinbox.setSingleStep(1.0)
-        self.mosaic_backup_pixel_size_spinbox.setValue(control._def.MOSAIC_BACKUP_PIXEL_SIZE_UM)
-        self.mosaic_backup_pixel_size_spinbox.setSuffix(" μm")
-        self.mosaic_backup_pixel_size_spinbox.setToolTip(
-            "Pixel size of the mosaic backup kept on this computer for every time point. It is fixed when an "
-            "acquisition starts and the backup is never rewritten. An acquisition whose time points would take "
-            f"more than about {control._def.MOSAIC_BACKUP_MAX_GB_PER_TIME_POINT:g} GB each at this size gets a "
-            "coarser one. Applies to acquisitions started after the change."
-        )
-        mosaic_layout.addRow("Mosaic Backup Pixel Size:", self.mosaic_backup_pixel_size_spinbox)
 
         # Save Downsampled Per-Well Images (Plate View only)
         self.save_downsampled_checkbox = QCheckBox()
@@ -2649,7 +2652,9 @@ class PreferencesDialog(QDialog):
         self.config.set(
             "VIEWS", "save_mosaic_record", "true" if self.save_mosaic_record_checkbox.isChecked() else "false"
         )
-        self.config.set("VIEWS", "mosaic_backup_pixel_size_um", str(self.mosaic_backup_pixel_size_spinbox.value()))
+        self.config.set(
+            "VIEWS", "mosaic_overview_max_gb_per_time_point", str(self.mosaic_overview_max_gb_spinbox.value())
+        )
         self.config.set(
             "VIEWS",
             "enable_ndviewer",
@@ -2798,7 +2803,7 @@ class PreferencesDialog(QDialog):
         control._def.USE_NAPARI_FOR_MOSAIC_DISPLAY = self.display_mosaic_view_checkbox.isChecked()
         control._def.MOSAIC_VIEW_TARGET_PIXEL_SIZE_UM = self.mosaic_pixel_size_spinbox.value()
         control._def.SAVE_MOSAIC_RECORD = self.save_mosaic_record_checkbox.isChecked()
-        control._def.MOSAIC_BACKUP_PIXEL_SIZE_UM = self.mosaic_backup_pixel_size_spinbox.value()
+        control._def.MOSAIC_OVERVIEW_MAX_GB_PER_TIME_POINT = self.mosaic_overview_max_gb_spinbox.value()
         control._def.ENABLE_NDVIEWER = self.enable_ndviewer_checkbox.isChecked()
         control._def.MOSAIC_Z_PROJECTION = control._def.ZProjectionMode.convert_to_enum(
             self.mosaic_z_projection_combo.currentData()
@@ -3212,10 +3217,10 @@ class PreferencesDialog(QDialog):
         if old_val != new_val:
             changes.append(("Keep Mosaic Record", str(old_val), str(new_val), False))
 
-        old_val = control._def.MOSAIC_BACKUP_PIXEL_SIZE_UM
-        new_val = self.mosaic_backup_pixel_size_spinbox.value()
+        old_val = control._def.MOSAIC_OVERVIEW_MAX_GB_PER_TIME_POINT
+        new_val = self.mosaic_overview_max_gb_spinbox.value()
         if not self._floats_equal(old_val, new_val):
-            changes.append(("Mosaic Backup Pixel Size", f"{old_val} μm", f"{new_val} μm", False))
+            changes.append(("Overview Size Limit", f"{old_val} GB", f"{new_val} GB", False))
 
         old_val = control._def.ENABLE_NDVIEWER
         new_val = self.enable_ndviewer_checkbox.isChecked()

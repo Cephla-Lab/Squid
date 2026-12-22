@@ -25,7 +25,7 @@ from control.core.mosaic_record import (
     MosaicRecorder,
     RecordTile,
     RunInfo,
-    backup_pixel_size_for,
+    local_copy_pixel_size_for,
     export_path,
     find_record,
     local_record_path,
@@ -47,10 +47,10 @@ def _two_micron_target(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def _backup_at_the_mosaic_s_pixel_size(monkeypatch):
-    """Unless a test says otherwise the backup is kept at the tiles' own pixel size: what is read from this
-    computer is then, pixel for pixel, what was handed in. TestTwoRecords is about a backup that is coarser."""
-    monkeypatch.setattr(mosaic_record, "BACKUP_PIXEL_SIZE_UM", 2.0)
+def _local_copy_at_the_mosaic_s_pixel_size(monkeypatch):
+    """Unless a test says otherwise the local copy is kept at the tiles' own pixel size: what is read from this
+    computer is then, pixel for pixel, what was handed in. TestTwoRecords is about a local copy that is coarser."""
+    monkeypatch.setattr(mosaic_record, "LOCAL_COPY_PIXEL_SIZE_UM", 2.0)
 
 
 @pytest.fixture
@@ -144,7 +144,7 @@ class TestRecorder:
         with MosaicRecord(local_record_path(history, "run_1")) as record:
             status = {info.time_point: (info.status, info.kept) for info in record.time_points()}
             assert status == {0: (COMPLETE, True), 1: (COMPLETE, True), 2: (PARTIAL, True)}
-            assert record.best_time_point() == 1 and record.kind == "backup"
+            assert record.best_time_point() == 1 and record.kind == "local_copy"
             assert record.tile_count(0) == 2 and record.tile_count(1) == 2 and record.tile_count(2) == 1
         for time_point, tiles in ((0, 2), (1, 2), (2, 1)):  # every time point is in the acquisition's folder
             with MosaicRecord(export_path(str(acquisition), time_point)) as record:
@@ -167,7 +167,7 @@ class TestRecorder:
             assert [(i.status, i.kept) for i in record.time_points()] == [(COMPLETE, True), (PARTIAL, True)]
             assert record.best_time_point() == 0
 
-    def test_a_time_point_whose_folder_was_taken_away_is_still_in_the_backup(self, recorder, history, acquisition):
+    def test_a_time_point_whose_folder_was_taken_away_is_still_in_the_local_copy(self, recorder, history, acquisition):
         recorder.begin(_info(acquisition))
         recorder.add(_tile(0, 0))
         shutil.rmtree(acquisition / "0")  # uploaded and removed before the mosaic was copied into it
@@ -919,7 +919,7 @@ def test_the_copy_in_the_acquisition_folder_is_a_plain_sqlite_file(recorder, his
 
 
 def _big(time_point=0, fov=0, value=100, **extra):
-    """A tile of 400 x 400 pixels at 2 um: 100 x 100 at a backup's 8."""
+    """A tile of 400 x 400 pixels at 2 um: 100 x 100 at a local copy's 8."""
     image = np.full((400, 400), value, np.uint16)
     return RecordTile(time_point, "A1", fov, "BF", 10.0 + fov, 10.0, 2.0, image, **extra)
 
@@ -932,14 +932,14 @@ def _wait(condition, seconds=10.0):
 
 
 class TestTwoRecords:
-    """An acquisition leaves a coarse backup of every time point on this computer and the full detail in its own
+    """An acquisition leaves a coarse local copy of every time point on this computer and the full detail in its own
     folder. Each is written once, at a pixel size that is fixed before its first tile is written."""
 
     @pytest.fixture(autouse=True)
-    def _eight_micron_backup(self, monkeypatch):
-        monkeypatch.setattr(mosaic_record, "BACKUP_PIXEL_SIZE_UM", 8.0)
+    def _eight_micron_local_copy(self, monkeypatch):
+        monkeypatch.setattr(mosaic_record, "LOCAL_COPY_PIXEL_SIZE_UM", 8.0)
 
-    def test_the_backup_is_coarse_has_every_time_point_and_stays_when_the_folder_goes(
+    def test_the_local_copy_is_coarse_has_every_time_point_and_stays_when_the_folder_goes(
         self, recorder, history, acquisition
     ):
         recorder.begin(_info(acquisition, tiles_per_time_point=2))
@@ -949,9 +949,9 @@ class TestTwoRecords:
             recorder.end_time_point(time_point)
         recorder.end()
         assert recorder.flush()
-        backup = local_record_path(history, "run_1")
-        with MosaicRecord(backup) as record:
-            assert record.kind == "backup" and record.meta["backup_pixel_size_um"] == 8.0
+        local_copy = local_record_path(history, "run_1")
+        with MosaicRecord(local_copy) as record:
+            assert record.kind == "local_copy" and record.meta["local_copy_pixel_size_um"] == 8.0
             assert record.target_pixel_size_um == 2.0
             assert [(i.status, i.export, i.kept) for i in record.time_points()] == [(COMPLETE, "done", True)] * 3
             for time_point in range(3):
@@ -962,15 +962,15 @@ class TestTwoRecords:
                 assert tiles[1].x_mm == 11.0 and tiles[1].well_origin_mm == (9.0, 9.0)
         for time_point in range(3):
             with MosaicRecord(export_path(str(acquisition), time_point)) as record:
-                assert record.kind == "detail" and "backup_pixel_size_um" not in record.meta
+                assert record.kind == "detail" and "local_copy_pixel_size_um" not in record.meta
                 assert {(t.image.shape, t.pixel_size_um) for t in record.tiles(time_point)} == {((400, 400), 2.0)}
         assert sorted(os.listdir(history / "mosaics")) == ["run_1.mosaic.sqlite"]
 
         shutil.rmtree(acquisition)
-        assert find_record(history, "run_1", str(acquisition)) == str(backup)
+        assert find_record(history, "run_1", str(acquisition)) == str(local_copy)
         again = MosaicIngest()
         try:
-            with MosaicRecord(backup) as record:
+            with MosaicRecord(local_copy) as record:
                 assert replay_record(record, 2, again) == 2
             again.flush()
             state = again.take()[0]
@@ -980,17 +980,19 @@ class TestTwoRecords:
         finally:
             again.stop()
 
-    def test_the_backup_s_pixel_size_is_decided_from_the_plan_and_then_holds(self, history):
+    def test_the_local_copy_s_pixel_size_is_decided_from_the_plan_and_then_holds(self, history):
         tile = _big()
-        assert backup_pixel_size_for(_info(), tile, 8.0, 1) == 8.0, "no plan: the setting"
-        assert backup_pixel_size_for(_info(tiles_per_time_point=10), tile, 8.0, 10**9) == 8.0
+        assert local_copy_pixel_size_for(_info(), tile, 8.0, 1) == 8.0, "no plan: the setting"
+        assert local_copy_pixel_size_for(_info(tiles_per_time_point=10), tile, 8.0, 10**9) == 8.0
         # 400 tiles of 320 kB, a sixteenth of that at 8 um, taken to compress to 0.6: 4.8 MB.
-        assert backup_pixel_size_for(_info(tiles_per_time_point=400), tile, 8.0, 1_200_000) == 16.0
-        assert backup_pixel_size_for(_info(tiles_per_time_point=400), tile, 8.0, 1_000_000) == 18.0, "to half a micron"
+        assert local_copy_pixel_size_for(_info(tiles_per_time_point=400), tile, 8.0, 1_200_000) == 16.0
+        assert (
+            local_copy_pixel_size_for(_info(tiles_per_time_point=400), tile, 8.0, 1_000_000) == 18.0
+        ), "to half a micron"
         coarse = RecordTile(0, "A1", 0, "BF", 10.0, 10.0, 10.0, np.zeros((80, 80), np.uint16))
-        assert backup_pixel_size_for(_info(), coarse, 8.0, None) == 10.0, "never finer than the tile is"
+        assert local_copy_pixel_size_for(_info(), coarse, 8.0, None) == 10.0, "never finer than the tile is"
 
-        recorder = MosaicRecorder(history, backup_max_bytes=1_200_000)
+        recorder = MosaicRecorder(history, local_copy_max_bytes=1_200_000)
         try:
             recorder.begin(_info(tiles_per_time_point=400))
             # A tile without pixels decides nothing.
@@ -1000,24 +1002,24 @@ class TestTwoRecords:
             recorder.end()
             assert recorder.flush()
             with MosaicRecord(local_record_path(history, "run_1")) as record:
-                assert record.meta["backup_pixel_size_um"] == 16.0
+                assert record.meta["local_copy_pixel_size_um"] == 16.0
                 tiles = [t for t in record.tiles(0) if t.image is not None]
                 assert [(t.image.shape, t.pixel_size_um) for t in tiles] == [((50, 50), 16.0)] * 3
         finally:
             recorder.stop()
 
-    def test_a_disk_that_is_behind_costs_the_detail_and_not_the_backup(self, history, acquisition, monkeypatch):
+    def test_a_disk_that_is_behind_costs_the_detail_and_not_the_local_copy(self, history, acquisition, monkeypatch):
         recorder = MosaicRecorder(history, queue_bytes=3 * 400 * 400 * 2)
         held = threading.Event()
         add = mosaic_record._File.add
-        # The working file is the slow one; the backup's writes are small and go through.
+        # The working file is the slow one; the local copy's writes are small and go through.
         monkeypatch.setattr(
             mosaic_record._Run, "add", lambda run, tile, with_pixels: (held.wait(30), add(run, tile, with_pixels))[1]
         )
         try:
             recorder.begin(_info(acquisition, tiles_per_time_point=20))
             recorder.add(_big(0, 0, value=500))
-            assert _wait(lambda: recorder._plan.pixel_um == 8.0), "the first tile says what the backup is kept at"
+            assert _wait(lambda: recorder._plan.pixel_um == 8.0), "the first tile says what the local copy is kept at"
             started = time.perf_counter()
             for fov in range(1, 20):
                 assert recorder.add(_big(0, fov, value=500 + fov))
@@ -1026,7 +1028,7 @@ class TestTwoRecords:
             recorder.end_time_point(0)
             recorder.end()
             assert recorder.flush()
-            assert recorder.tiles_reduced_by_sender >= 14 and recorder.backup_tiles_without_pixels == 0
+            assert recorder.tiles_reduced_by_sender >= 14 and recorder.local_copy_tiles_without_pixels == 0
             with MosaicRecord(local_record_path(history, "run_1")) as record:
                 (info,) = record.time_points()
                 assert (info.status, info.recorded, info.missing) == (COMPLETE, 20, 0)
@@ -1108,9 +1110,9 @@ class TestTwoRecords:
                 (1, "failed", True),
             ]
             assert next(record.tiles(1)).image.shape == (400, 400)
-        # To show the acquisition: the time point from the backup, and the detail there is of it on top.
-        backup = str(local_record_path(history, "run_1"))
-        assert replay_plan(history, "run_1", str(acquisition)) == [(1, backup), (1, str(work))]
+        # To show the acquisition: the time point from the local copy, and the detail there is of it on top.
+        local_copy = str(local_record_path(history, "run_1"))
+        assert replay_plan(history, "run_1", str(acquisition)) == [(1, local_copy), (1, str(work))]
         MosaicRecorder(history).stop()  # Squid is started again
         assert work.exists(), "it is the only full detail there is of that time point"
 
@@ -1132,7 +1134,7 @@ class TestTwoRecords:
         MosaicRecorder(history).stop()
         assert not work.exists() and local_record_path(history, "run_1").exists()
 
-    def test_a_backup_that_was_being_read_when_it_closed_is_one_file_again_at_the_next_start(self, history):
+    def test_a_local_copy_that_was_being_read_when_it_closed_is_one_file_again_at_the_next_start(self, history):
         recorder = MosaicRecorder(history)
         path = local_record_path(history, "run_1")
         try:
@@ -1271,7 +1273,7 @@ class TestDoneFile:
             )
         assert os.listdir(acquisition / "0") == []
 
-    def test_a_frame_that_comes_after_its_folder_was_let_go_reaches_the_backup_only(
+    def test_a_frame_that_comes_after_its_folder_was_let_go_reaches_the_local_copy_only(
         self, recorder, history, acquisition, monkeypatch
     ):
         calls = []
@@ -1400,19 +1402,24 @@ class TestBringingAViewBack:
         recorder.end_time_point(2, complete=False)
         recorder.end("aborted")
         assert recorder.flush()
-        backup = str(local_record_path(history, "run_1"))
+        local_copy = str(local_record_path(history, "run_1"))
 
         def copy(time_point):
             return export_path(str(acquisition), time_point)
 
-        # From the latest complete time point on; each from the backup first, with its detail on top.
-        assert replay_plan(history, "run_1", str(acquisition)) == [(1, backup), (1, copy(1)), (2, backup), (2, copy(2))]
-        assert replay_plan(history, "run_1", str(acquisition), detail=False) == [(1, backup), (2, backup)]
+        # From the latest complete time point on; each from the local copy first, with its detail on top.
+        assert replay_plan(history, "run_1", str(acquisition)) == [
+            (1, local_copy),
+            (1, copy(1)),
+            (2, local_copy),
+            (2, copy(2)),
+        ]
+        assert replay_plan(history, "run_1", str(acquisition), detail=False) == [(1, local_copy), (2, local_copy)]
         # On another computer there is only the folder.
         assert replay_plan(history, "other", str(acquisition)) == [(1, copy(1)), (2, copy(2))]
         assert replay_plan(None, None, str(acquisition), detail=False) == [(1, copy(1)), (2, copy(2))]
         shutil.rmtree(acquisition)
-        assert replay_plan(history, "run_1", str(acquisition)) == [(1, backup), (2, backup)]
+        assert replay_plan(history, "run_1", str(acquisition)) == [(1, local_copy), (2, local_copy)]
         assert replay_plan(history, "other", str(acquisition)) == []
 
         # With no time point complete, every one of them: each may show what the others do not.
@@ -1425,7 +1432,7 @@ class TestBringingAViewBack:
         assert [time_point for time_point, _ in replay_plan(history, "run_2", None)] == [0, 1, 2]
 
     def test_a_view_of_two_acquisitions_is_brought_back_as_it_was(self, history, tmp_path, monkeypatch):
-        monkeypatch.setattr(mosaic_record, "BACKUP_PIXEL_SIZE_UM", 8.0)
+        monkeypatch.setattr(mosaic_record, "LOCAL_COPY_PIXEL_SIZE_UM", 8.0)
         folders = {name: tmp_path / "data" / name for name in ("a", "b")}
         for folder in folders.values():
             (folder / "0").mkdir(parents=True)
@@ -1770,15 +1777,15 @@ class TestWhatASecondReviewFound:
             drive, rest = os.path.splitdrive(os.path.abspath(str(path)))
             return f"\\\\localhost\\{drive[0]}$" + rest
 
-        backup = by_network(local_record_path(history, "run_1"))
-        if not os.path.isfile(backup):
+        local_copy = by_network(local_record_path(history, "run_1"))
+        if not os.path.isfile(local_copy):
             pytest.skip("this computer's drive is not reachable as a network share")
-        with MosaicRecord(backup) as record:
+        with MosaicRecord(local_copy) as record:
             assert [tile.fov for tile in record.tiles(0)] == [0]
         with MosaicRecord(by_network(export_path(str(acquisition), 0))) as record:
             assert [tile.fov for tile in record.tiles(0)] == [0]
         target = by_network(export_path(str(acquisition), 1))
-        mosaic_record.export_time_point(backup, 0, target)
+        mosaic_record.export_time_point(local_copy, 0, target)
         assert os.path.isfile(target)
         tiles, _, more = read_tiles(target, 0)
         assert len(tiles) == 1 and not more
@@ -1858,10 +1865,10 @@ class TestWhatASecondReviewFound:
         assert not os.path.exists(export_path(str(acquisition), 1))
         assert self._exports(history) == [("done", False), ("failed", True)]
 
-    def test_the_backup_gets_its_pixels_when_the_disk_is_behind_from_the_first_tile(
+    def test_the_local_copy_gets_its_pixels_when_the_disk_is_behind_from_the_first_tile(
         self, history, acquisition, monkeypatch
     ):
-        monkeypatch.setattr(mosaic_record, "BACKUP_PIXEL_SIZE_UM", 8.0)
+        monkeypatch.setattr(mosaic_record, "LOCAL_COPY_PIXEL_SIZE_UM", 8.0)
         recorder = MosaicRecorder(history, queue_bytes=2 * 400 * 400 * 2)
         held = threading.Event()
         handle = recorder._handle
@@ -1878,7 +1885,7 @@ class TestWhatASecondReviewFound:
             recorder.end()
             assert recorder.flush()
             with MosaicRecord(local_record_path(history, "run_1")) as record:
-                assert record.meta["backup_pixel_size_um"] == 8.0
+                assert record.meta["local_copy_pixel_size_um"] == 8.0
                 tiles = list(record.tiles(0))
                 assert sorted(int(tile.image.max()) for tile in tiles) == [500 + fov for fov in range(10)]
                 assert {(tile.image.shape, tile.pixel_size_um) for tile in tiles} == {((100, 100), 8.0)}
@@ -1887,7 +1894,7 @@ class TestWhatASecondReviewFound:
             recorder.stop()
 
     def test_a_reduced_tile_says_what_it_covered(self, recorder, history, acquisition, monkeypatch):
-        monkeypatch.setattr(mosaic_record, "BACKUP_PIXEL_SIZE_UM", 8.0)
+        monkeypatch.setattr(mosaic_record, "LOCAL_COPY_PIXEL_SIZE_UM", 8.0)
         tile = RecordTile(0, "A1", 0, "BF", 10.0, 10.0, 2.0, np.full((102, 102), 7, np.uint16))
         small = mosaic_record.reduce_tile(tile, 8.0)
         assert small.footprint_um == (204.0, 204.0) and small.image.shape[0] * 8.0 != 204.0, "25.5 pixels is not kept"
@@ -1898,28 +1905,28 @@ class TestWhatASecondReviewFound:
         recorder.end_time_point(0)
         recorder.end()
         assert recorder.flush()
-        backup = local_record_path(history, "run_1")
-        with MosaicRecord(backup) as record:
+        local_copy = local_record_path(history, "run_1")
+        with MosaicRecord(local_copy) as record:
             assert [(t.pixel_size_um, t.footprint_um) for t in record.tiles(0)] == [(8.0, (204.0, 204.0))]
             assert [t.footprint_um for t in record.tiles(0, pixels=False)] == [(204.0, 204.0)]
         with MosaicRecord(export_path(str(acquisition), 0)) as record:
             assert [(t.pixel_size_um, t.footprint_um) for t in record.tiles(0)] == [(2.0, None)]
-        tiles, _, _ = read_tiles(str(backup), 0)
+        tiles, _, _ = read_tiles(str(local_copy), 0)
         assert _input_from(tiles[0], 2.0).footprint_um == (204.0, 204.0)
 
         # A record written before tiles said so is read as before.
-        connection = sqlite3.connect(str(backup))
+        connection = sqlite3.connect(str(local_copy))
         connection.execute("ALTER TABLE tile DROP COLUMN footprint_h_um")
         connection.execute("ALTER TABLE tile DROP COLUMN footprint_w_um")
         connection.commit()
         connection.close()
-        with MosaicRecord(backup) as record:
+        with MosaicRecord(local_copy) as record:
             assert [(t.image.shape, t.footprint_um) for t in record.tiles(0)] == [(small.image.shape, None)]
 
-    def test_what_only_the_backup_has_lies_where_and_as_it_did(self, history, tmp_path, monkeypatch):
-        """A tile whose detail was not recorded is shown from the backup: in its place among the others (over
+    def test_what_only_the_local_copy_has_lies_where_and_as_it_did(self, history, tmp_path, monkeypatch):
+        """A tile whose detail was not recorded is shown from the local copy: in its place among the others (over
         the ones acquired before it, under the ones after), and covering what it covered."""
-        monkeypatch.setattr(mosaic_record, "BACKUP_PIXEL_SIZE_UM", 8.0)
+        monkeypatch.setattr(mosaic_record, "LOCAL_COPY_PIXEL_SIZE_UM", 8.0)
         folder = tmp_path / "data" / "a"
         (folder / "0").mkdir(parents=True)
         recorder = MosaicRecorder(history)
@@ -1929,7 +1936,7 @@ class TestWhatASecondReviewFound:
             live.submit_begin(_info(folder, entry_id="a"))
             for fov, value in enumerate(
                 (100, 200, 300)
-            ):  # 102 pixels wide (25.5 of the backup's), half over each other
+            ):  # 102 pixels wide (25.5 of the local copy's), half over each other
                 image = np.full((102, 102), value, np.uint16)
                 live.submit_tile(_update(image, x_mm=10.0 + 0.1 * fov, fov=fov, region="R"), 2.0)
             live.submit_timepoint_end(0, str(folder))
@@ -1956,7 +1963,7 @@ class TestWhatASecondReviewFound:
             assert back.bounds == shown.bounds
             np.testing.assert_array_equal(_everything(back)["BF"], theirs)
 
-            shutil.rmtree(folder)  # and from the backup alone
+            shutil.rmtree(folder)  # and from the local copy alone
             result = replay_sources(sources, coarse, plan_for, 2.0, replay=coarse.begin_replay())
             assert coarse.flush()
             low = coarse.take()[0]

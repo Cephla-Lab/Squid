@@ -10,6 +10,7 @@
   per-tile metadata derivation.
 """
 
+import math
 import time
 from typing import Tuple
 
@@ -183,6 +184,59 @@ def resample_tile_to_pixel_size(
         resampled = resampled.astype(tile.dtype)
 
     return resampled
+
+
+def _area_average(data: np.ndarray, edges: np.ndarray, axis: int) -> np.ndarray:
+    """``data`` averaged along ``axis`` over the intervals between consecutive ``edges`` (in pixels of
+    ``data``, rising, within its length): floating point, zero where an interval is empty."""
+    data = np.moveaxis(data, axis, 0)
+    length = data.shape[0]
+    start, end = edges[:-1], edges[1:]
+    first = np.minimum(np.floor(start).astype(np.int64), max(0, length - 1))
+    # 32 bits hold 8- and 16-bit pixels exactly; wider ones need 64.
+    kind = np.float32 if data.dtype.itemsize <= 2 else np.float64
+    out = np.zeros((len(start),) + data.shape[1:], kind)
+    shape = (-1,) + (1,) * (data.ndim - 1)
+    for k in range(int(math.ceil(float(np.max(end - start, initial=0.0)))) + 1):
+        index = first + k
+        # How much of pixel ``index`` lies inside each interval.
+        weight = np.clip(np.minimum(end, index + 1) - np.maximum(start, index), 0.0, 1.0).astype(kind)
+        if not weight.any():
+            continue
+        out += data[np.minimum(index, length - 1)] * weight.reshape(shape)
+    width = (end - start).astype(kind)
+    out /= np.where(width > 0, width, 1.0).reshape(shape)
+    return np.moveaxis(out, 0, axis)
+
+
+def area_average_rows(read, source_shape, factor: float, y0: int, y1: int, width: int, dtype) -> np.ndarray:
+    """Rows ``y0`` to ``y1`` of an image made ``factor`` (1 or more, whole or not) times coarser: pixel
+    (y, x) is the mean of the source over the square from (y, x) * factor to (y + 1, x + 1) * factor, as far
+    as the source reaches. ``read(a, b)`` gives the full-width source rows a to b; ``source_shape`` is the
+    source's (height, width). Only the source rows these rows cover are read, so a large image can be made
+    coarser a strip at a time, and every strip comes out as if the whole image had been done at once."""
+    source_height, source_width = int(source_shape[0]), int(source_shape[1])
+    dtype = np.dtype(dtype)
+    out = np.zeros((max(0, y1 - y0), max(0, width)), dtype)
+    if out.size == 0 or source_height <= 0 or source_width <= 0:
+        return out
+    row_edges = np.clip(np.arange(y0, y1 + 1, dtype=np.float64) * factor, 0, source_height)
+    a, b = int(math.floor(row_edges[0])), int(math.ceil(row_edges[-1]))
+    if b <= a:
+        return out
+    col_edges = np.clip(np.arange(width + 1, dtype=np.float64) * factor, 0, source_width)
+    averaged = _area_average(_area_average(read(a, b), col_edges, 1), row_edges - a, 0)
+    if np.issubdtype(dtype, np.integer):
+        info = np.iinfo(dtype)
+        np.rint(averaged, out=averaged)
+        if dtype.itemsize <= 2:
+            np.clip(averaged, info.min, info.max, out=averaged)
+        else:
+            # A mean lies between the values it is of; only its rounding in floating point can pass the
+            # type's largest value, which floating point cannot hold exactly either.
+            averaged = np.minimum(averaged, float(np.nextafter(np.float64(info.max), 0)))
+    out[...] = averaged
+    return out
 
 
 def parse_well_id(well_id: str) -> Tuple[int, int]:

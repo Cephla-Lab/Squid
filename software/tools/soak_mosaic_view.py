@@ -104,6 +104,7 @@ def _watch(seconds: float, seed: int) -> int:
 def _child(work_dir: str, seconds: float, seed: int) -> None:
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     import logging
+    import math
 
     import numpy as np
     from qtpy.QtCore import QTimer
@@ -111,7 +112,7 @@ def _child(work_dir: str, seconds: float, seed: int) -> None:
 
     import control._def
     import control.widgets_mosaic as widgets_mosaic
-    from control.core.mosaic_ingest import MosaicIngest, replay_sources
+    from control.core.mosaic_ingest import MosaicIngest, OverviewPlan, replay_sources
     from control.core.mosaic_record import DoneFile, MosaicRecord, MosaicRecorder, RunInfo, replay_plan
     from control.core.multi_point_utils import MosaicTileUpdate, PlateViewInit
     from control.widgets_mosaic import DisplayMode, UnifiedMosaicWidget
@@ -168,7 +169,7 @@ def _child(work_dir: str, seconds: float, seed: int) -> None:
     widgets_mosaic._save_last_view_mode = lambda mode: None
     widgets_mosaic.LAST_VIEW_MODE_CACHE = os.path.join(work_dir, "last_view_mode.yaml")
 
-    # Every acquisition also writes its mosaic records: a backup here, and its time points copied into
+    # Every acquisition also writes its mosaic records: a local copy here, and its time points copied into
     # folders that are at times taken away the moment the time point ends, and else when their .done is
     # written (as an uploader would). Nothing may be put into a folder after its .done.
     recorder = MosaicRecorder(os.path.join(work_dir, "history"))
@@ -223,7 +224,25 @@ def _child(work_dir: str, seconds: float, seed: int) -> None:
     # tiles of a time point and the time points that were ended. The records are checked against this.
     ledger = {}
     slowest = {"action": "", "ms": 0.0}
-    widget.signal_view_saved.connect(lambda target: counts.__setitem__("saved", counts["saved"] + 1))
+
+    def on_view_saved(target):
+        counts["saved"] += 1
+        try:
+            names = [name for name in os.listdir(target) if name.endswith(".ome.tiff")]
+        except OSError:
+            return  # taken away already
+        for name in names:
+            pixel_um = float(name[: -len("um.ome.tiff")].rsplit("_", 1)[1])
+            if not math.log2(pixel_um / 2.0).is_integer():
+                counts["overviews_at_a_planned_pixel_size"] = counts.get("overviews_at_a_planned_pixel_size", 0) + 1
+            try:
+                size = os.path.getsize(os.path.join(target, name))
+            except OSError:
+                continue
+            if size > widgets_mosaic.SAVE_OVERVIEW_MAX_BYTES + 1024**2:
+                note(f"{name} in {target} is {size / 1e6:.0f} MB: over the limit")
+
+    widget.signal_view_saved.connect(on_view_saved)
     stop = threading.Event()
     idle = threading.Event()  # no acquisition runs: the time for a Restore
     restoring = threading.Event()
@@ -238,6 +257,7 @@ def _child(work_dir: str, seconds: float, seed: int) -> None:
         "restored_tiles": 0,
         "waited_for_images": 0,
         "in_a_hurry": 0,
+        "waited_for_views": 0,
     }
     let_go = {}  # folder -> what was in it when its .done was written
     being_saved = {}  # folder -> set when its images are saved and its .done is dealt with
@@ -305,7 +325,7 @@ def _child(work_dir: str, seconds: float, seed: int) -> None:
             check_untouched(folder)
             take_away(folder)
 
-    def new_done(folder, write):
+    def new_done(folder, write, views_saved=()):
         # The images of the time points' folders in this one (when it is an acquisition's) that are still
         # being saved: an acquisition's images are saved when its time points' are, as the acquisition says.
         # (Waited for as the acquisition does: until whatever waited for a time point's images, its .done, is
@@ -340,6 +360,10 @@ def _child(work_dir: str, seconds: float, seed: int) -> None:
         done = DoneFile(folder, write=write)
         if images_saved is not None:
             done.wait_for(images_saved)
+        for view_saved in views_saved:
+            # The view of the time point is saved into the folder too, by the widget: the .done waits for it.
+            done.wait_for(view_saved)
+            done_counts["waited_for_views"] += 1
         if rng.random() < 0.1:
             # One that does not wait long: it falls due before, while or after the folder's copy is made.
             done.write_after(float(rng.uniform(0.0, 0.5)))
@@ -397,7 +421,18 @@ def _child(work_dir: str, seconds: float, seed: int) -> None:
                 "tiles": len(places) * grid * grid * len(used),
                 "ended": 0,
             }
-            widget.ingest.submit_run_start()
+            # What it plans, as an acquisition says it: the pixel size of its overviews is decided from this.
+            xs, ys = [origin[0] for _, origin in places], [origin[1] for _, origin in places]
+            plan = OverviewPlan(
+                pixel_size_um=float(control._def.MOSAIC_VIEW_TARGET_PIXEL_SIZE_UM),
+                max_bytes=int(rng.choice([2, 8, 32])) * 1024**2,
+                channels=len(used),
+                itemsize=2,
+                extent_mm=(max(ys) - min(ys) + grid * fov_mm, max(xs) - min(xs) + grid * fov_mm),
+                plate=(8, 12) if plate_scan else None,
+                well_extent_mm=(grid * fov_mm, grid * fov_mm),
+            )
+            widget.ingest.submit_run_start(plan if rng.random() < 0.9 else None)
             widget.ingest.submit_begin(
                 RunInfo(
                     entry_id=f"acquisition_{counts['acquisitions']}",
@@ -421,7 +456,11 @@ def _child(work_dir: str, seconds: float, seed: int) -> None:
                                         folder = os.path.join(copies_dir, str(time_point))
                                         left = {time_point: new_done(folder, time_point_done(folder, remove=False))}
                                         widget.ingest.submit_end(
-                                            "aborted", done=new_done(copies_dir, acquisition_done), time_points=left
+                                            "aborted",
+                                            done=new_done(
+                                                copies_dir, acquisition_done, widget.timepoint_saves_pending()
+                                            ),
+                                            time_points=left,
                                         )
                                         return
                                     widget.ingest.submit_tile(
@@ -444,15 +483,25 @@ def _child(work_dir: str, seconds: float, seed: int) -> None:
                                     counts["frames"] += 1
                             time.sleep(float(rng.choice([0.0, 0.002, 0.02])))
                 folder = os.path.join(copies_dir, str(time_point))
-                done = None
+                done, save_dir = None, run_dir
                 if rng.random() < 0.7:  # the folder's .done goes with the end of the time point
-                    done = new_done(folder, time_point_done(folder, remove=rng.random() < 0.5))
-                widget.ingest.submit_timepoint_end(time_point, run_dir, complete=rng.random() < 0.9, done=done)
+                    # And the view of the time point is saved into that folder, as an acquisition's is. Now and
+                    # then the .done does not wait long for it: the save then leaves the folder alone.
+                    save_dir = copies_dir
+                    view_saved = widget.expect_timepoint_save(
+                        folder, float(rng.uniform(0.0, 0.3)) if rng.random() < 0.1 else 30.0
+                    )
+                    done = new_done(
+                        folder,
+                        time_point_done(folder, remove=rng.random() < 0.5),
+                        [view_saved] if view_saved is not None else [],
+                    )
+                widget.ingest.submit_timepoint_end(time_point, save_dir, complete=rng.random() < 0.9, done=done)
                 entry["ended"] += 1
                 if done is None and rng.random() < 0.3:
                     shutil.rmtree(folder, ignore_errors=True)  # taken away with no .done to wait for
                 counts["time_points"] += 1
-            widget.ingest.submit_end(done=new_done(copies_dir, acquisition_done))
+            widget.ingest.submit_end(done=new_done(copies_dir, acquisition_done, widget.timepoint_saves_pending()))
             if rng.random() < 0.3:
                 idle.set()
                 time.sleep(float(rng.uniform(0.2, 1.0)))
@@ -661,7 +710,7 @@ def _child(work_dir: str, seconds: float, seed: int) -> None:
         for index, name in enumerate(names):
             beat()  # thousands of records after a long soak: this is not the view hanging
             with MosaicRecord(os.path.join(records_dir, name)) as record:
-                if record.kind != "backup" or not record.meta.get("backup_pixel_size_um"):
+                if record.kind != "local_copy" or not record.meta.get("local_copy_pixel_size_um"):
                     if any(info.recorded for info in record.time_points()):
                         note(f"{name} does not say what pixel size it is kept at")
                 if record.meta.get("finished") is not True:
@@ -697,7 +746,7 @@ def _child(work_dir: str, seconds: float, seed: int) -> None:
             tiles_recorded=recorder.tiles_written,
             tiles_recorded_without_pixels=recorder.tiles_without_pixels,
             tiles_after_their_folder_was_let_go=recorder.tiles_after_copy,
-            backup_tiles_without_pixels=recorder.backup_tiles_without_pixels,
+            local_copy_tiles_without_pixels=recorder.local_copy_tiles_without_pixels,
             copies_not_made=recorder.exports_failed,
             done_files=len(done_files),
             done_without_copy=done_counts["without_copy"],
@@ -705,6 +754,7 @@ def _child(work_dir: str, seconds: float, seed: int) -> None:
             restores=done_counts["restores"],
             done_in_a_hurry=done_counts["in_a_hurry"],
             done_waited_for_images=done_counts["waited_for_images"],
+            done_waited_for_views=done_counts["waited_for_views"],
             restored_tiles=done_counts["restored_tiles"],
         )
     except Exception as error:

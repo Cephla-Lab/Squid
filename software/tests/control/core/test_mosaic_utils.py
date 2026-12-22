@@ -7,6 +7,7 @@ import pytest
 
 from control.core.mosaic_utils import (
     _pyrdown_chain,
+    area_average_rows,
     calculate_overlap_pixels,
     downsample_tile,
     resample_tile_to_pixel_size,
@@ -434,3 +435,59 @@ class TestResampleTileToPixelSize:
         tile = np.full((100, 100, 3), 100, dtype=np.uint8)
         out = resample_tile_to_pixel_size(tile, 1.0, 2.0)
         assert out.shape == (50, 50, 3)
+
+
+class TestAreaAverageRows:
+    """An image made coarser by a factor that need not be whole, a strip at a time."""
+
+    @pytest.mark.parametrize("factor", [1.0, 1.25, 1.55, 2.0, 3.1])
+    def test_it_is_the_area_average_and_the_same_in_strips(self, factor):
+        import cv2
+
+        rng = np.random.default_rng(0)
+        source = rng.integers(0, 60000, (310, 620), dtype=np.uint16)
+        height, width = round(310 / factor), round(620 / factor)  # these factors divide the image exactly
+
+        def read(a, b):
+            assert 0 <= a < b <= 310
+            return source[a:b]
+
+        whole = area_average_rows(read, source.shape, factor, 0, height, width, source.dtype)
+        assert whole.dtype == np.uint16 and whole.shape == (height, width)
+        expected = cv2.resize(source, (width, height), interpolation=cv2.INTER_AREA)
+        assert np.abs(whole.astype(int) - expected.astype(int)).max() <= 1
+        strips = [
+            area_average_rows(read, source.shape, factor, y, min(height, y + 7), width, source.dtype)
+            for y in range(0, height, 7)
+        ]
+        np.testing.assert_array_equal(np.vstack(strips), whole)
+
+    def test_only_the_rows_it_needs_are_read(self):
+        source = np.arange(100 * 40, dtype=np.uint16).reshape(100, 40)
+        asked = []
+
+        def read(a, b):
+            asked.append((a, b))
+            return source[a:b]
+
+        area_average_rows(read, source.shape, 1.5, 10, 20, 26, source.dtype)
+        assert asked == [(15, 30)]
+
+    def test_the_last_pixels_average_what_the_source_has_of_them(self):
+        source = np.full((10, 10), 100, np.uint8)
+        out = area_average_rows(lambda a, b: source[a:b], source.shape, 1.5, 0, 8, 8, np.uint8)
+        assert np.all(out[:7, :7] == 100)  # the seventh covers 9 to 10 only, and is not dimmed for it
+        assert not out[7].any() and not out[:, 7].any()  # past the source: nothing
+
+    def test_floats_are_not_rounded(self):
+        source = np.array([[0.0, 1.0, 1.0, 0.0]], np.float32)
+        out = area_average_rows(lambda a, b: source[a:b], source.shape, 2.0, 0, 1, 2, np.float32)
+        np.testing.assert_allclose(out, [[0.5, 0.5]])
+
+    @pytest.mark.parametrize("dtype", [np.uint32, np.int32, np.uint8, np.uint16])
+    def test_the_largest_value_of_a_type_stays_what_it_is(self, dtype):
+        top = np.iinfo(dtype).max
+        source = np.full((9, 9), top, dtype)
+        out = area_average_rows(lambda a, b: source[a:b], source.shape, 1.5, 0, 6, 6, dtype)
+        assert out.dtype == dtype and out.min() > 0
+        assert np.all(out.astype(np.float64) >= float(top) * (1 - 1e-9))
