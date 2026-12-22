@@ -91,7 +91,7 @@ def _watch(seconds: float, seed: int) -> int:
             if at >= 0:  # the first one, with what led up to it: the end of the output is rarely where it is
                 print(output[max(0, at - 2000) : at + 4000])
                 print("[...]")
-            print(output[-6000:])
+            print(output[-12000:])  # a crash trace of every thread, then the list of extension modules
         print(json.dumps(summary))
         return 0 if not problems else 1
     finally:

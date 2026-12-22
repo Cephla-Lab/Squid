@@ -39,6 +39,7 @@ from qtpy.QtWidgets import (
 import napari
 from napari.utils import Colormap
 from napari.utils.colormaps import AVAILABLE_COLORMAPS
+from vispy.gloo import gl
 
 import control._def
 from control._def import CHANNEL_COLORS_MAP, FILE_ID_PADDING
@@ -320,7 +321,9 @@ class UnifiedMosaicWidget(QWidget):
             self.viewer.window.main_menu.setNativeMenuBar(False)
         self.viewer.window.main_menu.hide()
 
-        canvas_widget = self.viewer.window._qt_viewer.canvas.native
+        canvas = self.viewer.window._qt_viewer.canvas
+        canvas._scene_canvas.events.draw.connect(self._switch_off_vertex_attributes, position="first")
+        canvas_widget = canvas.native
         canvas_widget.wheelEvent = self._custom_wheel_event
         self.viewer.camera.events.zoom.connect(self._on_zoom_changed)
 
@@ -495,6 +498,15 @@ class UnifiedMosaicWidget(QWidget):
             # napari drops a layer's cached extent in refresh(), which does nothing for a hidden layer: the
             # viewer would go on fitting the view to the old canvas.
             layer._clear_extent()
+
+    @staticmethod
+    def _switch_off_vertex_attributes(_event):
+        """At the start of each frame. vispy switches on the vertex attributes a visual needs and leaves them on. When
+        a layer is removed (the well boundaries, on leaving Plate View), its buffers are freed and the attributes
+        that only it used stay on without one: the next draw crashed the process on Ubuntu 22.04. vispy switches
+        on what it needs again before each draw."""
+        for index in range(gl.glGetParameter(gl.GL_MAX_VERTEX_ATTRIBS)):
+            gl.glDisableVertexAttribArray(index)
 
     def _schedule_display(self):
         """Ask for a redraw. Hidden, nothing is scheduled: showEvent redraws."""
