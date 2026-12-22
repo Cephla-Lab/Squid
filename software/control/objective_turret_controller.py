@@ -672,7 +672,13 @@ class ObjectiveTurret4PosController:
                 # Method 19: that pass may have re-based on the near side of the window (a start
                 # inside it or just before it). Back off and home again, at full speed this time.
                 rebase = edge_counter - _wrap_to_revolution(edge_counter)
-                self._run_absolute_move(rebase + HOMING_APPROACH_STANDOFF_PULSES, timeout_s)
+                try:
+                    self._run_absolute_move(rebase + HOMING_APPROACH_STANDOFF_PULSES, timeout_s)
+                except Exception:
+                    # The move put the drive in position mode, but the counter is the first
+                    # pass's, possibly on the wrong side of the window: a restart must home.
+                    self._mark_homing_unfinished()
+                    raise
                 edge_counter = self._run_drive_homing(timeout_s)
                 # The reference is the drive's re-base point, a whole revolution of the counter.
                 edge = _wrap_to_revolution(edge_counter)
@@ -719,6 +725,16 @@ class ObjectiveTurret4PosController:
                 "homing, or ran back from the switch (run mode / homing registers / zero return?)"
             )
         return edge_counter
+
+    def _mark_homing_unfinished(self) -> None:
+        """Leave the drive in homing mode with the motor off, so that homing_unfinished says the
+        counter is not to be trusted. Best-effort, like _deenergize: it runs while another error
+        is on its way out."""
+        self._deenergize()
+        try:
+            self._write_holding(REG_RUN_MODE, MODE_HOMING)
+        except Exception as exc:
+            logger.warning("Failed to mark the turret homing as unfinished: %s", exc)
 
     def reset(self, objective_name: Optional[str] = None, timeout_s: float = DEFAULT_HOME_TIMEOUT_S) -> None:
         """The operator's reset (GUI Utils -> Reset Objective Turret): clear a fault, re-enable,
@@ -793,7 +809,10 @@ class ObjectiveTurret4PosController:
         after SET_ZERO. A host that died or timed out mid-homing leaves the drive to finish the
         search alone, with the counter re-based at the switch in the drive's own frame (45-66
         pulses from the host's zero on the bench, 2026-10-10), or stops it part-way; either way
-        the counter is not the host's, and a software restart must home before trusting it."""
+        the counter is not the host's, and a software restart must home before trusting it.
+        Between method 19's two passes the standoff move runs in position mode: a failed move
+        is put back in homing mode (_mark_homing_unfinished), but a host that dies during that
+        move (about half a second) leaves position mode and the first pass's counter."""
         return self._modbus.read_register(self._slave_id, REG_RUN_MODE) == MODE_HOMING
 
     @property

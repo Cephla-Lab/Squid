@@ -1080,6 +1080,28 @@ def test_inverted_home_homes_twice_the_second_time_from_a_standoff(monkeypatch):
     controller.close()
 
 
+class _StandoffFailingModbus(_FakeModbus):
+    """A drive that raises an alarm as soon as it is given a move target."""
+
+    def write_register_32bit(self, slave_id, address, value, signed=False):
+        super().write_register_32bit(slave_id, address, value, signed=signed)
+        if address == REG_TARGET_POSITION:
+            self.alarm = 0xFF0E
+
+
+def test_a_failed_standoff_move_leaves_the_homing_unfinished(monkeypatch):
+    # The standoff move runs in position mode, and the first pass may have re-based on the wrong
+    # side of the window: if the move fails, a software restart must not trust that counter.
+    controller, fake = _make_real_controller(monkeypatch, fake=_StandoffFailingModbus(), direction_inverted=True)
+    fake.edge_counter = 0
+    with pytest.raises(RuntimeError, match="alarm"):
+        controller.home()
+    assert (REG_SET_ZERO, SET_ZERO_MAGIC) not in fake.writes
+    assert controller.homing_unfinished
+    assert fake.control_word_writes()[-1] == CW_DISABLE
+    controller.close()
+
+
 def test_the_standoff_lets_the_second_pass_reach_full_speed():
     # 180 pulses of acceleration (2400^2 / (2 x 16000)) after a first pass that can be 60 off.
     accel_pulses = (otc.HOMING_SEARCH_SPEED * 16) ** 2 / (2 * otc.HOMING_ACCEL * 16)
