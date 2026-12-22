@@ -2084,12 +2084,12 @@ class PreferencesDialog(QDialog):
         mosaic_layout.addRow("Save Downsampled Overview:", self.save_downsampled_overview_checkbox)
 
         self.mosaic_overview_max_gb_spinbox = QDoubleSpinBox()
-        self.mosaic_overview_max_gb_spinbox.setRange(0.0, 64.0)
+        self.mosaic_overview_max_gb_spinbox.setRange(0.0, 8.0)  # to widgets_mosaic.SAVE_OVERVIEW_MAX_BYTES
         self.mosaic_overview_max_gb_spinbox.setDecimals(2)
         self.mosaic_overview_max_gb_spinbox.setSingleStep(0.25)
         self.mosaic_overview_max_gb_spinbox.setValue(control._def.MOSAIC_OVERVIEW_MAX_GB_PER_TIME_POINT)
         self.mosaic_overview_max_gb_spinbox.setSuffix(" GB")
-        self.mosaic_overview_max_gb_spinbox.setSpecialValueText("No limit")
+        self.mosaic_overview_max_gb_spinbox.setSpecialValueText("Largest (8 GB)")
         self.mosaic_overview_max_gb_spinbox.setToolTip(
             "The largest overview saved for one time point. When an acquisition starts, the pixel size of its "
             "overviews is decided from what it plans to scan: the target pixel size, or as much coarser as it "

@@ -310,8 +310,11 @@ class _Runner:
     def jobs_dispatched(self):
         return self.dispatched
 
+    def ran_up_to(self, mark):
+        return self.done >= mark
+
     def finished_up_to(self, mark):
-        return self.ended or self.done >= mark
+        return self.ended or self.ran_up_to(mark)
 
 
 def _wait(condition, seconds=10.0):
@@ -363,42 +366,87 @@ def test_a_time_point_s_done_file_waits_for_its_images_to_be_saved(tmp_path):
     assert futures[0].result(10) is True
     assert not (tmp_path / "1" / ".done").exists(), "theirs to write"
 
-    # A runner that ended with jobs left (it was killed: the disk was too far behind) is not waited for.
+    # The acquisition's own .done comes after the time points': when the runners have ended and every time
+    # point's wait is over.
     w.time_point = 2
     w.callbacks = MagicMock()
     runner.dispatched = 12
     w.run_single_time_point()
-    time.sleep(0.2)
-    assert not (tmp_path / "2" / ".done").exists()
-    runner.ended = True
-    assert _wait(lambda: (tmp_path / "2" / ".done").exists())
-
-    # The acquisition's own .done comes after the time points': when the runners have ended and every time
-    # point's wait is over.
-    w.time_point = 3
-    runner.ended = False
-    runner.dispatched = 15
-    w.run_single_time_point()
     assert not w.all_images_saved().done()
+    runner.done = 12
     w._image_saving_concluding = False
     w._conclude_image_saving([])
     assert w.all_images_saved().result(10) is True
-    assert (tmp_path / "3" / ".done").exists(), "written before the acquisition's future was done"
+    assert (tmp_path / "2" / ".done").exists(), "written before the acquisition's future was done"
 
-    # An acquisition whose teardown failed before it got to its job runners: asked when it is over, the future
-    # is completed all the same, and the folder's .done is not kept back for ever.
-    broken = _worker_for_one_time_point(tmp_path)
-    broken._job_runners = [(object, _Runner())]
-    broken._job_runners[0][1].dispatched = 1
-    broken._jobs_over = threading.Event()
-    broken._image_save_waits = []
-    broken._all_images_saved = Future()
-    broken._image_saving_concluding = False
-    broken.time_point = 4
-    broken.run_single_time_point()
-    assert not (tmp_path / "4" / ".done").exists()
-    assert broken.all_images_saved().result(10) is True
-    assert (tmp_path / "4" / ".done").exists()
+
+def _worker_with_runner(tmp_path, runner):
+    import threading
+
+    from concurrent.futures import Future
+
+    w = _worker_for_one_time_point(tmp_path)
+    w.callbacks = MagicMock()
+    w._job_runners = [(object, runner)]
+    w._jobs_over = threading.Event()
+    w._image_save_waits = []
+    w._all_images_saved = Future()
+    w._image_saving_concluding = False
+    return w
+
+
+def test_a_time_point_whose_images_were_not_all_saved_gets_no_done_file(tmp_path):
+    """A runner that ended with jobs left (it was killed: the disk was too far behind) is not waited for, and
+    the folders its images are missing from are not marked as complete: not the time point's, not the
+    acquisition's. The time points it had saved are."""
+    runner = _Runner()
+    w = _worker_with_runner(tmp_path, runner)
+    runner.dispatched = 3
+    w.run_single_time_point()
+    w.time_point = 1
+    runner.dispatched = 6
+    w.run_single_time_point()
+    futures = []
+    w.time_point = 2
+    runner.dispatched = 9
+    w.callbacks.take_timepoint_done_file = lambda time_point, folder, images_saved: futures.append(images_saved) or True
+    w.run_single_time_point()
+
+    runner.done = 4  # all of time point 0, one image of time point 1
+    runner.ended = True
+    assert futures[0].result(10) is False, "whoever took the .done over is told"
+    w._conclude_image_saving([])
+    assert w.all_images_saved().result(10) is False
+    assert (tmp_path / "0" / ".done").exists()
+    assert not (tmp_path / "1" / ".done").exists()
+
+
+@pytest.mark.parametrize("saved", [True, False])
+def test_an_acquisition_that_broke_off_before_its_job_runners_is_not_waited_for(tmp_path, saved):
+    """Its teardown failed before it got to them. Asked when it is over, it says at once what was saved."""
+    runner = _Runner()
+    w = _worker_with_runner(tmp_path, runner)
+    runner.dispatched = 1
+    w.run_single_time_point()
+    assert not (tmp_path / "0" / ".done").exists()
+    runner.done = int(saved)
+    assert w.all_images_saved().result(10) is saved
+    assert (tmp_path / "0" / ".done").exists() is saved
+
+
+def test_a_done_file_that_nobody_took_over_is_not_written_for_images_that_were_not_saved(tmp_path):
+    from concurrent.futures import Future
+
+    from control.core.multi_point_utils import done_future, write_done_file_when
+
+    write_done_file_when(done_future(False), str(tmp_path))
+    assert not (tmp_path / ".done").exists()
+    later = Future()
+    write_done_file_when(later, str(tmp_path))
+    later.set_result(False)
+    assert not (tmp_path / ".done").exists()
+    write_done_file_when(done_future(True), str(tmp_path))
+    assert (tmp_path / ".done").exists()
 
 
 def test_a_job_runner_says_whether_the_jobs_up_to_a_mark_have_run():
@@ -449,8 +497,10 @@ def test_a_real_job_runner_keeps_count_across_processes():
         assert not runner.finished_up_to(2) and not runner.finished_up_to(mark)
         runner.kill()
         assert _wait(lambda: runner.finished_up_to(mark), 30), "it ended: what did not run will not"
+        assert runner.ran_up_to(1) and not runner.ran_up_to(2), "and it says which did not"
     finally:
         if runner.is_alive():
             runner.kill()
         runner.shutdown(timeout_s=2.0)
     assert runner.finished_up_to(mark)
+    assert runner.ran_up_to(1) and not runner.ran_up_to(2), "still known when it is shut down"

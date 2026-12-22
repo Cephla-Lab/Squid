@@ -738,31 +738,34 @@ class MultiPointWorker:
     ALL_IMAGES_SAVED_TIMEOUT_S = 120.0
 
     def _images_saved(self) -> Future:
-        """A future that is done when every image handed to the save jobs so far is saved, or never will be
-        (its job runner has ended). Asked after a time point's last image; the acquisition goes on meanwhile,
-        and the jobs of later time points, which run behind these, are not waited for."""
+        """A future that is done when every image handed to the save jobs so far is saved (True), or some never
+        will be, because their job runner has ended (False). Asked after a time point's last image; the
+        acquisition goes on meanwhile, and the jobs of later time points, which run behind these, are not
+        waited for."""
         future: Future = Future()
         runners = [runner for _, runner in getattr(self, "_job_runners", []) if runner is not None]
         over = getattr(self, "_jobs_over", None)
         try:
             marks = [(runner, runner.jobs_dispatched()) for runner in runners]
-            saved = over is None or over.is_set() or all(runner.finished_up_to(mark) for runner, mark in marks)
+            if over is None or over.is_set() or all(runner.finished_up_to(mark) for runner, mark in marks):
+                future.set_result(all(runner.ran_up_to(mark) for runner, mark in marks))
+                return future
         except Exception:
             self._log.exception("Could not tell whether the images are saved; not waiting for them.")
-            saved = True
-        if saved:
-            future.set_result(True)
+            future.set_result(False)
             return future
 
         def wait() -> None:
+            saved = False
             try:
                 while not over.wait(self.IMAGE_SAVE_POLL_S):
                     if all(runner.finished_up_to(mark) for runner, mark in marks):
                         break
+                saved = all(runner.ran_up_to(mark) for runner, mark in marks)
             except Exception:
                 self._log.exception("Waiting for the images to be saved failed.")
             finally:
-                future.set_result(True)  # what waits for it (a .done) is written here, on this thread
+                future.set_result(saved)  # what waits for it (a .done) is written here, on this thread
 
         thread = threading.Thread(target=wait, name="ImagesSaved", daemon=True)
         self._image_save_waits.append(thread)
@@ -772,14 +775,15 @@ class MultiPointWorker:
     def all_images_saved(self) -> Future:
         """A future that is done when the acquisition's last image is saved and its job runners have ended
         (they close the files they write), and every future of :meth:`_images_saved` is done with what waited
-        for it. For the .done of the acquisition's folder; asked when the acquisition is over."""
+        for it. False when some of its images never will be saved. For the .done of the acquisition's folder;
+        asked when the acquisition is over."""
         future = getattr(self, "_all_images_saved", None)
         if future is None:
             future = Future()
             future.set_result(True)
         elif not getattr(self, "_image_saving_concluding", True):
-            # The acquisition ended without getting to its job runners (its teardown failed before): there
-            # is nothing more to wait for, and the folder's .done is not kept back.
+            # The acquisition ended without getting to its job runners (its teardown failed before): they are
+            # not waited for, and what they have not saved by now counts as not saved.
             self._conclude_image_saving([])
         return future
 
@@ -788,8 +792,10 @@ class MultiPointWorker:
         self._image_saving_concluding = True
         future, over = self._all_images_saved, self._jobs_over
         waits = self._image_save_waits
+        runners = [runner for _, runner in self._job_runners if runner is not None]
 
         def conclude() -> None:
+            saved = False
             try:
                 deadline = time.monotonic() + self.ALL_IMAGES_SAVED_TIMEOUT_S
                 for thread in shutdown_threads:
@@ -797,10 +803,13 @@ class MultiPointWorker:
                 over.set()
                 for thread in list(waits):  # the time points' .done files are written before the acquisition's
                     thread.join(max(0.0, deadline - time.monotonic()))
+                saved = all(runner.ran_up_to(runner.jobs_dispatched()) for runner in runners)
+            except Exception:
+                self._log.exception("Could not tell whether the acquisition's images are saved.")
             finally:
                 over.set()
                 if not future.done():
-                    future.set_result(True)
+                    future.set_result(saved)
 
         threading.Thread(target=conclude, name="AllImagesSaved", daemon=True).start()
 

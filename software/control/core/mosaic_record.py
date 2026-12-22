@@ -489,7 +489,8 @@ class DoneFile:
     does not answer) is tried again a few times; one whose folder was taken away has nothing to mark.
 
     The acquisition's own images are another matter (:meth:`wait_for`): they are saved behind the acquisition,
-    and the marker is not there before they are, however long that takes and whoever asks for it."""
+    and the marker is not there before they are, however long that takes and whoever asks for it. When some of
+    them never will be, the folder is :attr:`incomplete` and gets no marker; nor does the folder above it."""
 
     GRACE_S = 30.0  # for whoever writes into the folder to stop, once the marker is due
     RETRY_WAITS_S = (2.0, 10.0, 30.0, 60.0, 120.0)  # after a write that failed
@@ -508,6 +509,7 @@ class DoneFile:
         self._timer: Optional[threading.Timer] = None
         self._holds = 0  # see wait_for
         self._asked = False  # write() was called while it was held: written when the last hold goes
+        self._incomplete = False
         # Done when nothing more will be done about the marker: it is written, its folder is gone, or it
         # could not be written and is not tried again. The marker of the folder above waits for this one's.
         self.settled: Future = Future()
@@ -516,6 +518,11 @@ class DoneFile:
     def written(self) -> bool:
         """It is there, or its folder is gone: nothing is left to do."""
         return self._written
+
+    @property
+    def incomplete(self) -> bool:
+        """Something that belongs in the folder never will be there: no marker is written."""
+        return self._incomplete
 
     @property
     def released(self) -> bool:
@@ -546,20 +553,30 @@ class DoneFile:
         """Not before ``future`` (a ``concurrent.futures.Future``) is done: the acquisition's images for the
         folder are still being saved until then. :meth:`write` before that only says that the marker is
         wanted, and that nothing but those images goes into the folder any more; it is then written when
-        ``future`` is done, on the thread that completes it."""
+        ``future`` is done, on the thread that completes it. Not at all when ``future`` is done with False:
+        what was waited for (images, or the marker of a folder inside this one) will not be there."""
         with self._lock:
             if self._written:
                 return self
             self._holds += 1
         gone = []  # a future calls back once; all the same, a hold goes once
 
-        def let_go(_future=None) -> None:
+        def let_go(future) -> None:
             with self._lock:
                 if gone:
                     return
                 gone.append(True)
                 self._holds -= 1
+                failed = future.cancelled() or future.exception() is not None or future.result() is False
+                missing = failed and not self._incomplete  # said once
+                self._incomplete = self._incomplete or failed
                 write = self._holds == 0 and self._asked
+            if missing:
+                squid.logging.get_logger(__name__).error(
+                    f"No .done is written in {self.folder}: something that belongs in it was not saved. A program "
+                    "that waits for the .done leaves this folder where it is; add an empty .done to have it taken."
+                )
+                self._settle(False)
             if write:
                 self.write()
 
@@ -600,23 +617,23 @@ class DoneFile:
                 return
         self.write()
 
-    def write(self, force: bool = False) -> bool:
-        """Write it now, unless it was written or is being; or, while the folder's images are still being
-        saved (:meth:`wait_for`), when they are. True when it is there after this call. ``force``: now, images
-        or not (Squid is closing: what is not saved by now will not be)."""
+    def write(self) -> bool:
+        """Write it now, unless it was written or is being, or the folder is :attr:`incomplete`; or, while the
+        folder's images are still being saved (:meth:`wait_for`), when they are. True when it is there after
+        this call."""
         with self._lock:
             if self._written or self._writing:
                 return False
             self._released = True
             timer, self._timer = self._timer, None
-            waiting = self._holds > 0 and not force
-            if waiting:
+            if self._holds > 0:
                 self._asked = True
-            else:
+            elif not self._incomplete:
                 self._writing = True
+            writing = self._writing
         if timer is not None:
             timer.cancel()
-        if waiting:
+        if not writing:
             return False
         log = squid.logging.get_logger(__name__)
         done, error = False, None
@@ -644,11 +661,14 @@ class DoneFile:
             later = f"it is tried again in {again:g} s" if again is not None else "it is not tried again"
             log.warning(f"Could not write .done in {self.folder} ({type(error).__name__}: {error}); {later}.")
         if done or again is None:
-            try:
-                self.settled.set_result(done)
-            except InvalidStateError:
-                pass
+            self._settle(done)
         return done
+
+    def _settle(self, written: bool) -> None:
+        try:
+            self.settled.set_result(written)
+        except InvalidStateError:
+            pass
 
 
 def _write_done_file(folder: str) -> None:

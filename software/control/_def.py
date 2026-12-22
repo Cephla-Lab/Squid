@@ -1273,7 +1273,8 @@ SAVE_DOWNSAMPLED_WELL_IMAGES = False
 # What the overview saved for one time point may take on disk. The file is not compressed and covers the
 # bounding box of what is imaged, so its size follows from what the acquisition plans to scan: the pixel size
 # of an acquisition's overviews is decided from that when it starts, the mosaic's or as much coarser as the
-# limit takes (rounded up to 0.5 um), and is the same for all its time points. 0: no limit of its own.
+# limit takes (rounded up to 0.5 um), and is the same for all its time points. 0, or more than 8: 8 GB, the
+# largest overview Squid writes.
 MOSAIC_OVERVIEW_MAX_GB_PER_TIME_POINT = 0.5
 
 # Keep each acquisition's mosaic on disk as it is acquired (control.core.mosaic_record). Two records, each

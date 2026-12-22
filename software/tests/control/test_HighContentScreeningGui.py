@@ -2364,3 +2364,61 @@ def test_an_acquisition_s_done_file_comes_after_those_of_its_time_points(
     # An acquisition that skips saving keeps nothing: no view of its time points is saved either.
     assert mpc._view_save_target(SimpleNamespace(skip_saving=True), "somewhere") is None
     assert mpc._view_save_target(SimpleNamespace(skip_saving=False), "somewhere") == "somewhere"
+
+
+def _close_with(*markers, timeout=5.0):
+    """Squid closes with these .done markers still waiting. Returns the warnings it logs."""
+    import threading
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    controller = SimpleNamespace(
+        _done_files_lock=threading.Lock(),
+        _done_files=list(markers),
+        _timepoint_done_files={},
+        _acquisition_done_file=None,
+        _call_off_view_saves=lambda markers: None,
+        _log=MagicMock(),
+    )
+    control.gui_hcs.QtMultiPointController.write_done_files(controller, timeout=timeout)
+    return [call.args[0] for call in controller._log.warning.call_args_list]
+
+
+def test_closing_squid_marks_no_folder_whose_images_are_not_saved(tmp_path):
+    """Not one whose images are known to be missing, not one of which it is not known, and not the
+    acquisition's folder around them. The others get their .done."""
+    import time
+    from concurrent.futures import Future
+
+    from control.core.mosaic_record import DoneFile
+    from control.core.multi_point_utils import done_future
+
+    for name in ("0", "1", "2"):
+        (tmp_path / "run" / name).mkdir(parents=True)
+    saved = DoneFile(tmp_path / "run" / "0").wait_for(done_future(True))
+    missing = DoneFile(tmp_path / "run" / "1").wait_for(done_future(False))
+    unknown = DoneFile(tmp_path / "run" / "2").wait_for(Future())
+    whole = DoneFile(tmp_path / "run")
+    started = time.perf_counter()
+    warnings = _close_with(whole, saved, missing, unknown, timeout=0.3)
+    assert time.perf_counter() - started < 2, "closing waits a limited time"
+    assert (tmp_path / "run" / "0" / ".done").exists()
+    assert not (tmp_path / "run" / "1" / ".done").exists() and not (tmp_path / "run" / "2" / ".done").exists()
+    assert not (tmp_path / "run" / ".done").exists()
+    assert not any("does not answer" in warning for warning in warnings), "nothing is wrong with the drive"
+
+
+def test_closing_squid_waits_a_moment_for_the_last_images(tmp_path):
+    """The save processes are ended as Squid closes, and it is known a moment later that all was saved."""
+    import threading
+    from concurrent.futures import Future
+
+    from control.core.mosaic_record import DoneFile
+
+    (tmp_path / "run" / "0").mkdir(parents=True)
+    images = Future()
+    time_point = DoneFile(tmp_path / "run" / "0").wait_for(images)
+    whole = DoneFile(tmp_path / "run").wait_for(images)
+    threading.Timer(0.2, images.set_result, args=(True,)).start()
+    assert _close_with(whole, time_point) == []
+    assert (tmp_path / "run" / "0" / ".done").exists() and (tmp_path / "run" / ".done").exists()

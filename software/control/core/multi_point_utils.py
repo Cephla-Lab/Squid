@@ -215,7 +215,8 @@ class MultiPointControllerFunctions:
     signal_timepoint_finished: Callable[[int], None] = lambda *a, **kw: None
     # A folder's .done can make another program upload the folder and take it away. So it is written only when
     # the folder's images are saved: ``images_saved`` is a concurrent.futures.Future that is done then (the
-    # save jobs run behind the acquisition, in other processes). Whoever has something more to put into the
+    # save jobs run behind the acquisition, in other processes), with False when some of them never will be: the
+    # folder then gets no .done. Whoever has something more to put into the
     # folder (the mosaic record's copy) answers True here and writes the .done itself, when that is in and
     # ``images_saved`` is done (control.core.mosaic_record.DoneFile); on any other answer the acquisition
     # writes it when ``images_saved`` is done.
@@ -245,16 +246,27 @@ def done_future(value=True) -> Future:
 
 def write_done_file_when(images_saved: Future, folder: str, log=None) -> None:
     """Write ``folder``'s .done when ``images_saved`` is done: now, on this thread, when it is already (a
-    failure is then the caller's, as it always was); otherwise on the thread that completes the future."""
+    failure is then the caller's, as it always was); otherwise on the thread that completes the future. Not
+    at all when it is done with False: images are missing from the folder."""
     from control import utils
 
-    if not isinstance(images_saved, Future) or images_saved.done():
+    def write_if_complete() -> None:
+        if isinstance(images_saved, Future) and images_saved.result() is False:
+            if log is not None:
+                log.error(
+                    f"No .done is written in {folder}: not all of its images were saved. A program that waits for "
+                    "the .done leaves this folder where it is; add an empty .done to have it taken."
+                )
+            return
         utils.create_done_file(folder)
+
+    if not isinstance(images_saved, Future) or images_saved.done():
+        write_if_complete()
         return
 
     def write(_future) -> None:
         try:
-            utils.create_done_file(folder)
+            write_if_complete()
         except FileNotFoundError:
             if log is not None:
                 log.info(f"No .done written in {folder}: the folder is gone.")

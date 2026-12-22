@@ -2079,16 +2079,44 @@ class TestDoneWaitsForTheImages:
         also_saved.set_result(True)
         assert done.written and (folder / ".done").exists()
 
-    def test_squid_closing_does_not_wait_for_images_that_will_not_be_saved(self, acquisition):
+    @pytest.mark.parametrize("asked_first", [True, False])
+    def test_a_folder_whose_images_were_not_saved_gets_no_done(self, acquisition, asked_first):
+        """The process that saves them ended first. The folder is not complete, and is never said to be."""
         from concurrent.futures import Future
 
         folder = acquisition / "0"
-        never = Future()
-        done = DoneFile(folder).wait_for(never)
-        assert not done.write() and not (folder / ".done").exists()
-        assert done.write(force=True) and done.written and (folder / ".done").exists()
-        never.set_result(True)  # nothing more happens
-        assert not done.write()
+        images_saved = Future()
+        done = DoneFile(folder).wait_for(images_saved)
+        if asked_first:
+            done.write()
+        images_saved.set_result(False)
+        assert not done.write() and not done.written and not (folder / ".done").exists()
+        assert done.incomplete and done.settled.result(0) is False, "nothing more will be done about it"
+
+    def test_a_view_that_was_not_saved_does_not_keep_the_done_back(self, acquisition):
+        """The view saved into the folder is an extra: its future is done with None, made or not."""
+        from concurrent.futures import Future
+
+        view_saved = Future()
+        done = DoneFile(acquisition / "0").wait_for(view_saved)
+        done.write()
+        view_saved.set_result(None)
+        assert done.written and not done.incomplete
+
+    def test_the_acquisition_gets_no_done_when_one_of_its_time_points_got_none(self, acquisition, monkeypatch):
+        """Its marker says that everything in the folder is there, the folders in it included."""
+        monkeypatch.setattr(DoneFile, "RETRY_WAITS_S", (0.02,))
+
+        def refused(folder):
+            raise PermissionError("the share is away")
+
+        time_point = DoneFile(acquisition / "0", refused)
+        whole = DoneFile(acquisition).wait_for(time_point.settled)
+        whole.write()
+        time_point.write()
+        assert time_point.settled.result(5) is False
+        assert _wait(lambda: whole.settled.done(), 5) and whole.settled.result(0) is False
+        assert not whole.written and not (acquisition / ".done").exists()
 
 
 class TestTheLocalCopyOfARun:
