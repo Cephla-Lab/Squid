@@ -776,6 +776,10 @@ class UnifiedMosaicWidget(QWidget):
     def _on_marker(self, payload, state: MosaicState):
         if isinstance(payload, tuple) and payload and payload[0] == TIMEPOINT_MARKER:
             _, time_point, save_dir = payload
+            if not save_dir:
+                # Of an acquisition that saves no views (it skips saving): not saved into the folder of
+                # whichever acquisition has started since.
+                return
             self.save_for_timepoint(time_point, state=state, save_dir=save_dir)
 
     def _show_state(self, state: MosaicState, dirty: dict):
@@ -1152,8 +1156,6 @@ class UnifiedMosaicWidget(QWidget):
 
     # --- Save (downsampled view) ---
 
-    REMEMBERED_FOLDERS = 65536
-
     def set_acquisition_save_target(self, experiment_path: Optional[str]) -> None:
         """Called from gui_hcs at acquisition start with the run's output dir.
         Cleared (None) on acquisitions without a known path."""
@@ -1161,9 +1163,8 @@ class UnifiedMosaicWidget(QWidget):
         if experiment_path:
             # How the acquisition's overviews are laid out is settled here, with the view that is shown as
             # it starts, and holds for all its time points: each layout has its own pixel size.
+            # (One short entry for each acquisition of the session: none is dropped.)
             self._run_layouts[self._folder_key(experiment_path)] = self.mode == DisplayMode.PLATE
-            while len(self._run_layouts) > self.REMEMBERED_FOLDERS:
-                del self._run_layouts[next(iter(self._run_layouts))]
 
     @staticmethod
     def _folder_key(folder) -> str:
@@ -1181,11 +1182,8 @@ class UnifiedMosaicWidget(QWidget):
             # None is made, and the folder's .done will not wait: so none is made either if saving is turned
             # on before the end of the time point gets here.
             with self._pending_saves_lock:
+                # It goes when the end of its time point gets here, or is called off.
                 self._declined_saves[key] = True
-                # One goes when the end of its time point gets here, or is called off. The limit is for
-                # those whose end never comes, and far above what can be on its way at a time.
-                while len(self._declined_saves) > self.REMEMBERED_FOLDERS:
-                    del self._declined_saves[next(iter(self._declined_saves))]
             return None
         with self._pending_saves_lock:
             self._declined_saves.pop(key, None)
@@ -1377,8 +1375,13 @@ class UnifiedMosaicWidget(QWidget):
         if run_only:
             # An acquisition's own files are of the mosaic as it was at ``state``. The viewer may have
             # moved on (cleared, or not shown that far yet): a channel it has no layer for is still saved.
+            # One whose layer the user took out of the viewer stays out, as before.
             shown = {channel for channel, _name in named}
-            named += [(channel, channel) for channel in state.channels if channel not in shown]
+            named += [
+                (channel, channel)
+                for channel in state.channels
+                if channel not in shown and channel not in self._channel_layers
+            ]
         channels = []
         for channel, name in named:
             store = state.channels.get(channel)
@@ -1451,17 +1454,19 @@ class UnifiedMosaicWidget(QWidget):
     def _overview_reader(snapshot: dict, overview_um: float, num_levels: int):
         """(height, width, read, level, slot shape) for the overview at a pixel size; ``read(source, y0, y1)``
         gives full-width rows of one channel. At the mosaic's pixel size times a power of two the overview
-        is that level of the pyramid as it is, and the slot shape is None. At any other it is the level
-        below, made coarser by area averaging (a factor between 1 and 2): of a plate each well's slot on
-        its own, so that every slot has the same whole number of pixels, (height, width) ``slot shape``."""
+        of a full view is that level of the pyramid as it is, and the slot shape is None. At any other it
+        is the level below, made coarser by area averaging (a factor between 1 and 2). Of a plate, at any
+        pixel size coarser than the mosaic's, each well's slot is made on its own from where it starts to
+        where it ends, so that every slot has the same whole number of pixels, (height, width)
+        ``slot shape``, and none is short of its edge."""
         scale = max(1.0, float(overview_um) / snapshot["resolution_um"])
         level = min(num_levels - 1, int(math.floor(math.log2(scale) + 1e-9)))
         factor = scale / (1 << level)
         exact = abs(factor - 1.0) < 1e-9
         layout = snapshot.get("layout")
-        if layout is not None and exact:
-            height, width = layout.exact_shape[0] >> level, layout.exact_shape[1] >> level
-            return height, width, lambda source, y0, y1: layout.read(source, level, y0, y1, 0, width), level, None
+        if layout is not None and exact and level == 0:
+            height, width = layout.exact_shape
+            return height, width, lambda source, y0, y1: layout.read(source, 0, y0, y1, 0, width), level, None
         if layout is not None:
             slot_h, slot_w = layout.slot_shape
             out_h, out_w = overview_shape(layout.slot_shape, scale)
@@ -1635,7 +1640,8 @@ class UnifiedMosaicWidget(QWidget):
                 ):
                     overview_um *= 2
                     height, width, read, level, slot_shape = self._overview_reader(snapshot, overview_um, num_levels)
-                exact = math.isclose(overview_um, base_um * (1 << level))
+                # As a level of the pyramid is; a plate's wells are each made on their own (slot_shape).
+                exact = math.isclose(overview_um, base_um * (1 << level)) and slot_shape is None
                 res_tag = self._resolution_tag(overview_um)
                 whole_path = os.path.join(target_dir, f"mosaic_{mode}_{res_tag}.ome.tiff")
                 nbytes = self._write_tiff_strips(

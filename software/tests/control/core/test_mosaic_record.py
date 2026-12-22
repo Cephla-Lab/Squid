@@ -46,6 +46,9 @@ def _two_micron_target(monkeypatch):
     monkeypatch.setattr(control._def, "MOSAIC_Z_PROJECTION", control._def.ZProjectionMode.MIP)
 
 
+DEFAULT_LOCAL_COPY_PIXEL_SIZE_UM = mosaic_record.LOCAL_COPY_PIXEL_SIZE_UM  # before any test changes it
+
+
 @pytest.fixture(autouse=True)
 def _local_copy_at_the_mosaic_s_pixel_size(monkeypatch):
     """Unless a test says otherwise the local copy is kept at the tiles' own pixel size: what is read from this
@@ -212,7 +215,9 @@ class TestRecorder:
                 # The local copy, at the tiles' own pixel size here, still gets the pixels of a tile the
                 # detail does not, until twice the room for waiting tiles is taken.
                 assert info.status == PARTIAL and info.recorded + info.missing == 20
-                assert 10 <= info.missing < recorder.tiles_without_pixels
+                assert info.missing < recorder.tiles_without_pixels
+                # Never more than twice the room (3 tiles) waiting: at most 6 before the disk answers.
+                assert info.recorded <= 6
                 tiles = list(record.tiles(0))
                 assert len(tiles) == 20 and sum(t.image is None for t in tiles) == info.missing
         finally:
@@ -2122,7 +2127,8 @@ class TestDoneWaitsForTheImages:
 class TestTheLocalCopyOfARun:
     def test_it_starts_from_the_pixel_size_the_acquisition_started_with(self, history, acquisition, monkeypatch):
         """Not from a setting read later, and not from a fixed 8 um."""
-        monkeypatch.setattr(mosaic_record, "LOCAL_COPY_PIXEL_SIZE_UM", None)
+        assert DEFAULT_LOCAL_COPY_PIXEL_SIZE_UM is None, "as Squid runs it: no fixed pixel size of its own"
+        monkeypatch.setattr(mosaic_record, "LOCAL_COPY_PIXEL_SIZE_UM", DEFAULT_LOCAL_COPY_PIXEL_SIZE_UM)
         recorder = MosaicRecorder(history)
         try:
             recorder.begin(_info(acquisition, target_pixel_size_um=5.0, tiles_per_time_point=1))

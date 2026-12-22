@@ -241,13 +241,18 @@ def area_average_rows(
     if out.size == 0 or source_height <= 0 or source_width <= 0:
         return out
     top, bottom, left, right = (0.0, source_height, 0.0, source_width) if window is None else window
-    top, bottom = max(0.0, float(top)), min(float(source_height), float(bottom))
-    left, right = max(0.0, float(left)), min(float(source_width), float(right))
-    row_edges = np.clip(top + np.arange(y0, y1 + 1, dtype=np.float64) * factor, top, max(top, bottom))
+    top, left = float(top), float(left)
+    # The image's pixels are counted from where the window starts, also when that is outside the source;
+    # what they are the mean of is the window as far as the source reaches.
+    row_lo, row_hi = max(0.0, top), min(float(source_height), float(bottom))
+    col_lo, col_hi = max(0.0, left), min(float(source_width), float(right))
+    if row_hi <= row_lo or col_hi <= col_lo:
+        return out
+    row_edges = np.clip(top + np.arange(y0, y1 + 1, dtype=np.float64) * factor, row_lo, row_hi)
     a, b = int(math.floor(row_edges[0])), int(math.ceil(row_edges[-1]))
     if b <= a:
         return out
-    col_edges = np.clip(left + np.arange(width + 1, dtype=np.float64) * factor, left, max(left, right))
+    col_edges = np.clip(left + np.arange(width + 1, dtype=np.float64) * factor, col_lo, col_hi)
     averaged = _area_average(_area_average(read(a, b), col_edges, 1), row_edges - a, 0)
     if np.issubdtype(dtype, np.integer):
         info = np.iinfo(dtype)

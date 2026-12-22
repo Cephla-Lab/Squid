@@ -811,7 +811,8 @@ class TestSave:
 
         assert sorted(os.listdir(target)) == ["mosaic_plate_8um.ome.tiff", "mosaic_plate_8um.yaml", "wells"]
         saved = tifffile.imread(os.path.join(target, "mosaic_plate_8um.ome.tiff"))
-        assert saved.shape == (2 * SLOT // 4, 3 * SLOT // 4)  # 210 px slots do not divide by 4
+        # 210 px slots do not divide by 4: every well gets 53 pixels, the last of them half a slot's.
+        assert saved.shape == (2 * 53, 3 * 53)
         assert sorted(os.listdir(os.path.join(target, "wells"))) == ["A1_2um.tiff", "B3_2um.tiff"]
         b3 = tifffile.imread(os.path.join(target, "wells", "B3_2um.tiff")).squeeze()
         np.testing.assert_array_equal(b3, _expected_plate_canvas()[SLOT:, 2 * SLOT :])
@@ -821,10 +822,11 @@ class TestSave:
             sidecar = yaml.safe_load(f)
         # The plate geometry and the wells are at the mosaic's pixel size; the overview says its own.
         assert sidecar["resolution_um"] == 2.0 and sidecar["plate"]["well_slot_shape_px"] == [SLOT, SLOT]
-        assert sidecar["overview"] == {"resolution_um": 8.0, "pyramid_level": 2, "shape_px": [105, 157]}
-        # Slot (1, 2) starts where the sidecar says it does.
-        y, x = (1 * SLOT) >> 2, (2 * SLOT) >> 2
+        assert sidecar["overview"] == {"resolution_um": 8.0, "shape_px": [106, 159], "well_slot_shape_px": [53, 53]}
+        # Slot (1, 2) starts where the sidecar says it does, and the two wells are as large as each other.
+        y, x = 1 * 53, 2 * 53
         assert saved[y + 3, x + 3] == 500 and saved[y - 3, x + 3] == 0
+        assert np.count_nonzero(saved[:53, :53]) == np.count_nonzero(saved[53:, 106:])
 
     def test_wells_alone_are_not_named_for_an_overview_that_was_not_written(self, widget, qtbot, tmp_path, monkeypatch):
         monkeypatch.setattr(widgets_mosaic, "SAVE_OVERVIEW_MAX_BYTES", 40_000)
@@ -1670,6 +1672,15 @@ class TestWhatCanChangeWhileAnAcquisitionRuns:
             image = read(store.snapshot(), 0, height)
             assert np.all(image[1:-1, 1:-1] == 1000) and image.min() >= 500  # a corner has 3 of 4 rows and columns
             results.append(image)
+            # At the level's own pixel size (4 times the mosaic's) too: 52 pixels for the 208, none lost.
+            height, width, read, level, slot_shape = UnifiedMosaicWidget._overview_reader(snapshot, 20.0, 6)
+            assert level == 2 and slot_shape == (height, width) == (52, 52)
+            image = read(store.snapshot(), 0, height)
+            assert np.all(image[1:-1, 1:-1] == 1000) and image.min() >= 500
+            store = TileStore(np.uint16)
+            store.write(origin, origin, tile)
+            image = read(store.snapshot(), 0, height)
+            assert image[-1].min() > 0 and image[:, -1].min() > 0, f"lost at {origin}, at the level's pixel size"
         np.testing.assert_array_equal(results[0][1:-1, 1:-1], results[1][1:-1, 1:-1])
 
     def test_a_time_point_is_saved_though_the_viewer_no_longer_shows_it(self, widget, qtbot, tmp_path):
@@ -1679,9 +1690,35 @@ class TestWhatCanChangeWhileAnAcquisitionRuns:
         widget._sync_display()
         state = widget._state
         run = self._run(widget, tmp_path)
+        widget.updateTile(_update(_tile(2000), 14.0, 14.0))  # the next time point's, after that end
+        widget._sync_display()
         widget._drop_layers()  # what Clear does to the viewer
-        assert not widget._image_layers()
+        assert not widget._image_layers() and widget._state is not state
         with qtbot.waitSignal(widget.signal_view_saved, timeout=20000):
             widget.save_for_timepoint(0, state=state)
         saved = tifffile.imread(str(run / "0" / "mosaic_view" / "mosaic_mosaic_2um.ome.tiff")).squeeze()
         assert saved.shape == (TILE, TILE) and np.all(saved == 1000)
+
+    def test_a_channel_whose_layer_the_user_removed_stays_out_of_the_files(self, widget, qtbot, tmp_path):
+        widget.updateTile(_update(_tile(1000), 10.0, 10.0, channel="BF"))
+        widget.updateTile(_update(_tile(500), 10.0, 10.0, channel="DAPI"))
+        widget._sync_display()
+        state = widget._state
+        run = self._run(widget, tmp_path)
+        widget.viewer.layers.remove(widget.viewer.layers["DAPI"])
+        with qtbot.waitSignal(widget.signal_view_saved, timeout=20000):
+            widget.save_for_timepoint(0, state=state)
+        saved = tifffile.imread(str(run / "0" / "mosaic_view" / "mosaic_mosaic_2um.ome.tiff")).squeeze()
+        assert saved.shape == (TILE, TILE) and np.all(saved == 1000)
+
+    def test_the_end_of_a_time_point_that_names_no_folder_saves_nothing(self, widget, qtbot, tmp_path):
+        """Of an acquisition that skips saving, reaching the view when the next acquisition has started:
+        not saved into that one's folder, and that one's own save still waits."""
+        widget.updateTile(_update(_tile(1000), 10.0, 10.0))
+        widget._sync_display()
+        run = self._run(widget, tmp_path)  # the next acquisition, which does save
+        waiting = widget.expect_timepoint_save(str(run / "0"), 60.0)
+        widget._on_marker((widgets_mosaic.TIMEPOINT_MARKER, 0, None), widget._state)
+        widget._save_executor.submit(lambda: None).result(timeout=10)
+        assert os.listdir(run / "0") == [] and not waiting.done()
+        widget.forget_timepoint_save(str(run / "0"))

@@ -1178,10 +1178,13 @@ class MosaicRecorder:
         # As the local copy keeps it: reduced, or the tile itself when the local copy is no coarser.
         small = reduce_tile(tile, plan.decide(tile) if plan is not None else None)
         with self._lock:
-            self._queued_bytes += small.image.nbytes
-            if small is not tile:
-                self.tiles_reduced_by_sender += 1
-        self._queue.put(_Reduced(bare, small))
+            kept = self._queued_bytes + small.image.nbytes <= 2 * self.queue_bytes
+            if kept:
+                self._queued_bytes += small.image.nbytes
+                if small is not tile:
+                    self.tiles_reduced_by_sender += 1
+        # Never more waiting than twice the room: past that the local copy gets the tile's place only too.
+        self._queue.put(_Reduced(bare, small) if kept else bare)
         return True
 
     def end_time_point(

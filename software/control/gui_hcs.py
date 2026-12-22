@@ -657,11 +657,14 @@ class QtMultiPointController(MultiPointController, QObject):
         self._call_off_view_saves(pending)
         deadline = time.monotonic() + max(0.0, float(timeout))
 
+        keys = {id(d): os.path.normcase(os.path.abspath(d.folder)).rstrip("\\/") for d in pending}
+
         def key(done: DoneFile) -> str:
-            return os.path.normcase(os.path.abspath(done.folder)).rstrip("\\/")
+            return keys[id(done)]
 
         def inside(done: DoneFile) -> list:
-            return [other for other in pending if other is not done and key(other).startswith(key(done) + os.sep)]
+            prefix = key(done) + os.sep
+            return [other for other in pending if other is not done and key(other).startswith(prefix)]
 
         def write_one(done: DoneFile) -> None:
             held = done.held

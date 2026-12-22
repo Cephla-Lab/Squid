@@ -529,3 +529,12 @@ class TestAreaAverageRows:
             for y in (0, 3, 6)
         ]
         np.testing.assert_allclose(np.concatenate(strips), out[:9], rtol=1e-12)
+
+    def test_a_part_that_starts_outside_the_source_keeps_its_own_pixels(self):
+        source = np.array([[10.0, 20.0, 30.0]])
+        out = area_average_rows(lambda a, b: source[a:b], source.shape, 1.0, 0, 1, 3, np.float64, window=(0, 1, -1, 2))
+        np.testing.assert_allclose(out, [[0.0, 10.0, 20.0]])  # the first pixel lies left of the source
+        nothing = area_average_rows(
+            lambda a, b: source[a:b], source.shape, 1.0, 0, 1, 3, np.float64, window=(5, 6, 0, 3)
+        )
+        assert nothing.shape == (1, 3) and not nothing.any()

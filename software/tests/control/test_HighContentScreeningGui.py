@@ -2361,6 +2361,29 @@ def test_an_acquisition_s_done_file_comes_after_those_of_its_time_points(
     mpc.write_done_files(timeout=5.0)
     assert order == ["0", "1", "closing"]
 
+    # A time point whose .done cannot be written keeps the acquisition's back: nothing takes it for complete.
+    failing = tmp_path / "data" / "failing"
+    (failing / "0").mkdir(parents=True)
+
+    def refuse(target):
+        raise PermissionError("the folder cannot be written to")
+
+    monkeypatch.setattr(DoneFile, "RETRY_WAITS_S", ())
+    child = DoneFile(str(failing / "0"), write=refuse)
+    with mpc._done_files_lock:
+        mpc._done_files = [child]
+    mpc.mosaic_saver, mpc._mosaic_recording = None, True
+    assert mpc._take_acquisition_done_file_fn(str(failing)) is True
+    with mpc._done_files_lock:
+        acquisition_marker = mpc._acquisition_done_file
+    assert child.write() is False and child.settled.result(timeout=5) is False
+    acquisition_marker.write()
+    qtbot.wait(300)
+    assert not (failing / ".done").exists() and not acquisition_marker.written
+    mpc.write_done_files(timeout=2.0)  # nor when Squid closes
+    assert not (failing / ".done").exists()
+    mpc._mosaic_recording = False
+
     # An acquisition that skips saving keeps nothing: no view of its time points is saved either.
     assert mpc._view_save_target(SimpleNamespace(skip_saving=True), "somewhere") is None
     assert mpc._view_save_target(SimpleNamespace(skip_saving=False), "somewhere") == "somewhere"
