@@ -116,8 +116,11 @@ function Find-GalaxySdk {
 function Get-VerifiedDownload {
     # Download the first of $Urls whose file has SHA-256 $Sha256 to $OutFile. Returns $true on success.
     param([string[]]$Urls, [string]$Sha256, [string]$OutFile)
-    # Windows PowerShell 5.1 on an older .NET may not offer TLS 1.2 by default.
-    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    # Windows PowerShell 5.1 on an older .NET may not offer TLS 1.2 by default. Leave SystemDefault (0) alone: the
+    # OS then picks, TLS 1.3 included, and or-ing Tls12 into it would allow TLS 1.2 only.
+    if ([int][Net.ServicePointManager]::SecurityProtocol -ne 0) {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    }
     # Invoke-WebRequest's progress bar slows a big download down a lot in Windows PowerShell 5.1.
     $ProgressPreference = "SilentlyContinue"
     foreach ($url in $Urls) {
@@ -129,7 +132,10 @@ function Get-VerifiedDownload {
             continue
         }
         $hash = (Get-FileHash -LiteralPath $OutFile -Algorithm SHA256).Hash
-        if ($hash -eq $Sha256) { return $true }
+        if ($hash -eq $Sha256) {
+            Write-Host "  SHA-256 matches."
+            return $true
+        }
         Write-Host "  its SHA-256 is $hash, not $Sha256 (an error page, or a different file); trying the next source."
         Remove-Item -LiteralPath $OutFile -Force
     }
@@ -292,6 +298,11 @@ if ($GalaxyDll) {
             }
             Write-Warning "Installing the Daheng Galaxy camera SDK failed (exit code $GalaxyExitCode); see $GalaxyLog. To install it by hand, run $GalaxyInstaller."
         } else {
+            if ($GalaxyExitCode -eq 3010) {
+                Write-Host "The Galaxy SDK installer finished (exit code 3010): restart the computer to finish installing it."
+            } else {
+                Write-Host "The Galaxy SDK installer finished (exit code 0)."
+            }
             # Check that Python can load the SDK the way Squid does, in a new process that has its environment.
             Update-SessionEnvironment
             $GalaxyDll = Find-GalaxySdk
