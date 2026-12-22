@@ -549,6 +549,99 @@ def test_home_holds_the_idle_verdict_until_running_seen_or_grace(monkeypatch):
     controller.close()
 
 
+@pytest.mark.parametrize("inverted", [False, True], ids=["method-21", "method-19"])
+@pytest.mark.parametrize("counter", [0, 63, 400])
+def test_home_raises_when_the_drive_never_starts_its_homing(monkeypatch, inverted, counter):
+    # An idle drive whose counter happens to stand within the edge band of a whole revolution used
+    # to pass for homed after the start grace, and was zeroed where the turret stood. A homing that
+    # ran either showed RUNNING or changed the counter (the re-base).
+    _deterministic_clock(monkeypatch)
+    controller, fake = _make_real_controller(monkeypatch, direction_inverted=inverted)
+    fake.homes = False
+    fake._position = -counter if inverted else counter  # the fake holds the physical counter
+    fake.status_script = [0]  # never RUNNING
+    with pytest.raises(RuntimeError, match="did not start the homing"):
+        controller.home()
+    assert (REG_SET_ZERO, SET_ZERO_MAGIC) not in fake.writes
+    assert fake.target_position_writes() == []
+    assert fake.control_word_writes()[-1] == CW_DISABLE
+    controller.close()
+
+
+def test_a_failed_homing_leaves_no_objective_selectable_until_a_homing_succeeds(monkeypatch):
+    # After a failed reset("10x") the controller still called 10x current: selecting it returned
+    # without a move, and selecting another slot moved on a counter that may be wrong (and put the
+    # drive in position mode, clearing the unfinished mark).
+    controller, fake = _make_real_controller(monkeypatch)
+    controller.home()
+    controller.move_to_objective("10x")
+    fake.alarm = 0xFF0E
+    with pytest.raises(RuntimeError, match="alarm"):
+        controller.reset("10x")
+    fake.alarm = 0
+    assert controller.current_objective is None
+    moves_before = len(fake.target_position_writes())
+    for name in ("10x", "20x"):
+        with pytest.raises(RuntimeError, match="Reset Objective Turret"):
+            controller.move_to_objective(name)
+    assert len(fake.target_position_writes()) == moves_before
+    controller.reset("10x")  # a homing that succeeds lifts it
+    assert controller.current_objective == "10x"
+    controller.close()
+
+
+def test_the_homing_timeout_covers_every_step_together(monkeypatch):
+    # Method 19 runs two passes and up to two moves: each used to get the whole timeout, so a
+    # homing could take four times it. Every step now gets what is left of one deadline.
+    clock = _deterministic_clock(monkeypatch)
+    controller, fake = _make_real_controller(monkeypatch, direction_inverted=True)
+    budgets = []
+
+    def wait(timeout_s, what, target_pulses=None, **_kwargs):
+        budgets.append(timeout_s)
+        clock.now += 2.0  # every step takes 2 s
+        return target_pulses if target_pulses is not None else 0
+
+    monkeypatch.setattr(controller, "_wait_until_stopped", wait)
+    controller.home(timeout_s=5.0)
+    assert budgets[0] == pytest.approx(5.0, abs=0.7)  # first pass (control-word settles come off it)
+    assert budgets[1] <= budgets[0] - 2.0 + 1e-6  # the standoff move
+    assert budgets[2] <= budgets[1] - 2.0 + 1e-6  # the second pass
+    controller.close()
+
+
+def test_a_search_after_a_hand_turn_is_not_refused_for_its_rebase(monkeypatch):
+    # Counter 4400 with the turret elsewhere: an 8000-pulse search ends with the counter at -3600
+    # and the drive re-bases by 3600. That jump is not travel (it was added to the 8000 and the
+    # homing refused as a runaway when only jumps over half a revolution counted as a re-base).
+    fake = _ScriptedCounterModbus(list(range(4400, -3600, -160)) + [-3600, 63])
+    controller, _ = _make_real_controller(monkeypatch, fake=fake, direction_inverted=False)
+    controller.home()
+    assert (REG_SET_ZERO, SET_ZERO_MAGIC) in fake.writes
+    controller.close()
+
+
+@pytest.mark.parametrize("stopped_short_by, zeroed", [(0, True), (2, True), (45, False)])
+def test_the_move_back_to_the_reference_must_end_on_it(monkeypatch, stopped_short_by, zeroed):
+    # The slot-move tolerance (50 pulses) is wider than what the detent pulls in (+-45 pulses do
+    # not seat on the same image): a correction that stops 45 pulses short must not be zeroed.
+    class _ShortMove(_FakeModbus):
+        def write_register_32bit(self, slave_id, address, value, signed=False):
+            super().write_register_32bit(slave_id, address, value, signed=signed)
+            if address == REG_TARGET_POSITION and value == 0:  # the correction, not the standoff
+                self._position = value + stopped_short_by
+
+    controller, fake = _make_real_controller(monkeypatch, fake=_ShortMove(), direction_inverted=True)
+    fake.edge_counter = -129  # second pass stopped off the re-base point
+    if zeroed:
+        controller.home()
+    else:
+        with pytest.raises(RuntimeError, match="homing reference"):
+            controller.home()
+    assert ((REG_SET_ZERO, SET_ZERO_MAGIC) in fake.writes) is zeroed
+    controller.close()
+
+
 def test_home_timeout_leaves_motor_deenergized(monkeypatch):
     _deterministic_clock(monkeypatch)
     controller, fake = _make_real_controller(monkeypatch)
@@ -997,7 +1090,7 @@ class _RunawayModbus(_FakeModbus):
         return vals
 
 
-@pytest.mark.parametrize("step", [-3000, 3000], ids=["negative", "positive"])
+@pytest.mark.parametrize("step", [-160, 160], ids=["negative", "positive"])  # a full-speed search per poll
 def test_home_raises_when_the_search_exceeds_one_revolution(monkeypatch, step):
     # A switch the drive never sees (polarity, wiring, a dead sensor) must not spin the turret
     # for the whole 30 s timeout: the counter is in every snapshot, so bound the travel.
@@ -1293,7 +1386,7 @@ def test_home_still_rejects_a_stop_away_from_the_edge_modulo_a_revolution(monkey
 def test_home_raises_when_the_return_leg_runs_away(monkeypatch):
     # After the re-base the drive owes at most a revolution (plus the window) to the edge; a return
     # leg that keeps going is bounded like the search leg.
-    fake = _ScriptedCounterModbus([-605, -8773, 9, 3000, 6000, 9000, 12000, 15000])
+    fake = _ScriptedCounterModbus([-605, -8773, 9] + list(range(500, 13000, 500)))
     controller, _ = _make_real_controller(monkeypatch, fake=fake)
     with pytest.raises(RuntimeError, match="found no sensor within one revolution"):
         controller.home()

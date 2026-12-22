@@ -151,6 +151,18 @@ def test_declined_confirmation_writes_nothing():
     assert fake.writes == []
 
 
+@pytest.mark.parametrize("name", ["OBJECTIVE_TURRET_DIRECTION_INVERTED", "OBJECTIVE_TURRET_DI_INVERT"])
+@pytest.mark.parametrize("bad", ["FALSE", "no", 0, 1])
+def test_a_non_boolean_inversion_flag_is_refused(monkeypatch, name, bad):
+    # "FALSE" or "no" in the .ini stays a string, which is truthy: the tool would save inverted
+    # DI1 polarity and the mirror homing method to the drive. The controller refuses the same value.
+    monkeypatch.setattr(control._def, name, bad)
+    with pytest.raises(ValueError, match=name):
+        tool.setup_params()
+    with pytest.raises(SystemExit, match=name):
+        tool.main(["--port", "FAKE", "--check"])
+
+
 def test_setup_params_cover_the_drive_homing_registers():
     # The drive runs the homing itself, so its homing registers are part of what the
     # setup tool writes and persists (and what --check verifies after the power cycle).

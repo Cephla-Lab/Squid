@@ -48,7 +48,15 @@ from control.modbus_rtu import ModbusError, ModbusRTUClient  # noqa: E402
 def setup_params() -> list:
     """Everything the drive must carry: the power-cycle register, the factory set and the
     per-machine homing / DI1-polarity rows, from the same .ini flags the controller reads
-    (at call time, so an edited .ini is picked up without restarting the tool)."""
+    (at call time, so an edited .ini is picked up without restarting the tool).
+
+    Raises ValueError for a flag that is not a boolean, like the controller: a string such as
+    "FALSE" or "no" from the .ini is truthy, and would save inverted DI1 polarity and the mirror
+    homing method to the drive."""
+    for name in ("OBJECTIVE_TURRET_DIRECTION_INVERTED", "OBJECTIVE_TURRET_DI_INVERT"):
+        value = getattr(control._def, name)
+        if not isinstance(value, bool):
+            raise ValueError(f"{name} must be a boolean (True or False) in the machine .ini, got {value!r}")
     return (
         otc.POWER_CYCLE_PARAMS
         + otc.INIT_PARAMS
@@ -173,6 +181,10 @@ def main(argv: Optional[list] = None) -> int:
     parser.add_argument("--yes", action="store_true", help="write without asking for confirmation")
     args = parser.parse_args(argv)
 
+    try:
+        setup_params()  # a bad .ini flag stops the tool before it opens the port
+    except ValueError as exc:
+        sys.exit(str(exc))
     port = _resolve_port(args)
     print(f"Connecting to turret drive on {port} (slave {args.slave_id}, {args.baudrate} baud)...")
     modbus = ModbusRTUClient(port=port, baudrate=args.baudrate, timeout=0.5)

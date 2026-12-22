@@ -182,11 +182,15 @@ assert HOMING_ZERO_SPEED >= EXPECTED_MIN_SPEED
 # revolution plus the switch window: the search to the switch and, when the search wrapped through
 # the switch, the return to the edge after the re-base at the crossing (a whole revolution the
 # drive travels for real, bench 2026-10-11: 8168 + 8839 pulses from a start just past the switch).
-HOMING_MAX_TRAVEL = 10000  # pulses per leg
+# A re-base smaller than HOMING_REBASE_JUMP_PULSES is not told apart from travel, so a leg can
+# read up to two such jumps longer than it was (the jump, and method 21's return by as much).
+HOMING_MAX_TRAVEL = 11000  # pulses per leg
 # A counter change beyond this between two polls is the drive re-basing its counter at the switch,
-# not travel: the search moves a few dozen pulses per poll, the re-base jumps up to a revolution
-# (more after a failed search left the counter far out). It starts the second leg.
-HOMING_REBASE_JUMP_PULSES = PULSES_PER_REV // 2
+# not travel: the search moves about 160 pulses per poll at full speed (2400 pulses/s, a poll every
+# ~66 ms), the re-base jumps by wherever the counter stood at the switch - any amount when the
+# counter did not match the turret (turned by hand: a 3600-pulse jump after an 8000-pulse search
+# used to be added to the travel and refused). It starts the second leg.
+HOMING_REBASE_JUMP_PULSES = 1000
 # At the end of a homing the drive has re-based its counter at the switch: method 21 stops on the
 # edge, 62-63 pulses from a slot and about -10 from inside the switch window (bench 2026-10-10),
 # a revolution more when the search wrapped through the switch (8848, bench 2026-10-11); method 19
@@ -201,6 +205,10 @@ HOMING_EDGE_COUNTER_MAX = 500  # pulses
 # the search needs 180 pulses to reach full speed (2400^2 / (2 x 16000)) and the first pass can
 # be 60 pulses off, so 1000 leaves it at full speed for most of the approach.
 HOMING_APPROACH_STANDOFF_PULSES = 1000
+# Method 19's reference is a point of the counter, so the move back to it (when the second pass
+# stopped off it) must end ON it: the slot-move tolerance (POSITION_TOLERANCE_PULSES) is wider
+# than what the turret's detent pulls in.
+HOMING_REFERENCE_TOLERANCE_PULSES = 2
 
 # Polling
 POLL_INTERVAL_S = 0.05
@@ -581,6 +589,9 @@ class ObjectiveTurret4PosController:
         self._di_invert = di_inv
         self._stage = stage
         self._current_objective: Optional[str] = None
+        # Set while a homing is under way and left set when it fails: the counter is then not the
+        # turret's position, and slot moves are refused until a homing succeeds.
+        self._homing_failed = False
         self._is_open = False
 
         port = find_port(serial_number)
@@ -662,24 +673,34 @@ class ObjectiveTurret4PosController:
         should approach the sample either.
         """
         self._require_open()
+        # From here until the homing succeeds the turret's position is unknown: no objective is
+        # "current" (a failed reset must not leave the old one selectable without a move), and
+        # slot moves are refused.
+        self._current_objective = None
+        self._homing_failed = True
         self._retract_z_if_possible()
         started = time.monotonic()
+        deadline = started + timeout_s  # one deadline for the whole homing, however many steps
+
+        def left() -> float:
+            return max(deadline - time.monotonic(), 0.0)
+
         # The start sequence is inside the try: a lost reply to the trigger write may still have
         # started the homing, and a failed start must end with the motor disabled like a move.
         try:
-            edge_counter = self._run_drive_homing(timeout_s)
+            edge_counter = self._run_drive_homing(left())
             if self._direction_inverted:
                 # Method 19: that pass may have re-based on the near side of the window (a start
                 # inside it or just before it). Back off and home again, at full speed this time.
                 rebase = edge_counter - _wrap_to_revolution(edge_counter)
                 try:
-                    self._run_absolute_move(rebase + HOMING_APPROACH_STANDOFF_PULSES, timeout_s)
+                    self._run_absolute_move(rebase + HOMING_APPROACH_STANDOFF_PULSES, left())
                 except Exception:
                     # The move put the drive in position mode, but the counter is the first
                     # pass's, possibly on the wrong side of the window: a restart must home.
                     self._mark_homing_unfinished()
                     raise
-                edge_counter = self._run_drive_homing(timeout_s)
+                edge_counter = self._run_drive_homing(left())
                 # The reference is the drive's re-base point, a whole revolution of the counter.
                 edge = _wrap_to_revolution(edge_counter)
                 if edge != 0:
@@ -690,7 +711,13 @@ class ObjectiveTurret4PosController:
                         edge_counter,
                         rebase,
                     )
-                    self._run_absolute_move(rebase, timeout_s)
+                    self._run_absolute_move(rebase, left())
+                    stopped = self.current_position_pulses
+                    if abs(stopped - rebase) > HOMING_REFERENCE_TOLERANCE_PULSES:
+                        raise RuntimeError(
+                            f"The move back to the turret's homing reference stopped at {stopped} pulses, not "
+                            f"at {rebase} (within {HOMING_REFERENCE_TOLERANCE_PULSES}): not zeroing there"
+                        )
             # The drive is on the switch reference: make that the counter's zero.
             self._write_holding(REG_SET_ZERO, SET_ZERO_MAGIC)
             time.sleep(0.05)
@@ -698,7 +725,7 @@ class ObjectiveTurret4PosController:
             self._deenergize()
         # Success: hold the turret at home with torque until the next move.
         self._hold_position_clamp()
-        self._current_objective = None
+        self._homing_failed = False
         logger.info(
             "Homed by the drive in %.1f s (drive stopped at counter %d before SET_ZERO)",
             time.monotonic() - started,
@@ -708,13 +735,16 @@ class ObjectiveTurret4PosController:
     def _run_drive_homing(self, timeout_s: float) -> int:
         """Start the drive's homing, wait for it to stop and return the counter it stopped at.
         Raises when that is not at the switch reference (see HOMING_EDGE_COUNTER_MAX)."""
+        counter_before = self.current_position_pulses
         self._write_control(CW_DISABLE)
         self._write_holding(REG_RUN_MODE, MODE_HOMING)
         self._write_control(CW_STARTUP)
         self._write_control(CW_ENABLE)
         self._write_control(CW_RUN_ABSOLUTE)
         self._write_control(CW_TRIGGER_ABSOLUTE)
-        edge_counter = self._wait_until_stopped(timeout_s, "homing", max_travel_pulses=HOMING_MAX_TRAVEL)
+        edge_counter = self._wait_until_stopped(
+            timeout_s, "homing", max_travel_pulses=HOMING_MAX_TRAVEL, idle_from_pulses=counter_before
+        )
         # The drive stops at the switch reference; its counter reads the distance from the
         # re-base point, plus a whole revolution when the search wrapped through the switch.
         edge = _wrap_to_revolution(edge_counter)
@@ -761,6 +791,11 @@ class ObjectiveTurret4PosController:
         self, objective_name: str, timeout_s: float = DEFAULT_MOVE_TIMEOUT_S, restore_z: bool = True
     ) -> None:
         self._require_open()
+        if self._homing_failed:
+            raise RuntimeError(
+                "The turret's last homing did not finish, so its position is unknown: reset it "
+                "(Utils > Reset Objective Turret) before selecting an objective"
+            )
         if _is_alias_for_current(self._current_objective, objective_name, self._positions):
             self._current_objective = objective_name
             return
@@ -811,8 +846,13 @@ class ObjectiveTurret4PosController:
         pulses from the host's zero on the bench, 2026-10-10), or stops it part-way; either way
         the counter is not the host's, and a software restart must home before trusting it.
         Between method 19's two passes the standoff move runs in position mode: a failed move
-        is put back in homing mode (_mark_homing_unfinished), but a host that dies during that
-        move (about half a second) leaves position mode and the first pass's counter."""
+        is put back in homing mode (_mark_homing_unfinished). Accepted gap: a host that dies
+        during that move (about half a second), a second pass whose first writes fail, or a mark
+        that cannot be written leaves position mode with the first pass's counter, and a
+        --skip-init restart then trusts it. It is wrong (by about 60 pulses) only if that first
+        pass started inside the switch window or within ~110 pulses before it; a normal start
+        or Utils > Reset Objective Turret homes again. Homing every inverted machine on every
+        restart would close it, at several seconds per settings restart."""
         return self._modbus.read_register(self._slave_id, REG_RUN_MODE) == MODE_HOMING
 
     @property
@@ -968,6 +1008,7 @@ class ObjectiveTurret4PosController:
         what: str,
         target_pulses: Optional[int] = None,
         max_travel_pulses: Optional[int] = None,
+        idle_from_pulses: Optional[int] = None,
     ) -> int:
         """Poll the status snapshot until the drive is idle; return the position read then.
 
@@ -977,7 +1018,11 @@ class ObjectiveTurret4PosController:
         inside POSITION_TOLERANCE_PULSES of it, and an idle drive that was seen running
         but is not there has stopped short. With `max_travel_pulses`, a leg of the motion
         that has travelled further than that, added up poll by poll, raises (a homing search
-        that never finds the switch; see HOMING_MAX_TRAVEL for the legs)."""
+        that never finds the switch; see HOMING_MAX_TRAVEL for the legs). With `idle_from_pulses`
+        (a homing, which has no target to be at; the counter read before the trigger), a drive
+        that stayed idle through the start grace without ever showing RUNNING and with its
+        counter still there did not start: that raises instead of counting as done. A creep too
+        short to be seen running still re-bases the counter, so it is not taken for that."""
         started = time.monotonic()
         deadline = started + timeout_s
         seen_running = False
@@ -1005,6 +1050,11 @@ class ObjectiveTurret4PosController:
             if status & STATUS_BIT_RUNNING:
                 seen_running = True
             elif at_target and (seen_running or time.monotonic() - started >= MOVE_START_GRACE_S):
+                if idle_from_pulses is not None and not seen_running and last_pos == idle_from_pulses:
+                    raise RuntimeError(
+                        f"The drive did not start the {what}: idle for {MOVE_START_GRACE_S} s with the counter "
+                        f"unchanged at {last_pos} pulses (run mode / homing registers?)"
+                    )
                 return last_pos  # idle at the target, and not just a pre-RUNNING idle frame
             elif seen_running and not at_target:
                 raise RuntimeError(
