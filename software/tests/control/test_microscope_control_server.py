@@ -7,6 +7,8 @@ Tests for the _cmd_run_acquisition_from_yaml command.
 import pytest
 from unittest.mock import MagicMock, patch
 
+from squid.stage.reservation import StageMotionReservation
+
 
 def create_mock_channel(name: str) -> MagicMock:
     """Create a mock channel configuration."""
@@ -23,6 +25,7 @@ def create_mock_server(objective: str = "20x", channels: list = None):
         channels = ["BF LED matrix full", "Fluorescence 488 nm Ex"]
 
     mock_microscope = MagicMock()
+    mock_microscope.stage_motion = StageMotionReservation()  # free: a MagicMock holder would refuse every start
     mock_microscope.objective_store.current_objective = objective
     mock_microscope.stage.get_pos.return_value = MagicMock(z_mm=1.0)
     mock_microscope.camera = MagicMock()
@@ -33,6 +36,7 @@ def create_mock_server(objective: str = "20x", channels: list = None):
 
     mock_multipoint = MagicMock()
     mock_multipoint.acquisition_in_progress.return_value = False
+    mock_multipoint.last_start_refusal = None
     mock_multipoint.experiment_ID = "test_experiment"
     # What set_selected_configurations would have resolved for these channels
     mock_multipoint.selected_configurations = mock_channels
@@ -138,6 +142,13 @@ class TestRunAcquisitionFromYAML:
         mock_server.microscope.objective_store.current_objective = "10x"  # Different from YAML's 20x
 
         with pytest.raises(RuntimeError, match="Hardware configuration mismatch"):
+            mock_server._cmd_run_acquisition_from_yaml(yaml_path=yaml_file)
+
+    def test_hardware_mismatch_piezo(self, mock_server, yaml_file):
+        """A YAML whose z-stack ran on the piezo is refused on a microscope without one."""
+        mock_server.multipoint_controller.piezo = None  # SAMPLE_WELLPLATE_YAML has use_piezo: true
+
+        with pytest.raises(RuntimeError, match="(?s)Hardware configuration mismatch.*no piezo"):
             mock_server._cmd_run_acquisition_from_yaml(yaml_path=yaml_file)
 
     def test_hardware_mismatch_binning(self, mock_server, yaml_file):
@@ -427,3 +438,195 @@ class TestHelperMethods:
         mpc.set_selected_configurations.assert_called_with(["Channel1"])
         mock_server.scan_coordinates.clear_regions.assert_called_once()
         assert mock_server.scan_coordinates.add_region.called
+
+
+def test_cmd_home_passes_the_confirmation():
+    server = create_mock_server()
+    server.microscope.home_xyz = MagicMock()
+    server._cmd_home(objective_lowered=True)
+    server.microscope.home_xyz.assert_called_once_with(objective_lowered=True)
+
+
+def test_cmd_home_left_out_is_not_a_confirmation():
+    server = create_mock_server()
+    server.microscope.home_xyz = MagicMock()
+    server._cmd_home()
+    server.microscope.home_xyz.assert_called_once_with(objective_lowered=False)
+
+
+# Only a JSON true confirms: a truthy string or number does not.
+@pytest.mark.parametrize(
+    "params", [{}, {"objective_lowered": False}, {"objective_lowered": "false"}, {"objective_lowered": 1}]
+)
+def test_unconfirmed_tcp_home_sends_no_motion(monkeypatch, params):
+    import control._def
+    import control.microscope
+    from tests.control.test_startup_homing import _spy_commands
+
+    monkeypatch.setattr(control._def, "IS_PIEZO_ONLY", True)
+    scope = control.microscope.Microscope.build_from_global_config(True, skip_init=True)
+    server = create_mock_server()
+    server.microscope = scope
+    server._commands = {"home": server._cmd_home}
+    sent = _spy_commands(scope.low_level_drivers.microcontroller)
+    response = server._execute("home", params)
+    assert response["success"] is False and "objective_lowered=true" in response["error"]
+    assert response["error"].startswith("Home XYZ refused:")  # not Home stage's name
+    assert sent == []
+    scope.close()
+
+
+def test_a_blocked_tcp_home_returns_the_reason_moves_nothing_and_takes_no_claim():
+    import control.microscope
+    from tests.control.test_startup_homing import _spy_commands
+
+    scope = control.microscope.Microscope.build_from_global_config(True, skip_init=True)
+    scope.set_stage_homing_blocker(lambda: "an acquisition is running")
+    server = create_mock_server()
+    server.microscope = scope
+    server._commands = {"home": server._cmd_home}
+    events = []
+    scope.add_stage_homing_listener(events.append)
+    sent = _spy_commands(scope.low_level_drivers.microcontroller)
+    response = server._execute("home", {"objective_lowered": True})
+    assert response == {"success": False, "error": "Home XYZ refused: an acquisition is running"}
+    assert sent == [] and events == [] and not scope.stage_homing_in_progress
+    scope.close()
+
+
+def test_server_refuses_all_but_reads_while_homing():
+    server = create_mock_server()
+    server.microscope.stage_homing_in_progress = True
+    server._commands = {
+        name: MagicMock(return_value={})
+        for name in ("move_relative", "autofocus", "start_live", "turn_on_illumination", "home", "get_position", "ping")
+    }
+    for name in ("move_relative", "autofocus", "start_live", "turn_on_illumination", "home"):
+        assert server._execute(name, {"dz_mm": 0.1} if name == "move_relative" else {}) == {
+            "success": False,
+            "error": "the stage is homing",
+        }
+        server._commands[name].assert_not_called()
+    assert server._execute("get_position", {})["success"] and server._execute("ping", {})["success"]
+
+
+def test_relative_z_goes_through_the_microscope():
+    server = create_mock_server()
+    server._cmd_move_relative(dx_mm=0, dy_mm=0, dz_mm=0.1, blocking=True)
+    server.microscope.move_z.assert_called_once_with(0.1, blocking=True)
+    server.microscope.stage.move_z.assert_not_called()
+
+
+def test_an_optional_parameter_gets_the_schema_type_of_what_it_holds():
+    from typing import Any, Dict, List, Optional
+
+    from pydantic import Field
+
+    from control.microscope_control_server import schema_method
+
+    @schema_method
+    def _cmd_toy(
+        self,
+        number: Optional[float] = Field(None, description="n", ge=0),
+        whole: Optional[int] = Field(None, description="w"),
+        flag: Optional[bool] = Field(None, description="f"),
+        text: Optional[str] = Field(None, description="t"),
+        numbers: Optional[List[float]] = Field(None, description="l"),
+        newer: float | None = Field(None, description="the other way to write Optional[float]"),
+    ) -> Dict[str, Any]:
+        """Toy."""
+
+    parameters = _cmd_toy._schema["parameters"]
+
+    assert {name: info["type"] for name, info in parameters.items()} == {
+        "number": "number",
+        "whole": "integer",
+        "flag": "boolean",
+        "text": "string",
+        "numbers": "array",
+        "newer": "number",
+    }
+    assert parameters["numbers"]["items"] == {"type": "number"}
+    assert parameters["number"]["minimum"] == 0
+    assert _cmd_toy._schema["required"] == []
+
+
+def test_agents_are_told_that_coordinates_are_numbers_and_switches_are_booleans():
+    # The MCP bridge copies these types into each tool's input schema.
+    from control.microscope_control_server import MicroscopeControlServer
+
+    schemas = MicroscopeControlServer(MagicMock())._cmd_get_schemas()["schemas"]
+
+    def types(command):
+        return {name: info["type"] for name, info in schemas[command]["parameters"].items()}
+
+    # Every parameter by name: one that drops out of the schema is a control the agent loses.
+    assert types("move_to") == {"x_mm": "number", "y_mm": "number", "z_mm": "number", "blocking": "boolean"}
+    assert types("set_view_settings") == {
+        "save_downsampled_overview": "boolean",
+        "save_downsampled_well_images": "boolean",
+        "display_mosaic_view": "boolean",
+    }
+
+
+def _server_with_a_real_shaped_controller():
+    """A server whose controller and worker stand-ins have only what the real classes have."""
+    from unittest.mock import create_autospec
+
+    from control.core.multi_point_controller import MultiPointController
+    from control.core.multi_point_worker import MultiPointWorker
+
+    server = create_mock_server()
+    controller = create_autospec(MultiPointController, instance=True)
+    controller.multiPointWorker = create_autospec(MultiPointWorker, instance=True)
+    controller.experiment_ID = "plate_7"
+    controller.base_path = "/data"
+    server.multipoint_controller = controller
+    return server, controller
+
+
+def test_acquisition_status_reports_progress_while_a_run_is_in_progress():
+    server, controller = _server_with_a_real_shaped_controller()
+    progress = {
+        "current_timepoint": 2,
+        "total_timepoints": 5,
+        "fovs_done": 30,
+        "total_fovs": 96,
+        "images_acquired": 252,
+    }
+    controller.acquisition_in_progress.return_value = True
+    controller.acquisition_progress.return_value = progress
+
+    assert server._cmd_get_acquisition_status() == {
+        "in_progress": True,
+        "status": "running",
+        **progress,
+        "experiment_id": "plate_7",
+        "base_path": "/data",
+    }
+
+
+def test_acquisition_status_has_no_progress_when_nothing_runs():
+    server, controller = _server_with_a_real_shaped_controller()
+    controller.acquisition_in_progress.return_value = False
+    controller.acquisition_progress.return_value = None
+
+    assert server._cmd_get_acquisition_status() == {
+        "in_progress": False,
+        "status": "idle",
+        "experiment_id": "plate_7",
+        "base_path": "/data",
+    }
+
+
+def test_acquisition_status_is_never_idle_together_with_progress():
+    # A run that starts between the command's two questions: not in progress at the first, progress at the second.
+    server, controller = _server_with_a_real_shaped_controller()
+    progress = {"current_timepoint": 1, "total_timepoints": 1, "fovs_done": 0, "total_fovs": 4, "images_acquired": 0}
+    controller.acquisition_in_progress.return_value = False
+    controller.acquisition_progress.return_value = progress
+
+    result = server._cmd_get_acquisition_status()
+
+    assert (result["in_progress"], result["status"]) == (True, "running")
+    assert {key: result[key] for key in progress} == progress

@@ -1,8 +1,11 @@
 import abc
+import logging
 import multiprocessing
 import queue
 import os
+import threading
 import time
+import traceback
 import json
 from datetime import datetime
 from contextlib import contextmanager
@@ -128,6 +131,9 @@ class JobResult(Generic[T]):
     job_id: str
     result: Optional[T]
     exception: Optional[Exception]
+    # The traceback of `exception` as text, from the process the job ran in: an exception loses its traceback on
+    # the way through the output queue.
+    exception_traceback: Optional[str] = None
 
 
 # Timeout in seconds for acquiring file locks during OME-TIFF writing
@@ -775,6 +781,8 @@ class ThrowImmediatelyJob(Job):
 
 
 class JobRunner(multiprocessing.Process):
+    MAIN_PROCESS_GONE_GRACE_S = 5.0  # well above _input_timeout, after which an idle run() notices by itself
+
     def __init__(
         self,
         acquisition_info: Optional[AcquisitionInfo] = None,
@@ -788,8 +796,8 @@ class JobRunner(multiprocessing.Process):
         zarr_writer_info: Optional[ZarrWriterInfo] = None,
     ):
         super().__init__()
-        # Daemon processes are terminated when the main process exits, ensuring
-        # cleanup even if the main process crashes. Note: forceful termination
+        # Daemon processes are terminated when the main process exits normally. After a crash, or os._exit() as in
+        # main_hcs.py, nothing terminates them: _end_with_main_process does. Note: forceful termination
         # means the shutdown cleanup code (releasing incomplete well bytes) may
         # be skipped - see the cleanup block after the main while loop in run().
         self.daemon = True
@@ -935,19 +943,57 @@ class JobRunner(multiprocessing.Process):
         if self.is_alive():
             self.terminate()
             self.join(timeout=1.0)
-        # Clean up multiprocessing primitives to avoid semaphore leaks
-        self._input_queue.close()
-        self._input_queue.join_thread()
-        self._output_queue.close()
-        self._output_queue.join_thread()
+        # Clean up multiprocessing primitives to avoid semaphore leaks. cancel_join_thread()
+        # first: a Queue feeds its pipe from a background thread, and if the worker was
+        # terminated with unread data queued that thread is stuck in a write nobody will
+        # read, so join_thread() would wait forever (deterministic on Windows, where the
+        # write blocks once the pipe buffer fills). Both queues are being dropped, so
+        # discarding those bytes is fine.
+        # (Not named `queue`: that would shadow the queue module, which the except clause above needs.)
+        for mp_queue in (self._input_queue, self._output_queue):
+            mp_queue.cancel_join_thread()
+            mp_queue.close()
+            mp_queue.join_thread()
         # Clear references to allow garbage collection of Event and Value semaphores
         self._input_queue = None
         self._output_queue = None
         self._shutdown_event = None
         self._pending_count = None
 
+    def _end_with_main_process(self, main_process):
+        """Thread of the subprocess: once the main process is gone, however it ended, end this one after the job it is
+        running. On Linux it is forked, so it would otherwise keep the main process's files and sockets open: the
+        single-instance lock (the next Squid refuses to start) and the control server's port."""
+        main_process.join()
+        self._main_process_gone = True  # run() stops after its current job
+        while not self._loop_ended.wait(self.MAIN_PROCESS_GONE_GRACE_S):
+            if self._running_job:
+                continue
+            if not self._cleanup_claim.acquire(blocking=False):
+                return  # run() has just left its loop and cleans up itself
+            # run() waits for the rest of a job that the main process was still sending
+            self._log.error("The main process ended while sending a job: exiting")
+            self._finalize_zarr_writers()
+            logging.shutdown()
+            os._exit(1)
+
+    def _finalize_zarr_writers(self):
+        try:
+            success = SaveZarrJob.finalize_all_writers()
+            if not success:
+                self._log.error("ZARR FINALIZATION INCOMPLETE - Some data may not be saved correctly")
+        except Exception as e:
+            self._log.error(f"Error finalizing zarr writers during shutdown: {e}")
+
     def run(self):
-        import logging
+        main_process = multiprocessing.parent_process()  # None when run() is called in the main process
+        if main_process is not None:
+            # A forked subprocess inherits the log files of the acquisition (and of the protocol run) under way
+            # when it was started. A pre-warmed one is started for the NEXT acquisition, so its lines do not
+            # belong in them, and would still land there after those runs ended. The main process logs each
+            # failed job, with its traceback, into the files of the acquisition the job belongs to
+            # (MultiPointWorker._summarize_job_result).
+            squid.logging.remove_added_file_handlers()
 
         # Configure logging in subprocess - the squid.logging module sets up console logging
         # on import, but we need to ensure it's properly initialized in this process.
@@ -977,14 +1023,24 @@ class JobRunner(multiprocessing.Process):
         start_worker_monitoring(sample_interval_ms=200)
         log_memory("WORKER_START", include_children=False)
 
+        self._main_process_gone = False
+        self._running_job = False
+        self._loop_ended = threading.Event()
+        self._cleanup_claim = threading.Lock()  # taken once, by the thread that closes the zarr files and exits
+        if main_process is not None:
+            threading.Thread(
+                target=self._end_with_main_process, args=(main_process,), daemon=True, name="EndWithMainProcess"
+            ).start()
+
         # Signal to main process that we're ready to receive jobs
         self._ready_event.set()
 
-        while not self._shutdown_event.is_set():
+        while not self._shutdown_event.is_set() and not self._main_process_gone:
             job = None
             try:
                 t_wait_start = time.perf_counter()
                 job = self._input_queue.get(timeout=self._input_timeout)
+                self._running_job = True
                 t_got_job = time.perf_counter()
 
                 # None is a shutdown sentinel - skip processing and check shutdown flag
@@ -1017,9 +1073,14 @@ class JobRunner(multiprocessing.Process):
             except Exception as e:
                 if job:
                     self._log.exception(f"Job {job.job_id} failed! Returning exception result.")
-                    self._output_queue.put_nowait(JobResult(job_id=job.job_id, result=None, exception=e))
+                    self._output_queue.put_nowait(
+                        JobResult(
+                            job_id=job.job_id, result=None, exception=e, exception_traceback=traceback.format_exc()
+                        )
+                    )
             finally:
                 # Clear operation context after job completes
+                self._running_job = False
                 set_worker_operation("")
                 # Decrement pending count when job completes (success, None result, or exception)
                 if job is not None:
@@ -1042,15 +1103,17 @@ class JobRunner(multiprocessing.Process):
                         if self._bp_capacity_event is not None:
                             self._bp_capacity_event.set()
 
+        self._loop_ended.set()
+        self._cleanup_claim.acquire()  # held by _end_with_main_process: it is ending this process, so wait for that
+
         # Finalize any zarr writers that are still open
-        try:
-            success = SaveZarrJob.finalize_all_writers()
-            if not success:
-                self._log.error("ZARR FINALIZATION INCOMPLETE - Some data may not be saved correctly")
-        except Exception as e:
-            self._log.error(f"Error finalizing zarr writers during shutdown: {e}")
+        self._finalize_zarr_writers()
 
         # Stop memory monitoring and log final report
         log_memory("WORKER_SHUTDOWN", include_children=False)
         stop_worker_monitoring()
+        if self._main_process_gone:
+            self._log.warning("The main process is gone, exiting.")
+            logging.shutdown()
+            os._exit(0)  # a normal exit would wait for the main process to read the results
         self._log.info("Shutdown request received, exiting run.")

@@ -1,6 +1,7 @@
 """Tests for ImageDisplayWindow: Ctrl+Scroll Z-navigation, overexposure indicator, alignment overlay."""
 
 import numpy as np
+import pyqtgraph as pg
 import pytest
 from qtpy.QtCore import Qt, QPointF, QPoint, QRectF
 from qtpy.QtGui import QWheelEvent, QPainter, QImage
@@ -354,3 +355,565 @@ def test_overexposure_mask_stacks_above_the_alignment_overlays(image_display_win
     win.set_overexposure_indicator(True)
 
     assert win.overexposure_item.zValue() > win.alignment_reference_item.zValue() > win.live_tint_item.zValue()
+
+
+def _endpoints(roi):
+    start, end = ImageDisplayWindow._line_roi_endpoints(roi)
+    return (start.x(), start.y()), (end.x(), end.y())
+
+
+def _draw_line(win, start, end):
+    win.line_start_pos, win.line_end_pos = start, end
+    return win.create_line_roi()
+
+
+def _profiles(win):
+    """{curve name: y data} of the line profile plot."""
+    return {item.name(): item.getData()[1] for item in win.line_profiler_plot.listDataItems()}
+
+
+@pytest.fixture
+def profiling_window(qtbot):
+    """A window showing a 101x51 frame whose pixel value is its row index, with the line profiler on."""
+    win = ImageDisplayWindow()
+    qtbot.addWidget(win)
+    frame = np.repeat(np.arange(51, dtype=np.uint16)[:, None], 101, axis=1)
+    win.display_image(frame)
+    win.btn_line_profiler.click()
+    return win
+
+
+def test_line_shortcuts_show_only_while_the_profiler_is_on(image_display_window):
+    win = image_display_window
+    win.display_image(np.zeros((4, 4), dtype=np.uint8))
+    assert all(b.isHidden() for b in win.line_shortcut_buttons)
+
+    win.btn_line_profiler.click()
+    assert not any(b.isHidden() for b in win.line_shortcut_buttons)
+
+    win.btn_line_profiler.click()
+    assert all(b.isHidden() for b in win.line_shortcut_buttons)
+
+
+@pytest.mark.parametrize("show_lut", [False, True])
+def test_horizontal_line_spans_the_fov_through_the_image_center(qtbot, show_lut):
+    win = ImageDisplayWindow(show_LUT=show_lut)
+    qtbot.addWidget(win)
+    win.display_image(np.zeros((51, 101), dtype=np.uint16))
+    win.btn_line_profiler.click()
+
+    win.btn_line_horizontal.click()
+
+    start, end = _endpoints(win.selected_line_roi)
+    assert start == pytest.approx((0, 25), abs=1e-6)
+    assert end == pytest.approx((100, 25), abs=1e-6)
+    assert win.selected_line_roi in win._active_view().addedItems
+
+
+def test_vertical_line_spans_the_fov_through_the_image_center(profiling_window):
+    profiling_window.btn_line_vertical.click()
+
+    start, end = _endpoints(profiling_window.selected_line_roi)
+    assert start == pytest.approx((50, 0), abs=1e-6)
+    assert end == pytest.approx((50, 50), abs=1e-6)
+
+
+def test_profile_samples_the_line_itself_not_the_roi_edge(profiling_window):
+    """Each pixel holds its row index, so a horizontal line's profile is the row it is drawn on."""
+    win = profiling_window
+    win.btn_line_horizontal.click()
+
+    (profile,) = _profiles(win).values()
+    assert profile == pytest.approx(np.full(len(profile), 25.0))
+
+
+def test_lines_accumulate_with_one_colored_profile_each(profiling_window):
+    win = profiling_window
+    win.btn_line_horizontal.click()
+    win.btn_line_vertical.click()
+    _draw_line(win, (10, 40), (90, 40))
+
+    assert len(win.line_rois) == 3
+    assert all(roi in win._active_view().addedItems for roi in win.line_rois)
+    profiles = _profiles(win)
+    assert list(profiles) == ["Line 1", "Line 2", "Line 3"]
+    assert profiles["Line 1"] == pytest.approx(np.full(len(profiles["Line 1"]), 25.0))
+    assert profiles["Line 2"] == pytest.approx(np.linspace(0, 50, len(profiles["Line 2"])), abs=0.5)
+    assert profiles["Line 3"] == pytest.approx(np.full(len(profiles["Line 3"]), 40.0))
+    colors = [win._line_roi_labels[roi][0] for roi in win.line_rois]
+    assert len(set(colors)) == 3
+
+
+def test_newest_line_is_selected_and_drawn_thicker(profiling_window):
+    win = profiling_window
+    first = _draw_line(win, (10, 10), (20, 10))
+    second = _draw_line(win, (10, 20), (20, 20))
+
+    assert win.selected_line_roi is second
+    assert second.pen.width() > first.pen.width()
+
+    win.select_line_roi(first)
+    assert first.pen.width() > second.pen.width()
+
+
+@pytest.mark.parametrize("offset_px, selects", [(0, True), (6, True), (20, False)])
+def test_clicking_near_a_line_selects_it_on_a_zoomed_out_frame(qtbot, offset_px, selects):
+    """On a camera-sized frame a 5 px line is 1-2 screen pixels thick, so a click selects it within a tolerance."""
+    win = ImageDisplayWindow(show_LUT=True, autoLevels=True)
+    qtbot.addWidget(win)
+    win.resize(1000, 800)
+    win.show()
+    win.display_image(np.zeros((2000, 3000), dtype=np.uint16))
+    win.btn_line_profiler.click()
+    drawn = _draw_line(win, (500, 500), (1500, 500))
+    win.btn_line_horizontal.click()
+    QApplication.processEvents()
+    view, graphics_view = win._active_view(), win.graphics_widget.view.ui.graphicsView
+    assert view.viewPixelSize()[0] > 2  # zoomed out: several image pixels per screen pixel
+
+    target = graphics_view.mapFromScene(view.mapViewToScene(pg.Point(1000, 500))) + QPoint(0, offset_px)
+    qtbot.mouseMove(graphics_view.viewport(), target)
+    qtbot.mouseClick(graphics_view.viewport(), Qt.LeftButton, pos=target)
+
+    assert (win.selected_line_roi is drawn) == selects
+
+
+def test_dragging_a_line_selects_it(profiling_window):
+    win = profiling_window
+    first = _draw_line(win, (10, 10), (20, 10))
+    _draw_line(win, (10, 20), (20, 20))
+
+    first.sigRegionChangeStarted.emit(first)
+
+    assert win.selected_line_roi is first
+
+
+@pytest.mark.parametrize("widen", ["btn_line_fill", None])
+def test_new_lines_are_5px_wide_whatever_the_selected_line_is(profiling_window, widen):
+    win = profiling_window
+    win.btn_line_horizontal.click()
+    first = win.selected_line_roi
+    if widen:
+        getattr(win, widen).click()  # a just-filled band must not pass its width on
+    else:
+        first.setSize((first.size()[0], 9))
+    assert first.size()[1] > 5
+
+    win.btn_line_vertical.click()
+    _draw_line(win, (10, 10), (20, 20))
+
+    assert first in win.line_rois
+    assert [roi.size()[1] for roi in win.line_rois[1:]] == pytest.approx([5, 5])
+
+
+def test_draw_button_starts_drawing_another_line(profiling_window):
+    win = profiling_window
+    win.btn_line_horizontal.click()
+    assert not win.is_drawing_line
+
+    win.btn_line_draw.click()
+
+    assert win.is_drawing_line
+    assert len(win.line_rois) == 1
+
+
+def test_shortcut_cancels_a_line_being_drawn(profiling_window):
+    win = profiling_window
+    assert win.is_drawing_line  # opening the profiler without a line starts drawing mode
+    win.line_start_pos = (3, 3)
+
+    win.btn_line_horizontal.click()
+
+    assert not win.is_drawing_line
+    assert len(win.line_rois) == 1
+
+
+def test_remove_requested_removes_only_that_line_and_reselects(profiling_window):
+    win = profiling_window
+    first = _draw_line(win, (10, 10), (20, 10))
+    second = _draw_line(win, (10, 20), (20, 20))
+
+    second.sigRemoveRequested.emit(second)
+
+    assert win.line_rois == [first]
+    assert second not in win._active_view().addedItems
+    assert win.selected_line_roi is first
+    assert list(_profiles(win)) == ["Line 1"]
+
+
+def test_clear_removes_every_line_and_profile(profiling_window):
+    win = profiling_window
+    win.btn_line_horizontal.click()
+    win.btn_line_vertical.click()
+    rois = list(win.line_rois)
+
+    win.btn_line_clear.click()
+
+    assert win.line_rois == []
+    assert win.selected_line_roi is None
+    assert not any(roi in win._active_view().addedItems for roi in rois)
+    assert _profiles(win) == {}
+
+
+def test_toggling_the_profiler_hides_and_restores_all_lines(profiling_window):
+    win = profiling_window
+    win.btn_line_horizontal.click()
+    win.btn_line_vertical.click()
+
+    win.btn_line_profiler.click()
+    assert not any(roi.isVisible() for roi in win.line_rois)
+
+    win.btn_line_profiler.click()
+    assert all(roi.isVisible() for roi in win.line_rois)
+    assert not win.is_drawing_line
+
+
+@pytest.mark.parametrize(
+    "drawn, expected",
+    [
+        (((40, 20), (60, 30)), ((0, 0), (100, 50))),  # diagonal through the corners
+        (((10, 10), (20, 10)), ((0, 10), (100, 10))),  # off-center horizontal keeps its row
+        (((70, 40), (70, 30)), ((70, 50), (70, 0))),  # keeps its direction
+    ],
+)
+def test_full_extends_the_selected_line_to_the_fov_edges(profiling_window, drawn, expected):
+    win = profiling_window
+    roi = _draw_line(win, *drawn)
+    roi.setSize((roi.size()[0], 7), center=(0.5, 0.5))  # widen about the centerline
+
+    win.btn_line_full.click()
+
+    assert win.selected_line_roi is roi
+    start, end = _endpoints(roi)
+    assert start == pytest.approx(expected[0], abs=1e-6)
+    assert end == pytest.approx(expected[1], abs=1e-6)
+    assert roi.size()[1] == pytest.approx(7)
+
+
+def test_full_only_changes_the_selected_line(profiling_window):
+    win = profiling_window
+    first = _draw_line(win, (10, 10), (20, 10))
+    second = _draw_line(win, (10, 20), (20, 20))
+    win.select_line_roi(first)
+
+    win.btn_line_full.click()
+
+    assert _endpoints(first) == (pytest.approx((0, 10)), pytest.approx((100, 10)))
+    assert _endpoints(second) == (pytest.approx((10, 20)), pytest.approx((20, 20)))
+
+
+def test_full_without_a_line_does_nothing(profiling_window):
+    profiling_window.btn_line_full.click()
+    assert profiling_window.line_rois == []
+
+
+def test_full_leaves_a_line_outside_the_image_alone(profiling_window):
+    win = profiling_window
+    roi = _draw_line(win, (10, -20), (60, -20))
+
+    win.btn_line_full.click()
+
+    assert _endpoints(roi) == (pytest.approx((10, -20)), pytest.approx((60, -20)))
+
+
+def test_shortcut_fits_the_profile_plot_to_the_new_line(profiling_window):
+    win = profiling_window
+    _draw_line(win, (10, 10), (30, 10))
+    assert win.line_profiler_plot.viewRange()[0][1] < 50
+
+    win.btn_line_full.click()
+
+    assert win.line_profiler_plot.viewRange()[0][1] >= 100
+
+
+@pytest.mark.parametrize("shortcut, axis", [("btn_line_horizontal", 0), ("btn_line_vertical", 1)])
+def test_fill_fov_averages_the_whole_image_across_an_axis_line(qtbot, shortcut, axis):
+    """A filled horizontal line's profile is the mean of every row; a vertical one's, of every column."""
+    win = ImageDisplayWindow(show_LUT=True, autoLevels=True)
+    qtbot.addWidget(win)
+    frame = np.random.default_rng(0).integers(0, 4000, (60, 90), dtype=np.uint16)
+    win.display_image(frame)
+    win.btn_line_profiler.click()
+    getattr(win, shortcut).click()
+
+    win.btn_line_fill.click()
+
+    assert win.selected_line_roi.size()[1] == pytest.approx(frame.shape[axis])
+    (profile,) = _profiles(win).values()
+    assert profile == pytest.approx(frame.mean(axis=axis))
+
+
+def test_fill_fov_centers_a_tilted_line_and_averages_only_pixels_on_the_image(profiling_window):
+    win = profiling_window
+    win.display_image(np.full((51, 101), 100, dtype=np.uint16))
+    roi = _draw_line(win, (10, 10), (30, 20))  # slope 1/2, off-center
+
+    win.btn_line_fill.click()
+
+    start, end = _endpoints(roi)
+    assert ((start[0] + end[0]) / 2, (start[1] + end[1]) / 2) == pytest.approx((50, 25))
+    assert (end[1] - start[1]) / (end[0] - start[0]) == pytest.approx(0.5)
+    # The band reaches past the image on a tilted line; samples there must not be counted as zeros
+    (profile,) = _profiles(win).values()
+    assert np.isfinite(profile).sum() > 0.9 * len(profile)
+    assert profile[np.isfinite(profile)] == pytest.approx(100.0)
+
+
+def test_fill_fov_without_a_line_does_nothing(profiling_window):
+    profiling_window.btn_line_fill.click()
+    assert profiling_window.line_rois == []
+
+
+def test_axis_line_off_the_image_reads_nan_there(profiling_window):
+    win = profiling_window
+    _draw_line(win, (-20, 10), (20, 10))
+
+    (profile,) = _profiles(win).values()
+    assert np.isnan(profile[:20]).all()
+    assert profile[20:] == pytest.approx(10.0)
+
+
+def test_lut_image_view_registers_its_view_boxes_unnamed(qtbot):
+    """pg.ImageView names its two ViewBoxes ("ImageView", "ImageView_ROI"), and pyqtgraph hooks a lambda
+    to each named ViewBox's destroyed signal. Under PyQt6 a garbage collection can free that lambda before
+    Qt deletes the ViewBox, and Qt then calls freed memory (a segfault when a closed GUI's deferred delete
+    runs). The window builds its ImageView with unnamed ViewBoxes, and leaves ViewBox.register as it was."""
+    register = pg.ViewBox.register
+    win = ImageDisplayWindow(show_LUT=True)
+    qtbot.addWidget(win)
+    image_view = win.graphics_widget.view
+
+    assert image_view.view.name is None
+    assert image_view.ui.roiPlot.getPlotItem().getViewBox().name is None
+    assert not {"ImageView", "ImageView_ROI"} & set(pg.ViewBox.NamedViews)
+    assert pg.ViewBox.register is register
+
+
+# ─── Sensor region outline (laser AF full-sensor view) ───────────────────────
+
+
+@pytest.mark.parametrize("show_lut", [False, True])
+def test_region_outline_marks_the_given_sensor_region(qtbot, show_lut):
+    win = ImageDisplayWindow(show_LUT=show_lut)
+    qtbot.addWidget(win)
+    win.display_image(np.zeros((1080, 1920), dtype=np.uint8))
+
+    win.show_region_outline(192, 412, 1536, 256)
+
+    item = win.region_outline_item
+    assert item in win._active_view().addedItems
+    assert item.isVisible()
+    assert item.rect() == QRectF(192, 412, 1536, 256)
+
+
+def test_hide_region_outline_keeps_the_frame_outline(image_display_window):
+    win = image_display_window
+    win.show_region_outline(192, 412, 1536, 256)
+
+    win.hide_region_outline()
+
+    assert not win.region_outline_item.isVisible()
+    assert win.frame_item.isVisible()
+
+
+def test_region_outline_survives_new_frames(image_display_window):
+    """The outline marks sensor coordinates; a new live frame must not move or clear it."""
+    win = image_display_window
+    win.show_region_outline(192, 412, 1536, 256)
+
+    win.display_image(np.zeros((1080, 1920), dtype=np.uint8))
+
+    assert win.region_outline_item.isVisible()
+    assert win.region_outline_item.rect() == QRectF(192, 412, 1536, 256)
+
+
+def test_region_outline_comes_with_the_first_frame_that_it_lies_on(image_display_window):
+    """It is asked for when the focus camera changes to its whole sensor. The frame on screen is then still one of
+    the crop region, and the outline would lie beside it: it comes with the first frame of the whole sensor."""
+    win = image_display_window
+    win.display_image(np.zeros((256, 1536), dtype=np.uint8))
+
+    win.show_region_outline(192, 412, 1536, 256)
+    assert not win.region_outline_item.isVisible()
+
+    win.display_image(np.zeros((1080, 1920), dtype=np.uint8))
+    assert win.region_outline_item.isVisible()
+
+
+def test_region_outline_waits_for_a_frame_when_none_is_shown(image_display_window):
+    win = image_display_window
+
+    win.show_region_outline(192, 412, 1536, 256)
+    assert not win.region_outline_item.isVisible()
+
+    win.display_image(np.zeros((1080, 1920), dtype=np.uint8))
+    assert win.region_outline_item.isVisible()
+
+
+def test_a_hidden_region_outline_stays_hidden_on_new_frames(image_display_window):
+    win = image_display_window
+    win.display_image(np.zeros((1080, 1920), dtype=np.uint8))
+    win.show_region_outline(192, 412, 1536, 256)
+
+    win.hide_region_outline()
+    win.display_image(np.zeros((1080, 1920), dtype=np.uint8))
+
+    assert not win.region_outline_item.isVisible()
+
+
+@pytest.fixture
+def zoomed_on_a_crop_region(qtbot):
+    """A shown window (so the view box has a size to fit frames into), zoomed into a 1536 x 256 frame."""
+
+    def make(**options):
+        win = ImageDisplayWindow(**options)
+        qtbot.addWidget(win)
+        win.show()
+        qtbot.waitExposed(win)
+        win.display_image(np.zeros((256, 1536), dtype=np.uint8))
+        win._active_view().setRange(xRange=(100, 200), yRange=(100, 150), padding=0)
+        return win
+
+    return make
+
+
+def test_a_new_frame_size_refits_the_view_of_a_window_that_asks_for_it(zoomed_on_a_crop_region):
+    """The focus display, zoomed into the laser AF crop region: switching to the full sensor must show the whole
+    sensor."""
+    win = zoomed_on_a_crop_region(refit_on_new_frame_size=True)
+
+    win.display_image(np.zeros((1080, 1920), dtype=np.uint8))
+
+    (x0, x1), (y0, y1) = win._active_view().viewRange()
+    assert x0 <= 0 and x1 >= 1920
+    assert y0 <= 0 and y1 >= 1080
+
+
+def test_a_new_frame_size_keeps_the_zoom_of_other_windows(zoomed_on_a_crop_region):
+    """The main display also gets frames of another size, the crops of contrast autofocus: its zoom stays."""
+    win = zoomed_on_a_crop_region()
+
+    win.display_image(np.zeros((1080, 1920), dtype=np.uint8))
+
+    (x0, x1), _ = win._active_view().viewRange()
+    assert (x0, x1) == pytest.approx((100, 200), abs=1)
+
+
+def test_same_size_frames_keep_the_zoom(zoomed_on_a_crop_region):
+    win = zoomed_on_a_crop_region(refit_on_new_frame_size=True)
+
+    win.display_image(np.ones((256, 1536), dtype=np.uint8))
+
+    (x0, x1), _ = win._active_view().viewRange()
+    assert (x0, x1) == pytest.approx((100, 200), abs=1)
+
+
+@pytest.fixture
+def clickable_sensor(qtbot):
+    """A shown window with a 1920 x 1080 frame. Returns the window and a function that clicks on a point of the
+    image, with the mouse, and gives the size of a screen pixel on the image."""
+
+    def make(show_lut):
+        win = ImageDisplayWindow(show_LUT=show_lut)
+        qtbot.addWidget(win)
+        win.show()
+        qtbot.waitExposed(win)
+        win.display_image(np.zeros((1080, 1920), dtype=np.uint8))
+        QApplication.processEvents()
+        view = win._active_view()
+        graphics_view = win.graphics_widget.view.ui.graphicsView if show_lut else win.graphics_widget
+
+        def click(x, y):
+            target = graphics_view.mapFromScene(view.mapViewToScene(pg.Point(x, y)))
+            qtbot.mouseMove(graphics_view.viewport(), target)
+            qtbot.mouseClick(graphics_view.viewport(), Qt.LeftButton, pos=target)
+            return max(view.viewPixelSize())
+
+        return win, click
+
+    return make
+
+
+@pytest.mark.parametrize("show_lut", [False, True])
+def test_a_click_gives_its_point_of_the_image_while_points_are_selected(clickable_sensor, show_lut):
+    win, click = clickable_sensor(show_lut)
+    points = []
+    win.signal_point_selected.connect(lambda x, y: points.append((x, y)))
+    win.set_point_selection(True)
+
+    screen_pixel = click(700, 300)
+
+    assert len(points) == 1
+    assert points[0] == (pytest.approx(700, abs=screen_pixel), pytest.approx(300, abs=screen_pixel))
+
+
+def test_a_click_gives_no_point_unless_points_are_selected(clickable_sensor):
+    win, click = clickable_sensor(False)
+    points = []
+    win.signal_point_selected.connect(lambda x, y: points.append((x, y)))
+
+    click(700, 300)
+    win.set_point_selection(True)
+    win.set_point_selection(False)
+    click(700, 300)
+
+    assert points == []
+
+
+def test_a_click_beside_the_image_gives_no_point(clickable_sensor):
+    """The frame is wider than the square window: there is view above and below it."""
+    win, click = clickable_sensor(False)
+    points = []
+    win.signal_point_selected.connect(lambda x, y: points.append((x, y)))
+    win.set_point_selection(True)
+
+    click(700, -100)
+
+    assert points == []
+
+
+def test_the_cursor_is_a_cross_while_points_are_selected(image_display_window):
+    win = image_display_window
+
+    win.set_point_selection(True)
+    assert win._active_view().cursor().shape() == Qt.CrossCursor
+
+    win.set_point_selection(False)
+    assert win._active_view().cursor().shape() == Qt.ArrowCursor
+
+
+def test_a_selected_region_is_drawn_apart_from_the_region_outline(image_display_window):
+    """The focus display shows where the crop region is, and where Initialize will look for the spot."""
+    win = image_display_window
+    win.display_image(np.zeros((1080, 1920), dtype=np.uint8))
+    win.show_region_outline(192, 412, 1536, 256)
+
+    win.show_selected_region(100, 200, 1024, 224)
+
+    assert win.selected_region_item in win._active_view().addedItems
+    assert win.selected_region_item.isVisible()
+    assert win.selected_region_item.rect() == QRectF(100, 200, 1024, 224)
+    assert win.region_outline_item.rect() == QRectF(192, 412, 1536, 256)
+    assert win.selected_region_item.pen() != win.region_outline_item.pen()
+
+    win.hide_selected_region()
+
+    assert not win.selected_region_item.isVisible()
+    assert win.region_outline_item.isVisible()
+
+
+def test_a_selected_region_comes_with_the_first_frame_that_it_lies_on(image_display_window):
+    """Selecting starts with the frame of the crop region on screen: the area to search is drawn on the first frame
+    of the whole sensor, like the outline of the crop region, and stays hidden once it is no longer selected."""
+    win = image_display_window
+    win.display_image(np.zeros((256, 1536), dtype=np.uint8))
+
+    win.show_selected_region(360, 140, 1200, 800)
+    assert not win.selected_region_item.isVisible()
+
+    win.display_image(np.zeros((1080, 1920), dtype=np.uint8))
+    assert win.selected_region_item.isVisible()
+
+    win.hide_selected_region()
+    win.display_image(np.zeros((1080, 1920), dtype=np.uint8))
+    assert not win.selected_region_item.isVisible()
