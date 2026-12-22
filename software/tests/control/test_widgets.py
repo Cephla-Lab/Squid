@@ -30,15 +30,31 @@ from squid.config import CameraPixelFormat
 import tests.control.test_stubs as ts
 
 
-def test_check_ram_available_with_error_dialog_performance_mode():
-    """Test that RAM check is skipped when performance mode is enabled."""
-    scope = control.microscope.Microscope.build_from_global_config(True)
-    mpc = ts.get_test_multi_point_controller(microscope=scope)
-    logger = logging.getLogger("test")
+@pytest.mark.parametrize(
+    "widget_class", [control.widgets.FlexibleMultiPointWidget, control.widgets.WellplateMultiPointWidget]
+)
+def test_an_acquisition_the_mosaic_has_no_memory_for_does_not_start_in_performance_mode_either(widget_class):
+    """Performance Mode keeps the mosaic out of sight during the run, not out of memory: it is still built,
+    and shown when the run ends. So the RAM check is made in Performance Mode too."""
+    mpc = MagicMock()
+    mpc.acquisition_in_progress.return_value = False
+    mpc.get_estimated_mosaic_ram_bytes.return_value = 8 * 1024**3
+    fake = MagicMock()
+    fake._log = logging.getLogger("test")
+    fake.multipointController = mpc
+    fake.performance_mode = True
+    fake.location_list = [object()]
+    fake.configure_controller_from_ui.return_value = None
+    fake.checkbox_skipSaving.isChecked.return_value = True  # no disk space check
 
-    # When performance mode is enabled, should always return True (skip check)
-    result = check_ram_available_with_error_dialog(mpc, logger, performance_mode=True)
-    assert result is True
+    with patch("psutil.virtual_memory", return_value=MagicMock(available=1024**3)):
+        with patch("control.widgets.error_dialog") as dialog:
+            widget_class.toggle_acquisition(fake, True)
+
+    mpc.run_acquisition.assert_not_called()
+    fake.btn_startAcquisition.setChecked.assert_called_once_with(False)
+    dialog.assert_called_once()
+    assert "Target Pixel Size" in dialog.call_args.args[0], "what to change, now that Performance Mode is not it"
 
 
 def test_check_ram_available_with_error_dialog_sufficient_ram():
@@ -63,7 +79,7 @@ def test_check_ram_available_with_error_dialog_sufficient_ram():
         mpc.set_selected_configurations(all_configuration_names[0:1])
 
         # With a small scan area and real available RAM, should pass
-        result = check_ram_available_with_error_dialog(mpc, logger, performance_mode=False)
+        result = check_ram_available_with_error_dialog(mpc, logger)
         assert result is True
 
     finally:
@@ -97,7 +113,7 @@ def test_check_ram_available_with_error_dialog_insufficient_ram():
 
         with patch("psutil.virtual_memory", return_value=mock_vmem):
             with patch("control.widgets.error_dialog"):  # Mock dialog to avoid GUI
-                result = check_ram_available_with_error_dialog(mpc, logger, performance_mode=False)
+                result = check_ram_available_with_error_dialog(mpc, logger)
                 assert result is False
 
     finally:
@@ -114,7 +130,7 @@ def test_check_ram_available_with_error_dialog_zero_estimate():
     mpc.scanCoordinates.clear_regions()
 
     # Should pass since 0 bytes required
-    result = check_ram_available_with_error_dialog(mpc, logger, performance_mode=False)
+    result = check_ram_available_with_error_dialog(mpc, logger)
     assert result is True
 
 
@@ -151,16 +167,12 @@ def test_check_ram_available_with_error_dialog_factor_of_safety():
         with patch("psutil.virtual_memory", return_value=mock_vmem):
             with patch("control.widgets.error_dialog"):
                 # With default factor_of_safety=1.15, should fail (needs 15% more)
-                result = check_ram_available_with_error_dialog(
-                    mpc, logger, factor_of_safety=1.15, performance_mode=False
-                )
+                result = check_ram_available_with_error_dialog(mpc, logger, factor_of_safety=1.15)
                 assert result is False
 
                 # With factor_of_safety=1.0, should pass (exact match)
                 mock_vmem.available = base_estimate
-                result = check_ram_available_with_error_dialog(
-                    mpc, logger, factor_of_safety=1.0, performance_mode=False
-                )
+                result = check_ram_available_with_error_dialog(mpc, logger, factor_of_safety=1.0)
                 assert result is True
 
     finally:
