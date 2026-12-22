@@ -257,6 +257,8 @@ class _FakeModbus:
         self.homes = True
         self.edge_counter = 63
         self._rebase_pending = False
+        self.applies_set_zero = True  # False: a drive that acknowledges SET_ZERO and keeps its counter
+        self.holding = {}  # holding registers as last written; unwritten ones read 0
 
     def connect(self, port=None, baudrate=None):
         self.connected = True
@@ -273,10 +275,10 @@ class _FakeModbus:
             return self.microstep_raw
         if address == REG_RUN_MODE:
             return self._run_mode or 0
-        return 0
+        return self.holding.get(address, 0)
 
     def read_register_32bit(self, slave_id, address, signed=False):
-        return 0
+        return self.holding.get(address, 0)
 
     def read_input_register_32bit(self, slave_id, address, signed=False):
         return self._position if address == REG_CURRENT_POSITION else 0
@@ -309,14 +311,18 @@ class _FakeModbus:
 
     def write_register(self, slave_id, address, value):
         self.writes.append((address, value))
+        self.holding[address] = value
         if address == REG_RUN_MODE:
             self._run_mode = value
+        if address == REG_SET_ZERO and value == SET_ZERO_MAGIC and self.applies_set_zero:
+            self._position = 0
         if address == REG_CONTROL_WORD and value == CW_TRIGGER_ABSOLUTE:
             self._running_reads = 1
             self._rebase_pending = self._run_mode == MODE_HOMING and self.homes
 
     def write_register_32bit(self, slave_id, address, value, signed=False):
         self.writes.append((address, value))
+        self.holding[address] = value
         if address == REG_TARGET_POSITION:
             self._position = value
 
@@ -1318,6 +1324,7 @@ def test_homing_unfinished_while_the_drive_is_still_in_homing_mode(monkeypatch):
 def test_homing_unfinished_after_a_homing_that_failed(monkeypatch):
     _deterministic_clock(monkeypatch)
     controller, fake = _make_real_controller(monkeypatch)
+    controller.home()
     assert controller.homing_unfinished is False
     fake.status_script = [STATUS_BIT_RUNNING]  # never finishes
     with pytest.raises(TimeoutError):
@@ -1391,4 +1398,43 @@ def test_home_raises_when_the_return_leg_runs_away(monkeypatch):
     with pytest.raises(RuntimeError, match="found no sensor within one revolution"):
         controller.home()
     assert (REG_SET_ZERO, SET_ZERO_MAGIC) not in fake.writes
+    controller.close()
+
+
+def test_home_fails_when_the_drive_keeps_its_counter_after_set_zero(monkeypatch):
+    # SET_ZERO is acknowledged before it is applied. A drive that acknowledges and keeps its counter
+    # (63 at a method-21 stop) would have every slot 63 pulses off: the homing must fail, block
+    # slot moves, and leave the drive marked for a --skip-init restart.
+    controller, fake = _make_real_controller(monkeypatch)
+    fake.applies_set_zero = False
+    with pytest.raises(RuntimeError, match="after SET_ZERO"):
+        controller.home()
+    assert controller.homing_unfinished is True
+    with pytest.raises(RuntimeError, match="Reset Objective Turret"):
+        controller.move_to_objective("10x")
+    fake.applies_set_zero = True
+    controller.home()
+    assert controller.homing_unfinished is False
+    controller.close()
+
+
+def test_a_rewritten_homing_setup_counts_as_an_unfinished_homing(monkeypatch):
+    # The counter a restart would trust was planted by a homing under the drive's OLD setup. A
+    # connection that rewrites the method / polarity / zero return (an inversion flag changed in
+    # the .ini, a drive from another machine) must make a --skip-init start home.
+    fake = _FakeModbus()
+    controller, _ = _make_real_controller(monkeypatch, fake=fake)  # blank drive: every row is written
+    assert controller.homing_unfinished is True
+    controller.home()
+    assert controller.homing_unfinished is False
+    controller.close()
+
+    # Same drive, same .ini: nothing to rewrite, the counter is trusted.
+    controller, _ = _make_real_controller(monkeypatch, fake=fake)
+    assert controller.homing_unfinished is False
+    controller.close()
+
+    # Same drive, the direction flag flipped: the method row is rewritten, so it homes.
+    controller, _ = _make_real_controller(monkeypatch, fake=fake, direction_inverted=True)
+    assert controller.homing_unfinished is True
     controller.close()

@@ -209,6 +209,8 @@ HOMING_APPROACH_STANDOFF_PULSES = 1000
 # stopped off it) must end ON it: the slot-move tolerance (POSITION_TOLERANCE_PULSES) is wider
 # than what the turret's detent pulls in.
 HOMING_REFERENCE_TOLERANCE_PULSES = 2
+# How long the counter may take to read zero after an acknowledged SET_ZERO.
+SET_ZERO_CONFIRM_S = 0.5
 
 # Polling
 POLL_INTERVAL_S = 0.05
@@ -592,6 +594,9 @@ class ObjectiveTurret4PosController:
         # Set while a homing is under way and left set when it fails: the counter is then not the
         # turret's position, and slot moves are refused until a homing succeeds.
         self._homing_failed = False
+        # Set when this connection rewrote the drive's homing setup (method, polarity, zero
+        # return): the counter was planted under the old setup. Cleared by the next homing.
+        self._homing_setup_rewritten = False
         self._is_open = False
 
         port = find_port(serial_number)
@@ -720,12 +725,17 @@ class ObjectiveTurret4PosController:
                         )
             # The drive is on the switch reference: make that the counter's zero.
             self._write_holding(REG_SET_ZERO, SET_ZERO_MAGIC)
-            time.sleep(0.05)
+            try:
+                self._confirm_zeroed()
+            except Exception:
+                self._mark_homing_unfinished()
+                raise
         finally:
             self._deenergize()
         # Success: hold the turret at home with torque until the next move.
         self._hold_position_clamp()
         self._homing_failed = False
+        self._homing_setup_rewritten = False
         logger.info(
             "Homed by the drive in %.1f s (drive stopped at counter %d before SET_ZERO)",
             time.monotonic() - started,
@@ -755,6 +765,21 @@ class ObjectiveTurret4PosController:
                 "homing, or ran back from the switch (run mode / homing registers / zero return?)"
             )
         return edge_counter
+
+    def _confirm_zeroed(self) -> None:
+        """Read the counter back after SET_ZERO. The write is acknowledged before it is applied,
+        so an acknowledged write is not yet a zeroed counter: a drive that kept its counter (63
+        at a method-21 stop) would put every slot that far off, beyond what the detent absorbs."""
+        deadline = time.monotonic() + SET_ZERO_CONFIRM_S
+        while True:
+            time.sleep(0.05)
+            counter = self.current_position_pulses
+            if abs(counter) <= HOMING_REFERENCE_TOLERANCE_PULSES:
+                return
+            if time.monotonic() >= deadline:
+                raise RuntimeError(
+                    f"The turret drive's counter reads {counter} pulses after SET_ZERO, not 0: the zero was not set"
+                )
 
     def _mark_homing_unfinished(self) -> None:
         """Leave the drive in homing mode with the motor off, so that homing_unfinished says the
@@ -852,7 +877,13 @@ class ObjectiveTurret4PosController:
         --skip-init restart then trusts it. It is wrong (by about 60 pulses) only if that first
         pass started inside the switch window or within ~110 pulses before it; a normal start
         or Utils > Reset Objective Turret homes again. Homing every inverted machine on every
-        restart would close it, at several seconds per settings restart."""
+        restart would close it, at several seconds per settings restart.
+
+        Also true when this connection rewrote the drive's homing setup from the machine .ini
+        (an inversion flag changed, or the drive came from another setup): the counter was
+        planted by a homing under the old setup - mirrored, if the direction flag changed."""
+        if self._homing_setup_rewritten:
+            return True
         return self._modbus.read_register(self._slave_id, REG_RUN_MODE) == MODE_HOMING
 
     @property
@@ -972,6 +1003,7 @@ class ObjectiveTurret4PosController:
                 rewritten.append(label)
         if rewritten:
             changed = True
+            self._homing_setup_rewritten = True
             logger.warning(
                 "Turret drive homing setup rewritten from the machine .ini and persisted: %s "
                 "(OBJECTIVE_TURRET_DIRECTION_INVERTED / OBJECTIVE_TURRET_DI_INVERT decide the method and polarity)",
