@@ -814,7 +814,14 @@ class ObjectiveTurret4PosController:
     def _confirm_zeroed(self) -> None:
         """Read the counter back after SET_ZERO. The write is acknowledged before it is applied,
         so an acknowledged write is not yet a zeroed counter: a drive that kept its counter (63
-        at a method-21 stop) would put every slot that far off, beyond what the detent absorbs."""
+        at a method-21 stop) would put every slot that far off, beyond what the detent absorbs.
+
+        Enforced on method 19 only, where it was run on hardware (2026-12-22; that drive already
+        stops at counter 0, a whole revolution more after a wrapped search). On method 21 a
+        counter that does not read zero in time is logged and the homing goes on as it did
+        before this check existed: how long that drive takes to apply SET_ZERO has not been
+        measured, and a check that is too impatient would fail every homing on those machines.
+        Make it an error there once a non-inverted unit has shown the counter at zero in time."""
         deadline = time.monotonic() + SET_ZERO_CONFIRM_S
         while True:
             time.sleep(0.05)
@@ -822,9 +829,13 @@ class ObjectiveTurret4PosController:
             if abs(counter) <= HOMING_REFERENCE_TOLERANCE_PULSES:
                 return
             if time.monotonic() >= deadline:
-                raise RuntimeError(
-                    f"The turret drive's counter reads {counter} pulses after SET_ZERO, not 0: the zero was not set"
+                message = (
+                    f"The turret drive's counter reads {counter} pulses {SET_ZERO_CONFIRM_S} s after SET_ZERO, not 0"
                 )
+                if self._direction_inverted:
+                    raise RuntimeError(f"{message}: the zero was not set")
+                logger.warning("%s (not enforced on a non-inverted turret: homing continues)", message)
+                return
 
     def _mark_homing_unfinished(self) -> None:
         """Leave the drive in homing mode with the motor off, so that homing_unfinished says the

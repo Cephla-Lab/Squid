@@ -1493,20 +1493,37 @@ def test_home_raises_when_the_return_leg_runs_away(monkeypatch):
     controller.close()
 
 
-def test_home_fails_when_the_drive_keeps_its_counter_after_set_zero(monkeypatch):
+def test_home_fails_when_an_inverted_drive_keeps_its_counter_after_set_zero(monkeypatch):
     # SET_ZERO is acknowledged before it is applied. A drive that acknowledges and keeps its counter
-    # (63 at a method-21 stop) would have every slot 63 pulses off: the homing must fail, block
+    # (a whole revolution here, after a wrapped search) is not zeroed: the homing must fail, block
     # slot moves, and leave the drive marked for a --skip-init restart.
-    controller, fake = _make_real_controller(monkeypatch)
+    controller, fake = _make_real_controller(monkeypatch, direction_inverted=True)
+    fake.edge_counter = -otc.PULSES_PER_REV  # physical; on the re-base point, a revolution out
     fake.applies_set_zero = False
     with pytest.raises(RuntimeError, match="after SET_ZERO"):
         controller.home()
+    assert fake._run_mode == MODE_HOMING
     assert controller.homing_unfinished is True
     with pytest.raises(RuntimeError, match="Reset Objective Turret"):
         controller.move_to_objective("10x")
     fake.applies_set_zero = True
     controller.home()
     assert controller.homing_unfinished is False
+    controller.close()
+
+
+def test_a_non_inverted_drive_that_keeps_its_counter_after_set_zero_is_only_warned_about(monkeypatch, caplog):
+    # Method 21's SET_ZERO latency has not been measured on hardware: until it has, a counter that
+    # does not read zero in time must not fail every homing on those machines. It is logged, and
+    # the homing ends as it did before the readback existed.
+    controller, fake = _make_real_controller(monkeypatch, direction_inverted=False)
+    fake.applies_set_zero = False
+    with caplog.at_level("WARNING"):
+        controller.home()
+    assert any("after SET_ZERO" in record.getMessage() for record in caplog.records)
+    assert controller.homing_unfinished is False
+    assert fake.control_word_writes()[-3:] == [CW_STARTUP, CW_ENABLE, CW_RUN_ABSOLUTE]  # clamped at home
+    controller.move_to_objective("10x")
     controller.close()
 
 
