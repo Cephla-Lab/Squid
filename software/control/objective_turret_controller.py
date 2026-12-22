@@ -676,6 +676,8 @@ class ObjectiveTurret4PosController:
             self._current_objective = objective_name
             return
 
+        # An unknown name fails here, before Z moves or the selection clears: nothing has turned.
+        _resolve_position(objective_name, self._positions)
         captured_z = self._retract_z_if_possible()
         # Until the rotation ends the slot is unknown: a failed rotation must not leave the old
         # objective as current (selecting it again would return without moving).

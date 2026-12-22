@@ -544,6 +544,23 @@ def test_a_failed_rotation_leaves_z_retracted_and_no_objective_current(monkeypat
     controller.close()
 
 
+def test_an_unknown_objective_name_moves_nothing(monkeypatch):
+    # The name is resolved before Z retracts or the selection clears: the turret has not turned,
+    # so Z stays at the focus height and the current objective stays current.
+    monkeypatch.setattr(control._def, "HOMING_ENABLED_Z", True)
+    stage = FakeStage(z_mm=3.5)
+    controller, fake = _make_real_controller(monkeypatch, stage=stage)
+    controller.move_to_objective("10x")
+    stage.z_moves.clear()
+    fake.writes.clear()
+    with pytest.raises(KeyError):
+        controller.move_to_objective("no such objective")
+    assert stage.z_moves == []
+    assert fake.writes == []
+    assert controller.current_objective == "10x"
+    controller.close()
+
+
 @pytest.mark.parametrize("second", ["reset", "home", "move_to_objective"])
 def test_a_second_turret_operation_is_refused_while_one_runs(monkeypatch, second):
     # The GUI runs an objective change on a worker thread and stays live, so a reset can arrive
