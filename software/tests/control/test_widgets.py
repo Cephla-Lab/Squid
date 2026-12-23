@@ -3466,6 +3466,22 @@ def test_wellplate_configure_controller_from_ui_says_select_wells_only_for_a_sam
     fake.multipointController.set_xy_mode.assert_called_once_with(handed_on)
 
 
+@pytest.mark.parametrize("tab_mode", ["Select Wells", "Load Coordinates", "Manual", "Current Position"])
+def test_wellplate_configure_controller_from_ui_says_current_position_when_xy_is_unticked(tab_mode):
+    # XY unticked is a scan where the stage is, as one region named "current", whatever the mode box was left at.
+    # An acquisition.yaml at Select Wells without regions unticks XY and leaves the box at Select Wells: handed on
+    # as that, the run was saved as Zarr in the plate's folders and lost every image.
+    fake = _wellplate_ui_fake()
+    fake.checkbox_xy.isChecked.return_value = False
+    fake.combobox_xy_mode.currentText.return_value = tab_mode
+    fake.scanCoordinates.format = "96 well plate"
+
+    assert control.widgets.WellplateMultiPointWidget.configure_controller_from_ui(fake) is None
+
+    fake.set_coordinates_to_current_position.assert_called_once()
+    fake.multipointController.set_xy_mode.assert_called_once_with("Current Position")
+
+
 def _per_stack_widgets(qtbot, cls):
     """Real widgets on a parent kept in the namespace, with the mixin's methods bound (the _wellplate_dz_row
     pattern); cls picks the tab whose _z_row_shown rule applies."""
