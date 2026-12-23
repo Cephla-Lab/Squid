@@ -1878,6 +1878,11 @@ class MultiPointWorker:
                         f"Backpressure timeout - disk I/O cannot keep up. Stats: {self._backpressure.get_stats()}"
                     )
 
+        # Stop may have been pressed during either wait: the wait for the disk can take 30 s and does not look.
+        # No more light and no more image then; the caller sees the request when this returns.
+        if self.abort_requested_fn():
+            return
+
         # SOFTWARE mode lights the sample itself, from before the trigger until the frame has arrived. The light
         # goes on only here, after both waits above: the wait for the disk can take up to 30 s per image, and it
         # used to be spent with the sample lit. (An abort in the first wait also left the light on.)
