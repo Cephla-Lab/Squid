@@ -3381,6 +3381,18 @@ def test_flexible_a_list_file_with_a_name_twice_or_left_out_keeps_every_position
     assert _regions_added(fake) == ["edge", "R1", "R2", "core"]
 
 
+def test_flexible_a_list_file_keeps_its_names_as_they_are_written(monkeypatch, tmp_path):
+    # Numbers with one name left out were read as 1.0 and 7.0, which Start then refuses for the dot.
+    file = tmp_path / "list.csv"
+    file.write_text("x (mm),y (mm),z (mm),ID\n1.0,2.0,0.5,1\n3.0,4.0,0.5,\n5.0,6.0,0.5,007\n")
+    monkeypatch.setattr(control.widgets.QFileDialog, "getOpenFileName", lambda *args, **kwargs: (str(file), ""))
+    fake = _flexible_list_fake()
+
+    control.widgets.FlexibleMultiPointWidget.import_location_list(fake)
+
+    assert list(fake.location_ids) == ["1", "R1", "007"]
+
+
 def test_flexible_positions_from_a_yaml_keep_every_position_when_a_name_is_there_twice_or_left_out():
     fake = _flexible_list_fake()
     positions = [

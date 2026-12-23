@@ -8634,7 +8634,9 @@ class FlexibleMultiPointWidget(AcquisitionYAMLDropMixin, _ApplyChannelOffsetMixi
     def import_location_list(self):
         file_path, _ = QFileDialog.getOpenFileName(self, "Import Location List", "", "CSV Files (*.csv);;All Files (*)")
         if file_path:
-            location_list_df = pd.read_csv(file_path)
+            # The names as text, as they are written: read as numbers, 1 became 1.0 when one name was left out,
+            # and 007 became 7.
+            location_list_df = pd.read_csv(file_path, dtype={"ID": str})
             location_list_df_relevant = None
             try:
                 location_list_df_relevant = location_list_df[["x (mm)", "y (mm)", "z (mm)"]]
