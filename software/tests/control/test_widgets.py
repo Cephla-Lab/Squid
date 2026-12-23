@@ -3061,41 +3061,65 @@ def test_wellplate_configure_controller_from_ui_reports_a_failed_focus_fit():
     fake.multipointController.set_selected_configurations.assert_not_called()
 
 
-def _wellplate_ui_fake_at_select_wells(selected_wells, xy_checked=True):
-    """selected_wells is what ScanCoordinates.get_selected_wells() answers: the ticked wells, {} when none is
-    ticked, None for a sample without wells (a glass slide)."""
-    fake = _wellplate_ui_fake()
-    fake.checkbox_xy.isChecked.return_value = xy_checked
-    fake.combobox_xy_mode.currentText.return_value = "Select Wells"
-    fake.scanCoordinates.get_selected_wells.return_value = selected_wells
-    return fake
+def _wellplate_tab_at_start(selected_wells, xy_checked=True, xy_mode="Select Wells"):
+    """The wellplate tab as Start finds it: a folder and a channel chosen, nothing running. selected_wells is what
+    ScanCoordinates.get_selected_wells() answers: the ticked wells, {} when none is ticked, None for a sample
+    without wells (a glass slide)."""
+    tab = MagicMock()
+    tab.multipointController.acquisition_in_progress.return_value = False
+    tab.configure_controller_from_ui.return_value = None
+    tab.checkbox_xy.isChecked.return_value = xy_checked
+    tab.combobox_xy_mode.currentText.return_value = xy_mode
+    tab.scanCoordinates.get_selected_wells.return_value = selected_wells
+    return tab
 
 
-def test_wellplate_start_is_refused_at_select_wells_with_no_well_ticked():
-    fake = _wellplate_ui_fake_at_select_wells({})
+def test_wellplate_start_is_refused_at_select_wells_with_no_well_ticked(monkeypatch):
+    box = MagicMock()
+    monkeypatch.setattr(control.widgets, "QMessageBox", box)
+    tab = _wellplate_tab_at_start({})
 
-    problem = control.widgets.WellplateMultiPointWidget.configure_controller_from_ui(fake)
+    control.widgets.WellplateMultiPointWidget.toggle_acquisition(tab, True, ask_about_restart=False)
 
-    assert problem is not None and "well" in problem
+    assert "well" in box.warning.call_args.args[2]
+    tab.btn_startAcquisition.setChecked.assert_called_once_with(False)
     # Refused before anything is handed on: no setting of this start may stay on the controller.
-    assert fake.multipointController.method_calls == []
-    fake.scanCoordinates.sort_coordinates.assert_not_called()
+    tab.configure_controller_from_ui.assert_not_called()
+    tab.multipointController.start_new_experiment.assert_not_called()
+    tab.multipointController.run_acquisition.assert_not_called()
 
 
 @pytest.mark.parametrize(
-    "selected_wells, xy_checked",
+    "selected_wells, xy_checked, xy_mode",
     [
-        ({"B2": (10.0, 20.0)}, True),  # a well is ticked
-        (None, True),  # a glass slide has no wells to tick: it is scanned where the stage is
-        ({}, False),  # XY unticked is a run at the current position, whatever the wells are
+        ({"B2": (10.0, 20.0)}, True, "Select Wells"),  # a well is ticked
+        (None, True, "Select Wells"),  # a glass slide has no wells to tick: it is scanned where the stage is
+        ({}, False, "Select Wells"),  # XY unticked is a run at the current position, whatever the wells are
+        ({}, True, "Load Coordinates"),  # the wells are not what this mode scans
     ],
 )
-def test_wellplate_start_at_select_wells_goes_on_when_there_is_something_to_scan(selected_wells, xy_checked):
-    fake = _wellplate_ui_fake_at_select_wells(selected_wells, xy_checked)
+def test_wellplate_start_goes_on_when_there_is_something_to_scan(monkeypatch, selected_wells, xy_checked, xy_mode):
+    box = MagicMock()
+    monkeypatch.setattr(control.widgets, "QMessageBox", box)
+    monkeypatch.setattr(control.widgets, "check_ram_available_with_error_dialog", lambda *args, **kwargs: True)
+    tab = _wellplate_tab_at_start(selected_wells, xy_checked, xy_mode)
+
+    control.widgets.WellplateMultiPointWidget.toggle_acquisition(tab, True, ask_about_restart=False)
+
+    box.warning.assert_not_called()
+    tab.multipointController.run_acquisition.assert_called_once()
+
+
+def test_the_settings_of_the_wellplate_tab_can_be_read_with_no_well_ticked():
+    # The fluidics tab's "Apply current settings" reads them through this function for rows that have their own
+    # coordinates: an empty selection of wells is no reason to refuse that.
+    fake = _wellplate_ui_fake()
+    fake.combobox_xy_mode.currentText.return_value = "Select Wells"
+    fake.scanCoordinates.get_selected_wells.return_value = {}
 
     assert control.widgets.WellplateMultiPointWidget.configure_controller_from_ui(fake) is None
 
-    fake.multipointController.set_xy_mode.assert_called_once_with("Select Wells")
+    fake.multipointController.set_selected_configurations.assert_called_once()  # read to the end
 
 
 def test_flexible_set_ui_acquisition_running_marks_the_widget_running():

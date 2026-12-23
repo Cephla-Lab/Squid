@@ -10571,16 +10571,6 @@ class WellplateMultiPointWidget(
         No dialogs, no start_new_experiment, no run - the Start button and the fluidics protocol's
         "Apply current settings" share this. Returns None, or a reason nothing further should happen.
         """
-        # Select Wells with no well ticked has nothing to scan, and can still hold the region of an earlier
-        # Current Position. A sample without wells (a glass slide) answers None here, not {}: it is scanned
-        # where the stage is.
-        if (
-            self.checkbox_xy.isChecked()
-            and self.combobox_xy_mode.currentText() == "Select Wells"
-            and self.scanCoordinates.get_selected_wells() == {}
-        ):
-            return "No well is selected. Select at least one well, or set XY to Current Position."
-
         # if XY is not checked, use current position
         if not self.checkbox_xy.isChecked():
             self.set_coordinates_to_current_position()
@@ -10649,6 +10639,21 @@ class WellplateMultiPointWidget(
 
             if self.multipointController.acquisition_in_progress():
                 self._log.warning("Acquisition in progress or aborting, cannot start another yet.")
+                self.btn_startAcquisition.setChecked(False)
+                return
+
+            # Select Wells with no well ticked has nothing to scan, and can still hold the region of an earlier
+            # Current Position. A sample without wells (a glass slide) answers None here, not {}: it is scanned
+            # where the stage is. Asked at Start and not in configure_controller_from_ui: the fluidics tab reads
+            # this tab's settings through that function for rows that have their own coordinates.
+            if (
+                self.checkbox_xy.isChecked()
+                and self.combobox_xy_mode.currentText() == "Select Wells"
+                and self.scanCoordinates.get_selected_wells() == {}
+            ):
+                QMessageBox.warning(
+                    self, "Warning", "No well is selected. Select at least one well, or set XY to Current Position."
+                )
                 self.btn_startAcquisition.setChecked(False)
                 return
 
