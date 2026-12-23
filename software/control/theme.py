@@ -869,9 +869,11 @@ _LAVENDER = _light_fill("#C2C2FF")
 
 # Classic status text sits on the palette's window colour, which is light (#f0f0f0) or, on a dark OS colour scheme,
 # dark (#1e1e1e). No colour reaches 4.5:1 on both, so neutral and info text come from the palette (Link follows the
-# system accent on Windows: 8.3:1 light, 10.8:1 dark here). No palette role is an orange, so warning text is one
-# orange set midway, about 3.8:1 on both; the old "orange" was 1.7:1 on the light window.
-_STATUS_WARN = "#c06000"
+# system accent on Windows: 8.3:1 light, 10.8:1 dark here). No palette role is an orange, so set_role picks the
+# warning orange by the widget's window colour: a dark orange on a light window (4.7:1; the old "orange" was 1.7:1)
+# and the old "orange" on a dark one (8.4:1).
+_STATUS_WARN_ON_LIGHT = "#a85400"
+_STATUS_WARN_ON_DARK = "#ffa500"
 
 # role (or "role:state") -> the literal stylesheet the call sites use today. Several roles may share a literal.
 CLASSIC_STYLES = {
@@ -898,7 +900,7 @@ CLASSIC_STYLES = {
     "status-idle": "color: gray;",
     "status-neutral": "color: palette(window-text);",
     "status-info": "color: palette(link);",
-    "status-warn": f"color: {_STATUS_WARN};",
+    "status-warn": f"color: {_STATUS_WARN_ON_LIGHT};",
     "mono-note": "font-family: monospace; color: gray;",
     "alert-badge": (
         "background-color: #FFB0B0; color: #000000; border: 1px solid #A00; padding: 2px 6px; font-weight: bold;"
@@ -911,6 +913,16 @@ CLASSIC_STYLES = {
     # Format template: {cls} is the widget's class name (drag-and-drop highlight, see set_drop_target_feedback).
     "drop-target": " {cls} {{ border: 3px dashed #4a90d9; }}",
 }
+
+# Classic roles whose literal above is unreadable on a dark window (a dark OS colour scheme) -> the literal used
+# there. Picked when the role is set; a widget keeps it until its role is set again.
+CLASSIC_DARK_WINDOW_STYLES = {
+    "status-warn": f"color: {_STATUS_WARN_ON_DARK};",
+}
+
+
+def _on_dark_window(widget: QWidget) -> bool:
+    return widget.palette().color(QPalette.Window).lightness() < 128
 
 
 # Multipoint XY/Z/Time group frames. The literals are today's, moved verbatim from the multipoint widgets.
@@ -1068,6 +1080,8 @@ def set_role(widget: QWidget, role: str, **states: bool) -> None:
     """
     literal = classic_style(role, **states)
     if manager().is_classic():
+        if role in CLASSIC_DARK_WINDOW_STYLES and _on_dark_window(widget):
+            literal = CLASSIC_DARK_WINDOW_STYLES[role]
         widget.setStyleSheet(literal)
         return
     # A state given on an earlier call but not this one is switched off rather than left stale.
