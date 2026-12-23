@@ -8334,18 +8334,28 @@ class FlexibleMultiPointWidget(AcquisitionYAMLDropMixin, _ApplyChannelOffsetMixi
                 print("Duplicate values not added based on x and y.")
                 # to-do: update z coordinate
 
+    def _free_region_name(self, wanted=None) -> str:
+        """The name for a new row of the list: wanted, when it is given and no row has it yet, whatever the
+        capitals; else R<n>, with the first free n from the number of rows on (R<number of rows> is still in use
+        after an earlier region was removed: R0 removed, R1 R2 left).
+
+        Two rows with one name would be one region: the scan keeps its regions by name, and the second position
+        replaced the first, which was then not imaged."""
+        taken = {str(name).casefold() for name in self.location_ids}
+        if wanted is not None and str(wanted).casefold() not in taken:
+            return str(wanted)
+        number = len(self.location_ids)
+        while f"r{number}" in taken:
+            number += 1
+        return f"R{number}"
+
     def add_location(self):
         # Get raw positions without rounding
         pos = self.stage.get_pos()
         x = pos.x_mm
         y = pos.y_mm
         z = pos.z_mm
-        # R<count of regions> is still in use after an earlier region was removed (R0 removed, R1 R2 left: R2)
-        taken = {str(name).casefold() for name in self.location_ids}
-        number = len(self.location_ids)
-        while f"r{number}" in taken:
-            number += 1
-        region_id = f"R{number}"
+        region_id = self._free_region_name()
 
         # Check for duplicates using rounded values for comparison
         if not np.any(np.all(self.location_list[:, :2] == [round(x, 3), round(y, 3)], axis=1)):
@@ -8521,7 +8531,10 @@ class FlexibleMultiPointWidget(AcquisitionYAMLDropMixin, _ApplyChannelOffsetMixi
         if column > 2:  # the name: refuse one that cannot be used, before anything of the region is touched
             cell = self.table_location_list.item(row, column)
             others = [str(name) for i, name in enumerate(self.location_ids) if i != row]
-            problem = utils.region_name_problem(cell.text(), others)
+            # Only a name that was typed: loading an acquisition.yaml fills the table cell by cell with the name
+            # the row already has, and a message would wait for a person who is not there when the run was started
+            # over the control server. Every name is checked at Start.
+            problem = None if cell.text() == str(region_id) else utils.region_name_problem(cell.text(), others)
             if problem:
                 self.table_location_list.blockSignals(True)
                 cell.setText(str(region_id))  # the old name back
@@ -8628,20 +8641,25 @@ class FlexibleMultiPointWidget(AcquisitionYAMLDropMixin, _ApplyChannelOffsetMixi
             except KeyError:
                 self._log.error("Improperly formatted location list being imported")
                 return
+            # None for a name that is not in the file: the row gets a free one below
             if "ID" in location_list_df.columns:
-                location_list_df_relevant["ID"] = location_list_df["ID"].astype(str)
+                names_in_file = [None if pd.isna(name) else str(name) for name in location_list_df["ID"]]
             else:
-                location_list_df_relevant["ID"] = "None"
+                names_in_file = [None] * len(location_list_df)
             self.clear_only_location_list()
 
             self.table_location_list.blockSignals(True)
             self.dropdown_location_list.blockSignals(True)
-            for index, row in location_list_df_relevant.iterrows():
+            for name_in_file, (index, row) in zip(names_in_file, location_list_df_relevant.iterrows()):
                 x = row["x (mm)"]
                 y = row["y (mm)"]
                 z = row["z (mm)"]
-                region_id = row["ID"]
                 if not np.any(np.all(self.location_list[:, :2] == [x, y], axis=1)):
+                    region_id = self._free_region_name(name_in_file)
+                    if name_in_file is not None and region_id != name_in_file:
+                        self._log.warning(
+                            f"The list has the name {name_in_file} more than once: this position is named {region_id}."
+                        )
                     location_str = (
                         "x:"
                         + str(round(x, 3))
@@ -8921,7 +8939,12 @@ class FlexibleMultiPointWidget(AcquisitionYAMLDropMixin, _ApplyChannelOffsetMixi
         self.clear_only_location_list()
 
         for pos in positions:
-            name = pos.get("name", f"R{len(self.location_ids)}")
+            name_in_file = pos.get("name")
+            name = self._free_region_name(name_in_file)
+            if name_in_file is not None and name != str(name_in_file):
+                self._log.warning(
+                    f"The file has the name {name_in_file} more than once: this position is named {name}."
+                )
             center = pos.get("center_mm", [0, 0, 0])
 
             if len(center) >= 3:
