@@ -254,17 +254,56 @@ def test_classic_status_warn_reads_on_light_and_dark_windows():
         assert theme.contrast_ratio(warn, window) >= 4.5, window
 
 
+def _set_app_window(qapp, base, colour):
+    palette = QPalette(base)
+    palette.setColor(QPalette.Window, QColor(colour))
+    qapp.setPalette(palette)
+
+
 def test_classic_status_warn_follows_the_window_colour(qapp):
     theme.install(qapp, "classic")
+    original = QPalette(qapp.palette())
     label = QLabel("Workflow paused - click Resume to continue")
-    for window, warn in CLASSIC_WINDOWS:
-        palette = QPalette(label.palette())
-        palette.setColor(QPalette.Window, QColor(window))
-        label.setPalette(palette)
-        theme.set_role(label, "status-warn")
-        assert label.styleSheet() == f"color: {warn};", window
+    try:
+        for window, warn in CLASSIC_WINDOWS:
+            _set_app_window(qapp, original, window)
+            theme.set_role(label, "status-warn")
+            assert label.styleSheet() == f"color: {warn};", window
+    finally:
+        qapp.setPalette(original)
     theme.set_role(label, "status-neutral")  # roles without a dark-window literal keep theirs
     assert label.styleSheet() == "color: palette(window-text);"
+
+
+def test_classic_palette_roles_are_restyled_when_the_palette_changes(qapp, qtbot):
+    # An OS colour-scheme switch changes the application palette while a status may be on screen; a widget with a
+    # stylesheet keeps the palette it was polished with, so the roles that depend on it are styled again.
+    theme.install(qapp, "classic")
+    original = QPalette(qapp.palette())
+    (light, light_warn), (dark, dark_warn) = CLASSIC_WINDOWS
+    warn, ok = QLabel("Workflow paused - click Resume to continue"), QLabel("Workflow completed successfully")
+    qtbot.add_widget(warn)
+    qtbot.add_widget(ok)
+    try:
+        _set_app_window(qapp, original, light)
+        theme.set_role(warn, "status-warn")
+        theme.set_role(ok, "status-ok")
+        assert warn.styleSheet() == f"color: {light_warn};"
+        _set_app_window(qapp, original, dark)
+        assert warn.styleSheet() == f"color: {dark_warn};"
+        _set_app_window(qapp, original, light)
+        assert warn.styleSheet() == f"color: {light_warn};"
+        assert ok.property("_classicPaletteRole") is None and ok.styleSheet() == "color: green;"
+        for role in ("status-neutral", "status-info"):  # palette(...) colours, re-resolved by the restyle
+            theme.set_role(ok, role)
+            assert ok.property("_classicPaletteRole") == role
+        # No longer palette-dependent: a later change leaves it alone.
+        theme.set_role(warn, "status-ok")
+        assert warn.property("_classicPaletteRole") is None
+        _set_app_window(qapp, original, dark)
+        assert warn.styleSheet() == "color: green;"
+    finally:
+        qapp.setPalette(original)
 
 
 def test_classic_status_neutral_and_info_follow_the_palette(qapp):

@@ -734,12 +734,15 @@ class ThemeManager(QObject):
         self._default_palette = QPalette(app.palette())
         self._current = "classic"
         self._skinned_applied = False
-        # The platform reloads its per-class palettes when the OS colour scheme changes; redo the indicator fix then.
+        # The platform reloads its per-class palettes when the OS colour scheme changes; redo the indicator fix then,
+        # and restyle the Classic widgets whose colours depend on the palette.
         app.installEventFilter(self)
 
     def eventFilter(self, obj, event) -> bool:
         if obj is self._app and event.type() == QEvent.ApplicationPaletteChange:
             _match_indicator_palettes(self._app)
+            if self._current == "classic":
+                _restyle_palette_roles()
         return False
 
     @property
@@ -870,8 +873,8 @@ _LAVENDER = _light_fill("#C2C2FF")
 # Classic status text sits on the palette's window colour, which is light (#f0f0f0) or, on a dark OS colour scheme,
 # dark (#1e1e1e). No colour reaches 4.5:1 on both, so neutral and info text come from the palette (Link follows the
 # system accent on Windows: 8.3:1 light, 10.8:1 dark here). No palette role is an orange, so set_role picks the
-# warning orange by the widget's window colour: a dark orange on a light window (4.7:1; the old "orange" was 1.7:1)
-# and the old "orange" on a dark one (8.4:1).
+# warning orange by the application's window colour: a dark orange on a light window (4.7:1; the old "orange" was
+# 1.7:1) and the old "orange" on a dark one (8.4:1).
 _STATUS_WARN_ON_LIGHT = "#a85400"
 _STATUS_WARN_ON_DARK = "#ffa500"
 
@@ -915,14 +918,39 @@ CLASSIC_STYLES = {
 }
 
 # Classic roles whose literal above is unreadable on a dark window (a dark OS colour scheme) -> the literal used
-# there. Picked when the role is set; a widget keeps it until its role is set again.
+# there. Picked from the application palette when the role is set.
 CLASSIC_DARK_WINDOW_STYLES = {
     "status-warn": f"color: {_STATUS_WARN_ON_DARK};",
 }
 
+# A widget with a stylesheet keeps the palette it was polished with: an OS colour-scheme switch neither reaches it
+# nor re-resolves its palette(...) colours. Classic widgets whose role depends on the palette (a palette(...) colour
+# or a dark-window literal; none of them has states) carry the role in this property and are restyled when the
+# application palette changes.
+_PALETTE_ROLE_PROPERTY = "_classicPaletteRole"
+
+
+def _depends_on_palette(role: str) -> bool:
+    return role in CLASSIC_DARK_WINDOW_STYLES or "palette(" in CLASSIC_STYLES[role]
+
 
 def _on_dark_window(widget: QWidget) -> bool:
-    return widget.palette().color(QPalette.Window).lightness() < 128
+    # The application palette rather than the widget's own, which a stylesheet freezes.
+    return QApplication.palette(widget).color(QPalette.Window).lightness() < 128
+
+
+def _classic_literal(widget: QWidget, role: str, **states: bool) -> str:
+    """The Classic literal for ``role`` on ``widget``: its dark-window one when the window is dark."""
+    if role in CLASSIC_DARK_WINDOW_STYLES and _on_dark_window(widget):
+        return CLASSIC_DARK_WINDOW_STYLES[role]
+    return classic_style(role, **states)
+
+
+def _restyle_palette_roles() -> None:
+    for widget in QApplication.allWidgets():
+        role = widget.property(_PALETTE_ROLE_PROPERTY)
+        if role:
+            widget.setStyleSheet(_classic_literal(widget, role))
 
 
 # Multipoint XY/Z/Time group frames. The literals are today's, moved verbatim from the multipoint widgets.
@@ -1078,11 +1106,13 @@ def set_role(widget: QWidget, role: str, **states: bool) -> None:
 
     States are independent dynamic properties, so others set elsewhere (``dropTarget``) are left alone.
     """
-    literal = classic_style(role, **states)
+    classic_style(role, **states)  # an unknown role raises KeyError in either theme
     if manager().is_classic():
-        if role in CLASSIC_DARK_WINDOW_STYLES and _on_dark_window(widget):
-            literal = CLASSIC_DARK_WINDOW_STYLES[role]
-        widget.setStyleSheet(literal)
+        if _depends_on_palette(role):
+            widget.setProperty(_PALETTE_ROLE_PROPERTY, role)
+        elif widget.property(_PALETTE_ROLE_PROPERTY):
+            widget.setProperty(_PALETTE_ROLE_PROPERTY, None)
+        widget.setStyleSheet(_classic_literal(widget, role, **states))
         return
     # A state given on an earlier call but not this one is switched off rather than left stale.
     for name in widget.property("_roleStates") or []:
