@@ -281,6 +281,7 @@ if ($GalaxyDll) {
     $GalaxyInstaller = Join-Path $GalaxyDir "Galaxy_Windows_EN_32bits-64bits_$GalaxySdkVersion.exe"
     $GalaxyLog = Join-Path $GalaxyDir "install.log"
     $GalaxyVerified = $false
+    $GalaxyInstalled = $false
     # The rest of the setup does not need the SDK, so an error anywhere in this step (a temp folder that cannot be
     # written, an installer that antivirus locks or removes before it is hashed) only warns: the desktop shortcut and
     # the closing instructions still follow.
@@ -304,6 +305,8 @@ if ($GalaxyDll) {
                 }
                 Write-Warning "Installing the Daheng Galaxy camera SDK failed (exit code $GalaxyExitCode); see $GalaxyLog. To install it by hand, run $GalaxyInstaller."
             } else {
+                # From here on the SDK is installed, so running the installer again needs it uninstalled first.
+                $GalaxyInstalled = $true
                 if ($GalaxyExitCode -eq 3010) {
                     Write-Host "The Galaxy SDK installer finished (exit code 3010): restart the computer to finish installing it."
                 } else {
@@ -317,7 +320,7 @@ if ($GalaxyDll) {
                     Write-Host "Installed the Daheng Galaxy camera SDK ($GalaxyDll)."
                     Remove-Item -LiteralPath $GalaxyDir -Recurse -Force -ErrorAction SilentlyContinue
                 } else {
-                    Write-Warning "The Daheng Galaxy camera SDK installer finished, but Python cannot load GxIAPI.dll; see $GalaxyLog. Restart the computer and try Squid; if it still fails, run $GalaxyInstaller."
+                    Write-Warning "The Daheng Galaxy camera SDK installer finished, but Python cannot load GxIAPI.dll; see $GalaxyLog. Restart the computer and try Squid; if it still fails, uninstall the Galaxy SDK in Settings > Apps, then run $GalaxyInstaller."
                 }
                 Write-Host "Installing its driver restarts the USB cameras. If a Daheng camera is not found, plug it into a USB 3 port"
                 Write-Host "(blue, or marked SS) and check that GalaxyView sees it. Start Squid from a new PowerShell window or the desktop"
@@ -327,7 +330,9 @@ if ($GalaxyDll) {
     } catch {
         # Keep $GalaxyDir: a verified installer in it can be run by hand.
         Write-Warning "Installing the Daheng Galaxy camera SDK stopped: $($_.Exception.Message)"
-        if ($GalaxyVerified -and (Test-Path -LiteralPath $GalaxyInstaller)) {
+        if ($GalaxyInstalled) {
+            Write-Warning "The installer itself finished. Restart the computer and try Squid; if it still fails, uninstall the Galaxy SDK in Settings > Apps, then run $GalaxyInstaller."
+        } elseif ($GalaxyVerified -and (Test-Path -LiteralPath $GalaxyInstaller)) {
             Write-Warning "To install it by hand, run $GalaxyInstaller, then restart the computer."
         } else {
             Write-Warning "Install it by hand from $GalaxySdkManualUrl, then restart the computer."
