@@ -14,13 +14,18 @@ Both read the same store, so the two views share one pixel grid and switching be
 """
 
 import math
+import threading
+import weakref
+from collections import deque
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Deque, Dict, List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
 
 BLOCK = 256
+# Blocks get their memory in pieces of about this size: 64 blocks of 16-bit pixels each.
+SLAB_BYTES = 8 * 1024 * 1024
 # Level 11 is 2048 times coarser than level 0: a canvas a metre across at 0.5 um per pixel still gets a top level
 # of about a thousand pixels.
 NUM_LEVELS = 12
@@ -56,6 +61,131 @@ def _halve(src: np.ndarray) -> np.ndarray:
     if np.issubdtype(src.dtype, np.integer):
         mean = np.rint(mean)
     return mean.astype(src.dtype)
+
+
+class _Slab:
+    """One allocation that holds the pixels of many blocks."""
+
+    __slots__ = ("data", "unused", "free", "live")
+
+    def __init__(self, count: int, block_shape: Tuple[int, ...], dtype):
+        self.data = np.zeros((count,) + block_shape, dtype)
+        self.unused = 0  # slots from here on have never been handed out, so they are still zero
+        self.free: List[int] = []  # slots handed out before and given back
+        self.live = 0  # slots handed out now
+
+
+class _Claim(weakref.ref):
+    """Gives a block's slot back to the pool when the block's array ends.
+
+    A block is the array ``slab.data[index]``, and holding that array is what keeps the slot: whoever reads or
+    writes a block holds the array while doing it. A slice of the array does not keep the slot, so neither
+    leaves this module: the readers copy the pixels out.
+
+    The end of the array is used, and not a ``__del__`` of some object around it, because the garbage
+    collector runs ``__del__`` on everything in a cycle before it knows whether something in the cycle was kept
+    after all, and a snapshot kept that way would read slots already given to other blocks. An array is not
+    tracked by the collector, so it ends when nothing refers to it and only then.
+    """
+
+    __slots__ = ("pool", "slab", "index")
+
+
+# The claims on the slots in use, by id(). Kept here and not by the pools: what this refers to is never garbage,
+# so the collector cannot take a pool or a slab apart while a block of theirs is still to end.
+_claims: Dict[int, _Claim] = {}
+
+
+def _slot_freed(claim: _Claim, _claims: Dict[int, _Claim] = _claims) -> None:
+    _claims.pop(id(claim), None)
+    claim.pool._give_back(claim.slab, claim.index)
+
+
+class _BlockPool:
+    """Where one store's blocks get their memory: slots cut from slabs of about ``SLAB_BYTES``.
+
+    A block of its own from the heap costs more and more as a scan goes on. On Windows, allocating and freeing
+    128 KiB pieces took 15 us at the start of a 1,400-position scan and over 200 us at its end, once the
+    copies made for snapshots had left thousands of free pieces just too small for a block. A slab is large
+    enough for the system to map it separately, and handing out a slot is a list operation.
+
+    ``take`` is called by the store's thread. A block can be dropped on any thread (the view lets go of a
+    snapshot on the GUI thread, a save on its worker), and by the garbage collector in the middle of anything,
+    ``take`` included. So dropping a block only puts its slot on a queue; the slots are put back in their slabs
+    by whoever gets the lock without waiting.
+    """
+
+    def __init__(self, block_shape: Tuple[int, ...], dtype):
+        self._block_shape = block_shape
+        self._dtype = dtype
+        block_bytes = int(np.prod(block_shape, dtype=np.int64)) * dtype.itemsize
+        self._per_slab = max(1, SLAB_BYTES // max(1, block_bytes))
+        self._lock = threading.Lock()
+        self._returned: Deque[Tuple[_Slab, int]] = deque()
+        # The slabs with a slot to hand out, as the keys of a dict: the newest is used first. A slab with all
+        # its slots handed out is in no list. Its blocks keep it alive.
+        self._roomy: Dict[_Slab, None] = {}
+
+    def take(self, zeroed: bool) -> np.ndarray:
+        """A block no one else has. ``zeroed``: all zero; otherwise whatever its slot held last."""
+        try:
+            with self._lock:
+                self._put_back()
+                if self._roomy:
+                    slab = next(reversed(self._roomy))
+                else:
+                    slab = _Slab(self._per_slab, self._block_shape, self._dtype)
+                    self._roomy[slab] = None
+                used_before = bool(slab.free)
+                index = slab.free[-1] if used_before else slab.unused
+                block = slab.data[index]
+                claim = _Claim(block, _slot_freed)
+                claim.pool, claim.slab, claim.index = self, slab, index
+                _claims[id(claim)] = claim
+                # Up to here a failure (no memory for a slab, say) leaves the slab as it was. The rest cannot fail.
+                if used_before:
+                    slab.free.pop()
+                else:
+                    slab.unused += 1
+                slab.live += 1
+                if not slab.free and slab.unused == self._per_slab:
+                    del self._roomy[slab]
+        finally:
+            if self._returned:
+                self._settle()
+        if zeroed and used_before:
+            block.fill(0)
+        return block
+
+    def _give_back(self, slab: _Slab, index: int) -> None:
+        self._returned.append((slab, index))
+        self._settle()
+
+    def _settle(self) -> None:
+        # Never waits for the lock: this also runs when the garbage collector drops a block on a thread that
+        # holds it. Whoever holds the lock looks at the queue again after letting go, so nothing is left on it.
+        while self._returned:
+            if not self._lock.acquire(blocking=False):
+                return
+            try:
+                self._put_back()
+            finally:
+                self._lock.release()
+
+    def _put_back(self) -> None:
+        """Called with the lock held."""
+        while True:
+            try:
+                slab, index = self._returned.popleft()
+            except IndexError:
+                return
+            slab.live -= 1
+            if slab.live:
+                slab.free.append(index)
+                self._roomy[slab] = None
+            else:
+                # Nothing in the slab is in use: its memory goes back to the system.
+                self._roomy.pop(slab, None)
 
 
 def _read_blocks(blocks: Dict[Tuple[int, int], np.ndarray], block: int, dtype, trailing, rect: Rect) -> np.ndarray:
@@ -107,16 +237,24 @@ class TileStore:
         self._levels: List[Dict[Tuple[int, int], np.ndarray]] = [{} for _ in range(self.num_levels)]
         # Blocks no snapshot holds. Any other block is copied before it is written.
         self._owned: List[set] = [set() for _ in range(self.num_levels)]
+        self._pool = self._new_pool()
         self.bounds: Optional[Rect] = None  # level-0 rectangle around everything written
+
+    def _new_pool(self) -> _BlockPool:
+        return _BlockPool((self.block, self.block) + self.trailing_shape, self.dtype)
 
     @property
     def nbytes(self) -> int:
+        """The pixels of the blocks in the store. The memory taken is this rounded up to whole slabs, plus the
+        slots of slabs that are partly in use and the blocks that only snapshots still hold."""
         per_block = self.block * self.block * int(np.prod(self.trailing_shape, dtype=np.int64)) * self.dtype.itemsize
         return per_block * sum(len(level) for level in self._levels)
 
     def clear(self) -> None:
         self._levels = [{} for _ in range(self.num_levels)]
         self._owned = [set() for _ in range(self.num_levels)]
+        # A new pool: the old one goes, with its slabs, when the last snapshot of what was here does.
+        self._pool = self._new_pool()
         self.bounds = None
 
     def read(self, level: int, r0: int, r1: int, c0: int, c1: int) -> np.ndarray:
@@ -136,8 +274,8 @@ class TileStore:
         h, w = tile.shape[:2]
         if h == 0 or w == 0:
             return None
-        if tile.dtype != self.dtype:
-            tile = tile.astype(self.dtype)
+        # A plain array of the store's type. (A subclass could keep hold of the block it is combined into.)
+        tile = np.asarray(tile, dtype=self.dtype)
         r0, r1, c0, c1 = int(row), int(row) + h, int(col), int(col) + w
         rect = (r0, r1, c0, c1)
         self._write_level(0, r0, c0, tile, combine)
@@ -163,10 +301,13 @@ class TileStore:
                 key = (br, bc)
                 target = blocks.get(key)
                 if target is None:
-                    target = blocks[key] = np.zeros((block, block) + self.trailing_shape, self.dtype)
+                    target = blocks[key] = self._pool.take(zeroed=True)
                     owned.add(key)
                 elif key not in owned:
-                    target = blocks[key] = target.copy()
+                    shared = target
+                    target = self._pool.take(zeroed=False)
+                    target[...] = shared
+                    blocks[key] = target
                     owned.add(key)
                 ya, yb = max(r0, br * block), min(r1, (br + 1) * block)
                 xa, xb = max(c0, bc * block), min(c1, (bc + 1) * block)

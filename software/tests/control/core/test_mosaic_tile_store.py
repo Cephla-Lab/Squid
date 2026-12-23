@@ -1,8 +1,12 @@
+import gc
+import queue
 import threading
+import weakref
 
 import numpy as np
 import pytest
 
+from control.core import mosaic_tile_store
 from control.core.mosaic_tile_store import (
     BLOCK,
     TOP_LEVEL_MAX_PX,
@@ -156,6 +160,247 @@ class TestTileStore:
             store.write(0, 0, np.full((600, 600), value, np.uint16))
         thread.join()
         assert all(values == [111] for values in seen)
+
+
+def _claims(*holders):
+    """The claims on the slots of the blocks of these stores and snapshots."""
+    by_block = {id(claim()): claim for claim in list(mosaic_tile_store._claims.values()) if claim() is not None}
+    return [by_block[id(block)] for holder in holders for level in holder._levels for block in level.values()]
+
+
+def _slabs(*holders):
+    """The distinct slabs behind the blocks of these stores and snapshots."""
+    return list({id(claim.slab): claim.slab for claim in _claims(*holders)}.values())
+
+
+class TestBlockMemory:
+    """A block's pixels are a slot of a slab shared with other blocks. A slot is used again once nothing holds
+    its block, and never before."""
+
+    def test_a_new_block_in_a_used_slot_starts_empty(self):
+        store = TileStore(np.uint16, num_levels=1)
+        store.write(0, 0, np.full((BLOCK, BLOCK), 7, np.uint16))
+        snapshot = store.snapshot()
+        store.write(0, 0, np.full((BLOCK, BLOCK), 8, np.uint16))  # a copy, in a second slot
+        (first,) = _claims(snapshot)
+        slab, index = first.slab, first.index
+        del first, snapshot  # nothing reads the 7s any more
+
+        store.write(BLOCK * 5 + 10, 10, np.full((4, 4), 9, np.uint16))
+        new = [claim for claim in _claims(store) if claim() is store._levels[0][(5, 0)]][0]
+        assert new.slab is slab and new.index == index
+        assert store.read(0, BLOCK * 5, BLOCK * 6, 0, BLOCK).sum() == 9 * 16
+
+    def test_a_snapshot_keeps_its_pixels_while_slots_are_used_again(self):
+        store = TileStore(np.uint16, num_levels=2)
+        store.write(0, 0, np.full((600, 600), 1, np.uint16))
+        kept = store.snapshot()
+        passing = None
+        for value in range(2, 40):
+            store.write(0, 0, np.full((600, 600), value, np.uint16))
+            passing = store.snapshot()  # the one before goes, and its blocks' slots with it
+            assert np.all(kept.read(0, 0, 600, 0, 600) == 1) and np.all(kept.read(1, 0, 300, 0, 300) == 1)
+            assert np.all(passing.read(0, 0, 600, 0, 600) == value)
+        # 38 rewrites of 13 blocks fit in the 64 slots of one slab only because slots were used again.
+        assert len(_slabs(store, kept, passing)) == 1
+
+    def test_what_was_read_does_not_change_afterwards(self):
+        store = TileStore(np.uint16, num_levels=1)
+        store.write(0, 0, np.full((BLOCK, BLOCK), 5, np.uint16))
+        snapshot = store.snapshot()
+        got = snapshot.read(0, 0, BLOCK, 0, BLOCK)
+        store.write(0, 0, np.full((BLOCK, BLOCK), 6, np.uint16))
+        del snapshot
+        store.write(BLOCK, 0, np.full((BLOCK, BLOCK), 7, np.uint16))  # takes the slot the 5s were in
+        assert np.all(got == 5)
+        got[...] = 0
+        assert np.all(store.read(0, 0, BLOCK, 0, BLOCK) == 6)
+
+    def test_memory_goes_back_when_nothing_holds_its_blocks(self, monkeypatch):
+        monkeypatch.setattr(mosaic_tile_store, "SLAB_BYTES", 4 * BLOCK * BLOCK)  # four 8-bit blocks to a slab
+        store = TileStore(np.uint8, num_levels=1)
+        store.write(0, 0, np.ones((BLOCK * 4, BLOCK * 4), np.uint8))
+        first = store.snapshot()
+        old = [weakref.ref(slab.data) for slab in _slabs(first)]
+        assert len(old) == 4
+        store.write(0, 0, np.full((BLOCK * 4, BLOCK * 4), 2, np.uint8))  # every block copied, into four more slabs
+        assert len(_slabs(store, first)) == 8
+        assert all(ref() is not None for ref in old)
+        del first
+        assert all(ref() is None for ref in old)
+        assert np.all(store.read(0, 0, BLOCK * 4, 0, BLOCK * 4) == 2)
+
+    def test_clear_keeps_what_a_snapshot_reads_and_no_more(self):
+        store = TileStore(np.uint8, num_levels=1)
+        store.write(0, 0, np.ones((10, 10), np.uint8))
+        snapshot = store.snapshot()
+        (slab,) = _slabs(store)
+        memory = weakref.ref(slab.data)
+        del slab
+        store.clear()
+        store.write(0, 0, np.full((10, 10), 2, np.uint8))
+        assert snapshot.read(0, 0, 10, 0, 10).min() == 1
+        del snapshot
+        assert memory() is None
+        assert store.read(0, 0, 10, 0, 10).min() == 2
+
+    def test_a_copied_block_keeps_the_pixels_that_are_not_written(self):
+        store = TileStore(np.uint16, num_levels=1)
+        store.write(0, 0, np.full((BLOCK, BLOCK), 5, np.uint16))
+        first = store.snapshot()
+        store.write(0, 0, np.full((BLOCK, BLOCK), 6, np.uint16))
+        second = store.snapshot()
+        del first  # leaves a used slot, full of 5s, for the next copy
+        store.write(10, 20, np.full((4, 4), 9, np.uint16))
+        expected = np.full((BLOCK, BLOCK), 6, np.uint16)
+        expected[10:14, 20:24] = 9
+        np.testing.assert_array_equal(store.read(0, 0, BLOCK, 0, BLOCK), expected)
+
+        third = store.snapshot()
+        del second  # and one full of 6s
+        store.write(12, 22, np.full((4, 4), 7, np.uint16), combine="max")
+        after_max = expected.copy()
+        after_max[12:16, 22:26] = np.maximum(expected[12:16, 22:26], 7)
+        np.testing.assert_array_equal(store.read(0, 0, BLOCK, 0, BLOCK), after_max)
+        np.testing.assert_array_equal(third.read(0, 0, BLOCK, 0, BLOCK), expected)
+
+    def test_a_snapshot_the_garbage_collector_gives_back_keeps_its_pixels(self):
+        # Something in a cycle with a snapshot can keep it while the cycle is collected.
+        rescued = []
+
+        class Holder:
+            def __init__(self, snapshot):
+                self.snapshot = snapshot
+                self.cycle = self
+
+            def __del__(self):
+                rescued.append(self.snapshot)
+
+        store = TileStore(np.uint16, num_levels=1)
+        store.write(0, 0, np.full((BLOCK, BLOCK), 7, np.uint16))
+        Holder(store.snapshot())
+        store.write(0, 0, np.full((BLOCK, BLOCK), 8, np.uint16))
+        gc.collect()
+        assert len(rescued) == 1
+        store.write(BLOCK, 0, np.full((BLOCK, BLOCK), 9, np.uint16))  # must not get the slot of the 7s
+        assert np.all(rescued[0].read(0, 0, BLOCK, 0, BLOCK) == 7)
+        rescued.clear()
+        assert sum(slab.live for slab in _slabs(store)) == 2
+
+    def test_a_block_dropped_while_another_is_taken_is_put_back_by_then(self, monkeypatch):
+        # The garbage collector can drop a snapshot on the thread that is taking a block, lock held.
+        store = TileStore(np.uint16, num_levels=1)
+        store.write(0, 0, np.full((BLOCK, BLOCK), 1, np.uint16))
+        doomed = [store.snapshot()]
+        store.write(0, 0, np.full((BLOCK, BLOCK), 2, np.uint16))  # only the snapshot holds the 1s now
+        pool = store._pool
+        put_back = pool._put_back
+        queued = []
+
+        def put_back_then_drop():
+            put_back()
+            if doomed:
+                doomed.clear()
+                queued.append(len(pool._returned))
+
+        monkeypatch.setattr(pool, "_put_back", put_back_then_drop)
+        store.write(BLOCK, 0, np.full((10, 10), 3, np.uint16))  # takes one block
+        assert queued == [1]  # it did not wait for the lock
+        assert not pool._returned
+        (slab,) = _slabs(store)
+        assert slab.live == 2 and len(slab.free) == 1
+
+    def test_a_block_dropped_while_others_are_put_back_is_put_back_too(self, monkeypatch):
+        store = TileStore(np.uint16, num_levels=1)
+        store.write(0, 0, np.full((BLOCK, BLOCK), 1, np.uint16))
+        first = [store.snapshot()]
+        store.write(0, 0, np.full((BLOCK, BLOCK), 2, np.uint16))
+        second = [store.snapshot()]
+        store.write(0, 0, np.full((BLOCK, BLOCK), 3, np.uint16))
+        pool = store._pool
+        put_back = pool._put_back
+        queued = []
+
+        def put_back_then_drop():
+            put_back()
+            if second:
+                second.clear()
+                queued.append(len(pool._returned))
+
+        monkeypatch.setattr(pool, "_put_back", put_back_then_drop)
+        first.clear()  # puts its block back, and during that the second snapshot goes
+        assert queued == [1]
+        assert not pool._returned
+        (slab,) = _slabs(store)
+        assert slab.live == 1 and len(slab.free) == 2
+
+    def test_no_memory_for_a_slab_leaves_the_store_as_it_was(self, monkeypatch):
+        monkeypatch.setattr(mosaic_tile_store, "SLAB_BYTES", 4 * BLOCK * BLOCK)  # four 8-bit blocks to a slab
+        store = TileStore(np.uint8, num_levels=1)
+        store.write(0, 0, np.ones((BLOCK, BLOCK * 2), np.uint8))
+        doomed = [store.snapshot()]
+        store.write(0, 0, np.full((BLOCK, BLOCK * 2), 2, np.uint8))  # the slab is full
+        pool = store._pool
+        (slab,) = _slabs(store)
+
+        def no_memory(*args):
+            doomed.clear()  # two blocks go while the lock is held
+            raise MemoryError
+
+        with monkeypatch.context() as patch:
+            patch.setattr(mosaic_tile_store, "_Slab", no_memory)
+            with pytest.raises(MemoryError):
+                store.write(BLOCK * 3, 0, np.full((10, 10), 3, np.uint8))
+        assert not pool._returned
+        assert slab.live == 2 and sorted(slab.free) == [0, 1]
+        assert store.bounds == (0, BLOCK, 0, BLOCK * 2) and store.nbytes == 2 * BLOCK * BLOCK
+
+        store.write(BLOCK * 3, 0, np.full((10, 10), 3, np.uint8))
+        assert _slabs(store) == [slab]
+        assert store.read(0, BLOCK * 3, BLOCK * 4, 0, BLOCK).sum() == 3 * 100
+        assert np.all(store.read(0, 0, BLOCK, 0, BLOCK * 2) == 2)
+
+    def test_snapshots_dropped_on_another_thread_while_the_store_writes(self, monkeypatch):
+        slabs_made = []
+
+        class TrackedSlab(mosaic_tile_store._Slab):
+            __slots__ = ()
+
+            def __init__(self, *args):
+                super().__init__(*args)
+                slabs_made.append(weakref.ref(self.data))
+
+        monkeypatch.setattr(mosaic_tile_store, "_Slab", TrackedSlab)
+        store = TileStore(np.uint16, num_levels=2)
+        handed = queue.Queue(maxsize=4)
+        wrong = []
+
+        def consumer():
+            while True:
+                item = handed.get(timeout=60)
+                if item is None:
+                    return
+                value, snapshot = item
+                for level, side in ((0, 600), (1, 300)):
+                    if np.unique(snapshot.read(level, 0, side, 0, side)).tolist() != [value]:
+                        wrong.append(value)
+                # The snapshot before this one goes here, on this thread.
+
+        thread = threading.Thread(target=consumer)
+        thread.start()
+        for value in range(1, 600):
+            store.write(0, 0, np.full((600, 600), value, np.uint16))
+            handed.put((value, store.snapshot()), timeout=60)
+        handed.put(None, timeout=60)
+        thread.join(timeout=60)
+        assert not thread.is_alive()
+        assert not wrong
+        assert np.all(store.read(0, 0, 600, 0, 600) == 599)
+        # Every slot given back was put back, and no slab is kept that nothing uses.
+        assert not store._pool._returned
+        assert sum(slab.live for slab in _slabs(store)) == store.nbytes // (BLOCK * BLOCK * 2)
+        assert len(slabs_made) < 20
+        assert sum(ref() is not None for ref in slabs_made) == len(_slabs(store)) <= 3
 
 
 def test_count_blocks_predicts_what_a_store_allocates():
