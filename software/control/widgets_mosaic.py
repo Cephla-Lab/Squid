@@ -329,6 +329,7 @@ class UnifiedMosaicWidget(QWidget):
 
         canvas_widget = self.viewer.window._qt_viewer.canvas.native
         canvas_widget.wheelEvent = self._custom_wheel_event
+        self.viewer.layers.events.removing.connect(self._make_canvas_current)
         self.viewer.camera.events.zoom.connect(self._on_zoom_changed)
 
         layout = QVBoxLayout()
@@ -1063,9 +1064,22 @@ class UnifiedMosaicWidget(QWidget):
         layers = self.viewer.layers
         return layers[PLATE_BOUNDARIES_LAYER] if PLATE_BOUNDARIES_LAYER in layers else None
 
+    def _make_canvas_current(self, event=None):
+        """Make the canvas's OpenGL context the current one, before a layer is removed.
+
+        napari frees a removed layer's OpenGL objects at once, in whichever context is current then, which is often
+        the window's and not the canvas's. Mesa before the middle of 2024 (Ubuntu 22.04 has 23.2.1) cannot have a
+        shader freed from another context than the one that drew with it: with its software graphics the next frame
+        is drawn without a vertex shader and the process ends with a segmentation fault
+        (https://gitlab.freedesktop.org/mesa/mesa/-/issues/11122)."""
+        try:
+            self.viewer.window._qt_viewer.canvas._scene_canvas.set_current()
+        except RuntimeError:  # the canvas is gone: the view is being closed
+            pass
+
     def _take_away_plate_boundaries(self):
-        """Empty and hide the layer of the lines, and keep it: deleting it crashes the process at the next draw with
-        the software graphics of Ubuntu 22.04 (Mesa 23.2.1; 25.0.7 does not crash). Hiding it is not enough:
+        """Empty and hide the layer of the lines, and keep it. Deleting it was what crashed the process with the
+        software graphics of Ubuntu 22.04, for the reason given in _make_canvas_current. Hiding it is not enough:
         napari fits the view to hidden layers too."""
         boundaries = self._plate_boundaries()
         if boundaries is not None and len(boundaries.data):

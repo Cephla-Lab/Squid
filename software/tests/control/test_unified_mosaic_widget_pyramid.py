@@ -1374,6 +1374,35 @@ class TestOnScreen:
         lit_columns = np.flatnonzero((shot.max(axis=2) > 60).any(axis=0))
         assert lit_columns.max() - lit_columns.min() > shot.shape[1] * 0.4  # both tiles, far apart
 
+    def test_a_removed_layer_is_freed_in_the_canvas_own_opengl_context(self, shown, qtbot, monkeypatch):
+        """napari frees a removed layer's OpenGL objects at once, in whichever context is current. Mesa before the
+        middle of 2024 cannot have a shader freed from another context than the one that drew with it: Ubuntu
+        22.04's software graphics then draws the next frame without a vertex shader, a segmentation fault."""
+        from qtpy.QtGui import QOffscreenSurface, QOpenGLContext
+        from vispy.gloo import glir
+
+        widget = shown
+        widget.updateTile(_update(_tile(1000), 2.0, 2.0))
+        qtbot.wait(200)
+        widget.viewer.screenshot(canvas_only=True, flash=False)  # drawn, so the layer has a program to free
+        canvas = widget.viewer.window._qt_viewer.canvas.native
+
+        freed_in = []
+        free = glir.GlirProgram.delete
+        monkeypatch.setattr(
+            glir.GlirProgram, "delete", lambda self: (freed_in.append(QOpenGLContext.currentContext()), free(self))[1]
+        )
+        other, surface = QOpenGLContext(), QOffscreenSurface()
+        surface.create()
+        assert other.create() and other.makeCurrent(surface)
+        try:
+            widget.clearAllLayers()
+        finally:
+            other.doneCurrent()
+
+        assert freed_in, "no program was freed"
+        assert [context for context in freed_in if context is not canvas.context()] == []
+
 
 def test_a_frame_shown_before_the_image_display_has_seen_one(qtbot, widget):
     """The contrast manager learns the camera's pixel type from the image display. The mosaic gets its frames
