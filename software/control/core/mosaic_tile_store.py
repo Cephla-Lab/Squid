@@ -97,8 +97,9 @@ _claims: Dict[int, _Claim] = {}
 
 
 def _slot_freed(claim: _Claim, _claims: Dict[int, _Claim] = _claims) -> None:
-    _claims.pop(id(claim), None)
-    claim.pool._give_back(claim.slab, claim.index)
+    # Only a claim that is in the table has a slot to give back: see _BlockPool.take.
+    if _claims.pop(id(claim), None) is not None:
+        claim.pool._give_back(claim.slab, claim.index)
 
 
 class _BlockPool:
@@ -137,19 +138,26 @@ class _BlockPool:
                     slab = _Slab(self._per_slab, self._block_shape, self._dtype)
                     self._roomy[slab] = None
                 used_before = bool(slab.free)
-                index = slab.free[-1] if used_before else slab.unused
-                block = slab.data[index]
-                claim = _Claim(block, _slot_freed)
-                claim.pool, claim.slab, claim.index = self, slab, index
-                _claims[id(claim)] = claim
-                # Up to here a failure (no memory for a slab, say) leaves the slab as it was. The rest cannot fail.
-                if used_before:
-                    slab.free.pop()
-                else:
+                index = slab.free.pop() if used_before else slab.unused
+                if not used_before:
                     slab.unused += 1
                 slab.live += 1
                 if not slab.free and slab.unused == self._per_slab:
                     del self._roomy[slab]
+                claim = None
+                try:
+                    block = slab.data[index]
+                    claim = _Claim(block, _slot_freed)
+                    claim.pool, claim.slab, claim.index = self, slab, index
+                    # From here on the end of the array is what gives the slot back.
+                    _claims[id(claim)] = claim
+                except BaseException:
+                    # The block is not handed out (no memory for its claim, say). Its slot goes back once: here,
+                    # and not also when the array ends.
+                    if claim is not None:
+                        _claims.pop(id(claim), None)
+                    self._returned.append((slab, index))
+                    raise
         finally:
             if self._returned:
                 self._settle()

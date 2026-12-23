@@ -360,6 +360,33 @@ class TestBlockMemory:
         assert store.read(0, BLOCK * 3, BLOCK * 4, 0, BLOCK).sum() == 3 * 100
         assert np.all(store.read(0, 0, BLOCK, 0, BLOCK * 2) == 2)
 
+    def test_no_memory_for_a_claim_does_not_give_the_slot_to_two_blocks(self, monkeypatch):
+        store = TileStore(np.uint8, num_levels=1)
+        store.write(0, 0, np.ones((BLOCK, BLOCK * 2), np.uint8))
+        (slab,) = _slabs(store)
+
+        outlives_its_block = []
+
+        class NoRoom(dict):
+            def __setitem__(self, key, claim):
+                outlives_its_block.append(claim)  # so the claim is told of the block's end
+                raise MemoryError
+
+        with monkeypatch.context() as patch:
+            patch.setattr(mosaic_tile_store, "_claims", NoRoom())
+            with pytest.raises(MemoryError):
+                store.write(BLOCK * 3, 0, np.full((10, 10), 3, np.uint8))
+        assert not store._pool._returned
+        assert slab.live == 2 and slab.unused - len(slab.free) == 2
+
+        store.write(BLOCK * 3, 0, np.full((10, 10), 3, np.uint8))
+        store.write(BLOCK * 5, 0, np.full((10, 10), 4, np.uint8))
+        assert sorted(claim.index for claim in _claims(store)) == sorted({claim.index for claim in _claims(store)})
+        assert slab.live == 4 and len(_claims(store)) == 4
+        assert store.read(0, BLOCK * 3, BLOCK * 4, 0, BLOCK).sum() == 3 * 100
+        assert store.read(0, BLOCK * 5, BLOCK * 6, 0, BLOCK).sum() == 4 * 100
+        assert np.all(store.read(0, 0, BLOCK, 0, BLOCK * 2) == 1)
+
     def test_snapshots_dropped_on_another_thread_while_the_store_writes(self, monkeypatch):
         slabs_made = []
 
