@@ -2,8 +2,8 @@
 
 AI-docs objective-pixel-size design §4.3-4.4 and objective-offset design §4-6.5. B owns the
 `pixel_calibration` summary and every objective's `pixel_size` block; C1 owns `offset_calibration`
-and every objective's `offset` block. Each save rewrites only its own section. Until B2 and C2,
-nothing outside the calibration dialog reads this file.
+and every objective's `offset` block. Each save rewrites only its own section. The ObjectiveStore
+reads both while they are valid; nothing moves the stage by the offsets yet (C2).
 """
 
 import math
