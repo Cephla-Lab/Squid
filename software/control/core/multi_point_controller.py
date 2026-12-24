@@ -828,6 +828,15 @@ class MultiPointController:
             self._end_refused_start(acquire_current_fov, run_protocol_info)  # tells the callers, to re-enable the UI
             return False
         refusal = self._hold_stage_for_run()
+        if not refusal and acquire_current_fov:
+            # Asked with the stage held, so it cannot move in between. Nothing has moved: the stage goes back at once.
+            try:
+                refusal = self.current_fov_refusal()
+            except BaseException:
+                self._release_stage_after_run()
+                raise
+            if refusal:
+                self._release_stage_after_run()
         if refusal:
             self._log.error(f"Acquisition not started: {refusal}")
             self.last_start_refusal = refusal
@@ -1286,6 +1295,18 @@ class MultiPointController:
             if self._stage_motion_hold is hold:
                 self._log.error("The acquisition ended without reporting its end")
                 self._release_stage_after_run(after_failed_move=True)
+
+    def current_fov_refusal(self) -> Optional[str]:
+        """Why a run of the FOV where the stage is (Snap Images) must not start, or None. Like every planned FOV, it
+        must lie within the software travel limits. Outside them, the start used to raise from inside the run's
+        set-up: an uncaught exception, an empty run folder, and the stage held as if a move had failed."""
+        pos = self.stage.get_pos()
+        if self.scanCoordinates.validate_coordinates(pos.x_mm, pos.y_mm):
+            return None
+        return (
+            f"the stage is at x={pos.x_mm:.3f} mm, y={pos.y_mm:.3f} mm, outside its travel limits;"
+            " move it onto the sample first"
+        )
 
     def _hold_stage_for_run(self) -> Optional[str]:
         """Take the stage-motion reservation for this run, then ask the start blocker. Returns why the run must not

@@ -8672,6 +8672,11 @@ class FlexibleMultiPointWidget(AcquisitionYAMLDropMixin, _ApplyChannelOffsetMixi
         if not self.list_configurations.selectedItems():
             QMessageBox.warning(self, "Warning", "Please select at least one imaging channel")
             return
+        refusal = self.multipointController.current_fov_refusal()
+        if refusal:
+            # Asked before the run's folder is made; run_acquisition asks again with the stage held.
+            QMessageBox.warning(self, "Warning", f"Snap Images did not start: {refusal}.")
+            return
 
         # Set the selected channels for acquisition
         self.multipointController.set_selected_configurations(self.channel_sequence.ordered_selected_names())
@@ -10795,6 +10800,11 @@ class WellplateMultiPointWidget(
     def on_snap_images(self):
         if not self.list_configurations.selectedItems():
             QMessageBox.warning(self, "Warning", "Please select at least one imaging channel")
+            return
+        refusal = self.multipointController.current_fov_refusal()
+        if refusal:
+            # Asked before the run's folder is made; run_acquisition asks again with the stage held.
+            QMessageBox.warning(self, "Warning", f"Snap Images did not start: {refusal}.")
             return
 
         # Set the selected channels for acquisition

@@ -17,6 +17,7 @@ from qtpy.QtWidgets import QMessageBox
 
 import control._def
 import control.microscope
+import control.utils
 import tests.control.test_stubs as ts
 from control.core.multi_point_controller import NoOpCallbacks
 from control.microscope_control_server import MicroscopeControlServer
@@ -157,6 +158,37 @@ def test_a_start_failing_validation_while_another_sets_up_leaves_that_run_to_rep
             assert mpc.run_acquisition() is False
 
     assert _second_start_while_the_first_sets_up(scope, second_start) == ([], [True])
+
+
+def test_a_snap_outside_the_travel_limits_is_refused_and_gives_the_stage_back_at_once(scope, monkeypatch):
+    """Snap Images where the stage is outside its software travel limits (a simulated Squid+ starts at y = 0, below
+    its 4 mm limit) is refused before anything is set up. It used to raise from inside the set-up, which held the
+    stage as if a move had failed."""
+    mpc, finished = _acquisition(scope)
+    start = scope.stage.get_pos()
+    monkeypatch.setattr(control._def.SOFTWARE_POS_LIMIT, "Y_NEGATIVE", start.y_mm + 1.0)
+
+    assert mpc.run_acquisition(acquire_current_fov=True) is False
+
+    assert mpc.last_end_reason == "failed_to_start"
+    assert "outside its travel limits" in mpc.last_start_refusal
+    assert scope.stage_motion.holder is None  # not kept as UNSETTLED: nothing moved
+    assert finished.is_set()  # the callers are told, so the GUI leaves its acquiring state
+    assert scope.stage.get_pos() == start
+
+
+def test_a_snap_within_the_travel_limits_is_not_refused(scope):
+    mpc, finished = _acquisition(scope)
+    limits = control._def.SOFTWARE_POS_LIMIT
+    scope.stage.move_x_to((limits.X_NEGATIVE + limits.X_POSITIVE) / 2)
+    scope.stage.move_y_to((limits.Y_NEGATIVE + limits.Y_POSITIVE) / 2)
+    pos = scope.stage.get_pos()
+    assert control.utils.within_travel(pos.x_mm, pos.y_mm)
+
+    assert mpc.current_fov_refusal() is None
+    assert mpc.run_acquisition(acquire_current_fov=True) is True
+    _wait_until_done(mpc, finished)
+    assert mpc.last_start_refusal is None
 
 
 def test_a_start_refused_by_the_start_blocker_gives_the_stage_back(scope):

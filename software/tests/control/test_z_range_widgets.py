@@ -11,14 +11,14 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
-from qtpy.QtWidgets import QCheckBox, QDoubleSpinBox
+from qtpy.QtWidgets import QCheckBox, QDoubleSpinBox, QMessageBox
 
 import control._def
 import control.acquisition_yaml_loader
 import control.widgets
 import squid.abc
 from control.piezo import PiezoStage
-from control.widgets import WellplateMultiPointWidget
+from control.widgets import FlexibleMultiPointWidget, WellplateMultiPointWidget
 
 WIDGETS = [WellplateMultiPointWidget]
 SOFTWARE_POS_LIMIT_Z_UM = (
@@ -152,8 +152,23 @@ def test_wellplate_go_to_moves_the_motor_the_stack_runs_on(qtbot, use_piezo):
 def test_snap_clears_a_piezo_range_left_by_an_earlier_acquisition(cls):
     # Snap runs on the stepper (use_piezo False); a leftover piezo range would make the start check refuse it.
     fake = MagicMock()
+    fake.multipointController.current_fov_refusal.return_value = None  # the stage is within its travel limits
     cls.on_snap_images(fake)
     fake.multipointController.set_piezo_z_range_um.assert_called_once_with(None)
+
+
+@pytest.mark.parametrize("cls", [WellplateMultiPointWidget, FlexibleMultiPointWidget])
+def test_snap_outside_the_travel_limits_says_why_and_makes_no_run_folder(cls, monkeypatch):
+    fake = MagicMock()
+    fake.multipointController.current_fov_refusal.return_value = "the stage is at x=49.999 mm, y=0.000 mm, outside"
+    warnings = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda parent, title, text: warnings.append(text))
+
+    cls.on_snap_images(fake)
+
+    assert warnings == ["Snap Images did not start: the stage is at x=49.999 mm, y=0.000 mm, outside."]
+    fake.multipointController.start_new_experiment.assert_not_called()
+    fake.multipointController.run_acquisition.assert_not_called()
 
 
 @pytest.mark.parametrize("cls, range_off", [(WellplateMultiPointWidget, "wp")])
