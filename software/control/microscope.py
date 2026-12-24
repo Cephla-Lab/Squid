@@ -1038,7 +1038,12 @@ class Microscope:
 
         Turns on illumination, triggers the camera, reads the frame, and turns off
         illumination. The trigger mode (software vs hardware) is determined by the
-        live controller configuration.
+        live controller configuration. Starts the camera's stream if it is off (stop_live()
+        ends it), and leaves it on.
+
+        In the continuous trigger mode the camera runs free. With live off, the light is turned on
+        for this image and off after it, and the frame that was being exposed when the light came on
+        is not the one returned. With live on, the light is on already and stays on.
 
         Returns:
             The acquired image as a numpy array.
@@ -1046,31 +1051,43 @@ class Microscope:
         Raises:
             RuntimeError: If the camera fails to return a frame.
         """
-        using_software_trigger = self.live_controller.trigger_mode == control._def.TriggerMode.SOFTWARE
+        mode = self.live_controller.trigger_mode
+        using_software_trigger = mode == control._def.TriggerMode.SOFTWARE
+        # A free-running camera (CONTINUOUS) has no trigger to turn the light on with. Live has the light on and
+        # keeps it. With live off, this image turns it on and off itself, as LiveController.snap() does.
+        lights_a_free_running_frame = (
+            mode == control._def.TriggerMode.CONTINUOUS and not self.live_controller.illumination_on
+        )
+        turns_the_light_on = using_software_trigger or lights_a_free_running_frame
+
+        def frame() -> np.ndarray:
+            image = self.camera.read_frame()
+            if image is None:
+                self._log.error("camera.read_frame() returned None")
+                raise RuntimeError("Failed to acquire image: camera.read_frame() returned None")
+            return image
+
+        if not self.camera.get_is_streaming():
+            self.camera.start_streaming()  # most cameras refuse a trigger without their stream
 
         with self.live_controller.use_current_channel("acquire_image") as light:  # wakes the line, opens its shutter
             if not light.wait_until_ready():  # e.g. the 560 restarting after its idle-off: no dark image
                 raise RuntimeError("Failed to acquire image: the illumination did not become ready")
-            # turn on illumination and send trigger
-            if using_software_trigger:
-                self.live_controller.turn_on_illumination()
-                self._wait_for_microcontroller()
-                self.camera.send_trigger()
-            elif self.live_controller.trigger_mode == control._def.TriggerMode.HARDWARE:
-                self.low_level_drivers.microcontroller.send_hardware_trigger(
-                    control_illumination=True, illumination_on_time_us=self.camera.get_exposure_time() * 1000
-                )
-
-            try:
-                # read a frame from camera
-                image = self.camera.read_frame()
-                if image is None:
-                    self._log.error("camera.read_frame() returned None")
-                    raise RuntimeError("Failed to acquire image: camera.read_frame() returned None")
-                return image
-            finally:
-                # always turn off illumination when using software trigger
+            try:  # from before the light is on: a trigger that fails must not leave it on
+                if turns_the_light_on:
+                    self.live_controller.turn_on_illumination()
+                    self._wait_for_microcontroller()
                 if using_software_trigger:
+                    self.camera.send_trigger()
+                elif mode == control._def.TriggerMode.HARDWARE:
+                    self.low_level_drivers.microcontroller.send_hardware_trigger(
+                        control_illumination=True, illumination_on_time_us=self.camera.get_exposure_time() * 1000
+                    )
+                elif lights_a_free_running_frame:
+                    frame()  # in flight when the light came on: part of its exposure was dark
+                return frame()
+            finally:
+                if turns_the_light_on:
                     self.live_controller.turn_off_illumination()
 
     def _get_channel_or_raise(self, objective: str, channel_name: str):

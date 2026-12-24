@@ -1,5 +1,7 @@
+from types import SimpleNamespace
 from unittest.mock import patch, MagicMock
 
+import numpy as np
 import pytest
 
 import control.microscope
@@ -8,6 +10,7 @@ import squid.stage.cephla
 import squid.config
 from control.microcontroller import Microcontroller, SimSerial
 from control.microscope import _should_simulate
+from squid.abc import CameraError, LightSourceHold
 from squid.camera.utils import SimulatedCamera
 from tests.control.test_microcontroller import get_test_micro
 
@@ -319,5 +322,171 @@ def test_acquire_single_fov_z_stack_order(tmp_path, z_stack_order):
         planes = {name: [z for n, z in shots if n == name] for name in channel_names}
         assert len({tuple(zs) for zs in planes.values()}) == 1, planes
         assert scope.stage.get_pos().z_mm == pytest.approx(z_start)
+    finally:
+        scope.close()
+
+
+class _CameraThatNeedsItsStream:
+    """As the Andor, FLIR, Hamamatsu, Photometrics and Tucsen cameras: no trigger without the stream."""
+
+    def __init__(self, streaming: bool):
+        self.streaming = streaming
+
+    def get_is_streaming(self):
+        return self.streaming
+
+    def start_streaming(self):
+        self.streaming = True
+
+    def send_trigger(self):
+        if not self.streaming:
+            raise CameraError("Camera is not streaming, cannot send trigger.")
+
+    def read_frame(self):
+        return np.zeros((2, 2), dtype=np.uint16)
+
+
+def _scope_for_one_image(camera, wait_for_microcontroller=lambda: None):
+    """What Microscope.acquire_image uses of a microscope, with the software trigger."""
+    live = MagicMock()
+    live.trigger_mode = control._def.TriggerMode.SOFTWARE
+    scope = SimpleNamespace(
+        live_controller=live, camera=camera, _wait_for_microcontroller=wait_for_microcontroller, _log=MagicMock()
+    )
+    return scope, live
+
+
+def test_acquire_image_turns_the_light_off_when_the_camera_refuses_the_trigger():
+    camera = MagicMock()
+    camera.send_trigger.side_effect = CameraError("no trigger")
+    scope, live = _scope_for_one_image(camera)
+
+    with pytest.raises(CameraError):
+        control.microscope.Microscope.acquire_image(scope)
+
+    live.turn_on_illumination.assert_called_once()
+    live.turn_off_illumination.assert_called_once()
+
+
+def test_acquire_image_turns_the_light_off_when_the_microcontroller_does_not_finish():
+    def stays_busy():
+        raise TimeoutError("the microcontroller is still busy")
+
+    scope, live = _scope_for_one_image(MagicMock(), wait_for_microcontroller=stays_busy)
+
+    with pytest.raises(TimeoutError):
+        control.microscope.Microscope.acquire_image(scope)
+
+    live.turn_off_illumination.assert_called_once()
+
+
+def test_acquire_image_starts_the_stream_of_a_camera_that_is_not_streaming():
+    """Microscope.stop_live() ends the stream: before this, the next image failed on these cameras."""
+    camera = _CameraThatNeedsItsStream(streaming=False)
+    scope, live = _scope_for_one_image(camera)
+
+    image = control.microscope.Microscope.acquire_image(scope)
+
+    assert image.shape == (2, 2)
+    assert camera.streaming
+    live.turn_off_illumination.assert_called_once()
+
+
+class _LightOfAFreeRunningCamera:
+    """What Microscope.acquire_image uses of the live controller in the continuous trigger mode, with a light that
+    knows whether it is on. Live has it on; with live off it is off."""
+
+    trigger_mode = control._def.TriggerMode.CONTINUOUS
+
+    def __init__(self, on: bool):
+        self.illumination_on = on
+
+    def use_current_channel(self, name):
+        return LightSourceHold()
+
+    def turn_on_illumination(self):
+        self.illumination_on = True
+
+    def turn_off_illumination(self):
+        self.illumination_on = False
+
+
+class _FreeRunningCamera:
+    """A camera in the continuous mode: with its stream on it exposes one frame after another, with no trigger. A
+    frame is bright when the light was on for all of its exposure. The frame in flight when the light comes on is
+    not."""
+
+    BRIGHT = 1000
+
+    def __init__(self, light: _LightOfAFreeRunningCamera, streaming: bool, frames: bool = True):
+        self._light = light
+        self._streaming = streaming
+        self._frames = frames
+        self._exposure_began_with_light = light.illumination_on
+
+    def get_is_streaming(self):
+        return self._streaming
+
+    def start_streaming(self):
+        self._streaming = True
+        self._exposure_began_with_light = self._light.illumination_on
+
+    def read_frame(self):
+        if not (self._streaming and self._frames):
+            return None  # as a real camera after its timeout
+        bright = self._exposure_began_with_light and self._light.illumination_on
+        self._exposure_began_with_light = self._light.illumination_on  # the next frame's exposure begins
+        return np.full((2, 2), self.BRIGHT if bright else 0, dtype=np.uint16)
+
+
+def _scope_with_a_free_running_camera(light_on: bool, streaming: bool, frames: bool = True):
+    light = _LightOfAFreeRunningCamera(on=light_on)
+    camera = _FreeRunningCamera(light, streaming=streaming, frames=frames)
+    scope = SimpleNamespace(
+        live_controller=light, camera=camera, _wait_for_microcontroller=lambda: None, _log=MagicMock()
+    )
+    return scope, light
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_acquire_image_lights_the_frame_of_a_free_running_camera_when_live_is_off(streaming):
+    """Before, no light was turned on in this mode: the image was dark, and it was returned as a success."""
+    scope, light = _scope_with_a_free_running_camera(light_on=False, streaming=streaming)
+
+    image = control.microscope.Microscope.acquire_image(scope)
+
+    assert image.max() == _FreeRunningCamera.BRIGHT
+    assert not light.illumination_on
+
+
+def test_acquire_image_leaves_the_light_that_live_has_on_for_a_free_running_camera():
+    scope, light = _scope_with_a_free_running_camera(light_on=True, streaming=True)
+
+    image = control.microscope.Microscope.acquire_image(scope)
+
+    assert image.max() == _FreeRunningCamera.BRIGHT
+    assert light.illumination_on
+
+
+def test_acquire_image_turns_the_light_off_when_a_free_running_camera_gives_no_frame():
+    scope, light = _scope_with_a_free_running_camera(light_on=False, streaming=True, frames=False)
+
+    with pytest.raises(RuntimeError, match="returned None"):
+        control.microscope.Microscope.acquire_image(scope)
+
+    assert not light.illumination_on
+
+
+def test_acquire_image_after_stop_live_on_the_simulated_microscope():
+    scope = control.microscope.Microscope.build_from_global_config(True)
+    try:
+        scope.start_live()
+        scope.stop_live()
+        assert not scope.camera.get_is_streaming()
+
+        image = scope.acquire_image()
+
+        assert image is not None
+        assert scope.camera.get_is_streaming()
     finally:
         scope.close()
