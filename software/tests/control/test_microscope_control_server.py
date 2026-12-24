@@ -650,6 +650,7 @@ def _server_with_a_real_shaped_controller():
     controller.multiPointWorker = create_autospec(MultiPointWorker, instance=True)
     controller.experiment_ID = "plate_7"
     controller.base_path = "/data"
+    controller.acquisition_starting.return_value = False
     server.multipoint_controller = controller
     return server, controller
 
@@ -686,6 +687,41 @@ def test_acquisition_status_has_no_progress_when_nothing_runs():
         "experiment_id": "plate_7",
         "base_path": "/data",
     }
+
+
+def test_acquisition_status_says_starting_before_the_run_is_in_progress():
+    server, controller = _server_with_a_real_shaped_controller()
+    controller.acquisition_starting.return_value = True
+    controller.acquisition_in_progress.return_value = False
+    controller.acquisition_progress.return_value = None
+
+    result = server._cmd_get_acquisition_status()
+
+    assert (result["in_progress"], result["status"]) == (True, "starting")
+
+
+def test_acquisition_status_says_running_once_the_runs_thread_runs_also_before_its_first_time_point():
+    # "running" keeps the meaning it had: the acquisition's thread runs. Before the first time point begins
+    # (the worker's setup, a wait for the lasers), current_timepoint is 0.
+    server, controller = _server_with_a_real_shaped_controller()
+    progress = {"current_timepoint": 0, "total_timepoints": 3, "fovs_done": 0, "total_fovs": 4, "images_acquired": 0}
+    controller.acquisition_starting.return_value = False
+    controller.acquisition_in_progress.return_value = True
+    controller.acquisition_progress.return_value = progress
+
+    result = server._cmd_get_acquisition_status()
+
+    assert (result["in_progress"], result["status"], result["current_timepoint"]) == (True, "running", 0)
+
+
+@pytest.mark.parametrize("command", ["get_acquisition_status", "abort_acquisition"])
+def test_a_client_reads_a_whole_sentence_as_the_description_of_the_acquisition_commands(command):
+    # get_schemas gives the first line of the docstring: it has to stand alone.
+    from control.microscope_control_server import MicroscopeControlServer
+
+    description = getattr(MicroscopeControlServer, f"_cmd_{command}")._schema["description"]
+
+    assert description.endswith("."), description
 
 
 def test_acquisition_status_is_never_idle_together_with_progress():

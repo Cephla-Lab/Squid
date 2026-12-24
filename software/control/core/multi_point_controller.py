@@ -484,6 +484,12 @@ class MultiPointController:
             return True
         return False
 
+    def acquisition_starting(self) -> bool:
+        """True while run_acquisition() is between its refusals and its worker thread: the run will go on, and
+        acquisition_in_progress() is not true yet. Ask this one first when asking both, so that a run passing from
+        one to the other is not missed."""
+        return self._starting
+
     def set_use_piezo(self, checked):
         if checked and self.piezo is None:
             raise ValueError("Cannot enable piezo - no piezo stage configured")
@@ -861,6 +867,9 @@ class MultiPointController:
         # From here to the worker thread this call is "starting": a second start refused meanwhile (Snap Images during
         # a flexible acquisition) must not report this run's end. Only the call that set the flag clears it, in the
         # finally below, so the flag is set only where that finally is guaranteed to run.
+        # Cleared before the run counts as starting: an abort requested from then on (the control server takes one
+        # while a run starts) is kept, and ends the run where its worker first looks.
+        self.abort_acqusition_requested = False
         starting_here = not self._starting
         self._starting = True
         try:
@@ -907,8 +916,6 @@ class MultiPointController:
             self._log.info(f"num regions: {len(scan_position_information.scan_region_coords_mm)}")
             self._log.info(f"region ids: {scan_position_information.scan_region_names}")
             self._log.info(f"region centers: {scan_position_information.scan_region_coords_mm}")
-
-            self.abort_acqusition_requested = False
 
             self.configuration_before_running_multipoint = self.liveController.currentConfiguration
             # stop live
