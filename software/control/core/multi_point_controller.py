@@ -832,8 +832,9 @@ class MultiPointController:
             # Asked with the stage held, so it cannot move in between. Nothing has moved: the stage goes back at once.
             try:
                 refusal = self.current_fov_refusal()
-            except BaseException:
+            except BaseException:  # the stage did not answer: nothing was sent to it either
                 self._release_stage_after_run()
+                self._end_refused_start(acquire_current_fov, run_protocol_info)  # callers wait for its end
                 raise
             if refusal:
                 self._release_stage_after_run()

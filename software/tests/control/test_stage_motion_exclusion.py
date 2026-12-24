@@ -177,6 +177,23 @@ def test_a_snap_outside_the_travel_limits_is_refused_and_gives_the_stage_back_at
     assert scope.stage.get_pos() == start
 
 
+def test_a_snap_whose_position_check_raises_reports_the_failed_start(scope, monkeypatch):
+    """The check reads the stage before the protected set-up, whose cleanup reports a failed start: the check's own
+    failure must report it too, or a caller waiting for the run's end (the fluidics imaging port) waits forever."""
+    mpc, finished = _acquisition(scope)
+
+    def no_answer():
+        raise OSError("the stage did not answer")
+
+    monkeypatch.setattr(mpc, "current_fov_refusal", no_answer)
+    with pytest.raises(OSError):
+        mpc.run_acquisition(acquire_current_fov=True)
+
+    assert mpc.last_end_reason == "failed_to_start"
+    assert finished.is_set()
+    assert scope.stage_motion.holder is None
+
+
 def test_a_snap_within_the_travel_limits_is_not_refused(scope):
     mpc, finished = _acquisition(scope)
     limits = control._def.SOFTWARE_POS_LIMIT
