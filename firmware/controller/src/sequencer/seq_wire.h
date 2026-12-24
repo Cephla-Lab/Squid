@@ -17,12 +17,14 @@
 namespace seq {
 namespace wire {
 
-constexpr uint8_t kWireVersion = 3;  // v3: SEQ_RUN carries a channel selector (byte 6); layout unchanged since v2 (SeqChannel 24 bytes)
+constexpr uint8_t kWireVersion = 3;  // v3: SEQ_RUN carries a channel selector (byte 6); layout unchanged since v2 (SeqChannel
+                                     // 24 bytes). v3 also admits StackAxisType::None (same layout; v3 firmware from before
+                                     // None answers BadStackAxis)
 
 // v1 opcodes. 44-50 belong to PR #645 — do not use.
 constexpr uint8_t kOpSeqWrite = 60;   // [2] word index, [3..6] 4 data bytes
 constexpr uint8_t kOpSeqCommit = 61;  // [2..3] byte length BE, [4..5] CRC-16/CCITT-FALSE BE
-constexpr uint8_t kOpSeqRun = 62;     // [2..5] i32 stack_start BE (DAC LSB for a piezo stack)
+constexpr uint8_t kOpSeqRun = 62;     // [2..5] i32 stack_start BE (DAC LSB for a piezo stack; a None program ignores it)
 constexpr uint8_t kOpSeqCancel = 63;
 
 // Sequencer status in the 24-byte v1 response. Bytes 14-17 are a multiplexed field shared

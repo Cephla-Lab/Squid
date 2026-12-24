@@ -97,6 +97,48 @@ def test_a_stack_that_ends_on_an_error_under_a_controller_that_did_not_stop_leav
     w.move_z_back_after_stack.assert_not_called()
 
 
+def _flat_worker_whose_burst_raises():
+    """One plane (a flat program, which drives no axis) and a burst that ends on an error."""
+    w = _worker([A, B], "CHANNEL FIRST", nz=1)
+    w.z_stacking_config = "FROM CENTER"
+    w.move_z_back_after_stack = MagicMock()
+
+    def fail(captures, stack_start, channel):
+        raise RuntimeError("the camera is gone")
+
+    w._run_sequenced_burst = fail
+    return w
+
+
+def test_an_error_out_of_a_flat_burst_leaves_the_piezo_alone():
+    """A flat program never moved the piezo, so an error out of it has nothing to put back: no move, no climb, and
+    no word of a restore in the log. The error still ends the run."""
+    w = _flat_worker_whose_burst_raises()
+    moves_before = w.piezo._mc.set_piezo_um.call_count
+
+    with pytest.raises(RuntimeError, match="the camera is gone"):
+        w._acquire_sequenced_stack("A1", "/tmp", 0, af_succeeded=True)
+
+    assert w.piezo._mc.set_piezo_um.call_count == moves_before
+    assert w.z_piezo_um == START_UM
+    w.move_z_back_after_stack.assert_not_called()
+    w._log.error.assert_not_called()
+
+
+def test_an_error_out_of_a_flat_burst_on_a_system_without_a_piezo_is_the_only_error():
+    """Without a piezo there is no piezo position to read and no piezo to move: the stack's error ends the run as it
+    is, with no failed restore reported beside it."""
+    w = _flat_worker_whose_burst_raises()
+    w.use_piezo = False
+    w.piezo = None
+    del w.z_piezo_um  # the worker gives it a value only on a system with a piezo
+
+    with pytest.raises(RuntimeError, match="the camera is gone"):
+        w._acquire_sequenced_stack("A1", "/tmp", 0, af_succeeded=True)
+
+    w._log.error.assert_not_called()
+
+
 def test_the_wait_for_a_cancelled_single_channel_burst_is_sized_on_the_channel_that_ran():
     """After a cancel the controller still finishes the exposure in flight, so the host waits one exposure step
     (plus the return move's wait and a margin) for its word. A Z FIRST burst runs one channel: the step that can be
