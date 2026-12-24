@@ -28,9 +28,9 @@ Ubuntu 22.04 is the most tested platform; Ubuntu 24.04 is supported with its own
 
 See [README](https://github.com/Cephla-Lab/Squid/blob/master/software/README.md) in `/software` directory for instructions. Toupcam and laser auto-focus camera dependencies will be installed automatically when you run the setup script, and a **Squid** shortcut is put on the Desktop.
 #### Setting up and run Squid software on Windows
-Windows 10 and 11 are supported with `software/setup_windows.ps1`, which installs Git and Python 3.12 if they are missing, the Python packages, and a **Squid** shortcut on the Desktop. See the [Windows section](https://github.com/Cephla-Lab/Squid/blob/master/software/README.md#windows) of the software README.
+Windows 10 and 11 are supported with `software/setup_windows.ps1`, which installs Git and Python 3.12 if they are missing, the Python packages, and a **Squid** shortcut on the Desktop. Run it again from an administrator PowerShell to also install the camera drivers: it downloads and installs the Daheng camera SDK (Galaxy), used by the laser auto-focus camera and most main cameras, and the Toupcam USB driver. Then **reboot** the computer. See the [Windows section](https://github.com/Cephla-Lab/Squid/blob/master/software/README.md#windows) of the software README.
 
-If your Squid has a laser auto-focus module, you will need to install the [driver](https://drive.google.com/drive/folders/1wq0QocIqeD-ZyYgHUPIJ1efOPiPq-fom?usp=sharing) for the laser auto-focus camera and **reboot** the computer. You may also need to install the driver for the main camera you use.
+If the script cannot download the Daheng SDK, install it by hand from this [Google Drive folder](https://drive.google.com/drive/folders/1wq0QocIqeD-ZyYgHUPIJ1efOPiPq-fom?usp=sharing) and reboot. A main camera of another make needs its maker's driver.
 
 The older [forum guide](https://forum.squid-imaging.org/t/setting-up-the-software-on-a-windows-computer/77) (Python 3.10, PyQt5) is for software versions before the move to PyQt6.
 #### Setting up Cephla image stitcher

@@ -31,11 +31,12 @@ The script:
 - clones the repo to `Desktop\Squid` (or uses the checkout it is run from);
 - installs the same Python packages as the Ubuntu scripts, into Python 3.12;
 - creates `machine_configs\illumination_channel_config.yaml` from its example if it is missing;
+- when run as administrator, installs the camera drivers: it downloads the Daheng Galaxy camera SDK installer (127 MB, checked against its SHA-256) and runs it unattended unless the SDK is already installed, and it installs the Toupcam USB driver;
 - puts a **Squid** shortcut on the Desktop.
 
 The script is meant for a fresh computer. Squid uses Python 3.12; if another Python is already installed, it is left alone. If 3.12 is the newest Python on the machine, `py` runs it; otherwise use `py -3.12`. The script says which at the end.
 
-For a Toupcam camera, run the script from an administrator PowerShell to also install the Toupcam USB driver, or run the `pnputil` command it prints. For other cameras, install the driver from the camera maker (the steps in the next section are for Linux only), then restart the computer.
+To install the camera drivers, run the script again from an administrator PowerShell (`cd $HOME` first, so the script is not saved in `C:\Windows\System32`); without administrator rights it leaves them out and says so. Most Squids have Daheng cameras (the laser autofocus camera, and often the main camera); add `-SkipDahengSdk` on one without. If the download fails, install the Daheng SDK by hand from this [Google Drive folder](https://drive.google.com/drive/folders/1wq0QocIqeD-ZyYgHUPIJ1efOPiPq-fom?usp=sharing). Then restart the computer. Until then, start Squid from a new PowerShell window or the desktop shortcut: windows opened before the SDK was installed do not see its environment variables. Installing the SDK restarts the USB cameras; if a camera is then not found, plug it into a USB 3 port. For cameras of other makes, install the driver from the camera maker (the steps in the next section are for Linux only), then restart the computer.
 
 ## Optional or Hardware-specific dependencies
 The camera driver and udev steps below are for Linux only. The fluidics module works on Windows too.
