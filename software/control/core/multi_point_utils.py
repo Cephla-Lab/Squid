@@ -1,4 +1,5 @@
 import math
+from concurrent.futures import Future
 from dataclasses import dataclass, field
 from typing import List, Tuple, Dict, Optional, Callable, TYPE_CHECKING
 
@@ -72,6 +73,8 @@ class AcquisitionParameters:
     # Plate dimensions (only used when xy_mode is plate-based, e.g. "Select Wells").
     plate_num_rows: int = 8  # For 96-well plate
     plate_num_cols: int = 12  # For 96-well plate
+    # (x, y) in mm between neighbouring wells of the plate format, when it is known.
+    plate_well_spacing_mm: Optional[Tuple[float, float]] = None
 
     # XY mode for determining scan type
     xy_mode: str = "Current Position"  # "Current Position", "Select Wells", "Manual", "Load Coordinates"
@@ -165,6 +168,13 @@ class MosaicTileUpdate:
     well_origin_mm: Optional[Tuple[float, float]] = None
     z_index: int = 0
     time_point: int = 0
+    # Which field of view the frame is a plane of, and where its raw image is saved: what the acquisition's
+    # mosaic record keeps with each tile. Left out by callers that only feed the view.
+    region: str = ""
+    fov: Optional[int] = None
+    capture_time: float = 0.0
+    save_directory: str = ""
+    file_id: str = ""
 
 
 @dataclass
@@ -173,9 +183,16 @@ class PlateViewInit:
 
     num_rows: int
     num_cols: int
-    well_slot_shape: Tuple[int, int]
+    well_slot_shape: Tuple[int, int]  # (height, width) in mosaic pixels, at the target pixel size
     fov_grid_shape: Tuple[int, int]
     well_ids: List[str]  # wells scanned this acquisition; used to detect coverage changes
+    # (height, width) in mm of the largest well's scan, tiles included. The widget sizes the slots from
+    # this at its own pixel size and adds a margin; ``well_slot_shape`` is used when it is not given.
+    well_slot_size_mm: Optional[Tuple[float, float]] = None
+    # Well id -> (x, y) in mm of the top-left corner of the well's scan, when known before the first tile.
+    well_origins_mm: Optional[Dict[str, Tuple[float, float]]] = None
+    # (x, y) in mm between neighbouring wells: tells this plate from another with as many rows and columns.
+    well_spacing_mm: Optional[Tuple[float, float]] = None
 
 
 @dataclass
@@ -196,6 +213,18 @@ class MultiPointControllerFunctions:
     # signal_acquisition_finished, so a lock taken on this always comes off.
     signal_acquisition_preparing: Callable[[], None] = lambda *a, **kw: None
     signal_timepoint_finished: Callable[[int], None] = lambda *a, **kw: None
+    # A folder's .done can make another program upload the folder and take it away. So it is written only when
+    # the folder's images are saved: ``images_saved`` is a concurrent.futures.Future that is done then (the
+    # save jobs run behind the acquisition, in other processes), with False when some of them never will be: the
+    # folder then gets no .done. Whoever has something more to put into the
+    # folder (the mosaic record's copy) answers True here and writes the .done itself, when that is in and
+    # ``images_saved`` is done (control.core.mosaic_record.DoneFile); on any other answer the acquisition
+    # writes it when ``images_saved`` is done.
+    # take_timepoint_done_file(time_point, folder, images_saved) is called just before
+    # signal_timepoint_finished, take_acquisition_done_file(folder, images_saved) when the acquisition is over,
+    # before signal_acquisition_finished.
+    take_timepoint_done_file: Callable[[int, str, Future], bool] = lambda *a, **kw: False
+    take_acquisition_done_file: Callable[[str, Future], bool] = lambda *a, **kw: False
     # Optional Slack notification callbacks (allows main thread to capture screenshot and maintain ordering)
     signal_slack_timepoint_notification: Callable[["TimepointStats"], None] = lambda *a, **kw: None
     signal_slack_acquisition_finished: Callable[["AcquisitionStats"], None] = lambda *a, **kw: None
@@ -206,3 +235,43 @@ class MultiPointControllerFunctions:
     # The waiting callback receives the list of channel keys it's waiting on (e.g. ["470", "55x"]).
     signal_laser_engine_waiting: Callable[[List[str]], None] = lambda *a, **kw: None
     signal_laser_engine_ready: Callable[[], None] = lambda *a, **kw: None
+
+
+def done_future(value=True) -> Future:
+    """A future that is done already."""
+    future: Future = Future()
+    future.set_result(value)
+    return future
+
+
+def write_done_file_when(images_saved: Future, folder: str, log=None) -> None:
+    """Write ``folder``'s .done when ``images_saved`` is done: now, on this thread, when it is already (a
+    failure is then the caller's, as it always was); otherwise on the thread that completes the future. Not
+    at all when it is done with False: images are missing from the folder."""
+    from control import utils
+
+    def write_if_complete() -> None:
+        if isinstance(images_saved, Future) and images_saved.result() is False:
+            if log is not None:
+                log.error(
+                    f"No .done is written in {folder}: not all of its images were saved. A program that waits for "
+                    "the .done leaves this folder where it is; add an empty .done to have it taken."
+                )
+            return
+        utils.create_done_file(folder)
+
+    if not isinstance(images_saved, Future) or images_saved.done():
+        write_if_complete()
+        return
+
+    def write(_future) -> None:
+        try:
+            write_if_complete()
+        except FileNotFoundError:
+            if log is not None:
+                log.info(f"No .done written in {folder}: the folder is gone.")
+        except Exception:
+            if log is not None:
+                log.exception(f"Could not write .done in {folder}")
+
+    images_saved.add_done_callback(write)

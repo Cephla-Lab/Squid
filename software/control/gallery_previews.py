@@ -43,7 +43,9 @@ _TIFF_PAGE_NAME = 285
 
 @dataclass
 class PreviewSource:
-    kind: str = "none"  # "overview" | "images" | "stack" | "ome" | "none"
+    kind: str = "none"  # "record" | "overview" | "images" | "stack" | "ome" | "none"
+    record_path: Optional[str] = None  # the acquisition's mosaic record (control.core.mosaic_record)
+    record_time_point: Optional[int] = None
     overview_path: Optional[str] = None
     image_paths: Dict[str, str] = field(default_factory=dict)  # channel name -> first-FOV image file
     channels: List[str] = field(default_factory=list)
@@ -233,10 +235,46 @@ def _ome_plane_count(path: str) -> int:
     return int(shape[axes.index("C")]) if "C" in axes else 1
 
 
-def _preview_sources(folder: str) -> Iterator[PreviewSource]:
-    """The folder's preview sources, best first: each timepoint's mosaic overview from the latest back (skipping one
-    whose file does not open, as a save that failed part-way leaves it), then the first FOV of the first timepoint as
-    channel images, as a multi-page TIFF stack, or as an OME-TIFF."""
+def _record_source(folder: Optional[str], entry_id: Optional[str]) -> Optional[PreviewSource]:
+    """The acquisition's mosaic record: the one on this computer (there whether or not the folder still is), else
+    the latest time point's copy in the folder."""
+    from control.core.mosaic_record import MosaicRecord, record_for_folder
+
+    path = record_for_folder(folder, entry_id)
+    if not path:
+        return None
+    try:
+        with MosaicRecord(path) as record:
+            time_point = record.best_time_point()
+            if time_point is None or not record.tile_count(time_point):
+                return None
+            return PreviewSource("record", record_path=path, record_time_point=time_point, channels=record.channels)
+    except Exception:
+        _log.exception(f"Cannot read the mosaic record {path}")
+        return None
+
+
+def _read_record_planes(source: PreviewSource, max_side: int) -> Dict[str, np.ndarray]:
+    from control.core.mosaic_ingest import render_record
+    from control.core.mosaic_record import MosaicRecord
+
+    with MosaicRecord(source.record_path) as record:
+        rendered = render_record(record, source.record_time_point, max_side=2 * max_side)
+    planes: Dict[str, np.ndarray] = {}
+    for name, image in rendered.items():
+        plane = _to_plane(image, max_side)
+        if plane is not None:
+            planes[name] = plane
+    return planes
+
+
+def _preview_sources(folder: str, entry_id: Optional[str] = None) -> Iterator[PreviewSource]:
+    """The acquisition's preview sources, best first: its mosaic record, then each timepoint's saved mosaic overview
+    from the latest back (skipping one whose file does not open, as a save that failed part-way leaves it), then the
+    first FOV of the first timepoint as channel images, as a multi-page TIFF stack, or as an OME-TIFF."""
+    record = _record_source(folder, entry_id)
+    if record is not None:
+        yield record
     timepoints = _timepoint_dirs(folder)
     for _, path in reversed(timepoints):
         overview = _overview_in(path)
@@ -266,17 +304,21 @@ def _preview_sources(folder: str) -> Iterator[PreviewSource]:
                 yield PreviewSource("ome", ome_path=ome, channels=names)
 
 
-def find_preview_source(folder: str) -> PreviewSource:
-    """The best preview source whose file opens: the latest timepoint's mosaic overview if any timepoint has one, else
-    the first FOV of the first timepoint (its channel images, its multi-page TIFF stack, or its OME-TIFF)."""
-    return next(_preview_sources(folder), PreviewSource())
+def find_preview_source(folder: str, entry_id: Optional[str] = None) -> PreviewSource:
+    """The best preview source whose file opens: the acquisition's mosaic record, else the latest timepoint's saved
+    mosaic overview if any timepoint has one, else the first FOV of the first timepoint (its channel images, its
+    multi-page TIFF stack, or its OME-TIFF). entry_id: the acquisition's id in the history, when it is not the one its
+    folder gives."""
+    return next(_preview_sources(folder, entry_id), PreviewSource())
 
 
-def load_preview_planes(folder: str, max_side: int) -> Tuple[PreviewSource, Dict[str, np.ndarray]]:
+def load_preview_planes(
+    folder: str, max_side: int, entry_id: Optional[str] = None
+) -> Tuple[PreviewSource, Dict[str, np.ndarray]]:
     """The first preview source with readable planes, and those planes (as load_channel_planes gives them): an
     overview whose file opens but whose pages do not decode gives way to the next source. (PreviewSource(), {}) when
     no source has a readable plane."""
-    for source in _preview_sources(folder):
+    for source in _preview_sources(folder, entry_id):
         planes = load_channel_planes(source, max_side)
         if planes:
             return source, planes
@@ -386,6 +428,12 @@ def _read_single_image(path: str, max_side: int) -> Optional[np.ndarray]:
 
 def load_channel_planes(source: PreviewSource, max_side: int) -> Dict[str, np.ndarray]:
     """One 2D array per channel, longer side at most max_side, dtype as read. Unreadable files are left out."""
+    if source.kind == "record" and source.record_path:
+        try:
+            return _read_record_planes(source, max_side)
+        except Exception:
+            _log.exception(f"Cannot read the mosaic record {source.record_path}")
+            return {}
     if source.kind == "overview" and source.overview_path:
         try:
             return _read_overview_planes(source, max_side)
@@ -464,10 +512,13 @@ def composite(planes: Dict[str, np.ndarray], visible: Optional[set] = None) -> n
     return np.clip(total, 0, 255).astype(np.uint8)
 
 
-def write_preview_png(folder: str, out_path: str, max_side: int = PREVIEW_MAX_SIDE) -> Optional[List[str]]:
-    """Write the folder's composite preview to out_path; the channel list, or None when there is nothing to show."""
+def write_preview_png(
+    folder: str, out_path: str, max_side: int = PREVIEW_MAX_SIDE, entry_id: Optional[str] = None
+) -> Optional[List[str]]:
+    """Write the acquisition's composite preview to out_path; the channel list, or None when there is nothing to
+    show."""
     try:
-        source, planes = load_preview_planes(folder, max_side)
+        source, planes = load_preview_planes(folder, max_side, entry_id)
         if not planes:
             return None
         rgb = composite(planes)
@@ -483,7 +534,9 @@ def write_preview_png(folder: str, out_path: str, max_side: int = PREVIEW_MAX_SI
         with open(tmp_path, "wb") as f:
             f.write(encoded.tobytes())
         os.replace(tmp_path, out_path)
-        return list(source.channels)
+        return (
+            [name for name in source.channels if name in planes] if source.kind == "record" else list(source.channels)
+        )
     except Exception:
         _log.exception(f"Could not make a preview of {folder}")
         return None
@@ -497,6 +550,22 @@ def write_preview_png(folder: str, out_path: str, max_side: int = PREVIEW_MAX_SI
 def _read_image_for_thumbnail(source: str) -> Optional[np.ndarray]:
     """The 2D (or H,W,3 color) array to thumbnail, reading as little of the file as makes sense."""
     ext = os.path.splitext(source)[1].lower()
+    if ext == ".sqlite":
+        # A mosaic record: a max projection over its channels, as for a small saved overview.
+        from control.core.mosaic_ingest import render_record
+        from control.core.mosaic_record import MosaicRecord
+
+        with MosaicRecord(source) as record:
+            time_point = record.best_time_point()
+            planes = [] if time_point is None else list(render_record(record, time_point, max_side=512).values())
+        planes = [p for p in (_to_plane(plane, 512) for plane in planes) if p is not None]
+        if not planes:
+            return None
+        mip = planes[0]
+        for plane in planes[1:]:
+            if plane.shape == mip.shape and plane.dtype == mip.dtype:
+                mip = np.maximum(mip, plane)
+        return mip
     if ext in (".tif", ".tiff"):
         with tifffile.TiffFile(source) as tif:
             pages = tif.pages
