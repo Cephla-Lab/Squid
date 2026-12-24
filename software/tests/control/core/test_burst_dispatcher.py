@@ -1,8 +1,10 @@
 """BurstDispatcher: validated bursts reach the save pipeline on their own thread - in order, at most
 one waiting - so the worker can move the stage and run the next burst meanwhile."""
 
+import gc
 import threading
 import time
+import weakref
 
 import pytest
 
@@ -106,3 +108,24 @@ def test_stop_finishes_what_was_submitted_then_ends_the_thread():
     dispatcher.stop()
     assert recorder.dispatched == ["fov0"]
     assert not dispatcher.is_alive()
+
+
+class _Burst:
+    """Stands for a burst's frames: something whose release can be watched."""
+
+
+def test_a_dispatched_burst_is_not_kept_until_the_next_one_arrives():
+    # A burst is hundreds of full frames. Held by the thread until the next submit, the burst that was already
+    # dispatched stays in memory for the whole time the next one is acquired.
+    dispatcher = BurstDispatcher(lambda burst: None, on_error=lambda error: None)
+    dispatcher.start()
+    try:
+        burst = _Burst()
+        released = weakref.ref(burst)
+        dispatcher.submit(burst)
+        del burst
+        assert dispatcher.drain(timeout_s=5)
+        gc.collect()
+        assert released() is None
+    finally:
+        dispatcher.stop()
