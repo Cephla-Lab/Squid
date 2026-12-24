@@ -910,6 +910,8 @@ class AbstractCamera(metaclass=abc.ABCMeta):
 
         hw_trigger_fn and hw_set_strobe_delay_ms_fn to the __init__ must have been valid for the duration of this
         camera's acquisition mode being set to HARDWARE
+
+        Raises CameraError when the camera did not switch.
         """
         if acquisition_mode is CameraAcquisitionMode.HARDWARE_TRIGGER:
             if not self._hw_trigger_fn:
@@ -921,7 +923,16 @@ class AbstractCamera(metaclass=abc.ABCMeta):
                     "Cannot set HARDWARE_TRIGGER camera acquisition mode without a hw_set_strobe_delay_ms_fn.  You must provide one when constructing the camera."
                 )
 
-        return self._set_acquisition_mode_imp(acquisition_mode=acquisition_mode)
+        switched = self._set_acquisition_mode_imp(acquisition_mode=acquisition_mode)
+        if switched is False:
+            # Some drivers report a refused switch with False where the others raise. Nobody may take the camera to
+            # be in a mode it refused: a controller that believes HARDWARE over a camera still in software trigger
+            # images without light.
+            raise CameraError(
+                f"The camera did not switch to {acquisition_mode.name}: its driver reported that the switch failed "
+                "(the log has the driver's error)."
+            )
+        return switched
 
     @abc.abstractmethod
     def _set_acquisition_mode_imp(self, acquisition_mode: CameraAcquisitionMode):
