@@ -10,7 +10,7 @@ import squid.stage.cephla
 import squid.config
 from control.microcontroller import Microcontroller, SimSerial
 from control.microscope import _should_simulate
-from squid.abc import CameraError
+from squid.abc import CameraError, LightSourceHold
 from squid.camera.utils import SimulatedCamera
 from tests.control.test_microcontroller import get_test_micro
 
@@ -390,6 +390,91 @@ def test_acquire_image_starts_the_stream_of_a_camera_that_is_not_streaming():
     assert image.shape == (2, 2)
     assert camera.streaming
     live.turn_off_illumination.assert_called_once()
+
+
+class _LightOfAFreeRunningCamera:
+    """What Microscope.acquire_image uses of the live controller in the continuous trigger mode, with a light that
+    knows whether it is on. Live has it on; with live off it is off."""
+
+    trigger_mode = control._def.TriggerMode.CONTINUOUS
+
+    def __init__(self, on: bool):
+        self.illumination_on = on
+
+    def use_current_channel(self, name):
+        return LightSourceHold()
+
+    def turn_on_illumination(self):
+        self.illumination_on = True
+
+    def turn_off_illumination(self):
+        self.illumination_on = False
+
+
+class _FreeRunningCamera:
+    """A camera in the continuous mode: with its stream on it exposes one frame after another, with no trigger. A
+    frame is bright when the light was on for all of its exposure. The frame in flight when the light comes on is
+    not."""
+
+    BRIGHT = 1000
+
+    def __init__(self, light: _LightOfAFreeRunningCamera, streaming: bool, frames: bool = True):
+        self._light = light
+        self._streaming = streaming
+        self._frames = frames
+        self._exposure_began_with_light = light.illumination_on
+
+    def get_is_streaming(self):
+        return self._streaming
+
+    def start_streaming(self):
+        self._streaming = True
+        self._exposure_began_with_light = self._light.illumination_on
+
+    def read_frame(self):
+        if not (self._streaming and self._frames):
+            return None  # as a real camera after its timeout
+        bright = self._exposure_began_with_light and self._light.illumination_on
+        self._exposure_began_with_light = self._light.illumination_on  # the next frame's exposure begins
+        return np.full((2, 2), self.BRIGHT if bright else 0, dtype=np.uint16)
+
+
+def _scope_with_a_free_running_camera(light_on: bool, streaming: bool, frames: bool = True):
+    light = _LightOfAFreeRunningCamera(on=light_on)
+    camera = _FreeRunningCamera(light, streaming=streaming, frames=frames)
+    scope = SimpleNamespace(
+        live_controller=light, camera=camera, _wait_for_microcontroller=lambda: None, _log=MagicMock()
+    )
+    return scope, light
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_acquire_image_lights_the_frame_of_a_free_running_camera_when_live_is_off(streaming):
+    """Before, no light was turned on in this mode: the image was dark, and it was returned as a success."""
+    scope, light = _scope_with_a_free_running_camera(light_on=False, streaming=streaming)
+
+    image = control.microscope.Microscope.acquire_image(scope)
+
+    assert image.max() == _FreeRunningCamera.BRIGHT
+    assert not light.illumination_on
+
+
+def test_acquire_image_leaves_the_light_that_live_has_on_for_a_free_running_camera():
+    scope, light = _scope_with_a_free_running_camera(light_on=True, streaming=True)
+
+    image = control.microscope.Microscope.acquire_image(scope)
+
+    assert image.max() == _FreeRunningCamera.BRIGHT
+    assert light.illumination_on
+
+
+def test_acquire_image_turns_the_light_off_when_a_free_running_camera_gives_no_frame():
+    scope, light = _scope_with_a_free_running_camera(light_on=False, streaming=True, frames=False)
+
+    with pytest.raises(RuntimeError, match="returned None"):
+        control.microscope.Microscope.acquire_image(scope)
+
+    assert not light.illumination_on
 
 
 def test_acquire_image_after_stop_live_on_the_simulated_microscope():
