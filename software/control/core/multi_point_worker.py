@@ -1345,7 +1345,7 @@ class MultiPointWorker:
                 self._timepoint_fov_count += 1
             return
 
-        if self.z_stack_order == "Z FIRST" and self.NZ > 1:
+        if self._stack_order_in_effect() == "Z FIRST":
             z_steps_taken = self._acquire_z_first(region_id, current_path, fov, af_succeeded)
         else:
             z_steps_taken = self._acquire_channel_first(region_id, current_path, fov, af_succeeded)
@@ -1397,6 +1397,12 @@ class MultiPointWorker:
                 self.move_z_for_stack()
                 z_steps_taken += 1
         return z_steps_taken
+
+    def _stack_order_in_effect(self) -> str:
+        """Z FIRST is an order of a stack's planes: each channel's whole stack before the next channel's. One plane
+        has no such order, so it is taken channel by channel whatever is selected - by the software loop and by
+        the bursts alike (one burst of every channel), and judged for eligibility as such."""
+        return "Z FIRST" if self.z_stack_order == "Z FIRST" and self.NZ > 1 else "CHANNEL FIRST"
 
     def _acquire_z_first(self, region_id, current_path, fov, af_succeeded) -> int:
         """For each selected channel, acquire the whole z stack before switching to the next channel.
@@ -1547,7 +1553,7 @@ class MultiPointWorker:
             return
 
         plans = self._channel_plans()
-        bursts = burst_plans(self.z_stack_order, len(plans))
+        bursts = burst_plans(self._stack_order_in_effect(), len(plans))
         width, height = self.camera.get_resolution()
         frames_per_burst = self.NZ * max((len(plan.channel_indices) for plan in bursts), default=0)
         reason = ineligibility_reason(
@@ -1563,7 +1569,7 @@ class MultiPointWorker:
             byte_budget=int(control._def.ACQUISITION_MAX_PENDING_MB * 1024 * 1024),
             use_ready_line=control._def.SEQUENCER_USE_CAMERA_READY_LINE,
             camera_drives_ready_line=control._def.CAMERA_TRIGGER_READY_OUTPUT,
-            z_stack_order=self.z_stack_order,
+            z_stack_order=self._stack_order_in_effect(),
             nz=self.NZ,
             dz_um=self.deltaZ * 1000,
             piezo_range_um=self.piezo.range_um if self.piezo is not None else None,
@@ -1587,7 +1593,7 @@ class MultiPointWorker:
             )
             return
 
-        bursts = burst_plans(self.z_stack_order, len(plans))
+        bursts = burst_plans(self._stack_order_in_effect(), len(plans))
         self._burst_channel_plans = plans
         self._program_kwargs = dict(
             n_layers=self.NZ,

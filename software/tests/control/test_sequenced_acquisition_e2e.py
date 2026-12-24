@@ -309,6 +309,55 @@ def test_z_first_sets_each_channels_exposure_and_emission_filter_before_its_burs
     assert status.frames_fired == NZ  # it was sequenced: the controller ran the last channel's burst
 
 
+def test_one_plane_set_to_z_first_is_one_burst_of_every_channel(sequencing_setup, monkeypatch):
+    """Z FIRST is an order of a stack's planes. One plane has no such order: the software path takes it channel by
+    channel whatever the setting says, and the sequenced path follows - one burst of every channel, not one
+    single-frame burst (with its set-up, and a laser AF re-anchor when asked for) per channel."""
+    runs = []
+    seq_run = control.microcontroller.Microcontroller.seq_run
+    monkeypatch.setattr(
+        control.microcontroller.Microcontroller,
+        "seq_run",
+        lambda self, start, channel=None: (runs.append(channel), seq_run(self, start, channel))[1],
+    )
+
+    software, _, _ = run_acquisition(
+        FLUORESCENCE, sequenced=False, monkeypatch=monkeypatch, nz=1, z_stack_order="Z FIRST"
+    )
+    sequenced, status, _ = run_acquisition(
+        FLUORESCENCE, sequenced=True, monkeypatch=monkeypatch, nz=1, z_stack_order="Z FIRST"
+    )
+
+    assert runs == [None], "one run of the whole program"
+    assert status.frames_fired == len(FLUORESCENCE)
+    assert [(z, name, file_id) for z, name, file_id, _ in sequenced.images] == [
+        (z, name, file_id) for z, name, file_id, _ in software.images
+    ]
+
+
+def test_one_plane_set_to_z_first_with_differing_filters_runs_software_sequenced(
+    sequencing_setup, simulated_emission_wheel, monkeypatch
+):
+    """With the order that is in effect at one plane (channel by channel), channels on different emission filters
+    cannot share the burst: the run is software-sequenced, as it is when CHANNEL FIRST is selected."""
+    reasons = []
+    decide = multi_point_worker.ineligibility_reason
+
+    def record(**kwargs):
+        reasons.append(decide(**kwargs))
+        return reasons[-1]
+
+    monkeypatch.setattr(multi_point_worker, "ineligibility_reason", record)
+
+    tracker, status, _ = run_acquisition(
+        FLUORESCENCE, sequenced=True, monkeypatch=monkeypatch, nz=1, z_stack_order="Z FIRST", filter_positions=[2, 3]
+    )
+
+    assert len(reasons) == 1 and "2 emission filter positions" in reasons[0]
+    assert [(z, name) for z, name, _, _ in tracker.images] == [(0, name) for name in FLUORESCENCE]
+    assert status.frames_fired == 0  # the controller's sequencer was never used
+
+
 def test_channels_needing_different_emission_filters_run_software_sequenced(
     sequencing_setup, simulated_emission_wheel, monkeypatch
 ):
