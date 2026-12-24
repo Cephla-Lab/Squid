@@ -9,6 +9,7 @@ import json
 import pytest
 
 from control._def import ILLUMINATION_CODE
+from control.laser_engine_v2 import LaserEngineV2
 from control.laser_engine_v2_calibration import EngineCalibration
 from control.laser_engine_v2_link import EngineLink
 from control.laser_engine_v2_settings import SHUTTER_ON_USE
@@ -24,6 +25,7 @@ from tests.squid.calibration_fixtures import FakeTime, make_engine_calibration
 @pytest.fixture(autouse=True)
 def _fast_resync(monkeypatch):
     monkeypatch.setattr(EngineLink, "RESYNC_WAIT_S", 0.0)
+    monkeypatch.setattr(LaserEngineV2, "DESPECKLER_SPINUP_S", 0.0)
 
 
 @pytest.fixture
@@ -331,6 +333,68 @@ def test_a_line_that_leaves_ready_mid_sweep_stops_the_channel_with_the_light_off
     assert not output.is_on and instrument.mcu.calls[-1] == ("set", 12, 0.0)
 
 
+class UndershootingEngine(FakeEngine):
+    """L2's TEC falls to `low` C when undershoot() is called and recovers `rate` C per STAT?."""
+
+    def __init__(self, low=21.8, rate=0.2):
+        super().__init__()
+        self.tec = [dict(present=1, t=25.0, set=25.0, out=1) for _ in range(5)]
+        self.low, self.rate = low, rate
+
+    def undershoot(self):
+        self.tec[1]["t"] = self.low
+
+    def _stat(self):
+        self.tec[1]["t"] = min(25.0, self.tec[1]["t"] + self.rate)
+        return super()._stat()
+
+
+def test_a_tec_undershoot_waits_with_the_light_off_and_the_channel_still_passes(tmp_path):
+    """The undershoot when the light goes off after the full-power sweep used to fail the channel."""
+    fake = UndershootingEngine(low=15.0, rate=0.05)
+    instrument = _with(tmp_path, fake)
+    try:
+        output, run = _calibrate(instrument, "Fluorescence 488 nm Ex", after=(150, fake.undershoot))
+        pulses_while_cold = []
+        switch_on = output.on
+
+        def on():
+            if fake.tec[1]["t"] < 22.0:
+                pulses_while_cold.append(fake.tec[1]["t"])
+            switch_on()
+
+        output.on = on
+        assert run().calibration.verification == "pass"
+        assert fake.tec[1]["t"] >= 22.0 and not pulses_while_cold
+    finally:
+        instrument.engine.close()
+
+
+def test_a_tec_that_does_not_recover_stops_the_channel_with_the_light_off(tmp_path):
+    fake = UndershootingEngine(low=15.0, rate=0.0)
+    instrument = _with(tmp_path, fake)
+    try:
+        output, run = _calibrate(instrument, "Fluorescence 488 nm Ex", after=(50, fake.undershoot))
+        with pytest.raises(LightSourceStopped, match="not settled within 120 s: L2 TEC at 15.0 C"):
+            run()
+        assert not output.is_on
+    finally:
+        instrument.engine.close()
+
+
+def test_a_tec_switched_off_mid_run_stops_the_channel(tmp_path):
+    fake = UndershootingEngine()
+    instrument = _with(tmp_path, fake)
+    try:
+        output, run = _calibrate(
+            instrument, "Fluorescence 488 nm Ex", after=(50, lambda: fake.tec[1].update(out=0, t=20.0))
+        )
+        with pytest.raises(LightSourceStopped, match="L2 left READY .*TEC is off"):
+            run()
+    finally:
+        instrument.engine.close()
+
+
 def test_a_set_point_the_engine_acknowledges_but_does_not_take_stops_the_channel(tmp_path):
     inst = _with(tmp_path, IgnoringSetEngine(tok_delay_polls=0))
     try:
@@ -556,3 +620,48 @@ def test_the_test_beam_holds_the_560_in_use_until_it_is_turned_off(instrument):
     session.test_beam_off(target)
     instrument.engine.poll_once()
     assert not instrument.engine._line3_held() and not instrument.fake.shut_open
+
+
+def test_a_meter_failure_while_preparing_lets_the_line_go(instrument):
+    side = EngineCalibration(instrument.illumination)
+    target = next(
+        t for t in side.targets(instrument.illumination.config_repo.get_illumination_config()) if t.engine_line == 3
+    )
+    instrument.engine.set_source_power_mw(300.0)
+
+    def keepalive():
+        if instrument.engine._line3_held():
+            raise PowerMeterError("unplugged")
+
+    with pytest.raises(PowerMeterError):
+        side.prepare(target, lambda *a: None, keepalive, lambda: False)
+    assert not instrument.engine._line3_held()
+
+
+def test_no_light_when_the_tec_drifts_while_the_level_is_set():
+    from types import SimpleNamespace
+    from squid.intensity_calibration_run import _Measurer
+
+    events, temperatures = [], iter(["", "L1 TEC at 20.0 C", "L1 TEC at 21.0 C", "", ""])
+    output = SimpleNamespace(settling=lambda: next(temperatures))
+    sweep = SimpleNamespace(
+        output=output, clock=lambda: 0.0, cancelled=lambda: False, _fed_read=lambda: 0.0, sleep=lambda s: None
+    )
+    sweep._wait_settled = lambda begin: _Measurer._wait_settled(sweep, begin)
+    _Measurer._set_level_settled(sweep, lambda: events.append("set"))
+    assert events == ["set", "set"] and next(temperatures, "used up") == "used up"
+
+
+def test_a_tec_in_and_out_of_its_window_stops_at_the_settling_timeout():
+    from itertools import cycle
+    from types import SimpleNamespace
+    from squid.intensity_calibration_run import SETTLING_TIMEOUT_S, LightSourceStopped, _Measurer
+
+    now, readings = [0.0], cycle(["", "L1 TEC at 21.9 C"])  # in before the level is set, out after it
+    sweep = SimpleNamespace(
+        output=SimpleNamespace(settling=lambda: next(readings)), clock=lambda: now[0], cancelled=lambda: now[0] > 1000
+    )
+    sweep._wait_settled = lambda begin: _Measurer._wait_settled(sweep, begin)
+    with pytest.raises(LightSourceStopped, match="not settled"):
+        _Measurer._set_level_settled(sweep, lambda: now.__setitem__(0, now[0] + 1.0))
+    assert now[0] <= SETTLING_TIMEOUT_S + 1.0

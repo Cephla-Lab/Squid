@@ -361,13 +361,11 @@ class MicroscopeAddons:
             )
         if control._def.LASER_ENGINE == "v2":
             options = laser_engine_v2.options_from_cache()  # the 560 settings last set in the Laser Engine tab
+            line_max = laser_engine_v2.parse_line_max(control._def.LASER_ENGINE_LINE_MAX)
             laser_engine = (
-                laser_engine_v2.build_from_config(
-                    sn=control._def.LASER_ENGINE_SN,
-                    options=options,
-                )
+                laser_engine_v2.build_from_config(sn=control._def.LASER_ENGINE_SN, options=options, line_max=line_max)
                 if not simulated
-                else laser_engine_v2_sim.build_simulated_engine(options=options)
+                else laser_engine_v2_sim.build_simulated_engine(options=options, line_max=line_max)
             )
 
         return MicroscopeAddons(
@@ -921,9 +919,14 @@ class Microscope:
             # Xeryon always re-homes (findIndex is fast and required). The turret skips
             # homing on a software restart: the controller retains its position counter
             # across close()/re-init (the motor is de-energized but the drive stays
-            # powered), so a re-home would just be wasted motion.
+            # powered), so a re-home would just be wasted motion - unless the drive is
+            # still in homing mode, which says the last homing was cut off and its counter
+            # is the drive's own, not the host's.
             if control._def.USE_XERYON or not skip_init:
                 self.addons.objective_changer.home()  # a turret homes with Z retracted and leaves it there
+            elif self.addons.objective_changer.homing_unfinished:
+                self._log.warning("The turret's last homing never finished: homing before trusting its counter")
+                self.addons.objective_changer.home()
             if control._def.USE_XERYON:
                 self.addons.objective_changer.setSpeed(control._def.XERYON_SPEED)
             try:
@@ -989,10 +992,14 @@ class Microscope:
             confocal: True for confocal mode, False for widefield mode.
 
         Raises:
-            RuntimeError: If spinning disk confocal is not enabled or hardware unavailable.
+            RuntimeError: If spinning disk confocal is not enabled or hardware unavailable, or the laser could not be
+                lowered to the widefield limit.
         """
         if not control._def.ENABLE_SPINNING_DISK_CONFOCAL:
             raise RuntimeError("Spinning disk confocal is not enabled in configuration")
+
+        if not confocal and not self.live_controller.prepare_for_widefield():
+            raise RuntimeError("Could not lower the laser to the widefield limit: the disk was not moved")
 
         if self.addons.dragonfly is not None:
             modality = "CONFOCAL" if confocal else "BF"
@@ -1004,6 +1011,8 @@ class Microscope:
             raise RuntimeError("No spinning disk hardware available")
 
         self.live_controller.toggle_confocal_widefield(confocal)
+        if confocal:
+            self.live_controller.reapply_laser_intensity()
 
     def is_confocal_mode(self) -> bool:
         """Check if currently in confocal mode.

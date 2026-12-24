@@ -447,6 +447,7 @@ def test_piezo_only_confirm_asks_once_and_homes(piezo_only):
 def _record_objective_changer(scope, events):
     """A stand-in objective changer on scope, recording its calls in events."""
     changer = MagicMock()
+    changer.homing_unfinished = False  # a turret whose last homing finished: a restart trusts its counter
     changer.home.side_effect = lambda *args, **kwargs: events.append("changer.home")
     changer.move_to_objective.side_effect = lambda *args, **kwargs: events.append("changer.move_to_objective")
     scope.addons.objective_changer = changer

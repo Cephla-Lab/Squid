@@ -7,6 +7,9 @@ from pathlib import Path
 import tempfile
 import shutil
 
+import yaml
+
+from control._def import SpotDetectionMode
 from control.core.config import ConfigRepository
 from control.models import (
     GeneralChannelConfig,
@@ -23,6 +26,38 @@ from control.models.hardware_bindings import (
     FILTER_WHEEL_SOURCE_CONFOCAL,
     FILTER_WHEEL_SOURCE_STANDALONE,
 )
+
+
+# A laser AF profile as it was saved while multi_left was named dual_left, before the z search, with the success
+# window in um.
+LASER_AF_PROFILE_SAVED_BY_AN_EARLIER_RELEASE = """\
+version: 1
+x_offset: 776.0
+y_offset: 904.0
+width: 1536
+height: 256
+pixel_to_um: 0.2
+x_reference: 760.0
+has_reference: false
+calibration_timestamp: ''
+pixel_to_um_calibration_distance: 6.0
+laser_af_range: 100.0
+laser_af_averaging_n: 3
+spot_detection_mode: dual_left
+displacement_success_window_um: 1.0
+spot_crop_size: 100
+correlation_threshold: 0.7
+y_window: 96
+x_window: 20
+min_peak_width: 10.0
+min_peak_distance: 10.0
+min_peak_prominence: 0.2
+spot_spacing: 100.0
+focus_camera_exposure_time_ms: 0.8
+focus_camera_analog_gain: 0.0
+initialize_crop_width: 1200
+initialize_crop_height: 800
+"""
 
 
 @pytest.fixture
@@ -302,6 +337,30 @@ class TestConfigRepositoryProfileConfigs:
         objectives = repo_with_profile.get_available_objectives()
 
         assert "20x" in objectives
+
+    def test_laser_af_config_saved_by_an_earlier_release(self, repo_with_profile, temp_dir):
+        """It loads as it is: dual_left is multi_left, and the search is off. It is saved with the new mode name and
+        without the success window in um, which was never applied."""
+        path = temp_dir / "user_profiles" / "default" / "laser_af_configs" / "20x.yaml"
+        path.write_text(LASER_AF_PROFILE_SAVED_BY_AN_EARLIER_RELEASE)
+
+        config = repo_with_profile.get_laser_af_config("20x")
+        assert config is not None
+        assert config.spot_detection_mode == SpotDetectionMode.MULTI_LEFT
+        assert (config.x_offset, config.pixel_to_um, config.x_reference) == (776.0, 0.2, 760.0)
+        assert config.search_for_spot is False
+        assert (config.search_range_down_um, config.search_range_up_um) == (200.0, 50.0)
+
+        repo_with_profile.save_laser_af_config("default", "20x", config)
+
+        saved = yaml.safe_load(path.read_text())
+        assert saved["spot_detection_mode"] == "multi_left"
+        assert "displacement_success_window_um" not in saved
+        assert saved["displacement_success_window_pixels"] == 300.0
+        assert saved["search_for_spot"] is False
+        reopened = ConfigRepository(base_path=temp_dir)
+        reopened.set_profile("default")
+        assert reopened.get_laser_af_config("20x").spot_detection_mode == SpotDetectionMode.MULTI_LEFT
 
 
 class TestConfigRepositoryCacheManagement:

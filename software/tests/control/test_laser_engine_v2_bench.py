@@ -237,11 +237,12 @@ def _shared_sim(monkeypatch):
     """Every simulated connect talks to one fake engine; it keeps set-points across a DISARM, as the firmware does."""
     fake, source = FakeEngine(tok_delay_polls=0), FakeSource()
 
-    def build(options=None):
+    def build(options=None, line_max=None):
         engine = LaserEngineV2(
             link_factory=lambda: EngineLink(fake),
             source_factory=lambda: source,
             options=options,
+            line_max=line_max,
         )
         engine.sim_engine, engine.sim_source = fake, source
         return engine
