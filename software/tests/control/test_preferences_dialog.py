@@ -619,7 +619,11 @@ class TestSaveAndCloseWorkflow:
 
         getattr(dialog, checkbox).setChecked(True)
         dialog.accept = MagicMock()
-        with patch.object(dialog, "_offer_restart_dialog") as mock_restart_dialog:
+        # The live half of Save is not what is tested, and it would leave this dialog's values (the saving
+        # path, the limits, ...) in control._def for the tests that run after this one.
+        with patch.object(dialog, "_offer_restart_dialog") as mock_restart_dialog, patch.object(
+            dialog, "_apply_live_settings"
+        ):
             dialog._save_and_close()
 
         dialog.accept.assert_called_once()
@@ -627,6 +631,34 @@ class TestSaveAndCloseWorkflow:
         saved_config = ConfigParser()
         saved_config.read(temp_config_file)
         assert saved_config.get("GENERAL", ini_key) == "true"
+
+    @pytest.mark.parametrize(
+        "checkbox, label",
+        [
+            ("hardware_sequenced_acquisition_checkbox", "Hardware-Sequenced Acquisition"),
+            ("sequencer_camera_ready_line_checkbox", "Sequencer Uses Camera Ready Line"),
+        ],
+    )
+    def test_a_sequencer_opt_in_changed_on_its_own_is_a_change(
+        self, qtbot, monkeypatch, sample_config, temp_config_file, checkbox, label
+    ):
+        """Save writes nothing when it finds no change, so each sequencer opt-in has to count as one (and as
+        one that needs a restart, as its row says)."""
+        import control._def
+
+        monkeypatch.setattr(control._def, "USE_HARDWARE_SEQUENCED_ACQUISITION", False)
+        monkeypatch.setattr(control._def, "SEQUENCER_USE_CAMERA_READY_LINE", False)
+        dialog = control.widgets.PreferencesDialog(sample_config, temp_config_file)
+        qtbot.addWidget(dialog)
+
+        getattr(dialog, checkbox).setChecked(True)
+
+        assert dialog._get_changes() == [(label, "False", "True", True)]
+
+    def test_the_ready_line_tooltip_names_the_camera_setting_it_needs(self, preferences_dialog):
+        """The sequencer refuses the ready line unless the camera's trigger-ready output is on as well; the
+        tooltip that asks for the wiring has to ask for that setting too."""
+        assert "Camera Trigger Ready Output" in preferences_dialog.sequencer_camera_ready_line_checkbox.toolTip()
 
 
 class TestUIInitialization:
@@ -1771,3 +1803,36 @@ class TestPriorStageSettings:
         with patch.object(QMessageBox, "warning"):
             assert dialog._apply_settings()
         assert stage.sent == []
+
+
+class TestWidefieldLimit:
+    KEY = ("GENERAL", "widefield_max_intensity_percent")
+
+    def _dialog(self, qtbot, config, path, value=None):
+        if value is not None:
+            config.set(*self.KEY, value)
+        dialog = control.widgets.PreferencesDialog(config, str(path))
+        qtbot.addWidget(dialog)
+        return dialog
+
+    @pytest.mark.parametrize("value", ["0.005", "33.333"])
+    def test_a_hand_written_limit_is_kept(
+        self, qtbot, sample_config, temp_config_file, sync_def_with_config, monkeypatch, value
+    ):
+        monkeypatch.setattr(control._def, "WIDEFIELD_MAX_INTENSITY_PERCENT", float(value))
+        dialog = self._dialog(qtbot, sample_config, temp_config_file, value)
+        assert not any(change[0] == "Widefield Laser Limit" for change in dialog._get_changes())
+        assert dialog._apply_settings()
+        assert sample_config.get(*self.KEY) == value
+        assert control._def.WIDEFIELD_MAX_INTENSITY_PERCENT == float(value)
+        dialog.widefield_limit_spinbox.setValue(12.5)
+        assert dialog._apply_settings()
+        assert sample_config.get(*self.KEY) == "12.5"
+
+    def test_the_key_is_not_added_without_a_limit(
+        self, qtbot, sample_config, temp_config_file, sync_def_with_config, monkeypatch
+    ):
+        monkeypatch.setattr(control._def, "WIDEFIELD_MAX_INTENSITY_PERCENT", 100.0)
+        dialog = self._dialog(qtbot, sample_config, temp_config_file)
+        assert dialog._apply_settings()
+        assert not sample_config.has_option(*self.KEY)

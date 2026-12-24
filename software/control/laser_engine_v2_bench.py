@@ -41,7 +41,14 @@ from serial.tools import list_ports
 import control.theme as theme
 import squid.logging
 from control._def import port_index_to_source_code
-from control.laser_engine_v2 import EngineOptions, LaserEngineV2, _production_source_factory, options_from_cache
+import control._def
+from control.laser_engine_v2 import (
+    EngineOptions,
+    LaserEngineV2,
+    _production_source_factory,
+    options_from_cache,
+    parse_line_max,
+)
 from control.laser_engine_v2_link import EngineCommandError, EngineLink
 from control.laser_engine_v2_sim import build_simulated_engine
 from control.laser_engine_v2_status import (
@@ -209,7 +216,9 @@ class LaserEngineV2ServicePanel(QWidget):
         self._accepted[key] = 0.0
         spin.valueChanged.connect(lambda pct, n=n, wl=wavelength: self._set_intensity(n, wl, pct))
         wake = QPushButton("Wake")
-        wake.clicked.connect(lambda _=False, k=key: self._run(f"{k} wake", lambda: self._engine.wake_up(k)))
+        wake.clicked.connect(
+            lambda _=False, k=key: self._run(f"{k} wake", lambda: self._engine.wake_up(k, by_operator=True))
+        )
         sleep = QPushButton("Sleep")
         sleep.clicked.connect(lambda _=False, k=key: self._run(f"{k} sleep", lambda: self._engine.put_to_sleep(k)))
         gate = QCheckBox("Gate (bench, no TTL)")
@@ -494,7 +503,7 @@ class BenchWindow(QMainWindow):
 
     def _build_engine(self, options: EngineOptions) -> LaserEngineV2:
         if self.simulate_cb.isChecked():
-            return build_simulated_engine(options)
+            return build_simulated_engine(options, line_max=parse_line_max(control._def.LASER_ENGINE_LINE_MAX))
         device = self.port_combo.currentData()
         if not device:
             raise RuntimeError("no Teensy port selected (Refresh, or tick Simulate)")
@@ -502,7 +511,10 @@ class BenchWindow(QMainWindow):
         if source_factory is None:
             self._log.warning("no 560 nm source driver in this build (supplied separately): L3 reads NOT_CONFIGURED")
         return LaserEngineV2(
-            link_factory=lambda: EngineLink.open(device=device), source_factory=source_factory, options=options
+            link_factory=lambda: EngineLink.open(device=device),
+            source_factory=source_factory,
+            options=options,
+            line_max=parse_line_max(control._def.LASER_ENGINE_LINE_MAX),
         )
 
     def _connect_failed(self, text: str) -> None:

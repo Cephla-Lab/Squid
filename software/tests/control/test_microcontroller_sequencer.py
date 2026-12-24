@@ -492,12 +492,15 @@ class TestSequencerFailureReporting:
 
     def test_a_failed_commit_names_the_program_problem(self, mcu_and_serial):
         mcu, serial = mcu_and_serial
-        serial.theta = status_as_theta(sp.SeqState.IDLE, sp.SeqError.BAD_PROGRAM, detail=2)
-        serial.status = CMD_EXECUTION_STATUS.CMD_EXECUTION_ERROR
+        serial.refuse_commit = sp.SeqError.BAD_PROGRAM
+        program = golden_program()
 
         with pytest.raises(CommandAborted) as exc:
-            mcu.seq_upload(golden_program())
+            mcu.seq_upload(program)
 
+        # It is the commit that was refused: every word went out and was accepted first.
+        assert len(serial.commands_of_type(CMD_SET.SEQ_WRITE)) == len(program.words())
+        assert len(program_commits(serial)) == 1
         assert "BAD_PROGRAM" in str(exc.value)
         assert exc.value.recoverable  # refused before acting: safe to resend
 
