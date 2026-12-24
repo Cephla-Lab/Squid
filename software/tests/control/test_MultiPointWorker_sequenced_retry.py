@@ -452,3 +452,60 @@ def test_a_burst_that_ends_cleanly_leaves_the_hardware_the_workers():
     assert reason is None
     assert not w.hardware_sequence_unresolved()
     w.microcontroller.reported_idle_since_last_command.assert_not_called()
+
+
+def _serial_fault(*_):
+    raise OSError("write failed: the device is gone")
+
+
+def test_an_aborts_cancel_that_cannot_be_sent_leaves_the_hardware_the_controllers():
+    """The user aborts under a running burst and the cancel's serial write raises. That is no word that the run is
+    over: the burst ends like a link fault the controller never resolves, with the hardware left the controller's -
+    not with the serial error on its way up past the latch, the piezo and the stage about to be moved under a run."""
+    w = _bare_worker()
+    w._wait_for_sequence = MultiPointWorker._wait_for_sequence.__get__(w)
+    w._overdue_cancel_wait_s = lambda: 0.0
+    w.abort_requested_fn = MagicMock(side_effect=[False] + [True] * 20)  # clear at the burst's start, set under it
+    w.microcontroller.is_busy.return_value = True
+    w.microcontroller.seq_cancel.side_effect = _serial_fault
+    w.microcontroller.reported_idle_since_last_command.return_value = False
+    w.microcontroller.seq_status = SequencerStatus(SeqState.EXPOSING, SeqError.NONE, 0, 1)
+
+    with pytest.raises(ControllerDidNotStop, match="did not report it over"):
+        w._run_sequenced_burst(_captures(3), 1000, None)
+
+    assert w.hardware_sequence_unresolved()
+    assert w.camera.stream_restarts == 0, "the camera is left alone under a run that may still fire"
+    assert w._ready_for_next_trigger.is_set()
+
+
+def test_a_run_command_that_fails_on_its_way_leaves_the_hardware_the_controllers():
+    """SEQ_RUN's own write raises: whether the controller took it is not known. Without the controller's word the
+    run may be firing, as after any other link fault."""
+    w = _bare_worker()
+    w._overdue_cancel_wait_s = lambda: 0.0
+    w.microcontroller.seq_run.side_effect = _serial_fault
+    w.microcontroller.reported_idle_since_last_command.return_value = False
+    w.microcontroller.seq_status = None
+
+    with pytest.raises(ControllerDidNotStop, match="did not report it over"):
+        w._run_sequenced_burst(_captures(3), 1000, None)
+
+    assert w.hardware_sequence_unresolved()
+    assert w.camera.stream_restarts == 0
+
+
+def test_a_command_that_fails_on_its_way_is_a_failed_burst_once_the_controller_reports_the_run_over():
+    """The link came back for the cancel and the controller says no run is on: the burst is given up like any
+    failed one (camera resynchronized, nothing saved), with the error that ended it in the reason."""
+    w = _bare_worker()
+    w._overdue_cancel_wait_s = lambda: 1.0
+    w.microcontroller.seq_run.side_effect = _serial_fault
+    w.microcontroller.reported_idle_since_last_command.return_value = True
+    w.microcontroller.seq_status = SequencerStatus(SeqState.DONE, SeqError.CANCELED, 0, 0)
+
+    frames, reason = w._run_sequenced_burst(_captures(3), 1000, None)
+
+    assert frames is None and "the device is gone" in reason
+    assert not w.hardware_sequence_unresolved()
+    assert w.camera.stream_restarts == 1

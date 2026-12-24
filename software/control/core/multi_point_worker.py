@@ -1792,6 +1792,7 @@ class MultiPointWorker:
             collected.append((camera_frame, dataclasses.replace(info, capture_time=time.time())))
 
         run_error: Optional[Exception] = None
+        command_fault: Optional[Exception] = None
         first_gap = None
         try:
             self._ready_for_next_trigger.clear()
@@ -1819,6 +1820,17 @@ class MultiPointWorker:
                         f"the hardware sequence overran the host's deadline ({e}) and the controller did not "
                         "report it over after the cancel"
                     )
+            except Exception as e:
+                # Neither the controller's word nor the host's deadline: a command of the run failed on its way
+                # (the serial write of SEQ_RUN, or of the abort's cancel, raised). Whether the controller is
+                # running the burst is not known, as after a link that failed under it.
+                run_error = command_fault = e
+                self._log.exception("A command of the hardware sequence failed on its way.")
+                if not self._stop_unresolved_sequence("A command of the hardware sequence failed on its way"):
+                    raise ControllerDidNotStop(
+                        f"a command of the hardware sequence failed on its way ({e!r}) and the controller did not "
+                        "report it over after the cancel"
+                    )
             # The last frames may still be on their way over USB. What can still arrive is bounded
             # by what the controller FIRED, not by what was expected: a run it refused (interlock
             # open, stack out of range) fired nothing, and waiting for "the last expected frame"
@@ -1837,7 +1849,12 @@ class MultiPointWorker:
 
         status = self.microcontroller.seq_status
         reason = burst_failure_reason(status, expected=len(captures), received=len(collected), first_gap=first_gap)
-        if reason is None and run_error is not None:
+        if command_fault is not None:
+            # The status is the controller's answer to the cancel, not the cause.
+            reason = f"a command of the hardware sequence failed on its way ({command_fault!r})" + (
+                f"; {reason}" if reason else ""
+            )
+        elif reason is None and run_error is not None:
             reason = f"the controller reported an error: {run_error}"
         if reason is not None:
             # A cancel the host sent to end an overrun or a failed link (run_error) is not the abort's.
