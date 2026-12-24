@@ -164,7 +164,7 @@ stage until the stage reports it stopped.
 |---------|------------|-------------|
 | `run_acquisition` | `wells`, `channels`, `nx`, `ny`, `wellplate_format`, `overlap_percent` | Run automated well plate scan |
 | `run_acquisition_from_yaml` | `yaml_path`, `wells`, `base_path` | Run acquisition from saved YAML config |
-| `get_acquisition_status` | - | Check acquisition progress. `status` is `starting` from an accepted start until the first time point begins (`in_progress` is true already), then `running`, else `idle` |
+| `get_acquisition_status` | - | Check acquisition progress. `status` is `starting` from an accepted start until the acquisition's thread runs (`in_progress` is true already), then `running` (`current_timepoint` is 0 until the first time point begins), else `idle` |
 | `abort_acquisition` | - | Stop the running acquisition, also one that is still starting |
 
 > For scripted automation, see [Automation](automation.md).

@@ -889,9 +889,12 @@ class MicroscopeControlServer:
 
     @schema_method
     def _cmd_get_acquisition_status(self) -> Dict[str, Any]:
-        """Get the status of the current acquisition: "starting" from an accepted start until its first time
-        point begins (in_progress is true already), then "running", else "idle". While one runs: the time point (of
-        how many), the FOVs done in it (of how many), and the images acquired so far."""
+        """Get the status of the current acquisition ("starting", "running" or "idle") and its progress.
+
+        "starting" is from an accepted start until the acquisition's thread runs; in_progress is true already.
+        Then "running", as before: also in the time before the first time point begins, in which
+        current_timepoint is 0. While one runs: the time point (of how many), the FOVs done in it (of how many),
+        and the images acquired so far."""
         if not self.multipoint_controller:
             raise RuntimeError("MultiPointController not available")
 
