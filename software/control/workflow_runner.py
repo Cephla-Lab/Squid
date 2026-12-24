@@ -289,27 +289,31 @@ class WorkflowRunner(QObject):
         self._acquisition_complete_event.set()
 
     def start(self):
-        """Start executing the workflow in a background thread."""
+        """Start executing the workflow in a background thread. is_running() is True from this call, also before
+        the thread has run its first line: a caller that looks right after the start sees a workflow that runs."""
         if self._running:
             self._log.warning("Workflow already running")
             return
 
+        # The state of the run is set here, not on the thread: a stop that the person asks for before the thread
+        # has run its first line must stay.
+        self._running = True
+        self._abort_requested = False
+        self._pause_requested = False
+        self._paused = False
+        self._resume_event.clear()
         self._thread = Thread(target=self._run, name="WorkflowRunner", daemon=True)
         self._thread.start()
 
     def _run(self):
         """Execute the workflow (runs in background thread)."""
         if not self._workflow:
+            self._running = False
             self._log.error("No workflow set")
             self.signal_error.emit("No workflow configured")
             self.signal_workflow_finished.emit(False)
             return
 
-        self._running = True
-        self._abort_requested = False
-        self._pause_requested = False
-        self._paused = False
-        self._resume_event.clear()
         self.signal_workflow_started.emit()
         success = True
 
