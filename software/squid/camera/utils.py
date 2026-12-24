@@ -5,6 +5,7 @@ from typing import Optional, Tuple, Sequence, Callable
 
 import numpy as np
 
+import squid.hardware_guard
 import squid.logging
 from squid.config import CameraConfig, CameraPixelFormat, CameraVariant
 from squid.abc import (
@@ -46,6 +47,7 @@ def get_camera(
     if simulated:
         return SimulatedCamera(config, hw_trigger_fn=hw_trigger_fn, hw_set_strobe_delay_ms_fn=hw_set_strobe_delay_ms_fn)
 
+    squid.hardware_guard.check_real_hardware_allowed(f"{config.camera_type} camera")
     try:
         if config.camera_type == CameraVariant.TOUPCAM:
             import control.camera_toupcam

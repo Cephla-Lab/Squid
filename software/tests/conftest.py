@@ -8,6 +8,10 @@ notifier) and JobRunner child processes alive; those have caused CI segfaults
 both mid-suite (a leftover thread touching a destroyed Qt object) and at
 interpreter shutdown (daemon threads frozen inside C code during
 finalization).
+
+Keeps the suite off real hardware (see tests/hardware_safety.py): it loads a
+hardware-free test machine config, never the machine .ini in software/, and
+any attempt to open a real serial/USB device fails the test.
 """
 
 import collections
@@ -21,19 +25,25 @@ from unittest.mock import patch
 
 import pytest
 
+# First, before anything imports control._def (which loads the machine config at import).
+from tests import hardware_safety
+
+hardware_safety.use_test_machine_config()
+hardware_safety.start_device_guard()
+
 # Must run before any control.* import (which pulls in control._def, which reads this path at
 # import time): a real machine_configs/objectives.yaml on a dev/bench machine would otherwise
 # change OBJECTIVES for the whole in-process suite, or sys.exit(1) the collection itself.
-import control.objectives_config as _objectives_config
+import control.objectives_config as _objectives_config  # noqa: E402
 
 _objectives_config.OBJECTIVES_YAML_PATH = Path(tempfile.gettempdir()) / "squid-tests-no-objectives.yaml"
 
-import control.microcontroller
-import control.microscope
-from control.core.multi_point_controller import MultiPointController
+import control.microcontroller  # noqa: E402
+import control.microscope  # noqa: E402
+from control.core.multi_point_controller import MultiPointController  # noqa: E402
 
-from tests.control.test_stubs import cleanup_stub_acquisition_dirs
-from tests.sharding import files_for_shard, parse_shard
+from tests.control.test_stubs import cleanup_stub_acquisition_dirs  # noqa: E402
+from tests.sharding import files_for_shard, parse_shard  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
@@ -67,10 +77,34 @@ def pytest_collection_modifyitems(config, items):
         items[:] = [item for item in items if item.nodeid.split("::")[0] in keep]
 
 
+def pytest_configure(config):
+    config.addinivalue_line(
+        "markers",
+        f"{hardware_safety.REAL_HARDWARE_MARKER}: the test may open real serial/USB devices "
+        "(never on CI, never on a rig that is in use)",
+    )
+
+
 def pytest_sessionfinish(session, exitstatus):
     session.config._squid_exitstatus = int(exitstatus)
     # Nothing reads the watchdog cleanup breadcrumbs after the session.
     shutil.rmtree(_CLEANUP_STATE_DIR, ignore_errors=True)
+    hardware_safety.remove_test_machine_config()
+
+
+@pytest.fixture(autouse=True)
+def refuse_real_hardware(request):
+    """Fail a test that opens a real device, or leaves one open (opens inside native code)."""
+    import squid.hardware_guard
+
+    if request.node.get_closest_marker(hardware_safety.REAL_HARDWARE_MARKER):
+        with squid.hardware_guard.permit_real_hardware():
+            yield
+        return
+    yield
+    held = hardware_safety.open_device_fds()
+    if held:
+        pytest.fail(f"test left real device(s) open: {held}", pytrace=False)
 
 
 def pytest_unconfigure(config):

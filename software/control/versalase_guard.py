@@ -19,7 +19,7 @@ import sys
 import time
 from typing import List, Optional
 
-import hid
+from control.lazy_hid import hid  # imported on first use: importing hidapi starts libusb
 import psutil
 
 import squid.logging
