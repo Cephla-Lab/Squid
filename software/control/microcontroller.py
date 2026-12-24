@@ -511,6 +511,8 @@ class SimSerial(AbstractCephlaMicroSerial):
     def send_status_packet(self) -> None:
         """Queue one status packet, as the firmware sends periodically: the last command's id, the current status."""
         with self._update_lock:
+            if self._closed or self.drop_responses:  # a lost link loses these too, as it does the responses
+                return
             self._queue_response(self._last_cmd_id, self._packet_status(self.sequencer.execution_status()))
 
     def _emit_status_packet(self):
@@ -520,10 +522,7 @@ class SimSerial(AbstractCephlaMicroSerial):
         id of the LAST command received (a heartbeat mid-run moves it) and the execution
         status the sequencer currently reports.
         """
-        with self._update_lock:
-            if self._closed or self.drop_responses:  # a lost link loses the broadcasts too
-                return
-            self._queue_response(self._last_cmd_id, self._packet_status(self.sequencer.execution_status()))
+        self.send_status_packet()
 
     def _update_internal_state(self, clear_buffer: bool = False):
         if clear_buffer:
@@ -1430,7 +1429,11 @@ class Microcontroller:
     def get_encoder_state(self):
         """The last reported encoder reading: reporting / pid_enabled / axis (from byte 19),
         encoder_pos and deviation (ENC_POS - XACTUAL) in microsteps. `reporting` is False when the
-        last packet carried no encoder; the two values are then the last ones seen."""
+        last packet carried no encoder; the two values are then the last ones seen.
+
+        Except while the hardware sequencer owns the field (a run, and 1 s after its last activity): its packets
+        carry no encoder either, but everything here, `reporting` included, keeps what the last encoder packet
+        said. The firmware keeps counting and reports again once the sequencer lets go."""
         flags = self.encoder_flags
         return {
             "reporting": bool(flags & (1 << ENC_FLAG.REPORTING)),
@@ -1994,14 +1997,17 @@ class Microcontroller:
         self.wait_till_operation_is_completed(Microcontroller.SEQ_STAGING_TIMEOUT_S)
         self.log.debug(f"[MCU] seq_upload committed: length={length} crc=0x{crc:04X}")
 
-    def seq_run(self, stack_start: int) -> None:
-        """Start the committed program from this stack-axis position (usteps, or DAC LSB).
+    def seq_run(self, stack_start: int, channel: Optional[int] = None) -> None:
+        """Start the committed program from this stack-axis position (usteps, or DAC LSB):
+        every channel of it, or `channel` alone (a Z FIRST stack is one such run per channel).
 
         Non-blocking, like every other command here: SEQ_RUN stays IN_PROGRESS until the
         engine is terminal, so the caller waits with
         wait_till_operation_is_completed(timeout) sized for the whole burst.
         """
         self._require_hardware_sequencer("seq_run")
+        if channel is not None and not 0 <= channel < 0xFF:
+            raise ValueError(f"channel {channel} is not a channel index")
         # _int_to_payload() wraps silently: a value outside int32 would arrive as a different, valid-looking position.
         if not -(2**31) <= int(round(stack_start)) <= 2**31 - 1:
             raise ValueError(f"seq_run: stack_start {stack_start} does not fit the int32 SEQ_RUN payload")
@@ -2012,6 +2018,8 @@ class Microcontroller:
         cmd[3] = (payload >> 16) & 0xFF
         cmd[4] = (payload >> 8) & 0xFF
         cmd[5] = payload & 0xFF
+        # 0 = every channel of the program, n = channel n-1 alone (firmware sequence_commands.cpp)
+        cmd[6] = 0 if channel is None else channel + 1
         self.log.debug(f"[MCU] seq_run: stack_start={stack_start}")
         self._sequence_run_pending = True
         self.send_command(cmd)
@@ -2091,16 +2099,32 @@ class Microcontroller:
 
     def resend_last_command(self):
         with self._cmd_lock:
-            if self.last_command is not None:
-                self._serial.write(self.last_command, reconnect_tries=Microcontroller.MAX_RECONNECT_COUNT)
-                self.mcu_cmd_execution_in_progress = True
-                # We use the retry count for both checksum errors, and to keep track of
-                # timeout re-attempts.
-                self.last_command_send_timestamp = time.time()
-                self.retry = self.retry + 1
-            else:
-                self.log.warning("resend requested with no last_command, something is wrong!")
-                self.abort_current_command("Resend last requested with no last command")
+            self._resend_last_command_locked()
+
+    def _resend_last_command_locked(self):
+        if self.last_command is not None:
+            self._serial.write(self.last_command, reconnect_tries=Microcontroller.MAX_RECONNECT_COUNT)
+            self.mcu_cmd_execution_in_progress = True
+            # We use the retry count for both checksum errors, and to keep track of
+            # timeout re-attempts.
+            self.last_command_send_timestamp = time.time()
+            self.retry = self.retry + 1
+        else:
+            self.log.warning("resend requested with no last_command, something is wrong!")
+            self.abort_current_command("Resend last requested with no last command")
+
+    def _resend_command_without_ack(self):
+        """Resend the pending command if it has gone LAST_COMMAND_ACK_TIMEOUT without an ack - judged again under
+        _cmd_lock. The read loop judges it without the lock, and send_command() sets the new command id before the
+        write and the send time after it: a packet read in between shows the new id with the send time of the
+        command before it. Under the lock the id and the send time are one command's."""
+        with self._cmd_lock:
+            if time.time() - self.last_command_send_timestamp <= self.LAST_COMMAND_ACK_TIMEOUT:
+                return
+            self.log.debug(
+                f"[MCU] !!! command timed out without ack after {self.LAST_COMMAND_ACK_TIMEOUT}s, resending command"
+            )
+            self._resend_last_command_locked()
 
     _FRAMING_VERIFIED = "verified"
     _FRAMING_LEGACY = "legacy"
@@ -2448,10 +2472,7 @@ class Microcontroller:
                             reason=f"Command timed out without an ack after {self.LAST_COMMAND_ACK_TIMEOUT} [s], and {self.retry} retries"
                         )
                     else:
-                        self.log.debug(
-                            f"[MCU] !!! command timed out without ack after {self.LAST_COMMAND_ACK_TIMEOUT}s, resending command"
-                        )
-                        self.resend_last_command()
+                        self._resend_command_without_ack()
                 elif (
                     self.mcu_cmd_execution_in_progress
                     and self._cmd_execution_status == CMD_EXECUTION_STATUS.CMD_CHECKSUM_ERROR

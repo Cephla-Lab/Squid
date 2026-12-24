@@ -496,14 +496,18 @@ class LiveController(QObject):
             return EmissionFilterUnit(f"{EMISSION_FILTER_WHEEL_TYPE} emission filter wheel", applies_iris=False)
         return None
 
-    def apply_emission_filter(self, configuration: "AcquisitionChannel") -> None:
+    def apply_emission_filter(self, configuration: "AcquisitionChannel") -> bool:
         """Set the emission filter position (and the X-Light's iris values) a channel asks for.
 
         Part of every channel switch (update_illumination). A hardware-sequenced acquisition calls
         it on its own: its burst cannot switch filters, so the one position its channels share is
         set before the burst - without selecting a channel, which would also rewrite the camera
         exposure the burst was set up with.
+
+        Returns False when a move was refused (it is logged, and the rest is still set); True when every
+        move was taken or there was none to make.
         """
+        taken = True
         if ENABLE_SPINNING_DISK_CONFOCAL and self.microscope.addons.xlight and not USE_DRAGONFLY:
             try:
                 if configuration.emission_filter_position:
@@ -514,6 +518,7 @@ class LiveController(QObject):
                     )
             except Exception as e:
                 self._log.warning(f"Not setting emission filter position: {e}")
+                taken = False
             # Apply per-channel iris values. A channel without its own value gets the default, which
             # is what the confocal widget shows for it.
             hw_settings = configuration.confocal_hardware_settings
@@ -526,12 +531,14 @@ class LiveController(QObject):
                     )
                 except (OSError, ValueError, SerialDeviceError) as e:
                     self._log.error(f"Not setting illumination iris: {e}")
+                    taken = False
             if xlight.has_emission_iris_diaphragm:
                 iris_val = getattr(hw_settings, "emission_iris", None)
                 try:
                     xlight.set_emission_iris(int(iris_val if iris_val is not None else XLIGHT_EMISSION_IRIS_DEFAULT))
                 except (OSError, ValueError, SerialDeviceError) as e:
                     self._log.error(f"Not setting emission iris: {e}")
+                    taken = False
         elif ENABLE_SPINNING_DISK_CONFOCAL and USE_DRAGONFLY and self.microscope.addons.dragonfly:
             try:
                 if configuration.emission_filter_position:
@@ -542,6 +549,7 @@ class LiveController(QObject):
                     )
             except Exception as e:
                 self._log.warning(f"Not setting emission filter position: {e}")
+                taken = False
 
         if self.microscope.addons.emission_filter_wheel and self.enable_channel_auto_filter_switching:
             try:
@@ -552,12 +560,14 @@ class LiveController(QObject):
                 # The channel's position applies to the first configured wheel (EMISSION_FILTER_WHEEL_INDICES),
                 # which is not always index 1: an Optospin wheel may sit on rotor port 2.
                 wheel = self.microscope.addons.emission_filter_wheel
-                if wheel.available_filter_wheels:
+                if configuration.emission_filter_position and wheel.available_filter_wheels:
                     wheel.set_filter_wheel_position(
                         {wheel.available_filter_wheels[0]: configuration.emission_filter_position}
                     )
             except Exception as e:
                 self._log.warning(f"Not setting emission filter position: {e}")
+                taken = False
+        return taken
 
     def start_live(self):
         self._check_laser_engine_warn_only()
