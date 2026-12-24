@@ -287,6 +287,131 @@ def test_the_report_does_not_offer_a_move_for_unrelated_findings(tool):
     assert "--move" not in tool.report(*tool.compare(baseline, now), "python tools/ruff_baseline.py")
 
 
+def test_a_baseline_with_the_same_or_fewer_entries_gained_nothing(tool):
+    base = {"a.py": [OS_UNUSED, SYS_UNUSED], "b.py": [JSON_UNUSED]}
+
+    assert tool.gained(base, base) == {}
+    assert tool.gained(base, {"a.py": [SYS_UNUSED]}) == {}
+
+
+def test_an_entry_the_base_did_not_list_is_gained(tool):
+    base = {"a.py": [OS_UNUSED]}
+
+    assert tool.gained(base, {"a.py": [OS_UNUSED, JSON_UNUSED]}) == {"a.py": [JSON_UNUSED]}
+    assert tool.gained(base, {"a.py": [OS_UNUSED], "new.py": [SYS_UNUSED]}) == {"new.py": [SYS_UNUSED]}
+
+
+def test_one_more_of_a_repeated_entry_is_gained(tool):
+    twice = ["F541 f-string without any placeholders"] * 2
+
+    assert tool.gained({"a.py": twice}, {"a.py": twice + twice[:1]}) == {"a.py": twice[:1]}
+
+
+def test_an_entry_that_only_changed_file_is_not_gained(tool):
+    base = {"control/widgets.py": [OS_UNUSED, OWN_UNUSED], "b.py": [JSON_UNUSED]}
+    renamed = {"control/widgets/__init__.py": [OS_UNUSED, OWN_UNUSED + IN_A_PACKAGE], "b.py": [JSON_UNUSED]}
+
+    assert tool.gained(base, renamed) == {}
+
+
+def test_an_entry_beside_the_moved_ones_is_gained(tool):
+    base = {"old.py": [OS_UNUSED]}
+
+    assert tool.gained(base, {"new.py": [OS_UNUSED, SYS_UNUSED]}) == {"new.py": [SYS_UNUSED]}
+
+
+PYPROJECT = (
+    "[tool.black]\nline-length = 120\n\n"
+    '[tool.ruff]\nline-length = 120\nextend-exclude = ["vendor", "control/dcam.py"]\n\n'
+    '[tool.ruff.lint]\n# pyflakes\nselect = ["F", "E722"]\nignore = ["F405"]\n\n'
+    '[tool.ruff.lint.per-file-ignores]\n"tests/**" = ["F811"]\n\n'
+    "[tool.pytest.ini_options]\nx = 1\n"
+)
+
+
+@pytest.mark.parametrize(
+    "old, new",
+    [
+        ("# pyflakes", "# Pyflakes: undefined names"),
+        ('select = ["F", "E722"]', 'select = ["F", "E722"]  # the same rules'),
+        ('select = ["F", "E722"]', 'select = ["E722", "F"]'),
+        ('select = ["F", "E722"]', 'select = [\n    "F",\n    "E722",\n]'),
+        ('extend-exclude = ["vendor", "control/dcam.py"]', 'extend-exclude = ["control/dcam.py", "vendor"]'),
+        ("[tool.black]\nline-length = 120", "[tool.black]\nline-length = 100"),
+        ("[tool.pytest.ini_options]", '[tool.ruff_unrelated]\nselect = ["E"]\n\n[tool.pytest.ini_options]'),
+        ("[tool.pytest.ini_options]", '[tool.ruffian]\nselect = ["E"]\n\n[tool.pytest.ini_options]'),
+    ],
+    ids=[
+        "comment",
+        "inline comment",
+        "rules reordered",
+        "rules on lines of their own",
+        "excludes reordered",
+        "black",
+        "table tool.ruff_unrelated",
+        "table tool.ruffian",
+    ],
+)
+def test_an_edit_that_leaves_the_ruff_settings_as_they_were_changes_no_rule(tool, old, new):
+    edited = PYPROJECT.replace(old, new)
+    assert edited != PYPROJECT
+
+    assert tool.ruff_settings(edited, "pyproject.toml") == tool.ruff_settings(PYPROJECT, "pyproject.toml")
+
+
+@pytest.mark.parametrize(
+    "old, new",
+    [
+        ('select = ["F", "E722"]', 'select = ["F", "E722", "B018"]'),
+        ('ignore = ["F405"]', "ignore = []"),
+        ('"tests/**" = ["F811"]', '"tests/**" = ["F811", "F401"]'),
+        ('"tests/**" = ["F811"]', '"tests/**" = ["F811"]\n"scripts/**" = ["F401"]'),
+        ("[tool.ruff]\nline-length = 120", "[tool.ruff]\nline-length = 100"),
+    ],
+    ids=["rule selected", "ignore emptied", "per-file rule ignored", "per-file pattern added", "ruff line length"],
+)
+def test_an_edit_of_the_ruff_settings_is_a_rule_change(tool, old, new):
+    edited = PYPROJECT.replace(old, new)
+    assert edited != PYPROJECT
+
+    assert tool.ruff_settings(edited, "pyproject.toml") != tool.ruff_settings(PYPROJECT, "pyproject.toml")
+
+
+def test_a_missing_pyproject_has_no_ruff_settings_and_a_ruff_table_is_one(tool):
+    without_ruff = "[tool.black]\nline-length = 120\n"
+
+    assert tool.ruff_settings(None, "pyproject.toml") == {}
+    assert tool.ruff_settings(without_ruff, "pyproject.toml") == tool.ruff_settings(None, "pyproject.toml")
+    assert tool.ruff_settings(PYPROJECT, "pyproject.toml") != tool.ruff_settings(None, "pyproject.toml")
+
+
+def test_a_pyproject_that_is_not_toml_stops_the_comparison_and_is_named(tool):
+    with pytest.raises(SystemExit, match="pyproject.toml at HEAD is not valid TOML"):
+        tool.ruff_settings("this is [not toml\n", "pyproject.toml at HEAD")
+
+
+def test_without_a_toml_parser_the_comparison_stops_and_names_both(tool, monkeypatch):
+    # Passing without reading the rules would let added entries through.
+    monkeypatch.setitem(sys.modules, "tomllib", None)
+    monkeypatch.setitem(sys.modules, "tomli", None)
+
+    with pytest.raises(SystemExit) as stopped:
+        tool.ruff_settings(PYPROJECT, "pyproject.toml")
+
+    assert "tomllib" in str(stopped.value) and "pip install tomli" in str(stopped.value)
+
+
+def test_ci_compares_the_baseline_of_a_pull_request_with_its_base():
+    # On a pull request the checkout is the merge of the branch into its base, and HEAD^1 is that base. It is
+    # only there when the checkout fetches two commits.
+    workflow = (REPO / ".github/workflows/black.yml").read_text(encoding="utf-8")
+    ruff_job = workflow[workflow.index("\n  ruff:") :]
+
+    assert re.search(r"uses: actions/checkout@\S+\n(?:\s*#.*\n)*\s+with:\n(?:\s*#.*\n)*\s+fetch-depth: 2\n", ruff_job)
+    step = re.search(r"if: github\.event_name == 'pull_request'\n\s+run: (.+)\n", ruff_job)
+    assert step and step.group(1) == "python software/tools/ruff_baseline.py --added-since HEAD^1"
+
+
 def test_the_baseline_file_has_one_finding_per_line_in_sorted_order(tool):
     text = tool.format_baseline({"b.py": [SYS_UNUSED, OS_UNUSED], "a.py": [JSON_UNUSED]})
 
@@ -372,18 +497,161 @@ class Tree:
     def baseline(self) -> dict:
         return json.loads((self.root / "ruff_baseline.json").read_text(encoding="utf-8"))
 
-    def run(self, *args: str, cwd: Path = None, env: dict = None) -> subprocess.CompletedProcess:
-        command = [sys.executable, str(TOOL), "--root", str(self.root), *args]
+    def run(self, *args: str, cwd: Path = None, env: dict = None, tool: Path = TOOL) -> subprocess.CompletedProcess:
+        command = [sys.executable, str(tool), "--root", str(self.root), *args]
         return subprocess.run(command, cwd=cwd, env=env, capture_output=True, encoding="utf-8")
 
     def git(self, *args: str) -> None:
+        # Neither the hooks nor the commit signing of the machine's git configuration.
         identity = ["-c", "user.name=test", "-c", "user.email=test@example.invalid", "-c", "core.hooksPath=/dev/null"]
-        subprocess.run(["git", *identity, *args], cwd=self.root, check=True, capture_output=True)
+        subprocess.run(
+            ["git", *identity, "-c", "commit.gpgsign=false", *args], cwd=self.root, check=True, capture_output=True
+        )
 
 
 @pytest.fixture
 def tree(tmp_path):
     return Tree(tmp_path)
+
+
+@pytest.fixture
+def committed(tree):
+    """A git repository whose first commit holds mod.py with one finding and a baseline that lists it."""
+    tree.write_baseline({"mod.py": [OS_UNUSED]})
+    tree.git("init", "-q")
+    tree.git("add", ".")
+    tree.git("commit", "-q", "-m", "first")
+    return tree
+
+
+def test_a_baseline_that_gained_nothing_since_a_revision_passes(committed):
+    committed.write_baseline({})  # pruned
+
+    result = committed.run("--added-since", "HEAD")
+
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_an_entry_added_to_the_baseline_since_a_revision_fails_and_is_named(committed):
+    # What --rewrite, or an edit by hand, does with a new finding.
+    committed.write_baseline({"mod.py": [OS_UNUSED, JSON_UNUSED]})
+
+    result = committed.run("--added-since", "HEAD")
+
+    assert result.returncode == 1
+    assert f"mod.py: {JSON_UNUSED}" in result.stdout
+    assert OS_UNUSED not in result.stdout
+
+
+def test_an_entry_that_moved_to_another_file_since_a_revision_passes(committed):
+    committed.write_baseline({"renamed.py": [OS_UNUSED]})
+
+    result = committed.run("--added-since", "HEAD")
+
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_added_entries_pass_when_the_ruff_rules_changed_with_them(committed):
+    committed.write_baseline({"mod.py": [OS_UNUSED, "E722 Do not use bare `except`"]})
+    (committed.root / "pyproject.toml").write_text('[tool.ruff.lint]\nselect = ["F", "E722"]\n', encoding="utf-8")
+
+    result = committed.run("--added-since", "HEAD")
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "the ruff rules in pyproject.toml changed" in result.stdout
+
+
+def test_added_entries_fail_when_pyproject_only_gained_a_comment(committed):
+    committed.write_baseline({"mod.py": [OS_UNUSED, JSON_UNUSED]})
+    (committed.root / "pyproject.toml").write_text(
+        '[tool.ruff.lint]\nselect = ["F"]  # pyflakes, as before\n', encoding="utf-8"
+    )
+
+    result = committed.run("--added-since", "HEAD")
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert f"mod.py: {JSON_UNUSED}" in result.stdout
+
+
+def test_added_entries_pass_when_pyproject_arrives_with_ruff_rules(tree):
+    # The revision has no pyproject.toml, so no ruff rules: bringing them in is a change of the rules.
+    pyproject = (tree.root / "pyproject.toml").read_text(encoding="utf-8")
+    (tree.root / "pyproject.toml").unlink()
+    tree.git("init", "-q")
+    tree.git("add", ".")
+    tree.git("commit", "-q", "-m", "first")
+    (tree.root / "pyproject.toml").write_text(pyproject, encoding="utf-8")
+    tree.write_baseline({"mod.py": [OS_UNUSED]})
+
+    result = tree.run("--added-since", "HEAD")
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "the ruff rules in pyproject.toml changed" in result.stdout
+
+
+@pytest.mark.parametrize(
+    "lost, message",
+    [
+        ("HEAD:ruff_baseline.json", "git could not read ./ruff_baseline.json at HEAD"),
+        ("HEAD^{tree}", "git could not list ./ruff_baseline.json at HEAD"),
+    ],
+    ids=["the baseline's content", "the folder listing"],
+)
+def test_a_baseline_git_cannot_read_at_the_revision_fails(committed, lost, message):
+    # The revision is known, but an object of it is gone from git's object store. That is not "the baseline
+    # is not in the revision", which passes. A new repository keeps each object in a file of its own.
+    name = subprocess.run(
+        ["git", "rev-parse", lost], cwd=committed.root, capture_output=True, text=True, check=True
+    ).stdout.strip()
+    stored = committed.root / ".git" / "objects" / name[:2] / name[2:]
+    stored.chmod(0o644)
+    stored.unlink()
+    committed.write_baseline({"mod.py": [OS_UNUSED, JSON_UNUSED]})
+
+    result = committed.run("--added-since", "HEAD")
+
+    assert result.returncode != 0
+    assert "nothing to compare with" not in result.stdout
+    assert message in result.stderr
+
+
+def test_added_entries_pass_when_the_pinned_ruff_changed_with_them(tree):
+    # The tool is in the repository it checks, as in Squid, and was pinned to another ruff at the first commit.
+    copy = tree.root / "tools" / "ruff_baseline.py"
+    copy.parent.mkdir()
+    now = TOOL.read_text(encoding="utf-8")
+    pin = re.search(r'^RUFF_VERSION = "[\w.]+"$', now, re.M).group(0)
+    copy.write_text(now.replace(pin, 'RUFF_VERSION = "0.0.1"'), encoding="utf-8")
+    tree.git("init", "-q")
+    tree.git("add", ".")
+    tree.git("commit", "-q", "-m", "first")
+    copy.write_text(now, encoding="utf-8")
+    tree.write_baseline({"mod.py": [OS_UNUSED]})
+
+    result = tree.run("--added-since", "HEAD", tool=copy)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "the pinned ruff changed from 0.0.1" in result.stdout
+
+
+def test_a_revision_git_does_not_know_fails(committed):
+    # In CI: a checkout that fetched one commit has no HEAD^1. That must not pass as "nothing added".
+    result = committed.run("--added-since", "HEAD^1")
+
+    assert result.returncode == 1
+    assert "git does not know the revision HEAD^1" in result.stdout
+
+
+def test_a_revision_without_a_baseline_file_has_nothing_to_compare_with(tree):
+    (tree.root / "ruff_baseline.json").unlink()
+    tree.git("init", "-q")
+    tree.git("add", ".")
+    tree.git("commit", "-q", "-m", "first")
+    tree.write_baseline({"mod.py": [OS_UNUSED]})
+
+    result = tree.run("--added-since", "HEAD")
+
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 @needs_ruff
@@ -585,7 +853,7 @@ class HookedCheckout:
         hook.chmod(0o755)
 
     def git(self, *args: str, hooks: bool = False, cwd: Path = None, env: dict = None) -> subprocess.CompletedProcess:
-        identity = ["-c", "user.name=test", "-c", "user.email=test@example.invalid"]
+        identity = ["-c", "user.name=test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false"]
         command = ["git", "-c", f"core.hooksPath={self.hooks if hooks else self.no_hooks}", *identity, *args]
         return subprocess.run(command, cwd=cwd or self.work, env=env, capture_output=True, text=True)
 
