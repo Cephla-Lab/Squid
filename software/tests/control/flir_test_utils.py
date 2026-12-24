@@ -289,7 +289,9 @@ def connect(monkeypatch, camera: FakeCamera) -> mock.MagicMock:
     """
     system = mock.MagicMock()
     system.GetCameras.return_value = FakeCameraList(camera)
-    monkeypatch.setattr(PySpin.System, "GetInstance", lambda: system)
+    # The whole System is replaced, on the module: an attribute patched on a MagicMock is deleted by pytest 9's undo,
+    # and a mock remembers a deleted attribute as gone for every later test.
+    monkeypatch.setattr(PySpin, "System", types.SimpleNamespace(GetInstance=lambda: system))
     monkeypatch.setattr(camera_flir, "get_device_info_full", lambda *args, **kwargs: {})
     return system
 
