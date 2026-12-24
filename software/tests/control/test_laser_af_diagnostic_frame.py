@@ -41,6 +41,7 @@ def _controller(*, has_reference=True, piezo=None):
 class _WorkerStub:
     _laser_af_anchor = MultiPointWorker._laser_af_anchor
     _save_laser_af_diagnostic = MultiPointWorker._save_laser_af_diagnostic
+    _stepper_stack = None  # no stepper-sequenced stack is held
 
     def __init__(self, controller, tmp_path):
         self.laser_auto_focus_controller = controller
