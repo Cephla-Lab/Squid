@@ -2004,7 +2004,11 @@ class MultiPointWorker:
 
     def _acquire_sequenced_stack(self, region_id, current_path, fov, af_succeeded: bool) -> None:
         """One FOV's hardware-sequenced stack (_acquire_stack_in_bursts). An error out of it still ends the run,
-        after the piezo is put back where the FOV was anchored."""
+        after the piezo is put back where the FOV was anchored. A flat program drives no axis: nothing was
+        moved, so nothing is put back (and a system without a piezo has no piezo position to read)."""
+        if not self._stack_plan.drives_piezo:
+            self._acquire_stack_in_bursts(region_id, current_path, fov, af_succeeded)
+            return
         stack_bottom_um = self.z_piezo_um
         try:
             self._acquire_stack_in_bursts(region_id, current_path, fov, af_succeeded)
