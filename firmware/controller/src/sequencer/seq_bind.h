@@ -13,7 +13,8 @@
 // hardware resource fails loudly here instead of mis-timing a run later.
 seq::ValidationResult seq_load(const seq::wire::ParsedProgram& program);
 
-// Run the loaded program from stack_start (piezo: DAC code). False = nothing loaded / busy.
+// Run the loaded program from stack_start (piezo: DAC code; Z stepper: usteps). False = nothing
+// loaded, a sequence already running, or a host move / homing in progress on any axis.
 bool seq_start(int32_t stack_start, uint8_t channel);  // channel: seq::kAllChannels or an index
 
 void seq_cancel();              // finish the current exposure, then wind down

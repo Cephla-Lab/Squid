@@ -609,17 +609,23 @@ PacketSerial joystick_packetSerial;
 // 2026-09-20), a count released after the acknowledgement would move the stage during the exposure, and
 // a joystick deflection would drive X or Y under a stack. The wheel position is still tracked, so
 // nothing is released when the lock-out ends.
+// The host has a move, a homing or a homing preparation in progress on some axis: that command owns its
+// axis until check_position() or the homing says it is done.
+bool host_motion_in_progress()
+{
+  return X_commanded_movement_in_progress || Y_commanded_movement_in_progress || Z_commanded_movement_in_progress
+      || W_commanded_movement_in_progress || W2_commanded_movement_in_progress
+      || is_homing_X || is_homing_Y || is_homing_Z || is_homing_XY || is_homing_W || is_homing_W2
+      || is_preparing_for_homing_X || is_preparing_for_homing_Y || is_preparing_for_homing_Z
+      || is_preparing_for_homing_W || is_preparing_for_homing_W2;
+}
+
 bool panel_locked_out()
 {
   // A hardware sequence (SEQ_RUN) locks the panel out for its length: the wheel's travel is dropped (the
   // sequencer owns the stack axis, and do_focus_control() stays off until the run ends) and a jog that
   // was under way when the run started is brought to rest by check_joystick(), which keeps running.
-  return X_commanded_movement_in_progress || Y_commanded_movement_in_progress || Z_commanded_movement_in_progress
-      || W_commanded_movement_in_progress || W2_commanded_movement_in_progress
-      || is_homing_X || is_homing_Y || is_homing_Z || is_homing_XY || is_homing_W || is_homing_W2
-      || is_preparing_for_homing_X || is_preparing_for_homing_Y || is_preparing_for_homing_Z
-      || is_preparing_for_homing_W || is_preparing_for_homing_W2
-      || seq_running();
+  return host_motion_in_progress() || seq_running();
 }
 
 void onJoystickPacketReceived(const uint8_t* buffer, size_t size)

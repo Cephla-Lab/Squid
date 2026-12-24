@@ -102,6 +102,7 @@ def _worker(
     tmp_path=None,
 ):
     w = MultiPointWorker.__new__(MultiPointWorker)
+    w._stepper_stack = None  # no stepper-sequenced stack is held
     offsets = offsets or {}
     w.laser_af_per_stack = laser_af_per_stack
     w._laser_af_successes = w._laser_af_failures = 0

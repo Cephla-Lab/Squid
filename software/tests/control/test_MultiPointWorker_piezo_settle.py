@@ -187,6 +187,7 @@ def test_a_laser_af_controller_that_is_not_characterizing_leaves_the_strobe_cred
 class _AfStub(_Stub):
     _laser_af_anchor = MultiPointWorker._laser_af_anchor
     _save_laser_af_diagnostic = MagicMock()
+    _stepper_stack = None  # no stepper-sequenced stack is held
 
     def __init__(self, *, offsets: dict, af_drives_piezo: bool = True, af_succeeds: bool = True):
         super().__init__(trigger_mode=TriggerMode.HARDWARE, strobe_time_ms=0.05)  # global reset: nothing else waits

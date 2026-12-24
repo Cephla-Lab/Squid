@@ -14,18 +14,19 @@ import re
 import struct
 import threading
 from pathlib import Path
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Callable, Dict, List, Optional, Set, Tuple
 
 from crc import CrcCalculator, Crc8
 
 from control._def import (
     FOCUS_WHEEL_TO_HOST_MIN_FIRMWARE,
+    LIMIT_CODE,
     LIMIT_SWITCH_CONFIG_MIN_FIRMWARE,
     LIMIT_SWITCH_DEFAULT_CONFIG,
     STARTUP_STATE_MIN_FIRMWARE,
 )
 from control.microcontroller import AbstractCephlaMicroSerial
-from control.sequencer_sim import SimulatedSequencer
+from control.sequencer_sim import SimStepperAxes, SimulatedSequencer
 
 
 class FirmwareProtocolError(Exception):
@@ -120,6 +121,9 @@ class FirmwareConstants:
             "SEND_HARDWARE_TRIGGER",
             "SET_STROBE_DELAY",
             "SET_AXIS_DISABLE_ENABLE",
+            # One axis's encoder in the status packet (firmware 1.6). Accepted and otherwise ignored: this
+            # simulator's position fields are always the motor counters.
+            "SET_ENCODER_REPORTING",
             "SET_PIN_LEVEL",
             "INITFILTERWHEEL",
             "INITIALIZE",
@@ -316,7 +320,28 @@ class FirmwareSimSerial(AbstractCephlaMicroSerial):
         # Hardware sequencer (firmware 2.0). Point sequencer.on_hardware_trigger at a
         # simulated camera to get real frames out of a simulated sequenced acquisition.
         self._last_cmd_id = 0
-        self.sequencer = SimulatedSequencer(emit_status_packet=self._emit_status_packet)
+        # Z's soft limits (SET_LIM), in usteps: what a stepper stack is checked against. The whole int32 range
+        # until the host sets them (a simplification: the firmware starts with +/-20 mm compiled in).
+        self.z_neg_limit = -(2**31)
+        self.z_pos_limit = 2**31 - 1
+        self.sequencer = SimulatedSequencer(
+            emit_status_packet=self._emit_status_packet,
+            steppers=SimStepperAxes(
+                limits=lambda: (self.z_neg_limit, self.z_pos_limit),
+                host_busy=lambda: self.in_progress,
+                move_to=self._sequencer_move_z,
+            ),
+        )
+
+    def _sequencer_move_z(self, target: int, still_current: Callable[[], bool]) -> bool:
+        """A running sequence steps Z (called from the sequencer's run thread, no lock held). The counter is
+        written only if that run is still the current one, checked under this simulator's lock: a run the
+        host aborted must not move Z after the host's next command. Returns whether Z was moved."""
+        with self._update_lock:
+            if not still_current():
+                return False
+            self.z = target
+            return True
 
     def set_power_good(self, power_good: bool) -> None:
         """The stage power supply's power-good line. Low clears every homed flag (and the query reports UNHEALTHY
@@ -561,6 +586,12 @@ class FirmwareSimSerial(AbstractCephlaMicroSerial):
             self.w = get_position()
         elif cmd_code == self.fw.get("MOVETO_W2"):
             self.w2 = get_position()
+        elif cmd_code == self.fw.get("SET_LIM"):
+            limit = struct.unpack(">i", bytes(cmd[3:7]))[0]
+            if cmd[2] == LIMIT_CODE.Z_POSITIVE:
+                self.z_pos_limit = limit
+            elif cmd[2] == LIMIT_CODE.Z_NEGATIVE:
+                self.z_neg_limit = limit
         elif cmd_code == self.fw.get("HOME_OR_ZERO"):
             self._home_or_zero(cmd[2], cmd[3])
         elif cmd_code == self.fw.get("RESET"):
@@ -708,14 +739,18 @@ class FirmwareSimSerial(AbstractCephlaMicroSerial):
             self._queue_response(self._last_cmd_id, self._packet_status(self.sequencer.execution_status()))
 
     def turn_focus_wheel(self, ticks: int) -> None:
-        """Simulate the control panel's focus wheel: moves Z in DRIVES_Z, counts in TO_HOST (wrapping int32);
-        nothing while the panel is locked."""
-        if self.panel_locked:
-            return
-        if self.focus_wheel_mode == self.fw.get("FOCUS_WHEEL_TO_HOST", 1):
-            self.focus_wheel_count = ((self.focus_wheel_count + ticks + 2**31) % 2**32) - 2**31
-        else:
-            self.z += ticks
+        """Simulate the control panel's focus wheel: moves Z in DRIVES_Z, counts in TO_HOST (wrapping int32).
+        Nothing while the panel is locked, and nothing while a sequence runs: the firmware locks the panel
+        out for the length of a run (panel_locked_out()) and DROPS the wheel's travel, so nothing is released
+        when the run ends. Called from a test's own thread, so the check and the update hold the lock a
+        sequence's Z moves are applied under."""
+        with self._update_lock:
+            if self.panel_locked or self.sequencer.running():
+                return
+            if self.focus_wheel_mode == self.fw.get("FOCUS_WHEEL_TO_HOST", 1):
+                self.focus_wheel_count = ((self.focus_wheel_count + ticks + 2**31) % 2**32) - 2**31
+            else:
+                self.z += ticks
 
     def _set_limit_switch_config(self, axis: int, config: int) -> bool:
         """SET_LIMIT_SWITCH_CONFIG. Returns False for a command the firmware refuses (CMD_EXECUTION_ERROR).

@@ -583,6 +583,14 @@ void check_joystick()
   }
 }
 
+// do_focus_control() below re-issues focusPosition as the Z target on every loop pass. Whoever
+// moved Z without going through focusPosition hands the axis back with this, and Z then stays
+// where it was headed instead of being driven back to the target the focus control still held.
+void focus_adopt_z_target()
+{
+  focusPosition = tmc4361A_targetPosition(&tmc4361[z]);
+}
+
 void do_focus_control()
 {
   if (focusPosition > Z_POS_LIMIT)

@@ -2,6 +2,7 @@
 #include "stage_commands.h"           // the readiness gate the move commands use
 
 #include "../limit_switches.h"
+#include "../operations.h"                // focus_adopt_z_target()
 #include "../utils/focus_wheel.h"
 #include "../focus_wheel_power_up.h"
 #include "../init.h"                     // report_driver_probe()
@@ -243,7 +244,7 @@ static void focus_wheel_enter(uint8_t mode)
     if (mode == FOCUS_WHEEL_TO_HOST && focus_wheel_mode != FOCUS_WHEEL_TO_HOST)
         focus_wheel_host_count = 0;
     if (mode == FOCUS_WHEEL_DRIVES_Z && focus_wheel_mode != FOCUS_WHEEL_DRIVES_Z)
-        focusPosition = tmc4361A_targetPosition(&tmc4361[z]);
+        focus_adopt_z_target();
     focus_wheel_mode = mode;
 }
 

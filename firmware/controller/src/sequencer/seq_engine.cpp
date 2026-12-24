@@ -56,7 +56,9 @@ void SeqEngine::step_to_layer_channel(uint32_t k, uint16_t* layer, uint8_t* ch) 
 }
 
 int32_t SeqEngine::stack_target_for(uint16_t layer, uint8_t ch) const {
-    return stack_start_ + (int32_t)layer * loop_.dz + channels_[ch].z_offset;
+    // In 64 bits: layer * dz can leave int32 although the target does not. The narrowing is safe,
+    // stack_range_ok() has proven that every target of the run fits before anything moved.
+    return (int32_t)((int64_t)stack_start_ + (int64_t)layer * loop_.dz + channels_[ch].z_offset);
 }
 
 bool SeqEngine::stack_range_ok(int32_t start, uint8_t* bad_channel) const {
@@ -64,9 +66,14 @@ bool SeqEngine::stack_range_ok(int32_t start, uint8_t* bad_channel) const {
     // A flat program (None) moves nothing: there is no range the start could leave, and
     // SEQ_RUN's stack_start is ignored (validate() already pinned n_layers 1 and dz 0).
     if (loop_.stack_axis_type == (uint8_t)StackAxisType::None) return true;
-    const bool piezo = loop_.stack_axis_type == (uint8_t)StackAxisType::Piezo;
-    const int64_t lo = piezo ? 0 : (int64_t)INT32_MIN;  // piezo target is a u16 DAC code
-    const int64_t hi = piezo ? 65535 : (int64_t)INT32_MAX;
+    int64_t lo = 0, hi = 65535;  // a piezo target is a u16 DAC code
+    if (loop_.stack_axis_type == (uint8_t)StackAxisType::Stepper) {
+        // A stepper refuses a move outside its travel limits, which would stop the run part-way.
+        int32_t axis_lo = INT32_MIN, axis_hi = INT32_MAX;
+        hal_.axis_limits(loop_.stack_axis_id, &axis_lo, &axis_hi);
+        lo = axis_lo;
+        hi = axis_hi;
+    }
     if (start < lo || start > hi) return false;
     // Targets are linear in the layer index, so checking both ends covers every layer.
     const int64_t span = (int64_t)(loop_.n_layers - 1) * loop_.dz;
@@ -176,7 +183,7 @@ void SeqEngine::finish(uint32_t now_us) {
     if (cancel_requested_ && step_ < total_steps())
         progress_.abort_error = (uint8_t)SeqError::Canceled;
     if (!loop_.return_to_start) {
-        state_ = SeqState::Done;
+        end_run(SeqState::Done);
         return;
     }
     if (!command_stack(stack_start_, now_us)) {
@@ -313,7 +320,12 @@ void SeqEngine::fail(SeqError e, uint8_t detail, uint32_t now_us) {
     }
     progress_.abort_error = (uint8_t)e;
     progress_.abort_detail = detail;
-    state_ = SeqState::Failed;
+    end_run(SeqState::Failed);
+}
+
+void SeqEngine::end_run(SeqState terminal) {
+    state_ = terminal;
+    hal_.run_ended();
 }
 
 void SeqEngine::watch_ready_lines() {
@@ -343,9 +355,18 @@ void SeqEngine::tick(uint32_t now_us) {
     switch (state_) {
         case SeqState::WaitHw:
             // A cancel while waiting winds down at once: no further frame, and no waiting
-            // out a camera-ready line that may never assert.
+            // out a camera-ready line that may never assert. One thing is waited for: a stepper
+            // stack axis still moving to this step's plane. The run ends (and a return move is
+            // commanded) only once it is in position, so that no sequencer move is in flight
+            // when run_ended() hands the axis back.
             if (cancel_requested_) {
-                finish(now_us);
+                if (loop_.stack_axis_type != (uint8_t)StackAxisType::Stepper ||
+                    hal_.axis_in_position(loop_.stack_axis_id)) {
+                    finish(now_us);
+                    break;
+                }
+                if (reached(now_us, wait_deadline_us_))
+                    fail(SeqError::WaitTimeout, loop_.stack_axis_id, now_us);
                 break;
             }
             if (hw_ready_for(step_, now_us)) {
@@ -376,7 +397,7 @@ void SeqEngine::tick(uint32_t now_us) {
         }
         case SeqState::Returning:
             if (stack_settled(now_us)) {
-                state_ = SeqState::Done;
+                end_run(SeqState::Done);
                 break;
             }
             if (reached(now_us, wait_deadline_us_))

@@ -232,6 +232,18 @@ def _make_referenced_sim():
     return sim
 
 
+def test_a_cephla_stage_drives_z_with_the_controllers_z_axis():
+    stage = squid.stage.cephla.CephlaStage(get_test_micro(), squid.config.get_stage_config())
+    assert stage.controller_z_axis() == control._def.AXIS.Z
+
+
+def test_a_stage_whose_z_is_not_the_controllers_stepper_names_no_axis():
+    """The hardware sequencer steps a stack on a controller axis; a PI focus stage is not one."""
+    combined, _xy, _z = _sim_combined_stage()
+    assert combined.controller_z_axis() is None
+    assert _sim_pi_stage().controller_z_axis() is None
+
+
 def _sim_pi_stage():
     return squid.stage.pi.PIFocusStage(_make_referenced_sim(), stage_config=squid.config.get_stage_config())
 
