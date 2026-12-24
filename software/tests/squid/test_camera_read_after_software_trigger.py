@@ -9,10 +9,8 @@ it would have waited for it.
 Time is a fake clock, so the timeouts cost nothing and the lateness is exact.
 """
 
-import ctypes
 import threading
 import types
-from unittest import mock
 from unittest.mock import MagicMock
 
 import numpy as np
@@ -29,6 +27,9 @@ from squid.config import CameraPixelFormat
 try:
     import control.gxipy  # noqa: F401
 except Exception:
+    import ctypes
+    from unittest import mock
+
     with (
         mock.patch.object(ctypes, "CDLL", return_value=MagicMock()),
         mock.patch.object(ctypes, "WinDLL", return_value=MagicMock(), create=True),
