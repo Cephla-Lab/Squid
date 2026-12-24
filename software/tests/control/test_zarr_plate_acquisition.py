@@ -195,6 +195,8 @@ def test_every_stack_of_a_plate_run_gets_its_previews(monkeypatch, z_stack_order
     every FOV, time point and channel, 8 times smaller."""
     from control.core.zarr_writer import preview_of
 
+    # On, as by default: a machine's .ini with zarr_previews = False must not fail this test.
+    monkeypatch.setattr(control._def, "ZARR_PREVIEWS", True)
     run = run_plate(monkeypatch, z_stack_order=z_stack_order)  # 2 z planes: the middle one is z 1
 
     dirs = fov_dirs(run)
