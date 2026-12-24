@@ -26,6 +26,8 @@ from control.core.fluidics_protocol.events import (
     StepEnded,
     StepStarted,
 )
+from control.core.fluidics_protocol.focus_log import FocusLog, sequence_context
+from control.core.fluidics_protocol.focus_trace import FlowSampler, FocusTrace
 from control.core.fluidics_protocol.ports import (
     FluidicsOutcome,
     FluidicsPort,
@@ -128,6 +130,9 @@ class ProtocolRunner:
         self._current_attempt = 0
         self._active = None  # the ticket/handle being driven, aborted if the runner itself crashes
         self._tec_before: Optional[TecState] = None
+        self._focus_log: Optional[FocusLog] = None  # imaging.focus_log: readings around each fluidics sequence
+        self._focus_trace: Optional[FocusTrace] = None  # imaging.focus_trace_hz: readings through each fluidics step
+        self._trace_flow: Optional[FlowSampler] = None  # imaging.focus_trace_flow: the sensor between trace rows
 
     # ---- public API (any thread) ----
 
@@ -245,8 +250,47 @@ class ProtocolRunner:
             self._manifest.protocol_sha256 = manifest_io.sha256_of_file(protocol_copy)
         self._set_state(RunnerState.RUNNING, status="running")
         self._log.info(f"Protocol run '{self._manifest.run_name}' started: {len(self._steps)} steps in {self.run_dir}")
+        if self._resolved.protocol.imaging.focus_log:
+            path = self.run_dir / manifest_io.FOCUS_LOG_NAME
+            self._focus_log = FocusLog(
+                path,
+                self._imaging,
+                started_at=self._manifest.started_at,
+                should_stop=lambda: self._abort_step_requested.is_set() or self._abort_run_requested.is_set(),
+            )
+            self._log.info("Focus log on: a laser AF reading before each fluidics step and after each sequence")
+        trace_hz = self._resolved.protocol.imaging.focus_trace_hz
+        if trace_hz:
+            sampler = None
+            if self._resolved.protocol.imaging.focus_trace_flow:
+                try:  # listening only: without it the trace and the run go on
+                    sampler = FlowSampler(self._fluidics)
+                    if not sampler.available:
+                        sampler = None
+                        self._log.warning("Focus trace: no flow sensor on this rig, the flow columns stay empty")
+                except Exception as e:
+                    sampler = None
+                    self._log.warning(f"Focus trace: could not listen to the flow sensor, flow columns empty: {e}")
+            self._trace_flow = sampler
+            self._focus_trace = FocusTrace(
+                self.run_dir / manifest_io.FOCUS_TRACE_NAME,
+                self._imaging,
+                trace_hz,
+                started_at=self._manifest.started_at,
+                should_stop=lambda: self._abort_step_requested.is_set() or self._abort_run_requested.is_set(),
+                flow=sampler,
+            )
+            self._log.info(
+                f"Focus trace on: a laser AF reading up to {trace_hz:g} times a second during fluidics steps"
+            )
 
     def _close_run(self, outcome: str) -> None:
+        trace, self._focus_trace = self._focus_trace, None
+        if trace is not None:
+            self._safe(trace.close, "closing the focus trace")
+        sampler, self._trace_flow = self._trace_flow, None
+        if sampler is not None:
+            sampler.close()
         with self._lock:
             self._outcome = outcome
             self._manifest.status = outcome
@@ -334,15 +378,35 @@ class ProtocolRunner:
             plan = self._fluidics.plan(rows)
             tail = plan[offset:] if offset else plan
             self._set_cursor_sequence(offset)
-            ticket = self._fluidics.start(rows, plan=tail)
+            hooks = {}
+            aborted_while_reading = False
+            if self._focus_log is not None:
+                self._focus_log.record({**self._focus_step(step, attempt), "point": "before"})
+                hooks["after_sequence"] = self._focus_after_sequence(step, attempt, rows, plan, offset)
+                aborted_while_reading = self._abort_step_requested.is_set() or self._abort_run_requested.is_set()
+            ticket = None if aborted_while_reading else self._fluidics.start(rows, plan=tail, **hooks)
         except Exception as e:  # a refused/failed launch holds like everything else
             self._log.error(f"Fluidics step {step.label} could not start: {e}")
             self._end_attempt(step, attempt, "failed_to_start", str(e))
             return _StepResult(ok=False, outcome="failed_to_start", message=str(e))
-        # _active stays set if the drive raises, so _run's crash handler can abort it; cleared on a clean return.
-        self._active = ticket
-        outcome = self._drive_fluidics(ticket, step, offset, len(plan))
-        self._active = None
+        if ticket is None:
+            # Aborted during the before-step reading: end the attempt like an abort at the first poll of the
+            # fluidics, stopped at the start of the tail, without launching it (no pump or valve moves).
+            self._abort_step_requested.clear()
+            outcome = FluidicsOutcome("stopped", "aborted before the fluidics started", 0.0, 0, None)
+        else:
+            # _active stays set if the drive raises, so _run's crash handler can abort it; cleared on a clean return.
+            self._active = ticket
+            trace = self._focus_trace
+            if trace is not None:
+                trace.begin(self._focus_step(step, attempt))
+                trace.set_sequence(f"{offset + 1}/{len(plan)}")
+            try:
+                outcome = self._drive_fluidics(ticket, step, offset, len(plan))
+            finally:
+                if trace is not None:
+                    trace.end()  # also when the drive raises: the focus-camera live view comes back
+            self._active = None
         position = None if outcome.position is None else offset + int(outcome.position)
         self._end_attempt(
             step,
@@ -363,12 +427,33 @@ class ProtocolRunner:
             resume_position=position if position is not None else 0,
         )
 
+    def _focus_step(self, step: FluidicsStep, attempt: int) -> dict:
+        return {"step": step.index, "round": step.round or "", "attempt": attempt}
+
+    def _focus_after_sequence(self, step: FluidicsStep, attempt: int, rows, plan, offset: int):
+        """The library's after_sequence hook: position is relative to the tail it was handed."""
+        focus = self._focus_log
+
+        def after_sequence(position: int) -> None:
+            index = offset + int(position)
+            context = {**self._focus_step(step, attempt), "point": "after"}
+            if 0 <= index < len(plan):
+                context.update(sequence_context(rows, plan[index], index, len(plan)))
+            focus.request(context)
+
+        return after_sequence
+
     def _drive_fluidics(self, ticket, step: FluidicsStep, offset: int, total: int) -> FluidicsOutcome:
         aborted = False
         pause_deferred = False  # the library refused the pause (no gate left): park at the step boundary
         last_position = None
         while True:
-            result = ticket.wait(self._poll_s)
+            if self._focus_log is not None:
+                self._focus_log.serve()  # a sequence boundary waiting for its reading
+            trace = self._focus_trace
+            if trace is not None:
+                trace.sample()  # one reading when one is due
+            result = ticket.wait(self._poll_s if trace is None else min(self._poll_s, max(0.001, trace.due_in())))
             if result is not None:
                 self._abort_step_requested.clear()
                 if pause_deferred or self._state in (RunnerState.PAUSE_REQUESTED, RunnerState.PAUSED):
@@ -381,6 +466,8 @@ class ProtocolRunner:
             if position is not None and position != last_position:
                 last_position = position
                 self._set_cursor_sequence(offset + int(position))
+                if trace is not None:
+                    trace.set_sequence(f"{offset + int(position) + 1}/{total}")
                 self._emit(SequenceProgress(step.index, offset + int(position), total, step.label))
             self._heartbeat()
             if (self._abort_step_requested.is_set() or self._abort_run_requested.is_set()) and not aborted:
