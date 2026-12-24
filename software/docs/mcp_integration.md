@@ -113,7 +113,7 @@ Two other start-up dialogs still wait for an operator, before the server starts:
 | Command | Description |
 |---------|-------------|
 | `ping` | Check if server is running |
-| `get_status` | Get comprehensive microscope status |
+| `get_status` | Get comprehensive microscope status: position, objective, the selected channel (`channel`, null before one is selected), the camera's exposure, whether live is on |
 | `get_position` | Get current XYZ stage position (mm) |
 
 ### Stage Movement
@@ -143,7 +143,7 @@ stage until the stage reports it stopped.
 
 | Command | Parameters | Description |
 |---------|------------|-------------|
-| `get_channels` | - | List available channels for current objective |
+| `get_channels` | - | List available channels for current objective (`channels`, the names), and in `settings` the exposure (ms) and illumination intensity (%) that each one is imaged with |
 | `set_channel` | `channel_name` | Set active imaging channel |
 | `set_exposure` | `exposure_ms`, `channel` | Set camera exposure |
 | `set_illumination_intensity` | `channel`, `intensity` | Set illumination (0-100%) |
