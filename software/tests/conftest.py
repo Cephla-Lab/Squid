@@ -117,6 +117,12 @@ def _loading_state_in_tmp(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_windows_restart_dialog(monkeypatch):
+    """A Windows machine with updates not paused would stop every test that starts a run at a modal dialog."""
+    monkeypatch.setattr("squid.windows_update.restart_risks", lambda *args, **kwargs: [])
+
+
+@pytest.fixture(autouse=True)
 def cleanup_leaked_hardware(monkeypatch):
     """
     Automatically close hardware-simulation objects created during each test.
