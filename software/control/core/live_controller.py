@@ -9,7 +9,7 @@ from qtpy.QtCore import QObject, Signal
 import squid.logging
 from control.microcontroller import Microcontroller
 from control.serial_peripherals import SerialDeviceError
-from squid.abc import CameraAcquisitionMode, AbstractCamera, LightSourceHold
+from squid.abc import CameraAcquisitionMode, AbstractCamera, CameraError, LightSourceHold
 from control.rcm_scan_trigger import ConfocalScanFailedError
 
 from control._def import *
@@ -744,6 +744,20 @@ class LiveController(QObject):
 
     # trigger mode and settings
     def set_trigger_mode(self, mode):
+        """Switch the camera, the controller and live view's triggers to `mode`. A camera that refuses the switch
+        raises CameraError: this controller then keeps the mode it had, and live view the triggers it had."""
+        timer_was_running = self.is_live and (
+            self.trigger_mode == TriggerMode.SOFTWARE
+            or (self.trigger_mode == TriggerMode.HARDWARE and self.use_internal_timer_for_hardware_trigger)
+        )
+        try:
+            self._switch_trigger_mode(mode)
+        except CameraError:
+            if timer_was_running:
+                self._start_triggerred_acquisition()  # the switch stops it before it asks the camera
+            raise
+
+    def _switch_trigger_mode(self, mode):
         self._confocal_scan_failed = False
         if mode == TriggerMode.SOFTWARE:
             if self.is_live and (
