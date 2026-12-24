@@ -9,17 +9,32 @@ it would have waited for it.
 Time is a fake clock, so the timeouts cost nothing and the lateness is exact.
 """
 
+import ctypes
 import threading
 import types
+from unittest import mock
 from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
 
-import control.camera as camera_module
 import squid.logging
 from squid.abc import CameraAcquisitionMode, CameraFrame, CameraFrameFormat
 from squid.config import CameraPixelFormat
+
+# control/gxipy loads the vendor library when it is imported, and cannot be imported without it: on a computer
+# without the Daheng SDK, and on macOS, where its wrapper asks ctypes for WinDLL. This file could then not even be
+# collected, which stops a whole test run. Where the import fails, the library is replaced by a stand-in while
+# importing. The driver module under test is the real one, and no test here calls the library.
+try:
+    import control.gxipy  # noqa: F401
+except Exception:
+    with (
+        mock.patch.object(ctypes, "CDLL", return_value=MagicMock()),
+        mock.patch.object(ctypes, "WinDLL", return_value=MagicMock(), create=True),
+    ):
+        import control.gxipy  # noqa: F401
+import control.camera as camera_module
 
 EXPOSURE_MS = 1.0
 STROBE_DELAY_US = 22_780  # the laser AF camera of the report: frames stay "fresh" for 23.78 ms
