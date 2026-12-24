@@ -1,4 +1,8 @@
+import atexit
 import math
+import threading
+import time
+import weakref
 from concurrent.futures import Future
 from dataclasses import dataclass, field
 from typing import List, Tuple, Dict, Optional, Callable, TYPE_CHECKING
@@ -244,6 +248,27 @@ def done_future(value=True) -> Future:
     return future
 
 
+# The .done files that wait for their images (write_done_file_when): future -> an event set once its .done is
+# written, or is not to be. Weak: with a future that nobody can complete any more goes its wait.
+_done_files_to_come: "weakref.WeakKeyDictionary[Future, List[threading.Event]]" = weakref.WeakKeyDictionary()
+_done_files_lock = threading.Lock()
+
+
+def wait_for_done_files(timeout: float) -> bool:
+    """Wait until the .done files that :func:`write_done_file_when` still has to write are written. They are
+    written on daemon threads, which end with the program: whoever ends it waits here first. False when some
+    were not written in ``timeout`` seconds."""
+    with _done_files_lock:
+        waiting = [event for events in _done_files_to_come.values() for event in events]
+    deadline = time.monotonic() + timeout
+    return all([event.wait(max(0.0, deadline - time.monotonic())) for event in waiting])
+
+
+# For a script that ends without closing its controller. (Squid leaves through os._exit, past this:
+# MultiPointController.close waits.) The job runners have 10 s to finish after an acquisition.
+atexit.register(wait_for_done_files, 15.0)
+
+
 def write_done_file_when(images_saved: Future, folder: str, log=None) -> None:
     """Write ``folder``'s .done when ``images_saved`` is done: now, on this thread, when it is already (a
     failure is then the caller's, as it always was); otherwise on the thread that completes the future. Not
@@ -264,6 +289,10 @@ def write_done_file_when(images_saved: Future, folder: str, log=None) -> None:
         write_if_complete()
         return
 
+    settled = threading.Event()
+    with _done_files_lock:
+        _done_files_to_come.setdefault(images_saved, []).append(settled)
+
     def write(_future) -> None:
         try:
             write_if_complete()
@@ -273,5 +302,7 @@ def write_done_file_when(images_saved: Future, folder: str, log=None) -> None:
         except Exception:
             if log is not None:
                 log.exception(f"Could not write .done in {folder}")
+        finally:
+            settled.set()
 
     images_saved.add_done_callback(write)

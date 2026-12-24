@@ -1112,6 +1112,8 @@ class MosaicRecorder:
         self._local_copy_low_disk = False
         self._last_space_check = 0.0
         self._exports_open = True  # the thread that writes into acquisitions' folders still takes work
+        self._copying_into: Optional[str] = None  # the time point's folder a copy is being made into right now
+        self._no_more_copies = False  # Squid closes and did not wait for the copies still to be made
         self._thread = threading.Thread(target=self._run, name="MosaicRecorder", daemon=True)
         self._export_thread = threading.Thread(target=self._run_exports, name="MosaicRecordExport", daemon=True)
         self._thread.start()
@@ -1261,7 +1263,7 @@ class MosaicRecorder:
         """Write what was handed in, end the record of an acquisition still running, and end the threads.
         Waits ``timeout`` seconds for all of it together. False when a thread was still at work then (a copy
         to a folder that does not answer, say): what was written is safe, and the thread ends with the
-        program."""
+        program. No further copy is begun then; :meth:`copying_into` says which one is still being made."""
         with self._lock:
             if self._stopped:
                 return True
@@ -1275,8 +1277,15 @@ class MosaicRecorder:
             thread.join(None if deadline is None else max(0.0, deadline - time.monotonic()))
         stopped = not any(thread.is_alive() for thread in threads)
         if not stopped:
+            with self._lock:
+                self._no_more_copies = True
             self._log.warning("The mosaic recorder did not finish in time; what it had written is safe.")
         return stopped
+
+    def copying_into(self) -> Optional[str]:
+        """The time point's folder that a copy is being made into right now; None when none is."""
+        with self._lock:
+            return self._copying_into
 
     def _put(self, item) -> bool:
         with self._lock:
@@ -1733,8 +1742,13 @@ class MosaicRecorder:
             error, gone = None, False
             for attempt in range(2):
                 error, gone = None, False
+                target = export_path(run.info.folder, time_point, run.info.time_point_padding)
+                with self._lock:
+                    if self._no_more_copies:
+                        error = "Squid was closed before the copy could be made"
+                        break
+                    self._copying_into = os.path.dirname(os.path.dirname(target))
                 try:
-                    target = export_path(run.info.folder, time_point, run.info.time_point_padding)
                     export_time_point(run.path, time_point, target, run.page_size, handover=handover)
                     break
                 except Exception as failure:  # a slow or missing destination is the destination's problem
@@ -1747,6 +1761,9 @@ class MosaicRecorder:
                     if handover.due():
                         break
                     time.sleep(EXPORT_RETRY_WAIT_S)
+                finally:
+                    with self._lock:
+                        self._copying_into = None
             if done is not None:
                 done.write()
             with self._lock:

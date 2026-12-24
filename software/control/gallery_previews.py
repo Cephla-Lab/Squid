@@ -304,6 +304,12 @@ def _preview_sources(folder: str, entry_id: Optional[str] = None) -> Iterator[Pr
                 yield PreviewSource("ome", ome_path=ome, channels=names)
 
 
+def local_preview_source(entry_id: str) -> PreviewSource:
+    """The acquisition's mosaic record on this computer, if it left one. Its folder is not looked at: for one that
+    is offline, where a look can take many seconds."""
+    return _record_source(None, entry_id) or PreviewSource()
+
+
 def find_preview_source(folder: str, entry_id: Optional[str] = None) -> PreviewSource:
     """The best preview source whose file opens: the acquisition's mosaic record, else the latest timepoint's saved
     mosaic overview if any timepoint has one, else the first FOV of the first timepoint (its channel images, its

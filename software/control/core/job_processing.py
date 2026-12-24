@@ -816,6 +816,9 @@ class JobRunner(multiprocessing.Process):
         # Jobs handed to dispatch() so far. Counted in the main process only; see jobs_dispatched().
         self._dispatched_count = 0
         self._ran_at_shutdown = 0  # how many of them had run when the runner was shut down
+        # Which job (counted from 1, in the order they were dispatched) was the first that failed; 0: none did.
+        # Written by the runner's process only, before it takes the job off the pending count.
+        self._first_failed_job = multiprocessing.Value("i", 0, lock=False)
 
         # Backpressure tracking (shared with BackpressureController)
         self._bp_pending_jobs = bp_pending_jobs
@@ -909,10 +912,18 @@ class JobRunner(multiprocessing.Process):
         finally:
             lock.release()
 
+    def saved_up_to(self, mark: int) -> bool:
+        """Whether the first ``mark`` jobs dispatched have all run and none of them failed (its image is then
+        not on the disk)."""
+        if not self.ran_up_to(mark):
+            return False
+        first_failed = self._first_failed_job.value  # read after the count of the jobs that ran
+        return first_failed == 0 or first_failed > mark
+
     def finished_up_to(self, mark: int) -> bool:
         """Whether there is nothing more to wait for: the first ``mark`` jobs dispatched have all run, or
-        never will, because the runner was shut down or its process has ended. :meth:`ran_up_to` then says
-        which of the two it is."""
+        never will, because the runner was shut down or its process has ended. :meth:`saved_up_to` then says
+        whether what they save is there."""
         if self._pending_count is None or self.ran_up_to(mark):
             return True
         try:
@@ -1073,6 +1084,7 @@ class JobRunner(multiprocessing.Process):
         # Signal to main process that we're ready to receive jobs
         self._ready_event.set()
 
+        jobs_taken = 0
         while not self._shutdown_event.is_set() and not self._main_process_gone:
             job = None
             try:
@@ -1084,6 +1096,7 @@ class JobRunner(multiprocessing.Process):
                 # None is a shutdown sentinel - skip processing and check shutdown flag
                 if job is None:
                     continue
+                jobs_taken += 1
 
                 self._log.info(f"Running job {job.job_id} (waited {(t_got_job - t_wait_start)*1000:.1f}ms in queue)...")
 
@@ -1110,6 +1123,8 @@ class JobRunner(multiprocessing.Process):
                 pass
             except Exception as e:
                 if job:
+                    if self._first_failed_job.value == 0:
+                        self._first_failed_job.value = jobs_taken
                     self._log.exception(f"Job {job.job_id} failed! Returning exception result.")
                     self._output_queue.put_nowait(
                         JobResult(

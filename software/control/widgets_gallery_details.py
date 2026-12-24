@@ -36,7 +36,7 @@ from control.gallery_previews import (
     array_to_pixmap,
     channel_rgb,
     composite,
-    find_preview_source,
+    local_preview_source,
     load_channel_planes,
     load_preview_planes,
     load_thumbnail_array,
@@ -425,7 +425,7 @@ class GalleryDetailsPane(QWidget):
             self.yaml_loaded = False
         # With the folder offline or gone, the channels still come from the acquisition's mosaic record on this
         # computer, when it left one.
-        offline = (entry.folder, entry.id) if data_folder is None and entry.folder and entry.kind == "run" else None
+        offline = entry.id if data_folder is None and entry.folder and entry.kind == "run" else None
         if preview_png is None and data_folder is None and offline is None:
             return
         self._submit(
@@ -443,7 +443,7 @@ class GalleryDetailsPane(QWidget):
         preview_png: Optional[str],
         yaml_folder: Optional[str],
         planes_folder: Optional[str],
-        offline: Optional[tuple] = None,
+        offline: Optional[str] = None,
     ) -> None:
         if token != self._token:
             return
@@ -455,10 +455,9 @@ class GalleryDetailsPane(QWidget):
             self._emit(self._events.loaded, token, "yaml", _read_yaml_text(yaml_folder))
         if planes_folder is None and offline is not None and token == self._token:
             try:
-                source = find_preview_source(offline[0], offline[1])
-                planes = load_channel_planes(source, PREVIEW_SIDE) if source.kind == "record" else {}
+                planes = load_channel_planes(local_preview_source(offline), PREVIEW_SIDE)
             except Exception:
-                _log.exception(f"Reading the mosaic record of {offline[0]} failed")
+                _log.exception(f"Reading the mosaic record of {offline} failed")
                 planes = {}
             if planes:
                 self._emit(self._events.loaded, token, "planes", planes)

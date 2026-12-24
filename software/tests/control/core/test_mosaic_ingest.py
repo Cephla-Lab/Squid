@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 
 import control._def
+from control.core import mosaic_ingest
 from control.core.mosaic_ingest import (
     ChannelSource,
     MosaicIngest,
@@ -237,6 +238,28 @@ class TestNeverInTheWay:
             assert ingest.backlog() == (0, 0)
             assert ingest.submit_tile(_update(999, x_mm=40.0, shape=(3000, 3000)), 0.376), "caught up: frames fit again"
         finally:
+            ingest.stop()
+
+    def test_a_frame_that_cannot_be_shrunk_gives_its_room_back(self, monkeypatch):
+        """The room is taken before the work. Kept, it would count as an acquisition's frame that waits, and
+        nothing would be read back from a record any more until Squid is started again."""
+        ingest = MosaicIngest(raw_backlog_bytes=1)
+        held = threading.Event()
+        add_tile = ingest._model.add_tile
+        monkeypatch.setattr(ingest._model, "add_tile", lambda tile: (held.wait(30), add_tile(tile))[1])
+
+        def fail(*args):
+            raise MemoryError("no room for the shrunk frame")
+
+        try:
+            assert ingest.submit_tile(_update(100), 1.0)  # fills the backlog of full frames
+            with monkeypatch.context() as patch:
+                patch.setattr(mosaic_ingest, "resample_tile_to_pixel_size", fail)
+                with pytest.raises(MemoryError):
+                    ingest.submit_tile(_update(200, x_mm=12.0), 1.0)
+            assert ingest.backlog()[1] == 0
+        finally:
+            held.set()
             ingest.stop()
 
     def test_one_frame_that_cannot_be_brought_in_does_not_end_the_mosaic(self, ingest, monkeypatch):

@@ -2351,10 +2351,11 @@ def test_an_acquisition_s_done_file_comes_after_those_of_its_time_points(
         return done
 
     parent, slow_child, copied_into = marker(closing), marker(closing / "0", 0.4), marker(closing / "1")
-    copied_into.claim()
+    for done in (parent, slow_child, copied_into):
+        done.claim()  # the recorder has all of them; only into one folder is a copy being written
     with mpc._done_files_lock:
         mpc._done_files = [parent, slow_child, copied_into]
-    mpc.write_done_files(timeout=5.0, spare_claimed=True)
+    mpc.write_done_files(timeout=5.0, copying_into=str(closing / "1"))
     assert order == ["0"] and not (closing / ".done").exists() and not (closing / "1" / ".done").exists()
     with mpc._done_files_lock:
         mpc._done_files = [parent, copied_into]
@@ -2389,7 +2390,7 @@ def test_an_acquisition_s_done_file_comes_after_those_of_its_time_points(
     assert mpc._view_save_target(SimpleNamespace(skip_saving=False), "somewhere") == "somewhere"
 
 
-def _close_with(*markers, timeout=5.0):
+def _close_with(*markers, timeout=5.0, copying_into=None):
     """Squid closes with these .done markers still waiting. Returns the warnings it logs."""
     import threading
     from types import SimpleNamespace
@@ -2403,7 +2404,7 @@ def _close_with(*markers, timeout=5.0):
         _call_off_view_saves=lambda markers: None,
         _log=MagicMock(),
     )
-    control.gui_hcs.QtMultiPointController.write_done_files(controller, timeout=timeout)
+    control.gui_hcs.QtMultiPointController.write_done_files(controller, timeout=timeout, copying_into=copying_into)
     return [call.args[0] for call in controller._log.warning.call_args_list]
 
 
@@ -2429,6 +2430,52 @@ def test_closing_squid_marks_no_folder_whose_images_are_not_saved(tmp_path):
     assert not (tmp_path / "run" / "1" / ".done").exists() and not (tmp_path / "run" / "2" / ".done").exists()
     assert not (tmp_path / "run" / ".done").exists()
     assert not any("does not answer" in warning for warning in warnings), "nothing is wrong with the drive"
+
+
+def test_closing_squid_while_a_copy_is_stuck_leaves_out_that_folder_only(tmp_path, monkeypatch):
+    """A copy of the mosaic record does not come back: its folder, and the acquisition's around it, get no .done.
+    The folders whose copies wait behind it do, and nothing is put into them after that."""
+    import threading
+
+    import numpy as np
+
+    from control.core import mosaic_record
+    from control.core.mosaic_record import DoneFile, MosaicRecorder, RecordTile, RunInfo
+
+    run = tmp_path / "data" / "run"
+    for name in ("0", "1", "2"):
+        (run / name).mkdir(parents=True)
+    release, copied = threading.Event(), []
+
+    def stuck(record_path, time_point, *args, **kwargs):
+        copied.append(time_point)
+        release.wait(60)
+
+    monkeypatch.setattr(mosaic_record, "export_time_point", stuck)
+    recorder = MosaicRecorder(tmp_path / "history")
+    try:
+        assert recorder.copying_into() is None
+        recorder.begin(RunInfo(entry_id="run", folder=str(run), target_pixel_size_um=2.0))
+        markers = [DoneFile(run / str(n)) for n in range(3)]
+        whole = DoneFile(run)
+        for n, marker in enumerate(markers):
+            recorder.add(
+                RecordTile(
+                    time_point=n, region="A1", fov=0, channel="BF", x_mm=1.0, y_mm=1.0, pixel_size_um=2.0,
+                    image=np.full((20, 20), 7, np.uint16),
+                )  # fmt: skip
+            )
+            recorder.end_time_point(n, done=marker)
+        recorder.end(done=whole)
+        assert recorder.stop(timeout=1.0) is False
+        assert recorder.copying_into() == str(run / "0")
+        warnings = _close_with(whole, *markers, copying_into=recorder.copying_into())
+        assert [(run / name / ".done").exists() for name in ("0", "1", "2")] == [False, True, True]
+        assert not (run / ".done").exists() and len(warnings) == 1
+    finally:
+        release.set()
+        recorder._thread.join(20)
+    assert copied == [0], "no copy is begun once Squid has stopped waiting"
 
 
 def test_closing_squid_waits_a_moment_for_the_last_images(tmp_path):

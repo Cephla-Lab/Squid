@@ -9,9 +9,16 @@ import numpy as np
 import pytest
 
 import control._def
+from control.core.job_processing import Job
 from control.core.multi_point_utils import MosaicTileUpdate
 from control.core.multi_point_worker import MultiPointWorker
 from control.widgets_mosaic import DisplayMode, UnifiedMosaicWidget
+
+
+class _SavesAnImage(Job):
+    def run(self):
+        return True
+
 
 PIXEL_SIZE_UM = 0.74  # not a whole fraction of the 2 um target
 IMAGE_SHAPE = (1000, 1200)
@@ -313,6 +320,8 @@ class _Runner:
     def ran_up_to(self, mark):
         return self.done >= mark
 
+    saved_up_to = ran_up_to  # none fails here
+
     def finished_up_to(self, mark):
         return self.ended or self.ran_up_to(mark)
 
@@ -504,3 +513,41 @@ def test_a_real_job_runner_keeps_count_across_processes():
         runner.shutdown(timeout_s=2.0)
     assert runner.finished_up_to(mark)
     assert runner.ran_up_to(1) and not runner.ran_up_to(2), "still known when it is shut down"
+
+
+def test_a_save_that_failed_leaves_its_folder_without_a_done_file(tmp_path):
+    """The disk is full or the network drive is gone: the job has run, and its image is not there. Neither its
+    time point's folder nor the acquisition's is marked as complete. The time point before it is."""
+    from control.core.job_processing import JobRunner, ThrowImmediatelyJob
+
+    runner = JobRunner()
+    runner.start()
+    try:
+        assert runner.wait_ready(30)
+        w = _worker_with_runner(tmp_path, runner)
+        runner.dispatch(_SavesAnImage(capture_info=None, capture_image=None))
+        w.run_single_time_point()
+        assert _wait(lambda: (tmp_path / "0" / ".done").exists(), 30)
+
+        futures = []
+        w.callbacks.take_timepoint_done_file = lambda time_point, folder, saved: futures.append(saved) or False
+        w.time_point = 1
+        runner.dispatch(ThrowImmediatelyJob(capture_info=None, capture_image=None))
+        runner.dispatch(_SavesAnImage(capture_info=None, capture_image=None))
+        w.run_single_time_point()
+        assert futures[0].result(30) is False
+    finally:
+        runner.shutdown(timeout_s=5.0)
+    w._conclude_image_saving([])
+    assert w.all_images_saved().result(10) is False, "still known when the runner is shut down"
+    assert not (tmp_path / "1" / ".done").exists()
+
+
+def test_a_save_in_the_camera_callback_that_failed_counts_as_well(tmp_path):
+    """Without a process of their own, the save jobs run in the camera callback."""
+    w = _worker_with_runner(tmp_path, None)
+    w._inline_job_failed = True
+    w.run_single_time_point()
+    w._conclude_image_saving([])
+    assert w.all_images_saved().result(10) is False
+    assert not (tmp_path / "0" / ".done").exists()

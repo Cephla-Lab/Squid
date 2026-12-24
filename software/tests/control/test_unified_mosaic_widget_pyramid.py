@@ -1751,3 +1751,66 @@ class TestWhatCanChangeWhileAnAcquisitionRuns:
         widget._save_executor.submit(lambda: None).result(timeout=10)
         assert os.listdir(run / "0") == [] and not waiting.done()
         widget.forget_timepoint_save(str(run / "0"))
+
+
+class TestClosingWithASaveUnderWay:
+    def _held_save(self, widget, monkeypatch, tmp_path):
+        """Two time points' saves: the first is stuck in a write, the second waits behind it."""
+        import threading
+
+        release, started, wrote = threading.Event(), threading.Event(), []
+
+        def stuck(path, *args, **kwargs):
+            wrote.append(path)
+            started.set()
+            release.wait(60)
+            return 0
+
+        monkeypatch.setattr(widget, "_write_tiff_strips", stuck)
+        widget.updateTile(_update(_tile(100), 10.0, 10.0))
+        run = tmp_path / "run"
+        for name in ("0", "1"):
+            (run / name).mkdir(parents=True)
+        widget.set_acquisition_save_target(str(run))
+        futures = [widget.expect_timepoint_save(str(run / name), 3600.0) for name in ("0", "1")]
+        widget.save_for_timepoint(0)
+        widget.save_for_timepoint(1)
+        assert started.wait(20)
+        return release, futures, wrote, run
+
+    def test_a_drive_that_does_not_answer_does_not_hold_the_window_open(self, widget, monkeypatch, tmp_path):
+        import threading
+
+        release, (stuck, waiting), wrote, run = self._held_save(widget, monkeypatch, tmp_path)
+        monkeypatch.setattr(widgets_mosaic, "SAVE_STALLED_AFTER_S", 0.5, raising=False)
+        closing = threading.Thread(target=widget.shutdown, daemon=True)
+        try:
+            closing.start()
+            closing.join(8)
+            assert not closing.is_alive()
+            assert not stuck.done(), "the save is still at work in that folder: it gets no .done"
+            assert waiting.done(), "nothing will be put into this one any more"
+            widget.shutdown()  # the second call does not wait again
+        finally:
+            release.set()
+        stuck.result(timeout=20)
+        assert len(wrote) == 1 and not (run / "1" / "mosaic_view").exists(), "the save that waited is not begun"
+
+    def test_a_save_that_gets_on_is_waited_for(self, widget, monkeypatch, tmp_path):
+        """However long it takes altogether: a large overview on a slow drive is not cut off."""
+        import time
+
+        monkeypatch.setattr(widgets_mosaic, "SAVE_STALLED_AFTER_S", 1.0, raising=False)
+        reader, write = widget._overview_reader, widget._write_tiff_strips
+
+        def slow_reader(*args):
+            height, width, read, level, slot = reader(*args)
+            return height, width, lambda *a: (time.sleep(0.1), read(*a))[1], level, slot
+
+        monkeypatch.setattr(widget, "_overview_reader", slow_reader)
+        # 5 rows at a time: 20 steps, two seconds.
+        monkeypatch.setattr(widget, "_write_tiff_strips", lambda *a, **k: write(*a, **{**k, "strip_bytes": 1000}))
+        widget.updateTile(_update(_tile(100), 10.0, 10.0))
+        widget._dispatch_save(str(tmp_path / "v"))
+        widget.shutdown()
+        assert "mosaic_mosaic_2um.ome.tiff" in os.listdir(tmp_path / "v")

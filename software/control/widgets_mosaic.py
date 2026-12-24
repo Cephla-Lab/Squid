@@ -17,7 +17,7 @@ import os
 import sys
 import threading
 import time
-from concurrent.futures import Future, InvalidStateError, ThreadPoolExecutor
+from concurrent.futures import Future, InvalidStateError, ThreadPoolExecutor, wait as wait_for_futures
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
@@ -73,6 +73,9 @@ DISPLAY_REFRESH_INTERVAL_MS = 33
 # (control.core.mosaic_ingest.overview_pixel_sizes_for), and are written at it.
 SAVE_OVERVIEW_MAX_BYTES = 8 * 1024**3
 SAVE_STRIP_BYTES = 16 * 1024**2
+# As the window closes a save under way is waited for as long as it gets on. One that has not written a strip in
+# this time is on a drive that does not answer.
+SAVE_STALLED_AFTER_S = 10.0
 # Same cache/ YAML pattern other widget state uses (see e.g. cache/multipoint_widget_config.yaml).
 LAST_VIEW_MODE_CACHE = "cache/last_view_mode.yaml"
 
@@ -121,6 +124,16 @@ class PendingSave:
     def finish(self) -> None:
         self._timer.cancel()
         self._settle()
+
+    def give_up_unless_writing(self) -> bool:
+        """:meth:`give_up`, but never waiting: False, and nothing is given up, while the save is at work in the
+        folder."""
+        with self._changed:
+            if self._writing:
+                return False
+            self.gave_up = not self.future.done()
+        self.finish()
+        return True
 
     def check(self) -> None:
         if self.gave_up:
@@ -296,6 +309,8 @@ class UnifiedMosaicWidget(QWidget):
         # Save state. Saves go through a single worker thread so multi-GB writes
         # never block the GUI. Acquisition path is set at acquisition start.
         self._save_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="UnifiedMosaicSave")
+        self._saves_queued: List[Future] = []  # the executor's, those that may not be done
+        self._save_steps = 0  # counts up while a save gets on (see _wait_for_saves)
         self._acquisition_save_dir: Optional[str] = None
         # The saves that time-point folders' .done files wait for (expect_timepoint_save), by folder.
         self._pending_saves: Dict[str, PendingSave] = {}
@@ -1252,13 +1267,31 @@ class UnifiedMosaicWidget(QWidget):
             del self._pending_saves[key]
         pending.finish()
 
+    def _submit_save(self, function, *args) -> None:
+        """Hand something to the save thread. RuntimeError when the widget is shut down."""
+        future = self._save_executor.submit(function, *args)
+        self._saves_queued = [f for f in self._saves_queued if not f.done()] + [future]
+
+    def _wait_for_saves(self) -> bool:
+        """Wait until the saves are done, for as long as they get on. False when one is stuck."""
+        steps, since = self._save_steps, time.monotonic()
+        waiting = self._saves_queued
+        while waiting:
+            done, not_done = wait_for_futures(waiting, timeout=min(0.2, SAVE_STALLED_AFTER_S))
+            waiting = list(not_done)
+            if done or steps != self._save_steps:
+                steps, since = self._save_steps, time.monotonic()
+            elif time.monotonic() - since > SAVE_STALLED_AFTER_S:
+                return False
+        return True
+
     def _finish_unsaved(self, pending: Optional[PendingSave]) -> None:
         """The save that ``pending`` stands for is not made. Said from the save thread: behind the saves
         already queued, and the .done that may follow is not written on the GUI thread."""
         if pending is None:
             return
         try:
-            self._save_executor.submit(pending.finish)
+            self._submit_save(pending.finish)
         except RuntimeError:  # shut down
             pending.finish()
 
@@ -1363,7 +1396,7 @@ class UnifiedMosaicWidget(QWidget):
         snapshot["within"] = within
         snapshot["pending"] = pending
         try:
-            self._save_executor.submit(self._write_save_snapshot, target_dir, snapshot)
+            self._submit_save(self._write_save_snapshot, target_dir, snapshot)
         except RuntimeError:  # shut down
             self._log.warning(f"The view is not saved in {target_dir}: the widget is closed.")
             return False
@@ -1544,8 +1577,8 @@ class UnifiedMosaicWidget(QWidget):
         """'2um', '0.5um': the pixel size as it appears in the saved file names."""
         return f"{resolution_um:g}um"
 
-    @staticmethod
     def _write_tiff_strips(
+        self,
         path: str,
         sources,
         height: int,
@@ -1569,6 +1602,7 @@ class UnifiedMosaicWidget(QWidget):
         def strips():
             for source in sources:
                 for y in range(0, height, rows_per_strip):
+                    self._save_steps += 1
                     if pending is not None:
                         pending.check()
                     yield read(source, y, min(height, y + rows_per_strip))
@@ -1780,7 +1814,9 @@ class UnifiedMosaicWidget(QWidget):
     def shutdown(self) -> None:
         """Stop redrawing, bring in what an acquisition handed over, and let the saves finish: the ones in
         flight, and the one of a time point that ended just now. The application exits through os._exit,
-        which would cut a TIFF off mid-write. Safe to call more than once."""
+        which would cut a TIFF off mid-write. A save that does not get on (its drive does not answer) is not
+        waited for any longer than SAVE_STALLED_AFTER_S; those behind it are not made. Safe to call more
+        than once."""
         self._display_timer.stop()
         if not self._shut_down:
             self.ingest.set_listener(None)
@@ -1793,12 +1829,18 @@ class UnifiedMosaicWidget(QWidget):
                 except Exception:
                     self._log.exception("Could not save the mosaic of a time point at shutdown.")
             self._shut_down = True
-        self._save_executor.shutdown(wait=True, cancel_futures=False)
+        self._save_executor.shutdown(wait=False)  # takes no more
+        if not self._wait_for_saves():
+            self._log.warning("A save of the mosaic view does not get on: closing without it and those behind it.")
+            for save in self._saves_queued:
+                save.cancel()
+            self._saves_queued = []  # not waited for again
         # Saves that were expected and will not be made now: their folders' .done files stop waiting.
         with self._pending_saves_lock:
             unsaved = list(self._pending_saves.values())
         for pending in unsaved:
-            pending.finish()
+            # Not of the one that is stuck in its folder: it is still at work there, and the .done goes on waiting.
+            pending.give_up_unless_writing()
 
     def closeEvent(self, event):  # noqa: N802 (Qt naming)
         self.shutdown()

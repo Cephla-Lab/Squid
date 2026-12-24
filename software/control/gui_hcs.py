@@ -642,14 +642,14 @@ class QtMultiPointController(MultiPointController, QObject):
             except Exception:
                 self._log.exception("Could not call off the save of a time point's view.")
 
-    def write_done_files(self, timeout: float = 3.0, spare_claimed: bool = False) -> None:
+    def write_done_files(self, timeout: float = 3.0, copying_into: Optional[str] = None) -> None:
         """Write every .done that was taken over and is not written yet. For when Squid closes: nothing more
         will be put into those folders. Each on a thread of its own, all of them waited for ``timeout``
         seconds together: a folder on a drive that does not answer holds up neither the others nor the
         caller. A folder's .done comes after those of the folders inside it, and is left out when one of
         those could not be written. A folder gets none when its images are not saved, or it is not known in
-        that time whether they are. ``spare_claimed``: leave out the folders a mosaic record's copy is
-        still being written into (the recorder did not stop in time)."""
+        that time whether they are. ``copying_into``: a folder that a mosaic record's copy is still being
+        written into (the recorder did not stop in time). It is left out, and so is the folder it is in."""
         with self._done_files_lock:
             pending, self._done_files = [d for d in self._done_files if not d.written], []
             self._timepoint_done_files.clear()
@@ -682,7 +682,7 @@ class QtMultiPointController(MultiPointController, QObject):
             for writer in writers:
                 writer.join(max(0.0, deadline - time.monotonic()))
 
-        spared = [d for d in pending if spare_claimed and d.claimed]
+        spared = [d for d in pending if copying_into and d.covers(copying_into)]
         # Deepest first: the time points' folders, then the acquisition's.
         for depth in sorted({key(d).count(os.sep) for d in pending}, reverse=True):
             write(
@@ -696,7 +696,10 @@ class QtMultiPointController(MultiPointController, QObject):
             self._log.warning("A mosaic record was still being copied as Squid closed: its folder gets no .done.")
         unwritten = [d for d in pending if not d.written and d not in spared]
         if any(d.held or d.incomplete for d in unwritten):
-            self._log.warning("Folders whose images were not all saved when Squid closed get no .done.")
+            self._log.warning(
+                "Folders whose images, or view, were not all saved when Squid closed get no .done: "
+                + ", ".join(d.folder for d in unwritten)
+            )
         elif unwritten:
             self._log.warning("A .done file could not be written before Squid closed: its folder does not answer.")
 
@@ -4677,14 +4680,11 @@ class HighContentScreeningGui(QMainWindow):
         # an acquisition that was still running is closed as interrupted.
         # Each is waited for a bounded time: a copy to a folder that no longer answers must not hold the
         # window open. What the recorder has written by then is safe on disk.
-        recorder_stopped = True
         for name, timeout_s in (("mosaicIngest", 5.0), ("mosaicRecorder", 10.0)):
             worker = getattr(self, name, None)
             if worker is not None:
                 try:
-                    stopped = worker.stop(timeout=timeout_s)
-                    if name == "mosaicRecorder" and stopped is False:
-                        recorder_stopped = False
+                    worker.stop(timeout=timeout_s)
                 except Exception:
                     self.log.exception(f"Error stopping {name} during {context}")
         # The view of a time point that ended just now, or is being saved, is saved first: its folder's
@@ -4702,7 +4702,9 @@ class HighContentScreeningGui(QMainWindow):
         if self.multipointController is not None:
             try:
                 # Not under a copy of the mosaic record that is still being written into a folder.
-                self.multipointController.write_done_files(timeout=3.0, spare_claimed=not recorder_stopped)
+                recorder = getattr(self, "mosaicRecorder", None)
+                copying_into = recorder.copying_into() if recorder is not None else None
+                self.multipointController.write_done_files(timeout=3.0, copying_into=copying_into)
             except Exception:
                 self.log.exception(f"Error writing .done files during {context}")
         view_writer = getattr(self, "_mosaic_view_writer", None)

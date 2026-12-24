@@ -1193,3 +1193,28 @@ def test_set_z_stacking_config_rejects_an_unknown_name():
     with pytest.raises(ValueError, match="z_stacking_config"):
         MultiPointController.set_z_stacking_config(fake, "FROM NOWHERE")
     assert fake.z_stacking_config == "FROM BOTTOM"
+
+
+def test_closing_waits_for_the_done_files_that_the_acquisition_writes_itself(tmp_path):
+    """They are written a moment after the end of the acquisition, when its save processes have ended. Squid
+    leaves through os._exit: a .done not written by then never is, and an uploader waits for it for ever."""
+    import threading
+
+    from control.core.multi_point_worker import MultiPointWorker
+
+    scope, tt, mpc = _controller_with_tracker()
+    mpc.scanCoordinates.remove_region("region_grid")
+    mpc.set_base_path(str(tmp_path))
+    conclude = MultiPointWorker._conclude_image_saving
+
+    def slow(worker, shutdown_threads):
+        held = threading.Thread(target=time.sleep, args=(1.5,), daemon=True)
+        held.start()
+        return conclude(worker, list(shutdown_threads) + [held])
+
+    with patch.object(MultiPointWorker, "_conclude_image_saving", slow):
+        mpc.start_new_experiment("closed", add_timestamp=False)
+        mpc.run_acquisition()
+        assert tt.finished_event.wait(30)
+        mpc.close()
+        assert (tmp_path / "closed" / ".done").exists()

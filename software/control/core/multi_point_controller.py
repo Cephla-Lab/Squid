@@ -25,6 +25,7 @@ from control.core.multi_point_utils import (
     AcquisitionParameters,
     done_future,
     piezo_z_range_problem,
+    wait_for_done_files,
     write_done_file_when,
 )
 from control.core.scan_coordinates import ScanCoordinates
@@ -1459,6 +1460,7 @@ class MultiPointController:
         return None
 
     _PROCESS_TERMINATE_TIMEOUT_S = 1.0
+    _DONE_FILES_TIMEOUT_S = 3.0
 
     def close(self, timeout_s: float = 5.0) -> None:
         """Clean up resources on application shutdown.
@@ -1533,6 +1535,10 @@ class MultiPointController:
                     backpressure.close()
             except Exception:
                 self._log.exception("Error closing backpressure controller during shutdown")
+
+        # The folders' .done files that nobody took over: written when the processes above have ended.
+        if not wait_for_done_files(self._DONE_FILES_TIMEOUT_S):
+            self._log.warning("A .done file was not written in time as the acquisition's controller closed.")
 
         # Clear worker reference
         self.multiPointWorker = None

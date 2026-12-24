@@ -292,6 +292,7 @@ class MultiPointWorker:
         self._jobs_over = threading.Event()  # the job runners have ended: nothing more is saved
         self._image_save_waits: List[threading.Thread] = []
         self._all_images_saved: Future = Future()
+        self._inline_job_failed = False  # a save job that ran in the camera callback raised
         self._image_saving_concluding = False
         self._log.info(f"Acquisition.USE_MULTIPROCESSING = {Acquisition.USE_MULTIPROCESSING}")
 
@@ -737,9 +738,17 @@ class MultiPointWorker:
     # is never reached unless something there hangs or fails: the acquisition's .done is not kept back for ever.
     ALL_IMAGES_SAVED_TIMEOUT_S = 120.0
 
+    def _all_saved(self, marks) -> bool:
+        """Whether the jobs up to these marks ((runner, mark), ...) saved their images, and so did those that
+        ran in the camera callback. After a save that failed no later time point counts as saved either: which
+        folder its image is missing from is not kept."""
+        return not getattr(self, "_inline_job_failed", False) and all(
+            runner.saved_up_to(mark) for runner, mark in marks
+        )
+
     def _images_saved(self) -> Future:
         """A future that is done when every image handed to the save jobs so far is saved (True), or some never
-        will be, because their job runner has ended (False). Asked after a time point's last image; the
+        will be, because their save failed or their job runner has ended (False). Asked after a time point's last image; the
         acquisition goes on meanwhile, and the jobs of later time points, which run behind these, are not
         waited for."""
         future: Future = Future()
@@ -748,7 +757,7 @@ class MultiPointWorker:
         try:
             marks = [(runner, runner.jobs_dispatched()) for runner in runners]
             if over is None or over.is_set() or all(runner.finished_up_to(mark) for runner, mark in marks):
-                future.set_result(all(runner.ran_up_to(mark) for runner, mark in marks))
+                future.set_result(self._all_saved(marks))
                 return future
         except Exception:
             self._log.exception("Could not tell whether the images are saved; not waiting for them.")
@@ -761,7 +770,7 @@ class MultiPointWorker:
                 while not over.wait(self.IMAGE_SAVE_POLL_S):
                     if all(runner.finished_up_to(mark) for runner, mark in marks):
                         break
-                saved = all(runner.ran_up_to(mark) for runner, mark in marks)
+                saved = self._all_saved(marks)
             except Exception:
                 self._log.exception("Waiting for the images to be saved failed.")
             finally:
@@ -803,7 +812,7 @@ class MultiPointWorker:
                 over.set()
                 for thread in list(waits):  # the time points' .done files are written before the acquisition's
                     thread.join(max(0.0, deadline - time.monotonic()))
-                saved = all(runner.ran_up_to(runner.jobs_dispatched()) for runner in runners)
+                saved = self._all_saved([(runner, runner.jobs_dispatched()) for runner in runners])
             except Exception:
                 self._log.exception("Could not tell whether the acquisition's images are saved.")
             finally:
@@ -1950,6 +1959,7 @@ class MultiPointWorker:
                                 # grab and ignore it.
                                 result = job.run()
                             except Exception:
+                                self._inline_job_failed = True
                                 self._log.exception("Failed to execute job, abandoning acquisition!")
                                 self._abort_due_to_error()
                                 return

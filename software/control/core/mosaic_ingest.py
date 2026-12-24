@@ -936,7 +936,12 @@ class MosaicIngest:
                     self.tiles_dropped += 1
                     dropped = self.tiles_dropped
             if fits:
-                image = resample_tile_to_pixel_size(image, source_pixel_size_um, target_pixel_size_um)
+                try:
+                    image = resample_tile_to_pixel_size(image, source_pixel_size_um, target_pixel_size_um)
+                except BaseException:
+                    with self._lock:
+                        self._reduced_bytes -= room  # kept, it would hold back every record read from here on
+                    raise
                 with self._lock:
                     self._reduced_bytes += image.nbytes - room
             if not fits:
