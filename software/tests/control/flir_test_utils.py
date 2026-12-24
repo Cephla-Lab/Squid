@@ -1,8 +1,10 @@
 """Fake PySpin and a fake GenICam nodemap for testing control.camera_flir without the Spinnaker SDK.
 
 Importing this module installs the fake ``PySpin`` in ``sys.modules`` and then imports the driver, so a
-test module imports it BEFORE ``control.camera_flir``. The fake nodemap records every write the driver
-makes, which is how the tests pin that a driver with every opt-in off issues exactly today's writes.
+test module imports it BEFORE ``control.camera_flir``. Every FLIR test file takes its fake SDK from here:
+the driver is imported once in a test process and keeps the ``PySpin`` it found then, so a second fake
+installed by another file would never reach it. The fake nodemap records every write the driver makes,
+which is how the tests pin that a driver with every opt-in off issues exactly today's writes.
 """
 
 import sys
@@ -246,11 +248,11 @@ def bfs_u3_63s4_nodemap() -> FakeNodemap:
 
 
 class FakeCamera:
-    def __init__(self, nodemap: FakeNodemap):
-        self._nodemap = nodemap
+    def __init__(self, nodemap):
+        self._nodemap = nodemap  # a FakeNodemap, or a test's own object with GetNode(name)
         self.deinit_calls = 0
 
-    def GetNodeMap(self) -> FakeNodemap:
+    def GetNodeMap(self):
         return self._nodemap
 
     def IsStreaming(self) -> bool:
@@ -278,6 +280,18 @@ class FakeCameraList:
 
     def GetBySerial(self, serial: str) -> FakeCamera:
         return self._camera
+
+
+def connect(monkeypatch, camera: FakeCamera) -> mock.MagicMock:
+    """Make ``camera`` the one camera the fake SDK finds, so that the driver's real constructor opens it.
+
+    Returns the SDK system object the driver is given, for a test that checks what the driver released.
+    """
+    system = mock.MagicMock()
+    system.GetCameras.return_value = FakeCameraList(camera)
+    monkeypatch.setattr(PySpin.System, "GetInstance", lambda: system)
+    monkeypatch.setattr(camera_flir, "get_device_info_full", lambda *args, **kwargs: {})
+    return system
 
 
 # What today's set_exposure_time(20) writes to ExposureTime under hardware trigger with make_flir's attributes:

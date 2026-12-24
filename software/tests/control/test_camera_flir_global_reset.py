@@ -510,25 +510,21 @@ def test_camera_that_supports_everything_passes_the_open_check(monkeypatch):
 
 
 def test_open_checks_support_before_the_first_node_write(monkeypatch):
-    """_open_camera reaches the check right after the nodemap is read, before it writes anything, and a refusal
-    tears the camera down. Driven through _open_camera directly: FLIRCamera.__init__ cannot run on this branch or
-    on master (its `self.is_color = False` collides with AbstractCamera's read-only is_color property; separate PR).
-    """
+    """The driver's constructor reaches the check right after the nodemap is read, before it writes anything, and a
+    refusal tears the camera down."""
     _level(monkeypatch, global_reset=True)
     nodemap = ft.bfs_u3_63s4_nodemap()
     nodemap.remove("SensorShutterMode")
     camera = ft.FakeCamera(nodemap)
-    cam = ft.make_flir(nodemap)
-    cam.camera = None  # not opened yet
-    cam.sn = None
-    cam.py_spin_system.GetCameras.return_value = ft.FakeCameraList(camera)
-    monkeypatch.setattr(camera_flir, "get_device_info_full", lambda *a, **k: {})
+    system = ft.connect(monkeypatch, camera)
     config = CameraConfig(camera_type=CameraVariant.FLIR, default_pixel_format=CameraPixelFormat.MONO16)
-    with pytest.raises(CameraError, match="Turn off HARDWARE_TRIGGER_GLOBAL_RESET"):
-        cam._open_camera(config)
+    # The refusal is kept in hand: it holds the half-built driver, whose __del__ would release the system again.
+    with pytest.raises(CameraError, match="Turn off HARDWARE_TRIGGER_GLOBAL_RESET") as refusal:
+        camera_flir.FLIRCamera(config, hw_trigger_fn=None, hw_set_strobe_delay_ms_fn=None)
     assert nodemap.writes == []
-    assert camera.deinit_calls == 1 and cam.camera is None  # a refusal at open leaves nothing behind
-    cam.py_spin_system.ReleaseInstance.assert_called_once()
+    assert camera.deinit_calls == 1  # a refusal at open leaves nothing behind
+    system.ReleaseInstance.assert_called_once()
+    del refusal
 
 
 import time  # noqa: E402
@@ -588,16 +584,9 @@ def test_leaving_hardware_trigger_zeroes_the_readout_window(monkeypatch):
     assert cam._global_reset_readout_ms == 0.0
 
 
-def _settable_is_color(monkeypatch):
-    """close() assigns self.is_color, which AbstractCamera made a read-only property (#530): a pre-existing bug fixed
-    in its own PR. Until then the tests give the FLIR class a settable one so the real close() can run."""
-    monkeypatch.setattr(camera_flir.FLIRCamera, "is_color", property(lambda self: False, lambda self, value: None))
-
-
 def test_close_puts_back_what_level_changed(monkeypatch):
     """FLIR node state survives DeInit until power-off: a session that exits hardware-triggered must not leave the next
     one a camera stuck in TriggerWidth / GlobalReset (whose ExposureTime it could not write)."""
-    _settable_is_color(monkeypatch)
     _level(monkeypatch, global_reset=True)
     nodemap = ft.bfs_u3_63s4_nodemap()
     cam = ft.make_flir(nodemap)
@@ -611,7 +600,6 @@ def test_close_puts_back_what_level_changed(monkeypatch):
 
 
 def test_close_after_edge_writes_nothing(monkeypatch):
-    _settable_is_color(monkeypatch)
     _edge(monkeypatch)
     nodemap = ft.bfs_u3_63s4_nodemap()
     cam = ft.make_flir(nodemap)
