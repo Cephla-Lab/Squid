@@ -1,13 +1,14 @@
 """The FLIR driver can be opened and closed through its real constructor, and reports colour from its pixel format.
 
-No camera and no Spinnaker SDK: a small fake ``PySpin`` module is installed before the driver is imported. It is
-just enough for __init__ / _open_camera / close(); every node answers with a plausible value and accepts writes.
+No camera and no Spinnaker SDK: tests/control/flir_test_utils.py installs the fake ``PySpin`` module before the
+driver is imported. The nodemap here is a lenient one, just enough for __init__ / _open_camera / close(): every node
+answers with a plausible value and accepts writes.
 """
 
-import sys
-import types
 from typing import Dict
 
+import tests.control.flir_test_utils as ft  # first: it installs the fake PySpin that the driver imports
+import control.camera_flir as camera_flir
 from squid.config import CameraConfig, CameraPixelFormat, CameraVariant
 
 
@@ -87,86 +88,9 @@ class _Nodemap:
         return self._nodes.setdefault(name, _Node(name, _DEFAULTS.get(name, 0)))
 
 
-class _Camera:
-    def __init__(self):
-        self._nodemap = _Nodemap()
-        self.deinit_calls = 0
-
-    def GetNodeMap(self) -> _Nodemap:
-        return self._nodemap
-
-    def Init(self):
-        pass
-
-    def DeInit(self):
-        self.deinit_calls += 1
-
-    def IsStreaming(self) -> bool:
-        return False
-
-
-class _CameraList:
-    def __init__(self, camera: _Camera):
-        self._camera = camera
-
-    def Clear(self):
-        pass
-
-    def GetSize(self) -> int:
-        return 1
-
-    def GetByIndex(self, index: int) -> _Camera:
-        return self._camera
-
-    def GetBySerial(self, serial: str) -> _Camera:
-        return self._camera
-
-
-class _System:
-    cameras: _CameraList = None  # the test sets it before constructing the driver
-
-    @classmethod
-    def GetInstance(cls):
-        return cls
-
-    @classmethod
-    def GetCameras(cls) -> _CameraList:
-        return cls.cameras
-
-    @classmethod
-    def ReleaseInstance(cls):
-        pass
-
-
-def _install_fake_pyspin() -> types.ModuleType:
-    fake = types.ModuleType("PySpin")
-    for cast in ("CEnumerationPtr", "CEnumEntryPtr", "CFloatPtr", "CBooleanPtr", "CIntegerPtr", "CCommandPtr"):
-        setattr(fake, cast, lambda node: node)
-    fake.IsReadable = lambda node: getattr(node, "readable", False)
-    fake.IsWritable = lambda node: getattr(node, "writable", False)
-    fake.IsImplemented = fake.IsReadable
-    fake.SpinnakerException = type("SpinnakerException", (Exception,), {})
-    fake.ImageEventHandler = type("ImageEventHandler", (), {"__init__": lambda self, *a, **k: None})
-    fake.ImageProcessor = type("ImageProcessor", (), {"SetColorProcessing": lambda self, *a: None})
-    for i, name in enumerate(("Mono8", "Mono12", "Mono16", "RGB8", "RGB16", "BayerRG8", "BayerRG12")):
-        setattr(fake, f"PixelFormat_{name}", i)
-    fake.SPINNAKER_COLOR_PROCESSING_ALGORITHM_HQ_LINEAR = 0
-    for i, name in enumerate(("Category", "Integer", "Boolean", "Command", "Float", "String", "Enumeration")):
-        setattr(fake, f"intfI{name}", 10 + i)
-    fake.System = _System
-    sys.modules["PySpin"] = fake
-    return fake
-
-
-PySpin = _install_fake_pyspin()
-
-import control.camera_flir as camera_flir  # noqa: E402  (needs the fake PySpin above)
-
-
 def _open_flir(monkeypatch, pixel_format: CameraPixelFormat):
-    camera = _Camera()
-    _System.cameras = _CameraList(camera)
-    monkeypatch.setattr(camera_flir, "get_device_info_full", lambda *a, **k: {})
+    camera = ft.FakeCamera(_Nodemap())
+    ft.connect(monkeypatch, camera)
     config = CameraConfig(camera_type=CameraVariant.FLIR, default_pixel_format=pixel_format)
     return camera, camera_flir.FLIRCamera(config, hw_trigger_fn=None, hw_set_strobe_delay_ms_fn=None)
 
