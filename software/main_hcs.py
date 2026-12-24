@@ -135,6 +135,10 @@ if __name__ == "__main__":
         log.error("Couldn't setup logging to file!")
         sys.exit(1)
 
+    # A long garbage collection stops every thread, and hardware waits time out meanwhile: put it in the log.
+    gc_pause_logger = squid.logging.GcPauseLogger()
+    gc_pause_logger.start()
+
     log.info(f"Squid Repository State: {control.utils.get_squid_repo_state_description()}")
     import qtpy
 
@@ -487,5 +491,6 @@ if __name__ == "__main__":
     except Exception as e:
         log.warning(f"Error during shutdown abort handling: {e}")
 
+    gc_pause_logger.stop()  # writes out the pauses noted since its thread last looked
     logging.shutdown()  # Flush log handlers before os._exit() bypasses Python cleanup
     os._exit(exit_code)
