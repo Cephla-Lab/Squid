@@ -121,6 +121,10 @@ Shape: `(FOV, T, C, Z, Y, X)` where:
 }
 ```
 
+`acquisition_complete` is written when the acquisition ends. It is `true` only when every planned plane of that
+array was written: every time point, channel and z (and every FOV in 6D mode). It is `false` while the
+acquisition runs, and stays `false` after an abort, a failed save or a skipped time point.
+
 Each array's own `zarr.json` carries `dimension_names` matching the axes
 (`["t", "c", "z", "y", "x"]`, or `["fov", "t", "c", "z", "y", "x"]` in 6D mode), as OME-NGFF 0.5 requires.
 
