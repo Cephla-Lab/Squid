@@ -1,5 +1,6 @@
 import json
 import os
+import threading
 import time
 from types import SimpleNamespace
 
@@ -284,6 +285,128 @@ def test_restore_tec_on_resume(tmp_path):
     assert runner.hold.tec_before == tec
     runner.hold_action(HoldAction.RESTART, restore_tec=True)
     assert runner.wait(10) and fluidics.restored == [tec]
+
+
+def test_ending_a_held_run_never_turns_the_tec_back_on(tmp_path):
+    # The hold made the system safe (TEC output off). Ending the run keeps it that way, even with "restore" asked:
+    # restoring belongs to going on, never to the end.
+    tec = TecState(targets=[37.0, 37.0], output_enabled=[True, True])
+    fluidics = FakeFluidicsPort(script=[("failed", 0, "temperature timeout")], tec=tec)
+    runner, fluidics, imaging, run_dir = _runner(tmp_path, fluidics=fluidics)
+    runner.start()
+    assert _held(runner)
+    runner.hold_action(HoldAction.END, restore_tec=True)
+    assert runner.wait(10) and runner.outcome == "stopped" and fluidics.restored == []
+
+
+def test_a_hold_is_answered_once(tmp_path):
+    tec = TecState(targets=[37.0, 37.0], output_enabled=[True, True])
+    fluidics = FakeFluidicsPort(script=[("failed", 0, "temperature timeout")], tec=tec)
+    runner, fluidics, imaging, run_dir = _runner(tmp_path, fluidics=fluidics)
+    gate = threading.Event()
+    real_set_state = runner._set_state
+
+    def slow_set_state(state, **kw):  # hold the runner between taking the answer and acting on it
+        if (
+            state == RunnerState.RUNNING
+            and runner.hold is None
+            and runner._hold_decision is not None
+            and not gate.is_set()
+        ):
+            gate.wait(5)
+        return real_set_state(state, **kw)
+
+    runner._set_state = slow_set_state
+    runner.start()
+    assert _held(runner)
+    with runner._lock:  # the runner cannot take the first answer before the second one comes
+        runner.hold_action(HoldAction.RESTART, restore_tec=True)
+        with pytest.raises(RuntimeError, match="already answered"):
+            runner.hold_action(HoldAction.END)  # a second answer: refused, never replaces the first
+    gate.set()
+    assert runner.wait(10) and runner.outcome == "finished" and fluidics.restored == [tec]
+
+
+def test_an_abort_while_the_answer_is_taken_ends_without_restoring_the_tec(tmp_path):
+    tec = TecState(targets=[37.0, 37.0], output_enabled=[True, True])
+    fluidics = FakeFluidicsPort(script=[("failed", 0, "temperature timeout")], tec=tec)
+    runner, fluidics, imaging, run_dir = _runner(tmp_path, fluidics=fluidics)
+    real_set_state = runner._set_state
+
+    def abort_in_the_window(state, **kw):
+        if state == RunnerState.RUNNING and runner.hold is None and runner._hold_decision is not None:
+            runner.abort_run()
+        return real_set_state(state, **kw)
+
+    runner._set_state = abort_in_the_window
+    runner.start()
+    assert _held(runner)
+    runner.hold_action(HoldAction.RESTART, restore_tec=True)
+    assert runner.wait(10) and runner.outcome == "stopped" and fluidics.restored == []
+
+
+def test_a_hold_says_when_making_the_system_safe_failed(tmp_path):
+    imaging = FakeImagingPort(script=["error", "completed"])
+    fluidics = FakeFluidicsPort()
+    fluidics.make_safe = lambda: [RuntimeError("syringe pump did not answer")]
+    runner, fluidics, imaging, run_dir = _runner(tmp_path, fluidics=fluidics, imaging=imaging)
+    runner.start()
+    assert _held(runner)
+    assert runner.hold.kind == "imaging" and runner.hold.safe_failures == ["syringe pump did not answer"]
+    runner.hold_action(HoldAction.END)
+    assert runner.wait(10)
+
+
+def test_a_hold_records_a_make_safe_that_raised(tmp_path):
+    imaging = FakeImagingPort(script=["error"])
+    fluidics = FakeFluidicsPort()
+
+    def boom():
+        raise OSError("port closed")
+
+    fluidics.make_safe = boom
+    runner, fluidics, imaging, run_dir = _runner(tmp_path, fluidics=fluidics, imaging=imaging)
+    runner.start()
+    assert _held(runner)
+    assert runner.hold.safe_failures == ["port closed"]
+    runner.hold_action(HoldAction.END)
+    assert runner.wait(10)
+
+
+def test_a_make_safe_failure_with_no_text_is_named_by_its_kind(tmp_path):
+    imaging = FakeImagingPort(script=["error"])
+    fluidics = FakeFluidicsPort()
+    fluidics.make_safe = lambda: [TimeoutError()]
+    runner, fluidics, imaging, run_dir = _runner(tmp_path, fluidics=fluidics, imaging=imaging)
+    runner.start()
+    assert _held(runner)
+    assert runner.hold.safe_failures == ["TimeoutError"]
+    runner.hold_action(HoldAction.END)
+    assert runner.wait(10)
+
+
+def test_a_fluidics_hold_carries_what_the_library_could_not_make_safe(tmp_path):
+    fault = (
+        "failed",
+        0,
+        "Flow fault Making the rig safe failed: TEC channel 1 not answering",
+        ["TEC channel 1 not answering"],
+    )
+    runner, fluidics, imaging, run_dir = _runner(tmp_path, fluidics=FakeFluidicsPort(script=[fault]))
+    runner.start()
+    assert _held(runner)
+    assert runner.hold.safe_failures == ["TEC channel 1 not answering"] and runner.hold.made_safe
+    runner.hold_action(HoldAction.END)
+    assert runner.wait(10)
+
+
+def test_a_fluidics_step_that_never_started_is_not_called_safe(tmp_path):
+    runner, fluidics, imaging, run_dir = _runner(tmp_path, fluidics=FakeFluidicsPort(script=[("raise",)]))
+    runner.start()
+    assert _held(runner)
+    assert runner.hold.reason == "failed_to_start" and not runner.hold.made_safe and runner.hold.safe_failures == []
+    runner.hold_action(HoldAction.END)
+    assert runner.wait(10)
 
 
 def test_crash_recovery_starts_held_at_the_cursor_and_resumes_the_tail(tmp_path):

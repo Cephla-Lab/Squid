@@ -9,9 +9,9 @@ only writer of run_manifest.json, and never opens a dialog - the GUI adapts its 
 import os
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import List, Optional, Tuple
 
 import squid.logging
 from control.core.fluidics_protocol import manifest as manifest_io
@@ -68,6 +68,8 @@ class _StepResult:
     message: Optional[str] = None
     resume_position: Optional[int] = None
     can_accept: bool = False
+    safe_failures: List[str] = field(default_factory=list)  # a fluidics run that ended early: what it left unsafe
+    made_safe: bool = True  # False: the step never started, so nothing made the system safe
 
 
 class ProtocolRunner:
@@ -198,9 +200,14 @@ class ProtocolRunner:
         self._hold_event.set()
 
     def hold_action(self, action: HoldAction, restore_tec: bool = False) -> None:
-        if self._state != RunnerState.HELD:
-            raise RuntimeError(f"No hold to act on (state {self._state.value})")
-        self._hold_decision = (action, restore_tec)
+        # Checked and set under the lock _enter_hold takes to consume the answer: a hold is answered once. A second
+        # answer (another button, the guide) never replaces the first, also not while the runner is acting on it.
+        with self._lock:
+            if self._state != RunnerState.HELD or self._hold is None:
+                raise RuntimeError(f"No hold to act on (state {self._state.value})")
+            if self._hold_decision is not None:
+                raise RuntimeError(f"This hold was already answered ({self._hold_decision[0].value})")
+            self._hold_decision = (action, restore_tec)
         self._hold_event.set()
 
     def wait(self, timeout: Optional[float] = None) -> bool:
@@ -226,7 +233,7 @@ class ProtocolRunner:
             active, self._active = self._active, None
             if active is not None:
                 self._safe(active.abort, "aborting the interrupted step")
-            self._safe(self._fluidics.make_safe, "making the fluidics system safe")
+            self._make_safe()
         finally:
             self._close_run(outcome)
 
@@ -290,6 +297,9 @@ class ProtocolRunner:
                     continue
                 if self._abort_run_requested.is_set():
                     return "stopped"
+                # The library makes itself safe when a fluidics run ends early (and reports what failed); imaging-side
+                # holds must do it here.
+                safe_failures = self._make_safe() if isinstance(step, ImagingStep) else result.safe_failures
                 pending_hold = Hold(
                     step_index=step.index,
                     attempt=attempt,
@@ -300,17 +310,18 @@ class ProtocolRunner:
                     tec_before=self._tec_before,
                     can_resume=isinstance(step, FluidicsStep) and result.resume_position is not None,
                     can_accept=result.can_accept,
+                    safe_failures=safe_failures,
+                    made_safe=result.made_safe or isinstance(step, ImagingStep),
                 )
-                if isinstance(step, ImagingStep):
-                    # The library makes itself safe when a fluidics run ends early; imaging-side holds must do it here.
-                    self._safe(self._fluidics.make_safe, "making the fluidics system safe")
 
             action, restore_tec = self._enter_hold(pending_hold)
             hold, pending_hold = pending_hold, None
+            if action is HoldAction.END or self._abort_run_requested.is_set():
+                # never restores the TEC: the hold left it safe, and the run ends that way (also an Abort run that came
+                # while the answer was being taken)
+                return "stopped"
             if restore_tec and hold.tec_before is not None:
                 self._safe(lambda: self._fluidics.restore_tec(hold.tec_before), "restoring the TEC")
-            if action is HoldAction.END:
-                return "stopped"
             if action in (HoldAction.SKIP, HoldAction.ACCEPT):
                 if action is HoldAction.SKIP:
                     with self._lock:
@@ -338,7 +349,7 @@ class ProtocolRunner:
         except Exception as e:  # a refused/failed launch holds like everything else
             self._log.error(f"Fluidics step {step.label} could not start: {e}")
             self._end_attempt(step, attempt, "failed_to_start", str(e))
-            return _StepResult(ok=False, outcome="failed_to_start", message=str(e))
+            return _StepResult(ok=False, outcome="failed_to_start", message=str(e), made_safe=False)
         # _active stays set if the drive raises, so _run's crash handler can abort it; cleared on a clean return.
         self._active = ticket
         outcome = self._drive_fluidics(ticket, step, offset, len(plan))
@@ -361,6 +372,7 @@ class ProtocolRunner:
             outcome=outcome.outcome,
             message=outcome.message,
             resume_position=position if position is not None else 0,
+            safe_failures=list(outcome.safe_failures),
         )
 
     def _drive_fluidics(self, ticket, step: FluidicsStep, offset: int, total: int) -> FluidicsOutcome:
@@ -501,11 +513,11 @@ class ProtocolRunner:
             self._heartbeat()
             if self._abort_run_requested.is_set():
                 break
-        if self._abort_run_requested.is_set():
-            decision = (HoldAction.END, False)
-        else:
-            decision = self._hold_decision or (HoldAction.END, False)
-        with self._lock:
+        with self._lock:  # the answer is consumed and the hold closed in one step (hold_action)
+            if self._abort_run_requested.is_set():
+                decision = (HoldAction.END, False)
+            else:
+                decision = self._hold_decision or (HoldAction.END, False)
             self._hold = None
             self._manifest.hold_reason = None
             self._manifest.hold_message = None
@@ -529,7 +541,7 @@ class ProtocolRunner:
                 marker_dir = self.run_dir / last.folder
                 marker = {"reason": "crash", "attempt": last.attempt}
                 self._safe(lambda: manifest_io.write_aborted_marker(marker_dir, marker), "writing aborted.json")
-        self._safe(self._fluidics.make_safe, "making the fluidics system safe")
+        safe_failures = self._make_safe()
         self._current_step, self._current_attempt = step.index, cursor.attempt
         return Hold(
             step_index=step.index,
@@ -544,6 +556,7 @@ class ProtocolRunner:
             tec_before=self._manifest.tec,
             can_resume=isinstance(step, FluidicsStep) and cursor.sequence is not None,
             can_accept=False,
+            safe_failures=safe_failures,
         )
 
     # ---- manifest bookkeeping (runner thread only) ----
@@ -639,6 +652,16 @@ class ProtocolRunner:
             self._listener(event)
         except Exception:
             self._log.exception("Runner listener failed")
+
+    def _make_safe(self) -> List[str]:
+        """Make the fluidics system safe; returns what failed (the library reports failures, or the call raises)."""
+        try:
+            failures = [str(e) or type(e).__name__ for e in (self._fluidics.make_safe() or [])]
+        except Exception as e:
+            failures = [str(e) or type(e).__name__]
+        for failure in failures:
+            self._log.warning(f"Error making the fluidics system safe: {failure}")
+        return failures
 
     def _safe(self, fn, doing: str):
         try:

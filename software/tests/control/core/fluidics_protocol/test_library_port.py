@@ -5,7 +5,7 @@ import pytest
 pytest.importorskip("fluidics")
 
 import squid.logging
-from control.core.fluidics_protocol.library_port import LibraryFluidicsPort
+from control.core.fluidics_protocol.library_port import UNSAID, LibraryFluidicsPort, safe_failures
 from control.fluidics_system import FluidicsService
 from control.models.fluidics_run import TecState
 from tests.control.core.fluidics_protocol.fakes import wait_until
@@ -130,3 +130,19 @@ def test_library_run_log_lines_reach_squid_handlers(service):
     finally:
         squid.logging.get_logger().removeHandler(capture)
     assert any(name.startswith("fluidics") for name in capture.names)
+
+
+def test_safe_failures_reads_the_librarys_make_safe_failures_from_its_message():
+    # fluidics.experiment_worker._end_early appends what make_safe could not switch off
+    assert safe_failures("Flow fault Making the rig safe failed: TEC channel 1 not answering; pump timeout") == [
+        "TEC channel 1 not answering",
+        "pump timeout",
+    ]
+    assert safe_failures("Making the rig safe failed: valve") == ["valve"]
+    assert safe_failures("Flow fault on syringe_draw") == [] and safe_failures(None) == []
+
+
+def test_a_make_safe_failure_with_no_text_is_still_a_failure():
+    # an exception whose str() is "" leaves only the prefix; the hold must not read as "made safe"
+    assert safe_failures("Flow fault Making the rig safe failed: ") == [UNSAID]
+    assert safe_failures("Making the rig safe failed: ; ") == [UNSAID]

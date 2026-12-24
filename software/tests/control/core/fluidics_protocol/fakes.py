@@ -113,7 +113,9 @@ class FakeFluidicsPort:
         if entry[0] == "stopped":
             return FakeTicket(FluidicsOutcome("stopped", None, 0.5, entry[1], run_id, {1: 100.0}), run_id=run_id)
         if entry[0] == "failed":
-            return FakeTicket(FluidicsOutcome("failed", entry[2], 0.5, entry[1], run_id, {}), run_id=run_id)
+            failures = list(entry[3]) if len(entry) > 3 else []  # ("failed", position, message, [make_safe failures])
+            outcome = FluidicsOutcome("failed", entry[2], 0.5, entry[1], run_id, {}, safe_failures=failures)
+            return FakeTicket(outcome, run_id=run_id)
         if entry[0] in ("hold", "nopause"):
             ticket = FakeTicket(
                 FluidicsOutcome("finished", None, 1.0, None, run_id, {}),
