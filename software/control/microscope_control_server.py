@@ -21,6 +21,7 @@ from typing import Any, Callable, Dict, List, Optional, TypedDict, Union, get_ar
 
 import squid.logging
 from control.core.acquisition_settings import apply_acquisition_settings, parse_wells
+from control.core.multi_point_controller import ACQUISITION_RUNNING
 from squid.stage.reservation import StageMotionRefused
 
 import control._def  # Module import for runtime access to MCP-modifiable settings
@@ -515,6 +516,13 @@ class MicroscopeControlServer:
         if holder:
             raise StageMotionRefused(holder)
 
+    def _refuse_during_acquisition(self) -> None:
+        """A command that changes what an acquisition images with (the camera, the light, the channel, the objective):
+        refused from an acquisition's start to its end, which is while it holds the stage. stop_live, for one, ends
+        the camera's stream under it."""
+        if self.microscope.stage_motion.holder == ACQUISITION_RUNNING:
+            raise RuntimeError(f"Refused: {ACQUISITION_RUNNING}")
+
     def _acquisition_not_started(self) -> RuntimeError:
         refusal = self.multipoint_controller.last_start_refusal
         return RuntimeError(f"Refused: {refusal}" if refusal else _ACQUISITION_NOT_STARTED)
@@ -538,13 +546,15 @@ class MicroscopeControlServer:
 
     @schema_method
     def _cmd_start_live(self) -> Dict[str, Any]:
-        """Start live imaging mode with continuous camera streaming."""
+        """Start live imaging mode with continuous camera streaming. Refused while an acquisition runs."""
+        self._refuse_during_acquisition()
         self.microscope.start_live()
         return {"live": True}
 
     @schema_method
     def _cmd_stop_live(self) -> Dict[str, Any]:
-        """Stop live imaging mode."""
+        """Stop live imaging mode. Refused while an acquisition runs: it also ends the camera's stream."""
+        self._refuse_during_acquisition()
         self.microscope.stop_live()
         return {"live": False}
 
@@ -553,7 +563,8 @@ class MicroscopeControlServer:
         self,
         save_path: Optional[str] = Field(None, description="File path to save the image (TIFF format)"),
     ) -> Dict[str, Any]:
-        """Acquire a single image from the camera, optionally saving to disk."""
+        """Acquire a single image from the camera, optionally saving to disk. Refused while an acquisition runs."""
+        self._refuse_during_acquisition()
         image = self.microscope.acquire_image()
 
         result = {
@@ -587,7 +598,8 @@ class MicroscopeControlServer:
             ..., description="Name of the channel to activate (e.g., 'BF LED matrix full', 'Fluorescence 488 nm Ex')"
         ),
     ) -> Dict[str, Any]:
-        """Set the current imaging channel/illumination mode."""
+        """Set the current imaging channel/illumination mode. Refused while an acquisition runs."""
+        self._refuse_during_acquisition()
         objective = self.microscope.objective_store.current_objective
         channel_config = self.microscope.live_controller.get_channel_by_name(objective, channel_name)
         if channel_config:
@@ -611,7 +623,8 @@ class MicroscopeControlServer:
             None, description="Channel to set exposure for (applies to current if not specified)"
         ),
     ) -> Dict[str, Any]:
-        """Set camera exposure time in milliseconds."""
+        """Set camera exposure time in milliseconds. Refused while an acquisition runs."""
+        self._refuse_during_acquisition()
         if channel:
             objective = self.microscope.objective_store.current_objective
             self.microscope.set_exposure_time(channel, exposure_ms, objective)
@@ -625,7 +638,8 @@ class MicroscopeControlServer:
         channel: str = Field(..., description="Channel name (e.g., 'Fluorescence 488 nm Ex')"),
         intensity: float = Field(..., description="Intensity value (0-100%)", ge=0, le=100),
     ) -> Dict[str, Any]:
-        """Set illumination/laser intensity for a specific channel (0-100%)."""
+        """Set illumination/laser intensity for a specific channel (0-100%). Refused while an acquisition runs."""
+        self._refuse_during_acquisition()
         self.microscope.set_illumination_intensity(channel, intensity)
         return {"channel": channel, "intensity": intensity}
 
@@ -643,7 +657,8 @@ class MicroscopeControlServer:
             ..., description="Name of the objective to select (e.g., '4x', '10x', '20x', '40x')"
         ),
     ) -> Dict[str, Any]:
-        """Set the current objective lens."""
+        """Set the current objective lens. Refused while an acquisition runs."""
+        self._refuse_during_acquisition()
         self.microscope.set_objective(objective_name)
         return {"objective": objective_name}
 
@@ -654,14 +669,15 @@ class MicroscopeControlServer:
 
     @schema_method
     def _cmd_turn_on_illumination(self) -> Dict[str, Any]:
-        """Turn on the illumination for the current channel."""
+        """Turn on the illumination for the current channel. Refused while an acquisition runs."""
+        self._refuse_during_acquisition()
         self.microscope.live_controller.hold_current_channel("tcp")  # wakes the line; opens a mechanical shutter
         self.microscope.live_controller.turn_on_illumination()
         return {"illumination": "on"}
 
     @schema_method
     def _cmd_turn_off_illumination(self) -> Dict[str, Any]:
-        """Turn off all illumination."""
+        """Turn off the illumination of the current channel. Never refused, also while an acquisition runs."""
         self.microscope.live_controller.turn_off_illumination()
         self.microscope.live_controller.release_current_channel("tcp")
         return {"illumination": "off"}
@@ -706,7 +722,11 @@ class MicroscopeControlServer:
         save_path: Optional[str] = Field(None, description="File path to save the image"),
         use_last_frame: bool = Field(True, description="Use last captured frame instead of triggering new capture"),
     ) -> Dict[str, Any]:
-        """Acquire an image from the laser autofocus camera."""
+        """Acquire an image from the laser autofocus camera. A new capture is refused while an acquisition runs.
+
+        A new capture is one with use_last_frame false: the acquisition's laser autofocus uses that camera."""
+        if not use_last_frame:
+            self._refuse_during_acquisition()
         if not self.microscope.addons.camera_focus:
             raise RuntimeError("Laser AF camera not available")
 

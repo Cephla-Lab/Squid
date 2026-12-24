@@ -536,6 +536,7 @@ def test_an_unchanged_percent_of_the_wavelength_a_line_holds_is_not_sent_again(m
 def test_tcp_illumination_holds_the_current_channel_and_follows_set_channel_with_live_off(monkeypatch):
     from control.laser_engine_v2_link import EngineLink
     from control.microscope_control_server import MicroscopeControlServer
+    from squid.stage.reservation import StageMotionReservation
 
     monkeypatch.setattr(EngineLink, "RESYNC_WAIT_S", 0.0)
     engine, fake, source = _ready_df_engine()
@@ -543,7 +544,10 @@ def test_tcp_illumination_holds_the_current_channel_and_follows_set_channel_with
         wavelength = [488]
         live = _live_controller(engine, wavelength)
         live.update_illumination = lambda: None
-        server = SimpleNamespace(microscope=SimpleNamespace(live_controller=live))  # what the two handlers read
+        # What the two handlers read. Nothing holds the stage: turning the light on is refused during an acquisition.
+        microscope = SimpleNamespace(live_controller=live, stage_motion=StageMotionReservation())
+        server = SimpleNamespace(microscope=microscope)
+        server._refuse_during_acquisition = lambda: MicroscopeControlServer._refuse_during_acquisition(server)
         MicroscopeControlServer._cmd_turn_on_illumination(server)
         assert not fake.shut_open  # on 488
         wavelength[0] = 561

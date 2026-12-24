@@ -148,7 +148,12 @@ stage until the stage reports it stopped.
 | `set_exposure` | `exposure_ms`, `channel` | Set camera exposure |
 | `set_illumination_intensity` | `channel`, `intensity` | Set illumination (0-100%) |
 | `turn_on_illumination` | - | Turn on current channel illumination |
-| `turn_off_illumination` | - | Turn off all illumination |
+| `turn_off_illumination` | - | Turn off the illumination of the current channel |
+
+While an acquisition is running, the commands that change what it images with are refused with
+`Refused: an acquisition is running`: `start_live`, `stop_live`, `acquire_image`, `acquire_laser_af_image` with a new
+capture (`use_last_frame: false`), `set_channel`, `set_exposure`, `set_illumination_intensity`, `turn_on_illumination`
+and `set_objective`. Abort the acquisition first, or wait for its end. `turn_off_illumination` is never refused.
 
 ### Objectives
 
