@@ -33,6 +33,7 @@ import control.theme as theme
 from control.workflow_runner import SequenceItem, SequenceType, Workflow
 
 import squid.logging
+from control.widgets_windows_update import confirm_despite_windows_restart
 
 
 def _confirm_missing_file(parent: QWidget, file_path: str, file_type: str) -> bool:
@@ -676,6 +677,8 @@ class WorkflowRunnerDialog(QDialog):
 
         reply = QMessageBox.question(self, "Confirm Run", msg, QMessageBox.Ok | QMessageBox.Cancel)
         if reply != QMessageBox.Ok:
+            return
+        if not confirm_despite_windows_restart(self):
             return
 
         self._log.info(f"Starting workflow with sequences: {seq_names}, cycles: {num_cycles}")

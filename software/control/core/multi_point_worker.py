@@ -1159,7 +1159,10 @@ class MultiPointWorker:
         Prints a summary, then returns True if the result was successful or False otherwise.
         """
         if job_result.exception is not None:
-            self._log.error(f"Error while running job {job_result.job_id}: {job_result.exception}")
+            # The save subprocess does not write to this acquisition's log files: its traceback comes with the result.
+            traceback_text = job_result.exception_traceback
+            details = f"\n{traceback_text.rstrip()}" if traceback_text else ""
+            self._log.error(f"Error while running job {job_result.job_id}: {job_result.exception}{details}")
             self._acquisition_error_count += 1
 
             # Send Slack error notification
@@ -1501,8 +1504,12 @@ class MultiPointWorker:
         # laser af characterization mode
         if self.laser_auto_focus_controller and self.laser_auto_focus_controller.characterization_mode:
             image = self.laser_auto_focus_controller.get_image()
-            saving_path = os.path.join(current_path, file_ID + "_laser af camera" + ".bmp")
-            iio.imwrite(saving_path, image)
+            if image is None:
+                # get_image() has logged why. The image is diagnostic: the z level is acquired without it.
+                self._log.warning(f"Laser AF characterization: no focus-camera frame for {file_ID}, no image saved.")
+            else:
+                saving_path = os.path.join(current_path, file_ID + "_laser af camera" + ".bmp")
+                iio.imwrite(saving_path, image)
 
         return acquire_pos
 

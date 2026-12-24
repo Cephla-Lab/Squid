@@ -966,13 +966,14 @@ class MicroscopeControlServer:
             self._log.warning(f"Widget {type(widget).__name__} lacks load_acquisition_yaml_slot")
             return
 
+        # PyQt's invokeMethod raises if it cannot make the call, and otherwise returns what the slot returned
+        # (None for these slots), so the return value says nothing about success.
         try:
-            if not QMetaObject.invokeMethod(
+            QMetaObject.invokeMethod(
                 widget, "load_acquisition_yaml_slot", Qt.BlockingQueuedConnection, Q_ARG(str, yaml_path)
-            ):
-                self._log.warning(f"Could not run the acquisition YAML load on {type(widget).__name__}")
+            )
         except Exception as e:
-            self._log.error(f"Failed to update GUI from YAML: {e}")
+            self._log.error(f"Could not run the acquisition YAML load on {type(widget).__name__}: {e}")
 
     def _set_gui_acquisition_state(self, yaml_data, is_running: bool) -> None:
         """Update GUI widget state to reflect acquisition running/stopped.
@@ -1000,8 +1001,9 @@ class MicroscopeControlServer:
 
         # Use BlockingQueuedConnection to call method on main thread and wait for completion
         # This ensures GUI is fully updated before run_acquisition() is called
+        # As in _update_gui_from_yaml: a failed call raises, and the return value is the slot's (None).
         try:
-            success = QMetaObject.invokeMethod(
+            QMetaObject.invokeMethod(
                 widget,
                 "set_acquisition_running_state",
                 Qt.BlockingQueuedConnection,
@@ -1009,13 +1011,8 @@ class MicroscopeControlServer:
                 Q_ARG(int, yaml_data.nz),
                 Q_ARG(float, yaml_data.delta_z_um),
             )
-            if not success:
-                self._log.error(
-                    f"QMetaObject.invokeMethod failed to invoke set_acquisition_running_state "
-                    f"on {type(widget).__name__}"
-                )
         except Exception as e:
-            self._log.error(f"Failed to update GUI acquisition state: {e}")
+            self._log.error(f"Failed to update GUI acquisition state on {type(widget).__name__}: {e}")
 
     def _validate_channels(self, channel_names: List[str], current_objective: str) -> List[str]:
         """Validate that requested channels exist for the current objective.
