@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<!--squid-token-->
+<title>Cells on gel</title>
+<link rel="stylesheet" href="/static/squid.css">
+<link rel="stylesheet" href="static/gel.css">
+</head>
+<body>
+<header class="bar">
+  <a class="back" href="/" aria-label="All workflows">Workflows</a>
+  <h1>Cells on gel</h1>
+  <p id="status" class="status" role="status" aria-live="polite">Connecting to Squid</p>
+  <button id="stop" class="stop" hidden>Stop</button>
+</header>
+
+<div class="layout">
+  <section class="steps" aria-label="Steps">
+    <ol>
+      <li id="step-setup">
+        <h2>Set up in Squid</h2>
+        <p class="quiet" id="setup-owner">Squid's acquisition tab defines what is imaged and where it is saved. Change it there.</p>
+        <dl id="setup"></dl>
+        <ul id="problems" class="notices"></ul>
+        <details class="guide">
+          <summary>First, the laser AF reference</summary>
+          <ol>
+            <li>Go where cells lie on the glass itself, next to the gel (such as at the rim of a well), and focus on them. This is done once.</li>
+            <li>Check the laser spot: in Squid's Laser-Based Focus tab press Start Live, and the focus camera shows it.</li>
+            <li>In the Laser AF tab, press Set Reference. Initialize first only if laser AF has not been initialized yet.</li>
+            <li>Turn Laser AF on in the acquisition tab.</li>
+          </ol>
+          <p class="quiet">Laser AF then puts every FOV on the glass, and the heights here are how far the cells are above it. Over the gel the cells are out of focus at that plane: that is expected.</p>
+        </details>
+        <p class="quiet" id="then" hidden>Then: survey the sample, and image it.</p>
+      </li>
+      <li id="step-survey">
+        <h2>Survey the sample</h2>
+        <p class="quiet" id="survey-text">Finds the cells at a few FOVs spread over the sample. Nothing is imaged.</p>
+        <p class="quiet">This page defines how the cells are found:</p>
+        <form id="params" class="fields">
+          <label class="stacked">Find the cells in <select name="channel"></select></label>
+          <label>Search from <span><input name="min_um" type="number" step="1"> µm</span></label>
+          <label>Search to <span><input name="max_um" type="number" step="1"> µm</span></label>
+          <label>Step <span><input name="step_um" type="number" step="0.5" min="0.5"> µm</span></label>
+          <label>A survey FOV every <span><input name="survey_spacing_mm" type="number" step="0.5" min="0"> mm</span></label>
+          <label>and at most <span><input name="survey_max_per_region" type="number" step="1" min="0" title="The most survey FOVs in one well or region. 0: no limit"> <span id="per-region">per well</span></span></label>
+        </form>
+        <p class="quiet" id="heights-text">Heights are above the plane laser AF puts z on.</p>
+        <p id="params-error" class="error" role="alert" hidden></p>
+        <button id="survey" class="primary">Survey the sample</button>
+      </li>
+      <li id="step-image">
+        <h2>Image</h2>
+        <p class="quiet" id="image-text">Every FOV is checked with three frames around the height the survey predicts, and searched fully when the cells are not there.</p>
+        <button id="image-map" class="primary" disabled>Image from the heights on the map</button>
+        <button id="image-all">Survey and image in one go</button>
+      </li>
+    </ol>
+    <p class="quiet handoff">While Use Workflow is on in Squid, this page starts the run, and Squid's start button opens this page. Stop works here and in Squid.</p>
+    <p id="action-error" class="error" role="alert" hidden></p>
+    <details class="earlier">
+      <summary>Look at an earlier acquisition</summary>
+      <form id="open">
+        <input name="folder" type="text" placeholder="Folder of the acquisition" aria-label="Folder of the acquisition">
+        <button>Open</button>
+      </form>
+      <button id="follow" hidden>Back to the latest acquisition</button>
+    </details>
+  </section>
+
+  <section class="map" aria-label="Map of the sample">
+    <div class="map-head">
+      <p id="shown" class="quiet">No acquisition yet.</p>
+      <div id="region-pick" class="region-pick" hidden>
+        <span id="region-hint" class="quiet"></span>
+        <label>Show <select id="region"></select></label>
+      </div>
+      <label class="check"><input type="checkbox" id="contours"> Contour lines</label>
+    </div>
+    <div id="map-wrap" class="map-wrap">
+      <canvas id="map" tabindex="0" aria-label="Height of the cells at every FOV. Use the record link below for the numbers."></canvas>
+      <p id="map-empty" class="map-empty">The map of the sample appears here as the survey finds the cells.</p>
+    </div>
+    <div class="legend">
+      <div class="ramp" hidden><span id="ramp-low">0</span><canvas id="ramp" width="160" height="10"></canvas><span id="ramp-high">0</span><span class="quiet">µm above the coverslip</span><span class="quiet" id="contour-step" hidden></span></div>
+      <ul class="keys">
+        <li><i class="key key-pending"></i>Not yet visited</li>
+        <li><i class="key key-tint"></i>Not yet visited, tinted by the height between the FOVs found</li>
+        <li><i class="key key-planned"></i>The survey will look here</li>
+        <li><i class="key key-survey"></i>Survey FOV</li>
+        <li><i class="key key-out">▲</i>Beyond the search range</li>
+        <li><i class="key key-none">╱</i>Nothing to focus on</li>
+        <li><i class="key key-af">◣</i>Laser AF failed</li>
+      </ul>
+      <a id="csv" href="api/csv" hidden>Download the record (CSV)</a>
+    </div>
+  </section>
+
+  <section class="watch" aria-label="How the run is going">
+    <h2>Issues</h2>
+    <ul id="issues" class="notices"><li class="quiet">Nothing to report yet.</li></ul>
+    <dl id="numbers" class="numbers"></dl>
+    <h2 id="fov-title">A FOV</h2>
+    <label class="check" id="grab-row" hidden><input type="checkbox" id="grab" checked> Take a picture of a FOV I click that was not visited</label>
+    <div id="fov">
+      <p class="quiet">Select a FOV on the map to see what it focused on.</p>
+    </div>
+  </section>
+</div>
+<dialog id="picture" class="picture" aria-labelledby="picture-title">
+  <header>
+    <h2 id="picture-title"></h2>
+    <span class="quiet" id="picture-facts"></span>
+    <span class="quiet picture-how">Scroll to zoom, drag to move, arrow keys for the next FOV</span>
+    <div class="lut" id="lut" title="Brightness and contrast: drag the two lines, or type the range">
+      <canvas id="lut-histogram" width="220" height="34" aria-label="Histogram of the picture, with the range shown"></canvas>
+      <label>Black <input type="number" id="lut-min" step="any"></label>
+      <label>White <input type="number" id="lut-max" step="any"></label>
+      <span class="quiet" id="lut-unit"></span>
+      <button type="button" id="lut-auto">Auto</button>
+    </div>
+    <button type="button" id="picture-fit">Fit</button>
+    <button type="button" id="picture-close">Close</button>
+  </header>
+  <div id="picture-port" class="picture-port" tabindex="0" autofocus aria-label="The picture: scroll to zoom, drag to move"><canvas id="picture-img"></canvas></div>
+</dialog>
+<div id="tip" class="tip" hidden></div>
+<script src="static/gel.js"></script>
+</body>
+</html>

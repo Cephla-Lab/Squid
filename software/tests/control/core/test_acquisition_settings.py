@@ -234,6 +234,49 @@ def test_export_then_apply_round_trips_laser_af_per_stack():
     assert mpc2.laser_af_per_stack is True
 
 
+def test_export_then_apply_round_trips_the_sample_plane_search():
+    from control.core.sample_plane_search import SamplePlaneSearchParams
+
+    params = SamplePlaneSearchParams(min_um=0, max_um=90, step_um=5, fine_step_um=1)
+    scope, mpc = _controller()
+    mpc.set_selected_configurations(_channel_names(scope, mpc))
+    mpc.set_reflection_af_flag(True)
+    mpc.set_sample_plane_search(params)
+    mpc.set_widget_type("wellplate")
+    mpc.set_xy_mode("Load Coordinates")
+    mpc.scanCoordinates.add_region_from_fovs("A1", _some_fovs(mpc))
+
+    settings, coordinates = export_acquisition_settings(mpc, mpc.scanCoordinates, scope.objective_store, scope.camera)
+    assert settings["autofocus"]["sample_plane_search"] == params.as_dict()
+
+    data = acquisition_data_from_blocks(settings, coordinates)
+    assert data.sample_plane_search == params
+
+    scope2, mpc2 = _controller()
+    apply_acquisition_settings(mpc2, mpc2.scanCoordinates, scope2, data)
+    assert mpc2.sample_plane_search == params
+
+    # settings without the search turn it off on a controller that had it on
+    mpc.set_sample_plane_search(None)
+    settings, coordinates = export_acquisition_settings(mpc, mpc.scanCoordinates, scope.objective_store, scope.camera)
+    assert settings["autofocus"]["sample_plane_search"] is None
+    apply_acquisition_settings(mpc2, mpc2.scanCoordinates, scope2, acquisition_data_from_blocks(settings, coordinates))
+    assert mpc2.sample_plane_search is None
+
+
+def test_blocks_with_sample_plane_search_settings_that_cannot_run_are_rejected():
+    scope, mpc = _controller()
+    mpc.set_selected_configurations(_channel_names(scope, mpc))
+    mpc.set_widget_type("wellplate")
+    mpc.set_xy_mode("Load Coordinates")
+    mpc.scanCoordinates.add_region_from_fovs("A1", _some_fovs(mpc))
+    settings, coordinates = export_acquisition_settings(mpc, mpc.scanCoordinates, scope.objective_store, scope.camera)
+    settings["autofocus"]["sample_plane_search"] = {"step_um": 0}
+
+    with pytest.raises(ValueError, match="step must be above 0"):
+        acquisition_data_from_blocks(settings, coordinates)
+
+
 def test_blocks_with_laser_af_per_stack_but_channel_first_are_rejected():
     scope, mpc = _controller()
     mpc.set_selected_configurations(_channel_names(scope, mpc))

@@ -3014,6 +3014,7 @@ def _wellplate_ui_fake(fit_ok=True, use_focus_map=False):
         checkbox_z=widget(isChecked=True),
         checkbox_laserAfPerStack=widget(isChecked=False),
         laser_af_per_stack_to_start=lambda: False,
+        sample_plane_search_to_start=lambda: None,
         lineEdit_savingDir=widget(text="/tmp/saving"),
         checkbox_skipSaving=widget(isChecked=False),
         entry_scan_size=widget(value=2.0),
@@ -3065,6 +3066,7 @@ def test_flexible_set_ui_acquisition_running_marks_the_widget_running():
     fake = SimpleNamespace(
         is_current_acquisition_widget=False,
         btn_startAcquisition=MagicMock(),
+        switch_useWorkflow=MagicMock(),
         setEnabled_all=MagicMock(),
         signal_acquisition_started=MagicMock(),
         signal_acquisition_shape=MagicMock(),
@@ -3074,6 +3076,7 @@ def test_flexible_set_ui_acquisition_running_marks_the_widget_running():
     control.widgets.FlexibleMultiPointWidget._set_ui_acquisition_running(fake, 3, 1.5, set_button_checked=True)
 
     assert fake.is_current_acquisition_widget is True
+    fake.switch_useWorkflow.setEnabled.assert_called_once_with(False)  # not changed during a run
     fake.setEnabled_all.assert_called_once_with(False)
     fake.btn_startAcquisition.setChecked.assert_called_once_with(True)
     fake.signal_acquisition_started.emit.assert_called_once_with(True)
@@ -3229,6 +3232,7 @@ def _flexible_ui_fake(z_stacking_config="FROM CENTER"):
         checkbox_withReflectionAutofocus=widget(isChecked=False),
         checkbox_laserAfPerStack=widget(isChecked=False),
         laser_af_per_stack_to_start=lambda: False,
+        sample_plane_search_to_start=lambda: None,
         lineEdit_savingDir=widget(text="/tmp/saving"),
         checkbox_skipSaving=widget(isChecked=False),
         channel_sequence=widget(ordered_selected_names=["BF LED matrix full"]),
@@ -3285,6 +3289,7 @@ def _yaml_data(**overrides):
         z_stack_order="CHANNEL FIRST",
         z_stacking_config="FROM BOTTOM",
         laser_af_per_stack=False,
+        sample_plane_search=None,
     )
     fields.update(overrides)
     return SimpleNamespace(**fields)
@@ -3607,3 +3612,211 @@ def test_flexible_enable_all_disables_and_then_reapplies_the_per_stack_rule():
 
     control.widgets.FlexibleMultiPointWidget.setEnabled_all(fake, True)
     fake._update_laser_af_per_stack_state.assert_called_once()
+
+
+# ----------------------------------------------------------------------------- the sample plane search
+
+
+def _sample_plane_search_host(qtbot, cls=None):
+    """Real controls on a parent kept in the namespace, with the mixin's methods bound."""
+    import types
+
+    from qtpy.QtWidgets import QWidget
+
+    cls = cls or control.widgets._SamplePlaneSearchMixin
+    parent = QWidget()
+    qtbot.addWidget(parent)
+    fake = SimpleNamespace(parent=parent, multipointController=MagicMock(), _log=MagicMock())
+    for name in (
+        "_create_sample_plane_search_controls",
+        "sample_plane_search_to_start",
+        "_push_sample_plane_search",
+        "set_sample_plane_search_on",
+        "set_sample_plane_search_settings",
+        "_load_sample_plane_search",
+        "_sample_plane_search_settings_changed",
+        "_restore_sample_plane_search",
+        "set_workflow_opener",
+        "workflow_in_use",
+        "_use_workflow_toggled",
+        "set_up_for_workflow",
+        "_start_acquisition_clicked",
+        "_start_button_text",
+    ):
+        if hasattr(cls, name):
+            setattr(fake, name, types.MethodType(getattr(cls, name), fake))
+    fake._create_sample_plane_search_controls()
+    fake.switch_useWorkflow.setParent(parent)
+    return fake
+
+
+def test_use_workflow_hands_the_tabs_acquisition_over_and_its_start_button_opens_the_page(qtbot, monkeypatch):
+    from qtpy.QtWidgets import QCheckBox, QComboBox, QMessageBox, QPushButton
+
+    fake = _sample_plane_search_host(qtbot)
+    fake.checkbox_withReflectionAutofocus = QCheckBox("Laser AF", fake.parent)
+    fake.combobox_z_stack = QComboBox(fake.parent)
+    fake.combobox_z_stack.addItem("From Bottom", "FROM BOTTOM")
+    fake.combobox_z_stack.addItem("From Center", "FROM CENTER")
+    fake.btn_startAcquisition = QPushButton("Start", fake.parent)
+    fake.btn_startAcquisition.setCheckable(True)
+    fake.toggle_acquisition = MagicMock()
+    fake.multipointController.laserAutoFocusController.laser_af_properties.has_reference = True
+    switch = fake.switch_useWorkflow
+    assert switch.isHidden() and not fake.workflow_in_use()  # no web workflows yet: nothing to hand over to
+
+    # the pages could not be started: the switch goes back off, and nothing is changed
+    fake.set_workflow_opener(lambda again=False: "failed", "Cells on gel", "tooltip")
+    assert not switch.isHidden()
+    switch.click()
+    assert not fake.workflow_in_use() and not fake.checkbox_withReflectionAutofocus.isChecked()
+    assert fake.btn_startAcquisition.text().split() == ["Start", "Acquisition"]
+
+    opened, answer = [], ["opened"]
+    fake._open_workflow_page = lambda again=False: opened.append(again) or ("opened" if again else answer[0])
+    switch.click()
+    assert fake.workflow_in_use() and opened == [False]
+    # what the workflow needs of the tab: laser AF on, the z-stack From Center
+    assert fake.checkbox_withReflectionAutofocus.isChecked() and fake.combobox_z_stack.currentData() == "FROM CENTER"
+
+    # the start button now opens the page, where the run is started
+    assert fake.btn_startAcquisition.text().split() == ["Open", "Workflow"]
+    fake.btn_startAcquisition.setChecked(True)
+    fake._start_acquisition_clicked(True)
+    assert opened == [False, False] and not fake.btn_startAcquisition.isChecked()
+    fake.toggle_acquisition.assert_not_called()
+
+    # a page is open already: it asks before opening another
+    answer[0] = "open"
+    asked = []
+    monkeypatch.setattr(control.widgets.QMessageBox, "question", lambda *args: asked.append(args[2]) or QMessageBox.No)
+    fake._start_acquisition_clicked(True)
+    assert "Cells on gel page is already open" in asked[0] and opened == [False] * 3
+    monkeypatch.setattr(control.widgets.QMessageBox, "question", lambda *args: QMessageBox.Yes)
+    fake._start_acquisition_clicked(True)
+    assert opened == [False] * 4 + [True]
+
+    # a run the page started: the button stops it
+    fake.btn_startAcquisition.setChecked(True)
+    fake._start_acquisition_clicked(False)
+    fake.toggle_acquisition.assert_called_once_with(False)
+    fake.btn_startAcquisition.setChecked(False)
+
+    switch.click()  # off: the tab starts its own acquisitions again, and no page is opened
+    assert fake.btn_startAcquisition.text().split() == ["Start", "Acquisition"] and len(opened) == 5
+    fake._start_acquisition_clicked(True)
+    fake.toggle_acquisition.assert_called_with(True)
+
+    # without a laser AF reference the switch leaves Laser AF as it is: the page says to set one
+    fake.checkbox_withReflectionAutofocus.setChecked(False)
+    fake.multipointController.laserAutoFocusController.laser_af_properties.has_reference = False
+    answer[0] = "opened"
+    switch.click()
+    assert fake.workflow_in_use() and not fake.checkbox_withReflectionAutofocus.isChecked() and len(opened) == 6
+
+
+def test_the_search_is_on_for_the_acquisition_it_is_turned_on_for(qtbot):
+    from control.core import sample_plane_search
+    from control.core.sample_plane_search import SamplePlaneSearchParams
+
+    fake = _sample_plane_search_host(qtbot)
+    assert fake.sample_plane_search_to_start() is None  # the tab has no control for it: off until something starts it
+    assert not hasattr(fake, "checkbox_samplePlaneSearch") and not hasattr(
+        control.widgets, "SamplePlaneSearchSettingsDialog"
+    )
+
+    # settings changed on the page are the tab's, and turn nothing on
+    settings = SamplePlaneSearchParams(min_um=0, max_um=90, step_um=5, fine_step_um=1, channel="GFP")
+    fake.set_sample_plane_search_settings(settings)
+    assert fake._sample_plane_search_params == settings and fake.sample_plane_search_to_start() is None
+    fake.multipointController.set_sample_plane_search.assert_called_with(None)
+
+    # the page starts an acquisition with the search, and it is off again when that one ends
+    started_with = SamplePlaneSearchParams(max_um=120)
+    fake.set_sample_plane_search_on(started_with)
+    assert fake.sample_plane_search_to_start() == started_with
+    fake.multipointController.set_sample_plane_search.assert_called_with(started_with)
+    fake.set_sample_plane_search_on(None)
+    assert fake.sample_plane_search_to_start() is None and fake._sample_plane_search_params == started_with
+    fake.multipointController.set_sample_plane_search.assert_called_with(None)
+    assert sample_plane_search.default_params() != started_with
+
+
+def test_a_loaded_acquisition_file_with_the_search_runs_the_next_acquisition_with_it(qtbot):
+    from qtpy.QtWidgets import QComboBox, QPushButton
+
+    from control.core.sample_plane_search import SamplePlaneSearchParams
+
+    fake = _sample_plane_search_host(qtbot)
+    loaded = SamplePlaneSearchParams(min_um=0, max_um=90, step_um=5, fine_step_um=1)
+
+    fake._load_sample_plane_search(loaded)
+    assert fake.sample_plane_search_to_start() == loaded
+    fake.multipointController.set_sample_plane_search.assert_called_with(loaded)
+    assert "0 to 90" in fake._log.info.call_args[0][0]  # nothing in the tab shows it: the log says so
+
+    fake._load_sample_plane_search(None)  # a file without the search: off, the settings stay for the page
+    assert fake.sample_plane_search_to_start() is None and fake._sample_plane_search_params == loaded
+    fake.multipointController.set_sample_plane_search.assert_called_with(None)
+
+    # handing the start over to the page, or taking it back, drops a search a file left on
+    fake._load_sample_plane_search(loaded)
+    fake.btn_startAcquisition = QPushButton("Start", fake.parent)
+    fake.btn_startAcquisition.setCheckable(True)
+    fake.combobox_z_stack = QComboBox(fake.parent)
+    fake.set_workflow_opener(lambda again=False: "opened", "Cells on gel", "tooltip")
+    fake.switch_useWorkflow.click()
+    assert fake.sample_plane_search_to_start() is None
+
+
+def test_wellplate_restores_the_searchs_settings_from_the_ones_it_saved(qtbot):
+    fake = _sample_plane_search_host(qtbot, control.widgets.WellplateMultiPointWidget)
+
+    # a cache of a Squid that still had the checkbox: its settings are taken, the search stays off
+    fake._restore_sample_plane_search(
+        {"sample_plane_search": True, "sample_plane_search_settings": {"max_um": 90, "step_um": 5}}
+    )
+    assert fake._sample_plane_search_params.max_um == 90 and fake.sample_plane_search_to_start() is None
+    fake.multipointController.set_sample_plane_search.assert_called_with(None)
+
+    # settings that no longer hold are dropped with a warning, the ones in use stay
+    fake._restore_sample_plane_search({"sample_plane_search_settings": {"step_um": 0}})
+    assert fake._sample_plane_search_params.max_um == 90
+    fake._log.warning.assert_called_once()
+
+    fake._restore_sample_plane_search({})  # a cache from before the search existed
+    assert fake._sample_plane_search_params.max_um == 90 and fake.sample_plane_search_to_start() is None
+
+
+@pytest.mark.parametrize("tab", ["wellplate", "flexible"])
+def test_configure_controller_from_ui_pushes_find_sample_plane(tab):
+    from control.core.sample_plane_search import SamplePlaneSearchParams
+
+    params = SamplePlaneSearchParams(max_um=90)
+    if tab == "wellplate":
+        fake, cls = _wellplate_ui_fake(), control.widgets.WellplateMultiPointWidget
+    else:
+        fake, cls = _flexible_ui_fake(), control.widgets.FlexibleMultiPointWidget
+    fake.sample_plane_search_to_start = lambda: params
+    cls.configure_controller_from_ui(fake)
+    fake.multipointController.set_sample_plane_search.assert_called_once_with(params)
+
+
+@pytest.mark.parametrize("cls", [control.widgets.WellplateMultiPointWidget, control.widgets.FlexibleMultiPointWidget])
+def test_yaml_drop_sets_find_sample_plane(cls):
+    from control.core.sample_plane_search import SamplePlaneSearchParams
+
+    params = SamplePlaneSearchParams(max_um=90)
+    fake = MagicMock()
+    cls._apply_yaml_settings(fake, _yaml_data(sample_plane_search=params))
+    fake._load_sample_plane_search.assert_called_once_with(params)
+
+
+def test_wellplate_set_range_turns_the_search_off():
+    # The range is absolute z; the search puts each FOV at its own height.
+    fake = MagicMock()
+    control.widgets.WellplateMultiPointWidget.toggle_z_range_controls(fake, True)
+    fake.set_sample_plane_search_on.assert_called_once_with(None)
+
+    control.widgets.WellplateMultiPointWidget.toggle_z_range_controls(fake, False)
+    fake.set_sample_plane_search_on.assert_called_once()

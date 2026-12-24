@@ -65,6 +65,11 @@ if __name__ == "__main__":
         action="store_true",
     )
     parser.add_argument(
+        "--start-web",
+        help="Start the web workflows (pages in a browser that run one kind of workflow each) with Squid",
+        action="store_true",
+    )
+    parser.add_argument(
         "--skip-init",
         help="Skip hardware initialization and homing (for restart after settings change)",
         action="store_true",
@@ -201,6 +206,13 @@ if __name__ == "__main__":
         console_locals = {"microscope": win.microscope}
         console_thread = ConsoleThread(console_locals)
         console_thread.start()
+
+    if control._def.ENABLE_WEB_WORKFLOWS:
+        from control.web.squid_host import install_web_workflows
+
+        install_web_workflows(app, win, microscope, menu_bar, start=args.start_web)
+        if args.start_web:
+            log.info(f"Web workflows: {win.web_server.url}")
 
     if ENABLE_MCP_SERVER_SUPPORT:
         # Create control server but don't start it yet (on-demand)

@@ -23,6 +23,7 @@ from control.core.multi_point_utils import (
     AcquisitionParameters,
     piezo_z_range_problem,
 )
+from control.core.sample_plane_search import SamplePlaneSearchParams
 from control.core.scan_coordinates import ScanCoordinates
 from control.core.laser_auto_focus_controller import LaserAutofocusController
 from control.core.live_controller import LiveController
@@ -111,6 +112,8 @@ def _save_acquisition_yaml(
             "contrast_af": params.do_autofocus,
             "laser_af": params.do_reflection_autofocus,
             "laser_af_per_stack": params.laser_af_per_stack,
+            # The settings of the search for the sample above the reference plane, in um; null: off.
+            "sample_plane_search": params.sample_plane_search.as_dict() if params.sample_plane_search else None,
         },
         "channels": [_serialize_for_yaml(ch) for ch in params.selected_configurations],
     }
@@ -184,6 +187,13 @@ def _save_acquisition_yaml(
 
 
 class MultiPointController:
+    # Off unless set: also for a controller that tests build without __init__.
+    sample_plane_search: Optional[SamplePlaneSearchParams] = None
+    # For the next acquisition only (set_sample_plane_run): its survey alone, or the map it starts from.
+    sample_plane_survey_only: bool = False
+    sample_plane_map_path: Optional[str] = None
+    _run_sample_plane: Tuple[bool, Optional[str]] = (False, None)  # those two, as the acquisition starting took them
+
     def __init__(
         self,
         microscope: Microscope,
@@ -242,6 +252,8 @@ class MultiPointController:
         # without going through this controller.
         self.apply_channel_offset = False
         self.laser_af_per_stack = False
+        # Settings of the search for the sample above the reference plane at every FOV; None: off.
+        self.sample_plane_search: Optional[SamplePlaneSearchParams] = None
         self.display_resolution_scaling = control._def.Acquisition.IMAGE_DISPLAY_SCALING_FACTOR
         self.use_piezo = control._def.MULTIPOINT_USE_PIEZO_FOR_ZSTACKS
         self.experiment_ID = None
@@ -550,6 +562,19 @@ class MultiPointController:
         """Z First only: re-run laser AF before each later channel's stack (opt-in, default off)."""
         self.laser_af_per_stack = flag
 
+    def set_sample_plane_search(self, params: Optional[SamplePlaneSearchParams]):
+        """Search at every FOV for the plane where the sample is sharpest above the reference plane (cells on a
+        gel): after laser AF when that is on, else from where z is. None turns it off."""
+        self.sample_plane_search = params
+
+    def set_sample_plane_run(self, survey_only: bool = False, map_path: Optional[str] = None):
+        """How the next acquisition uses the sample plane search, and that one only (the acquisition after it
+        is an ordinary one again). survey_only: search the whole range at the survey's FOVs and image nothing,
+        which leaves the map of heights in its folder. map_path: start from the sample_plane_search.csv of an
+        earlier acquisition of the same sample in place of a survey."""
+        self.sample_plane_survey_only = bool(survey_only)
+        self.sample_plane_map_path = map_path or None
+
     def set_manual_focus_map_flag(self, flag):
         self.use_manual_focus_map = flag
 
@@ -620,6 +645,7 @@ class MultiPointController:
             "Nt": self.Nt,
             "with AF": self.do_autofocus,
             "with reflection AF": self.do_reflection_af,
+            "with sample plane search": self.sample_plane_search is not None,
             "with manual focus map": self.use_manual_focus_map,
         }
         try:  # write objective data if it is available
@@ -821,6 +847,9 @@ class MultiPointController:
         # Same one-run consumption for the protocol context: an early return must not leak it into a later run.
         run_protocol_info = self.protocol_info
         self.protocol_info = None
+        # And for the survey-only / start-from-a-map options of the sample plane search.
+        self._run_sample_plane = (self.sample_plane_survey_only, self.sample_plane_map_path)
+        self.sample_plane_survey_only, self.sample_plane_map_path = False, None
         self.last_end_reason = None
         self.last_image_count = 0
         self.last_start_refusal = None
@@ -1226,9 +1255,17 @@ class MultiPointController:
             apply_channel_offset=self.apply_channel_offset,
             # Only meaningful with laser AF in Z First; the snap paths turn reflection AF off before running, so
             # normalise here or the saved acquisition.yaml could fail the loaders' strict check on reload.
+            # Nor with the sample plane search: laser AF would run from the sample's plane, out of its reach of
+            # the glass.
             laser_af_per_stack=bool(
-                self.laser_af_per_stack and self.do_reflection_af and self.z_stack_order == "Z FIRST"
+                self.laser_af_per_stack
+                and self.do_reflection_af
+                and self.z_stack_order == "Z FIRST"
+                and self.sample_plane_search is None
             ),
+            sample_plane_search=self.sample_plane_search,
+            sample_plane_survey_only=self.sample_plane_search is not None and self._run_sample_plane[0],
+            sample_plane_map_path=self._run_sample_plane[1] if self.sample_plane_search is not None else None,
             use_piezo=self.use_piezo,
             display_resolution_scaling=self.display_resolution_scaling,
             z_stacking_config=self.z_stacking_config,
@@ -1372,6 +1409,57 @@ class MultiPointController:
         ending_pos = self.stage.get_pos()
         self.callbacks.signal_current_fov(ending_pos.x_mm, ending_pos.y_mm)
 
+    def sample_plane_search_problem(self) -> Optional[str]:
+        """The same for the acquisition that would start now, with the options set_sample_plane_run() has
+        set for it."""
+        taken = self._run_sample_plane
+        self._run_sample_plane = (self.sample_plane_survey_only, self.sample_plane_map_path)
+        try:
+            return self._sample_plane_search_problem()
+        finally:
+            self._run_sample_plane = taken
+
+    def _sample_plane_search_problem(self) -> Optional[str]:
+        """Why this acquisition cannot run with its sample plane search, or None (also when the search is off)."""
+        search = self.sample_plane_search
+        if search is None:
+            return None
+        problem = search.problem()
+        if problem:
+            return problem
+        if control._def.IS_PIEZO_ONLY:
+            return "The sample plane search moves the stage z, and this microscope's z is a piezo only: turn it off."
+        if self.piezo_z_range_um is not None:
+            return (
+                "The sample plane search can't run with Set Range: the range is absolute piezo positions, and the "
+                "search puts each FOV at its own height. Turn the search off, or use From Bottom / From Center."
+            )
+        if not self.selected_configurations:
+            return "The sample plane search needs a channel of the acquisition: select a channel."
+        if search.channel and all(c.name != search.channel for c in self.selected_configurations):
+            objective = self.objectiveStore.current_objective
+            if self.liveController.get_channel_by_name(objective, search.channel) is None:
+                return (
+                    f"The sample plane search is set to find the sample in '{search.channel}', which is not a "
+                    f"channel of the {objective} objective: choose another channel in the search's settings."
+                )
+        survey_only, map_path = self._run_sample_plane
+        if survey_only and search.survey_spacing_mm <= 0:
+            return "A survey of the sample plane needs a survey spacing above 0."
+        if map_path and not os.path.isfile(map_path):
+            return f"The sample plane map to start from is not there: {map_path}"
+        try:
+            z_max_mm = float(self.stage.get_config().Z_AXIS.MAX_POSITION)
+            top_mm = float(self.stage.get_pos().z_mm) + search.max_um / 1000
+        except Exception:
+            return None  # a stage that does not say where its travel ends
+        if top_mm > z_max_mm:
+            return (
+                f"The sample plane search would raise z to {top_mm:.3f} mm, past the top of its travel "
+                f"({z_max_mm:.3f} mm): lower the search range's maximum ({search.max_um:g} um)."
+            )
+        return None
+
     def request_abort_aquisition(self):
         self.abort_acqusition_requested = True
 
@@ -1392,6 +1480,10 @@ class MultiPointController:
                     "set Autofocus Channel in Preferences, or turn contrast autofocus off."
                 )
                 return False
+        problem = self._sample_plane_search_problem()
+        if problem:
+            self._log.error(problem)
+            return False
         if self.piezo_z_range_um is not None:
             if not self.use_piezo:
                 self._log.error(

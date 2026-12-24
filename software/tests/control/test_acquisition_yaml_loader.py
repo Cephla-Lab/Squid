@@ -708,6 +708,30 @@ class TestPiezoZRange:
         assert data.z_range_mm == (3.2, 3.204)
 
 
+class TestSamplePlaneSearch:
+    """autofocus.sample_plane_search: missing or null is off, a mapping holds the search's settings."""
+
+    def test_an_acquisition_without_the_field_has_the_search_off(self):
+        from control.acquisition_yaml_loader import parse_acquisition_dict
+
+        assert parse_acquisition_dict({"autofocus": {"laser_af": True}}).sample_plane_search is None
+        assert parse_acquisition_dict({"autofocus": {"sample_plane_search": None}}).sample_plane_search is None
+
+    def test_the_settings_saved_by_an_acquisition_are_loaded(self):
+        from control.acquisition_yaml_loader import parse_acquisition_dict
+        from control.core.sample_plane_search import SamplePlaneSearchParams
+
+        params = SamplePlaneSearchParams(min_um=0, max_um=90, step_um=5, fine_step_um=1)
+        data = parse_acquisition_dict({"autofocus": {"laser_af": True, "sample_plane_search": params.as_dict()}})
+        assert data.sample_plane_search == params
+
+    def test_settings_that_cannot_run_are_rejected_with_the_reason(self):
+        from control.acquisition_yaml_loader import parse_acquisition_dict
+
+        with pytest.raises(ValueError, match="Unknown sample plane search settings: range"):
+            parse_acquisition_dict({"autofocus": {"sample_plane_search": {"range": 100}}})
+
+
 class TestLaserAfPerStack:
     """autofocus.laser_af_per_stack: off unless asked for, and only with laser AF in Z First."""
 

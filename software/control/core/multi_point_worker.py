@@ -1,3 +1,4 @@
+import contextlib
 import math
 import os
 import queue
@@ -56,6 +57,13 @@ from control.core.mosaic_utils import (
 )
 from control.core.backpressure import BackpressureController, BackpressureValues
 from control.core.laser_af_record import LaserAFRecord
+from control.core import sample_plane_search
+from control.core.sample_plane_search import (
+    HeightPredictor,
+    SamplePlaneSearchParams,
+    SamplePlaneSearchRecord,
+    search_sample_plane,
+)
 from squid.config import CameraPixelFormat
 
 # Module-level logger for static methods
@@ -83,8 +91,18 @@ def _z_steps_below_center(nz: int) -> int:
     return round((nz - 1) / 2.0)
 
 
+class _SamplePlaneSearchAborted(Exception):
+    """The acquisition was aborted while a sample plane search was running."""
+
+
 class MultiPointWorker:
     _laser_af_record: Optional[LaserAFRecord] = None  # laser_af.csv; None: not recorded
+    # The search for the sample above the reference plane at every FOV (cells on a gel); None: off.
+    _sample_plane_search: Optional[SamplePlaneSearchParams] = None
+    _sample_plane_predictor: Optional[HeightPredictor] = None
+    _sample_plane_record: Optional[SamplePlaneSearchRecord] = None  # sample_plane_search.csv
+    _sample_plane_survey_only: bool = False  # the survey alone: no FOV is imaged
+    _sample_plane_surveyed: bool = False  # the survey of this acquisition has run
 
     def __init__(
         self,
@@ -162,6 +180,14 @@ class MultiPointWorker:
                 self.experiment_path, save_frames=bool(control._def.LASER_AF_SAVE_FRAMES)
             )
         self.selected_configurations = acquisition_parameters.selected_configurations
+        self._sample_plane_search = acquisition_parameters.sample_plane_search
+        if self._sample_plane_search is not None:
+            self._sample_plane_predictor = HeightPredictor()
+            self._sample_plane_survey_only = bool(acquisition_parameters.sample_plane_survey_only)
+            if self.experiment_ID:
+                self._sample_plane_record = SamplePlaneSearchRecord(self.experiment_path)
+            if acquisition_parameters.sample_plane_map_path:
+                self._load_sample_plane_map(acquisition_parameters.sample_plane_map_path)
 
         # Pre-compute acquisition metadata that remains constant throughout the run.
         try:
@@ -604,6 +630,8 @@ class MultiPointWorker:
             finally:
                 # Even when the teardown above raises: the record's rows are on disk, its summary should be too.
                 self._close_laser_af_record()
+                if self._sample_plane_record is not None:
+                    self._sample_plane_record.close()  # never raises
 
             # Determine why the acquisition ended (drives the watchdog + the in-process finish msg).
             reason = self.end_reason = self._compute_end_reason()
@@ -641,6 +669,10 @@ class MultiPointWorker:
         if ill_config is None:
             return []
         configs = list(self.selected_configurations)
+        if self._sample_plane_search is not None:
+            config_search = self._sample_plane_search_config()
+            if all(config_search is not c for c in configs):
+                configs.append(config_search)  # a channel of the search alone needs its laser as well
         if self.do_autofocus and not self.do_reflection_af:
             config_af = self.liveController.get_channel_by_name(
                 self.objectiveStore.current_objective, self._autofocus_channel_name
@@ -970,7 +1002,7 @@ class MultiPointWorker:
         self._sleep(SCAN_STABILIZATION_TIME_MS_Y / 1000)
 
         # check if z is included in the coordinate
-        if (self.do_reflection_af or self.do_autofocus) and self.time_point > 0:
+        if self._keeps_fov_z_between_time_points() and self.time_point > 0:
             if (region_id, fov) in self._last_time_point_z_pos:
                 last_z_mm = self._last_time_point_z_pos[(region_id, fov)]
                 self.move_to_z_level(last_z_mm)
@@ -981,6 +1013,10 @@ class MultiPointWorker:
         if len(coordinate_mm) == 3:
             z_mm = coordinate_mm[2]
             self.move_to_z_level(z_mm)
+
+    def _keeps_fov_z_between_time_points(self) -> bool:
+        """With a focus method on, each FOV comes back at the next time point to the z it had at this one."""
+        return bool(self.do_reflection_af or self.do_autofocus or self._sample_plane_search is not None)
 
     def move_to_z_level(self, z_mm):
         self._log.debug("moving z")
@@ -1198,6 +1234,26 @@ class MultiPointWorker:
 
         n_regions = len(self.scan_region_coords_mm)
 
+        if self._sample_plane_survey_due():
+            # All the regions before any is imaged: the map of the whole sample is there within minutes, and
+            # shows a search range that is too short or a channel with nothing to focus on before hours go by.
+            self._sample_plane_surveyed = True
+            survey = sample_plane_search.survey_plan(
+                self.scan_region_fov_coords_mm,
+                self._sample_plane_search.survey_spacing_mm,
+                self._sample_plane_search.survey_max_per_region,
+            )
+            self._log.info(
+                f"sample plane search: surveying {sum(len(fovs) for fovs in survey.values())} FOVs "
+                f"in {len(survey)} of {n_regions} regions"
+            )
+            for region_id, fovs in survey.items():
+                if not self._survey_sample_plane(region_id, self.scan_region_fov_coords_mm[region_id], fovs):
+                    self.handle_acquisition_abort(current_path)
+                    return
+        if self._sample_plane_survey_only:
+            return
+
         for region_index, (region_id, coordinates) in enumerate(self.scan_region_fov_coords_mm.items()):
             self.callbacks.signal_overall_progress(
                 OverallProgressUpdate(
@@ -1247,17 +1303,33 @@ class MultiPointWorker:
                 f"Autofocus failed in acquire_at_position.  Continuing to acquire anyway using the current z position ({current_z})"
             )
 
+        # With the sample plane search on, the FOV is imaged at the plane the search finds above the reference
+        # plane: where z is now (after laser AF, when that is on).
+        reference_z_mm = None
+        if self._sample_plane_search is not None:
+            reference_z_mm = self.stage.get_pos().z_mm
+            try:
+                found = self._find_sample_plane(region_id, fov, reference_z_mm, reference_ok=af_succeeded)
+            except _SamplePlaneSearchAborted:
+                self._return_to_reference_plane(reference_z_mm)
+                return
+            # A plane found by its contrast is an anchor for the per-channel offsets, also where laser AF failed.
+            af_succeeded = af_succeeded or found
+
         if self.use_piezo:
             # Re-read the piezo: laser AF moves it directly, bypassing this cache, and the
             # From Center move below and every stack step start from the cached value.
             self.z_piezo_um = self.piezo.position
 
-        if (self.do_reflection_af or self.do_autofocus) and self.Nt > 1:
+        if self._keeps_fov_z_between_time_points() and self.Nt > 1:
             # Where the stage comes back to for this FOV at the next time point, and where that time point's
             # autofocus starts from: the FOV's focus. Read before the stack is prepared - a From Center stage
             # stack goes half a stack down from here, and a FOV whose autofocus is skipped or fails at the next
-            # time point is imaged from this z as it is.
-            self._last_time_point_z_pos[(region_id, fov)] = self.stage.get_pos().z_mm
+            # time point is imaged from this z as it is. With the sample plane search it is the reference plane:
+            # laser AF has to start within its reach of the glass, and the search starts from there again.
+            self._last_time_point_z_pos[(region_id, fov)] = (
+                self.stage.get_pos().z_mm if reference_z_mm is None else reference_z_mm
+            )
 
         if self.NZ > 1:
             self.prepare_z_stack()
@@ -1270,6 +1342,9 @@ class MultiPointWorker:
         if self.NZ > 1:
             # Undo only the steps actually taken: an abort leaves the loop before the last plane.
             self.move_z_back_after_stack(z_steps_taken)
+
+        if reference_z_mm is not None:
+            self._return_to_reference_plane(reference_z_mm)
 
         # A finished FOV, for progress and the Slack notification stats. A FOV during which the run was
         # aborted is not finished: the stack loops leave before its last plane.
@@ -1437,9 +1512,11 @@ class MultiPointWorker:
 
     def perform_autofocus(self, region_id, fov):
         if not self.do_reflection_af:
-            # contrast-based AF; perform AF only if when not taking z stack or doing z stack from center
+            # contrast-based AF; perform AF only if when not taking z stack or doing z stack from center.
+            # The sample plane search is a contrast search of its own: it runs in place of this one.
             if (
-                ((self.NZ == 1) or self.z_stacking_config == "FROM CENTER")
+                self._sample_plane_search is None
+                and ((self.NZ == 1) or self.z_stacking_config == "FROM CENTER")
                 and (self.do_autofocus)
                 and (self.af_fov_count % Acquisition.NUMBER_OF_FOVS_PER_AF == 0)
             ):
@@ -1463,6 +1540,208 @@ class MultiPointWorker:
                 return False
             self._laser_af_successes += 1
         return True
+
+    def _load_sample_plane_map(self, csv_path: str) -> None:
+        """Start from the heights an earlier acquisition of this sample found (its survey). A map that cannot be
+        read is not fatal: the acquisition surveys the sample itself."""
+        try:
+            points = sample_plane_search.load_map(csv_path)
+        except Exception as e:
+            self._log.warning(f"Could not read the sample plane map {csv_path}, surveying instead: {e}")
+            return
+        for region_id, region_points in points.items():
+            for x_mm, y_mm, height_um, peak_metric in region_points:
+                self._sample_plane_predictor.add_map_point(region_id, x_mm, y_mm, height_um, peak_metric)
+        self._log.info(
+            f"sample plane search: starting from {self._sample_plane_predictor.n_points()} heights in "
+            f"{len(points)} region(s) of {csv_path}"
+        )
+
+    def _sample_plane_survey_due(self) -> bool:
+        """Once per acquisition, at its first time point, unless it started from a map."""
+        return (
+            self._sample_plane_search is not None
+            and self._sample_plane_search.survey_spacing_mm > 0
+            and not self._sample_plane_surveyed
+            and self.time_point == 0
+            and self._sample_plane_predictor.n_points() == 0
+        )
+
+    def _survey_sample_plane(self, region_id, coordinates, fovs) -> bool:
+        """Search the whole range at the survey's FOVs of a region, and image nothing: the heights the FOVs
+        around them then start from. Returns False when the acquisition was aborted."""
+        for fov in fovs:
+            if self.abort_requested_fn() or not self.move_to_coordinate(coordinates[fov], region_id, fov):
+                return False
+            self._applied_config = None
+            reference_ok = self.perform_autofocus(region_id, fov)
+            reference_z_mm = self.stage.get_pos().z_mm
+            try:
+                self._find_sample_plane(region_id, fov, reference_z_mm, reference_ok=reference_ok, survey=True)
+            except _SamplePlaneSearchAborted:
+                return False
+            finally:
+                self._return_to_reference_plane(reference_z_mm)
+        return not self.abort_requested_fn()
+
+    def _find_sample_plane(
+        self, region_id, fov, reference_z_mm: float, reference_ok: bool, survey: bool = False
+    ) -> bool:
+        """Search above the reference plane for the plane where the sample is sharpest, and move the stage there.
+
+        The search steps the stage z (not the piezo: the range is longer than some piezos' travel, and laser AF
+        leaves the piezo where the glass is in focus) and scores frames of the search's channel (the first
+        channel of the acquisition, unless its settings name one), which are not saved. It starts around the
+        height found at the FOVs next to this one, when there are any.
+
+        A FOV with nothing to focus on is imaged at that predicted height, or at the reference plane when there
+        is no prediction. One whose sample is beyond the range is imaged at the end of the range.
+
+        Returns True when a plane was found. Raises _SamplePlaneSearchAborted on an abort, with z left where the
+        search was.
+        """
+        params = self._sample_plane_search
+        started = time.time()
+        pos = self.stage.get_pos()
+        # The survey searches the whole range: it is what the predictions are made from.
+        prediction = None if survey else self._sample_plane_predictor.predict(region_id, fov, pos.x_mm, pos.y_mm)
+        sharpest = [float("-inf"), None]  # metric and frame, for the thumbnail
+
+        def measure(height_um: float) -> float:
+            if self.abort_requested_fn():
+                raise _SamplePlaneSearchAborted()
+            self.stage.move_z_to(reference_z_mm + height_um / 1000)
+            self._sleep(squid.stage.utils.z_stabilization_time_s())
+            frame = self._read_search_frame()
+            metric = sample_plane_search.focus_metric(frame, params.binning)
+            if metric > sharpest[0]:
+                sharpest[:] = [metric, frame]
+            return metric
+
+        with self._timing.get_timer("sample plane search"), self._camera_frames_for_search():
+            result = search_sample_plane(measure, params, prediction)
+
+        if result.height_um is not None:
+            height_um = result.height_um
+        elif prediction is not None:
+            height_um = prediction.height_um
+        else:
+            height_um = 0.0
+        self.stage.move_z_to(reference_z_mm + height_um / 1000)
+        self._sleep(squid.stage.utils.z_stabilization_time_s())
+
+        if reference_ok:
+            # A height above a plane that laser AF did not reach would mislead the FOVs next to this one.
+            self._sample_plane_predictor.add(region_id, fov, pos.x_mm, pos.y_mm, result)
+
+        search_time_s = time.time() - started
+        message = (
+            f"sample plane {'survey' if survey else 'search'}, region '{region_id}' FOV {fov}: {result.outcome}"
+            f"{'' if survey else f' by {result.method}'}, {'sample' if survey else 'imaging'} at "
+            f"{height_um:+.1f} um from the reference plane ({result.n_frames} frames, {search_time_s:.1f} s, "
+            f"peak ratio {result.peak_ratio:.1f}"
+            + ("" if result.predicted_um is None else f", predicted {result.predicted_um:+.1f} um")
+            + ")"
+        )
+        if result.outcome == sample_plane_search.FOUND:
+            self._log.info(message)
+        elif result.outcome == sample_plane_search.ABOVE_RANGE:
+            self._log.warning(message + f": the sample is at or above the top of the range ({params.max_um:g} um)")
+        elif result.outcome == sample_plane_search.BELOW_RANGE:
+            self._log.warning(message + f": the sample is at or below the bottom of the range ({params.min_um:g} um)")
+        else:
+            self._log.warning(message + ": no plane stands out, nothing to focus on")
+
+        if self._sample_plane_record is not None:
+            self._sample_plane_record.add(
+                {
+                    "time": round(started, 3),
+                    "phase": sample_plane_search.SURVEY if survey else sample_plane_search.RUN,
+                    "time_point": self.time_point,
+                    "region": region_id,
+                    "fov": fov,
+                    "x_mm": round(pos.x_mm, 4),
+                    "y_mm": round(pos.y_mm, 4),
+                    "reference_z_um": round(reference_z_mm * 1000, 2),
+                    "reference_ok": bool(reference_ok),
+                    "predicted_um": "" if result.predicted_um is None else round(result.predicted_um, 2),
+                    "outcome": result.outcome,
+                    "height_um": round(height_um, 2),
+                    "z_um": round(reference_z_mm * 1000 + height_um, 2),
+                    "method": result.method,
+                    "peak_ratio": round(result.peak_ratio, 2) if math.isfinite(result.peak_ratio) else "",
+                    "peak_metric": f"{result.peak_metric:.5g}" if math.isfinite(result.peak_metric) else "",
+                    "n_frames": result.n_frames,
+                    "search_time_s": round(search_time_s, 2),
+                    "heights_um": sample_plane_search.format_series(result.heights_um, ".2f"),
+                    "metrics": sample_plane_search.format_series(result.metrics, ".5g"),
+                    "channel": self._sample_plane_search_config().name,
+                    **self._sample_plane_record.save_picture(sharpest[1], region_id, fov, self.time_point, survey),
+                }
+            )
+        return result.outcome == sample_plane_search.FOUND
+
+    def _return_to_reference_plane(self, reference_z_mm: float) -> None:
+        """After a FOV imaged at the plane the search found: the stage z goes back down to the reference plane.
+
+        Laser AF at the next FOV only reaches so far from the glass, and without laser AF the next FOV's search
+        range is measured from where z is.
+        """
+        self.stage.move_z_to(reference_z_mm)
+
+    def _sample_plane_search_config(self) -> AcquisitionChannel:
+        """The channel the sample is found in: the one the search's settings name (one of the acquisition's, or
+        another of the objective, which is then not imaged), or the first channel of the acquisition."""
+        name = self._sample_plane_search.channel
+        if not name:
+            return self.selected_configurations[0]
+        config = next((c for c in self.selected_configurations if c.name == name), None)
+        if config is None:
+            config = self.liveController.get_channel_by_name(self.objectiveStore.current_objective, name)
+        if config is None:
+            raise ValueError(f"The sample plane search channel '{name}' is not a channel of this objective")
+        return config
+
+    @contextlib.contextmanager
+    def _camera_frames_for_search(self):
+        """The camera set up for frames that are read here and not saved: the search's channel applied, and
+        the camera's frame callbacks off (as contrast autofocus does), so the frames do not reach the
+        acquisition's image callback."""
+        # The last image of the FOV before may still be on its way to the image callback (hardware trigger):
+        # with the callbacks off it would be lost.
+        if not self._ready_for_next_trigger.wait(self._frame_wait_timeout_s()):
+            raise TimeoutError("The last image did not arrive before the sample plane search")
+        config = self._sample_plane_search_config()
+        if not self._config_already_applied(config):
+            self._select_config(config)
+        callbacks_were_enabled = self.camera.get_callbacks_enabled()
+        self.camera.enable_callbacks(False)
+        try:
+            yield
+        finally:
+            self.camera.enable_callbacks(callbacks_were_enabled)
+
+    def _read_search_frame(self) -> np.ndarray:
+        """Trigger the camera and return the frame, with the illumination on for it."""
+        software_trigger = self.liveController.trigger_mode == TriggerMode.SOFTWARE
+        deadline = time.monotonic() + self._frame_wait_timeout_s()
+        while not self.camera.get_ready_for_trigger():
+            if time.monotonic() > deadline:
+                raise TimeoutError("The camera did not become ready for a trigger during the sample plane search")
+            self._sleep(0.001)
+        if software_trigger:
+            self.liveController.turn_on_illumination()
+            self.wait_till_operation_is_completed()
+        try:
+            # With a hardware trigger the illumination is strobed for the exposure, as for the saved images.
+            self.camera.send_trigger(illumination_time=None if software_trigger else self.camera.get_exposure_time())
+            image = self.camera.read_frame()
+        finally:
+            if software_trigger:
+                self.liveController.turn_off_illumination()
+        if image is None:
+            raise TimeoutError("No camera frame during the sample plane search")
+        return image
 
     def _close_laser_af_record(self) -> None:
         """Close laser_af.csv and write laser_af_summary.json (and its lines in the log). Never raises."""

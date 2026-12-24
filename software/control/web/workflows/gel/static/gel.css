@@ -1,0 +1,188 @@
+/* Cells on gel. The map is the page: everything else stays quiet around it. */
+body { display: flex; flex-direction: column; }
+.bar {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 10px 20px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--line);
+}
+.bar .back { color: var(--text-2); text-decoration: none; }
+.bar .back:hover { color: var(--accent); }
+.bar .status { margin: 0 0 0 auto; max-width: none; text-align: right; }
+.bar .status.running { font-weight: 600; }
+
+.layout {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(340px, 22vw) minmax(0, 1fr) 340px;
+  gap: 1px;
+  background: var(--line);
+}
+.layout > section { background: var(--surface); padding: 16px 20px; overflow: auto; }
+
+/* steps: a real sequence, so they are numbered */
+.steps ol { list-style: none; counter-reset: step; margin: 0; padding: 0; }
+.steps ol > li { counter-increment: step; padding: 0 0 18px 34px; position: relative; }
+.steps ol > li::before {
+  content: counter(step);
+  position: absolute;
+  left: 0;
+  top: -1px;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  border: 1.5px solid var(--text-2);
+  color: var(--text-2);
+  font-weight: 600;
+  font-size: 12px;
+  display: grid;
+  place-items: center;
+}
+.steps ol > li.done::before { content: "✓"; border-color: var(--good); color: var(--good); }
+.steps ol > li.now::before { border-color: var(--accent); background: var(--accent); color: var(--accent-text); }
+.steps ol > li:not(:last-child)::after {
+  content: "";
+  position: absolute;
+  left: 10.5px;
+  top: 26px;
+  bottom: 4px;
+  width: 1px;
+  background: var(--line);
+}
+.steps button { width: 100%; margin-top: 6px; }
+dl { margin: 0 0 8px; display: grid; grid-template-columns: auto 1fr; gap: 3px 12px; }
+dt { color: var(--text-2); }
+dd { margin: 0; overflow-wrap: anywhere; }
+.fields { display: grid; gap: 6px; margin-bottom: 8px; }
+.fields label { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.fields input { width: 74px; text-align: right; }
+.fields label.stacked { display: grid; gap: 4px; margin-bottom: 4px; }
+.fields select { width: 100%; min-width: 0; }
+.error { color: var(--critical); font-weight: 600; }
+.guide { margin: 0 0 12px; color: var(--text-2); }
+.guide summary { cursor: pointer; }
+.guide ol { margin: 8px 0; padding-left: 20px; display: grid; gap: 6px; color: var(--text); }
+.handoff { margin-top: 12px; }
+/* until the setup is ready there is one step on show, with no line on to the next */
+.steps ol.setup-only > li::after { display: none; }
+.steps ol.setup-only > li { padding-bottom: 6px; }
+.earlier { margin-top: 8px; color: var(--text-2); }
+.earlier form { display: flex; gap: 6px; margin-top: 8px; }
+.earlier input { flex: 1; min-width: 0; }
+.earlier button { width: auto; margin: 0; }
+#follow { width: 100%; margin-top: 8px; }
+
+/* notices: problems and issues. The mark carries the level, not the colour alone. */
+.notices { list-style: none; margin: 0 0 12px; padding: 0; display: grid; gap: 8px; }
+.notices li { position: relative; padding-left: 24px; max-width: 60ch; }
+.notices li::before { position: absolute; left: 0; top: 0; font-weight: 700; }
+.notices li.problem::before { content: "✕"; color: var(--critical); }
+.notices li.warning::before { content: "▲"; color: var(--warning); font-size: 11px; top: 2px; }
+.notices li.note::before { content: "i"; color: var(--text-2); font-style: italic; left: 4px; }
+.notices li.good::before { content: "✓"; color: var(--good); }
+.notices li.quiet { padding-left: 0; }
+
+/* the map */
+.map { display: flex; flex-direction: column; gap: 10px; }
+.map-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+.map-head p { margin: 0; max-width: none; overflow-wrap: anywhere; flex: 1; }
+.map-head .check { display: flex; align-items: center; gap: 6px; white-space: nowrap; }
+.region-pick { display: flex; align-items: center; gap: 14px; white-space: nowrap; }
+.region-pick[hidden] { display: none; }
+.map-wrap { position: relative; flex: 1; min-height: 320px; }
+.map-wrap canvas { position: absolute; inset: 0; width: 100%; height: 100%; cursor: crosshair; border-radius: 4px; }
+.map-empty {
+  position: absolute;
+  inset: 0;
+  margin: auto;
+  height: max-content;
+  max-width: 34ch;
+  text-align: center;
+  color: var(--text-2);
+  pointer-events: none;
+}
+.legend { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 20px; }
+.ramp { display: flex; align-items: center; gap: 8px; }
+.ramp[hidden] { display: none; }
+.ramp canvas { border-radius: 2px; }
+.ramp #contour-step { margin-left: 12px; }
+.keys { list-style: none; display: flex; flex-wrap: wrap; gap: 4px 16px; margin: 0; padding: 0; color: var(--text-2); }
+.keys li { display: flex; align-items: center; gap: 6px; }
+.key {
+  width: 14px;
+  height: 14px;
+  border-radius: 2px;
+  display: inline-grid;
+  place-items: center;
+  font-style: normal;
+  font-size: 9px;
+  line-height: 1;
+}
+.key-pending { border: 1px solid var(--neutral-mark); }
+.key-tint { background: var(--accent); opacity: 0.3; }
+.key-planned { border: 1px solid var(--neutral-mark); box-shadow: inset 0 0 0 4px var(--surface); background: var(--text-2); }
+.key-survey { background: var(--accent); box-shadow: inset 0 0 0 2px var(--surface), inset 0 0 0 3px var(--text); }
+.key-out { background: var(--critical); color: #ffffff; }
+.key-none { background: var(--neutral-mark); color: var(--surface); }
+.key-af { color: var(--warning); font-size: 13px; }
+#csv { margin-left: auto; }
+
+/* how the run is going */
+.numbers { grid-template-columns: 1fr auto; padding: 10px 0; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); margin-bottom: 16px; }
+.numbers dd { text-align: right; font-weight: 600; }
+#fov .picture-open canvas { width: 100%; max-width: 300px; aspect-ratio: 4 / 3; object-fit: contain; background: #000000; border-radius: 4px; display: block; margin-bottom: 10px; }
+#fov svg { width: 100%; height: auto; display: block; margin-top: 6px; }
+#grab-row { display: flex; align-items: baseline; gap: 6px; margin: -4px 0 12px; color: var(--text-2); font-size: 13px; }
+#grab-row[hidden] { display: none; }
+#fov .picture-open { display: block; padding: 0; border: 0; background: none; cursor: zoom-in; width: 100%; max-width: 300px; text-align: left; }
+#fov .picture-open span { display: block; margin: -4px 0 10px; font-size: 12px; color: var(--text-2); }
+.picture { width: 94vw; height: 92vh; max-width: none; max-height: none; padding: 0; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); color: var(--text); }
+.picture[open] { display: flex; flex-direction: column; }
+.picture::backdrop { background: rgba(0, 0, 0, 0.6); }
+.picture header { display: flex; align-items: center; gap: 14px; padding: 10px 14px; border-bottom: 1px solid var(--line); }
+.picture header h2 { margin: 0; font-size: 15px; white-space: nowrap; }
+.picture header .picture-how { margin-left: auto; }
+.picture-port { flex: 1; min-height: 0; position: relative; overflow: hidden; background: #000000; cursor: grab; touch-action: none; }
+.picture-port.dragging { cursor: grabbing; }
+.picture-port:focus { outline: none; }
+.picture-port:focus-visible { box-shadow: inset 0 0 0 2px var(--accent); }
+.picture-port canvas { position: absolute; left: 0; top: 0; transform-origin: 0 0; user-select: none; max-width: none; }
+.picture header { flex-wrap: wrap; row-gap: 8px; }
+.lut { display: flex; align-items: center; gap: 10px; }
+.lut[hidden] { display: none; }
+.lut canvas { background: #000000; border: 1px solid var(--line); border-radius: 3px; cursor: ew-resize; touch-action: none; }
+.lut label { display: flex; align-items: center; gap: 5px; font-size: 13px; color: var(--text-2); }
+.lut input { width: 76px; }
+#fov .axis { stroke: var(--line); stroke-width: 1; }
+#fov .stack { fill: var(--accent); opacity: 0.16; }
+#fov .curve { fill: none; stroke: var(--accent); stroke-width: 2; stroke-linejoin: round; }
+#fov .frame { fill: var(--accent); stroke: var(--surface); stroke-width: 2; }
+#fov .chosen { stroke: var(--text); stroke-width: 1.5; }
+#fov .predicted { stroke: var(--text-2); stroke-width: 1.5; stroke-dasharray: 4 3; }
+#fov text { fill: var(--text-2); font-size: 11px; }
+#fov text.strong { fill: var(--text); font-weight: 600; }
+
+.tip {
+  position: fixed;
+  z-index: 10;
+  pointer-events: none;
+  background: var(--text);
+  color: var(--surface);
+  padding: 6px 9px;
+  border-radius: 5px;
+  font-size: 12px;
+  max-width: 260px;
+  white-space: pre-line;
+}
+
+@media (max-width: 1100px) {
+  body { display: block; }
+  .layout { grid-template-columns: 1fr; }
+  .map-wrap { min-height: 60vh; }
+}
+@media (prefers-reduced-motion: reduce) {
+  * { animation: none !important; transition: none !important; }
+}

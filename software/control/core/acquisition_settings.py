@@ -16,6 +16,7 @@ from control.acquisition_yaml_loader import (
     AcquisitionYAMLData,
     parse_laser_af_per_stack,
     parse_range,
+    parse_sample_plane_search,
     parse_z_stack_order,
 )
 from control.utils import serialize_for_yaml
@@ -182,6 +183,7 @@ def apply_acquisition_settings(
     controller.set_af_flag(data.contrast_af)
     controller.set_reflection_af_flag(data.laser_af)
     controller.set_laser_af_per_stack(data.laser_af_per_stack)
+    controller.set_sample_plane_search(data.sample_plane_search)
     controller.set_use_piezo(data.use_piezo)
     controller.z_stacking_config = data.z_stacking_config
     controller.set_z_stack_order(data.z_stack_order)
@@ -243,6 +245,9 @@ def export_acquisition_settings(controller, scan_coordinates, objective_store, c
             "contrast_af": bool(controller.do_autofocus),
             "laser_af": bool(controller.do_reflection_af),
             "laser_af_per_stack": bool(controller.laser_af_per_stack),
+            "sample_plane_search": (
+                controller.sample_plane_search.as_dict() if controller.sample_plane_search else None
+            ),
         },
         "widget_type": controller.widget_type,
         "xy_mode": controller.xy_mode,
@@ -297,6 +302,7 @@ def acquisition_data_from_blocks(settings: dict, coordinates: dict) -> Acquisiti
             laser_af=bool(autofocus.get("laser_af", False)),
             z_stack_order=z_stack_order,
         ),
+        sample_plane_search=parse_sample_plane_search(autofocus.get("sample_plane_search")),
         scan_size_mm=settings.get("scan_size_mm"),
         overlap_percent=float(settings.get("overlap_percent", 10.0)),
         scan_shape=None,

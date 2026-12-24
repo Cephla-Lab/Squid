@@ -251,6 +251,7 @@ def _yaml(use_piezo, piezo_z_range_um=None, nz=4, delta_z_um=2.0):
         contrast_af=False,
         laser_af=False,
         laser_af_per_stack=False,
+        sample_plane_search=None,
         xy_mode="Select Wells",
         wellplate_regions=None,
     )

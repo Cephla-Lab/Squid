@@ -3,6 +3,7 @@ from dataclasses import dataclass, field
 from typing import List, Tuple, Dict, Optional, Callable, TYPE_CHECKING
 
 from control.core.job_processing import CaptureInfo
+from control.core.sample_plane_search import SamplePlaneSearchParams
 from control.core.scan_coordinates import ScanCoordinates
 from control.models import AcquisitionChannel
 from squid.abc import CameraFrame
@@ -68,6 +69,14 @@ class AcquisitionParameters:
     z_stack_order: str = "CHANNEL FIRST"
     # Z First only: run laser AF before each later channel's stack (opt-in; the first channel keeps the per-FOV AF).
     laser_af_per_stack: bool = False
+    # Search at every FOV for the plane of a sample at an unknown height above the reference plane (cells on a
+    # gel): after laser AF when that is on, else from where z is. None: off.
+    sample_plane_search: Optional[SamplePlaneSearchParams] = None
+    # With the search: only its survey (the map of heights), nothing imaged.
+    sample_plane_survey_only: bool = False
+    # With the search: the sample_plane_search.csv of an earlier acquisition of the same sample, whose heights
+    # this one starts from in place of a survey of its own.
+    sample_plane_map_path: Optional[str] = None
 
     # Plate dimensions (only used when xy_mode is plate-based, e.g. "Select Wells").
     plate_num_rows: int = 8  # For 96-well plate

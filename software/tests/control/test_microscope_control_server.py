@@ -699,3 +699,30 @@ def test_acquisition_status_is_never_idle_together_with_progress():
 
     assert (result["in_progress"], result["status"]) == (True, "running")
     assert {key: result[key] for key in progress} == progress
+
+
+def test_sample_plane_search_status_reports_the_health_of_the_latest_acquisition(tmp_path):
+    from control.core import sample_plane_search as sps
+
+    server, controller = _server_with_a_real_shaped_controller()
+    controller.base_path, controller.experiment_ID = str(tmp_path), "gel_1"
+    controller.acquisition_in_progress.return_value = True
+    controller.sample_plane_search = sps.SamplePlaneSearchParams(max_um=81)
+    assert server._cmd_get_sample_plane_search_status() == {"in_progress": True, "folder": None}  # no record yet
+
+    (tmp_path / "gel_1").mkdir()
+    record = sps.SamplePlaneSearchRecord(str(tmp_path / "gel_1"))
+    for fov in range(10):
+        row = dict.fromkeys(sps.COLUMNS, "")
+        row.update(
+            time=100.0 + fov, phase=sps.SURVEY, time_point=0, region="A1", fov=fov, x_mm=1.0 * fov, y_mm=0.0,
+            reference_z_um=1000.0, reference_ok=True, outcome=sps.ABOVE_RANGE if fov < 4 else sps.FOUND, height_um=40.0,
+            z_um=1040.0, method="full", n_frames=27, search_time_s=5.0, heights_um="0.00", metrics="1",
+        )  # fmt: skip
+        record.add(row)
+
+    status = server._cmd_get_sample_plane_search_status(last_fovs=2)
+    assert status["in_progress"] and status["folder"] == str(tmp_path / "gel_1") and status["n_survey"] == 10
+    assert status["issues"][0]["code"] == "above_range" and "(81 um)" in status["issues"][0]["message"]
+    assert [r["fov"] for r in status["last_fovs"]] == [8, 9] and status["last_fovs"][0]["outcome"] == sps.FOUND
+    record.close()

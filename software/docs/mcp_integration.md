@@ -166,6 +166,7 @@ stage until the stage reports it stopped.
 | `run_acquisition_from_yaml` | `yaml_path`, `wells`, `base_path` | Run acquisition from saved YAML config |
 | `get_acquisition_status` | - | Check acquisition progress |
 | `abort_acquisition` | - | Stop running acquisition |
+| `get_sample_plane_search_status` | `last_fovs` | How a run with the sample plane search is going: counts, cost per FOV, issues |
 
 > For scripted automation, see [Automation](automation.md).
 

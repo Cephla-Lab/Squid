@@ -55,6 +55,17 @@ class AutofocusSettings(BaseModel):
     contrast_af: bool = False
     laser_af: bool = False
     laser_af_per_stack: bool = False  # Z First only: laser AF before each later channel's stack
+    # Settings of the search for the sample above the reference plane at every FOV (um); None: off
+    sample_plane_search: Optional[Dict[str, float]] = None
+
+    @field_validator("sample_plane_search")
+    @classmethod
+    def _valid_sample_plane_search(cls, value):
+        # Same rule and message as the acquisition YAML loader.
+        from control.core.sample_plane_search import parse_saved
+
+        parse_saved(value)
+        return value
 
 
 class SettingsBlock(BaseModel):

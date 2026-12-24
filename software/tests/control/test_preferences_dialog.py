@@ -356,6 +356,15 @@ class TestChangeDetection:
         changes = preferences_dialog._get_changes()
         assert any(c[0] == "Enable Flexible Multipoint *" for c in changes)
 
+    def test_web_workflows_are_turned_off_here_and_need_a_restart(self, preferences_dialog):
+        checkbox = preferences_dialog.web_workflows_checkbox
+        assert checkbox.isChecked()  # on unless the machine's ini file says otherwise
+        checkbox.setChecked(False)
+        change = next(c for c in preferences_dialog._get_changes() if c[0] == "Enable Web Workflows *")
+        assert change[1:] == ("True", "False", True)  # was, will be, needs a restart
+        preferences_dialog._apply_settings()
+        assert preferences_dialog.config.get("GENERAL", "enable_web_workflows") == "false"
+
     def test_a_tab_that_is_built_at_start_asks_for_a_restart(self, preferences_dialog):
         # The Flexible Multipoint and Tracking tabs are made once, when the window is built. Without the
         # restart offer the change does nothing and the dialog does not say why.

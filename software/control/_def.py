@@ -1112,6 +1112,21 @@ LASER_AF_SAVE_RECORD = False
 # experiment folder): one BMP per call (a TIFF when the focus camera is not 8-bit), about 0.4 MB for a 1536 x 256 crop.
 LASER_AF_SAVE_FRAMES = False
 
+# Sample plane search (the Cells on gel workflow): at every FOV, look above the reference
+# plane (where laser AF puts z, or where z is without laser AF) for the plane where the sample is sharpest. For
+# cells on a gel, whose height above the coverslip changes over the well. These are the defaults of the option's
+# settings, in um above the reference plane; [GENERAL] sample_plane_search_max_um etc. change them.
+SAMPLE_PLANE_SEARCH_MIN_UM = -6.0
+# The objective goes this far up from the reference plane at every FOV: keep it within its working distance.
+SAMPLE_PLANE_SEARCH_MAX_UM = 150.0
+# Coarse step: at most about two thirds of the width of the focus peak (about 9 um at 20x / 0.8).
+SAMPLE_PLANE_SEARCH_STEP_UM = 6.0
+# Step of the second pass around the coarse peak; 0: no second pass.
+SAMPLE_PLANE_SEARCH_FINE_STEP_UM = 2.0
+# A small picture (256 px) of the sharpest frame of every FOV's search, in the acquisition's
+# sample_plane_search folder: what the FOV focused on, for the report page and for whoever watches the run.
+SAMPLE_PLANE_SEARCH_SAVE_THUMBNAILS = True
+
 # An autofocus move that finds no spot can look for it in z, in 10 um steps: the lower limit first, then the upper.
 # Up is toward the sample, so the upper limit is the shorter one.
 LASER_AF_SEARCH_FOR_SPOT = False
@@ -1971,6 +1986,13 @@ USE_JUPYTER_CONSOLE = False
 ENABLE_MCP_SERVER_SUPPORT = True  # Set to False to hide all MCP-related menu items
 CONTROL_SERVER_HOST = "127.0.0.1"
 CONTROL_SERVER_PORT = 5050
+
+# Web workflows (Settings > Web Workflows, or --start-web): pages in a browser that run one kind of workflow each,
+# served from inside Squid. 127.0.0.1 keeps them to this computer. Another address (0.0.0.0: every network this
+# computer is on) lets anyone who can reach it start and stop acquisitions: only on a network you trust.
+ENABLE_WEB_WORKFLOWS = True  # False hides the menu items
+WEB_SERVER_HOST = "127.0.0.1"
+WEB_SERVER_PORT = 5080
 # [GENERAL] keep_mcp_python_exec_enabled: when True, Squid starts with python_exec enabled, without the confirmation
 # dialog, so an unattended relaunch can carry on (Settings > Keep MCP Python Exec Enabled Across Restarts). Off by
 # default; only the value True turns it on. Whoever can reach CONTROL_SERVER_HOST can then run Python in Squid.

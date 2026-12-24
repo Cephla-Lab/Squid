@@ -86,6 +86,7 @@ def settings_block_from_acquisition(data: AcquisitionYAMLData, source_path: str)
             "contrast_af": data.contrast_af,
             "laser_af": data.laser_af,
             "laser_af_per_stack": data.laser_af_per_stack,
+            "sample_plane_search": data.sample_plane_search.as_dict() if data.sample_plane_search else None,
         },
         widget_type=data.widget_type,
         xy_mode=data.xy_mode,

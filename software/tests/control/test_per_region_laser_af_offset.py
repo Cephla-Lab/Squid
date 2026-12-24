@@ -21,6 +21,7 @@ def test_acquisition_parameters_has_region_offsets_field():
 
 class _BuildParamsStub:
     laser_af_per_stack = False  # read by the params build like the other flags
+    sample_plane_search = None
 
     """MultiPointController-shaped stub exercising build_params' offset threading in isolation."""
 

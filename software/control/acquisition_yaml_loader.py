@@ -11,6 +11,9 @@ import squid.logging
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
+from control.core.sample_plane_search import SamplePlaneSearchParams
+from control.core.sample_plane_search import parse_saved as parse_sample_plane_search
+
 
 @dataclass
 class AcquisitionYAMLData:
@@ -43,6 +46,8 @@ class AcquisitionYAMLData:
     contrast_af: bool = False
     laser_af: bool = False
     laser_af_per_stack: bool = False  # Z First only: laser AF before each later channel's stack
+    # The search for the sample above the reference plane at every FOV; None: off
+    sample_plane_search: Optional[SamplePlaneSearchParams] = None
 
     # Wellplate-specific
     scan_size_mm: Optional[float] = None
@@ -224,6 +229,7 @@ def parse_acquisition_dict(data: dict, source: str = "<dict>") -> AcquisitionYAM
             laser_af=bool(autofocus.get("laser_af", False)),
             z_stack_order=z_stack_order,
         ),
+        sample_plane_search=parse_sample_plane_search(autofocus.get("sample_plane_search")),
         # Wellplate-specific
         scan_size_mm=wellplate_scan.get("scan_size_mm"),
         overlap_percent=overlap,

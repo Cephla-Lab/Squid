@@ -10,7 +10,11 @@ import pytest
 import control._def
 import control.microscope
 from control.core.multi_point_controller import MultiPointController
-from control.core.multi_point_utils import MultiPointControllerFunctions, AcquisitionParameters
+from control.core.multi_point_utils import (
+    MultiPointControllerFunctions,
+    AcquisitionParameters,
+    ScanPositionInformation,
+)
 
 import tests.control.test_stubs as ts
 
@@ -1089,3 +1093,190 @@ def test_set_z_stacking_config_rejects_an_unknown_name():
     with pytest.raises(ValueError, match="z_stacking_config"):
         MultiPointController.set_z_stacking_config(fake, "FROM NOWHERE")
     assert fake.z_stacking_config == "FROM BOTTOM"
+
+
+# ----------------------------------------------------------------------------- sample plane search
+
+
+def _controller_with_sample_plane_search(**settings):
+    from control.core.sample_plane_search import SamplePlaneSearchParams
+
+    scope = control.microscope.Microscope.build_from_global_config(True)
+    mpc = ts.get_test_multi_point_controller(microscope=scope)
+    mpc.set_selected_configurations([mpc.liveController.get_channels(mpc.objectiveStore.current_objective)[0].name])
+    mpc.set_sample_plane_search(SamplePlaneSearchParams(**settings))
+    return mpc
+
+
+def test_the_sample_plane_search_goes_into_the_acquisition_parameters_and_turns_af_per_stack_off():
+    mpc = _controller_with_sample_plane_search(max_um=90)
+    positions = ScanPositionInformation(scan_region_coords_mm=[], scan_region_names=[], scan_region_fov_coords_mm={})
+    mpc.timestamp_acquisition_started = time.time()  # run_acquisition sets it before it builds the parameters
+    mpc.set_reflection_af_flag(True)
+    mpc.set_z_stack_order("Z FIRST")
+    mpc.set_laser_af_per_stack(True)
+
+    params = mpc.build_params(positions)
+
+    assert params.sample_plane_search.max_um == 90
+    # laser AF before each later stack would start from the sample's plane, out of its reach of the glass
+    assert params.laser_af_per_stack is False
+
+    mpc.set_sample_plane_search(None)
+    params = mpc.build_params(positions)
+    assert params.sample_plane_search is None and params.laser_af_per_stack is True
+
+
+@pytest.mark.parametrize("search_channel", ["first", "not imaged"])
+def test_multi_point_with_sample_plane_search(tmp_path, search_channel):
+    """A whole simulated acquisition with the search on: its frames are read from the same camera as the
+    images, and must neither be saved nor counted, nor leave the camera unable to deliver the images."""
+    import csv
+    import os
+
+    import yaml
+
+    from control.core import sample_plane_search
+    from control.core.sample_plane_search import SamplePlaneSearchParams
+
+    control._def.MERGE_CHANNELS = False
+    scope = control.microscope.Microscope.build_from_global_config(True)
+    tt = TestAcquisitionTracker()
+    mpc = ts.get_test_multi_point_controller(microscope=scope, callbacks=tt.get_callbacks())
+    add_some_coordinates(mpc)
+    select_some_configs(mpc, scope.objective_store.current_objective)
+    names = [m.name for m in mpc.liveController.get_channels(scope.objective_store.current_objective)]
+    channel = "" if search_channel == "first" else names[2]  # the acquisition images the first two
+    params = SamplePlaneSearchParams(min_um=0, max_um=30, step_um=6, fine_step_um=2, channel=channel)
+    mpc.set_sample_plane_search(params)
+
+    mpc.run_acquisition()
+
+    assert tt.started_event.wait(5)
+    assert tt.finished_event.wait(60)
+    assert mpc.last_end_reason == "completed"
+    assert tt.image_count == mpc.get_acquisition_image_count()
+
+    experiment_path = os.path.join(mpc.base_path, mpc.experiment_ID)
+    with open(os.path.join(experiment_path, sample_plane_search.CSV_NAME), newline="") as f:
+        rows = list(csv.DictReader(f))
+    assert {r["channel"] for r in rows} == {channel or names[0]}  # the channel every search looked in
+    survey, rows = [r for r in rows if r["phase"] == "survey"], [r for r in rows if r["phase"] == "run"]
+    assert len(rows) == 11  # one per FOV: two single-FOV regions and a 3 x 3 grid
+    assert {r["region"] for r in rows} == {"region_1", "region_2", "region_grid"}
+    # the survey first, before any FOV is imaged; of two regions closer together than its spacing, one is visited
+    assert {r["region"] for r in survey} == {"region_1", "region_grid"}
+    assert max(float(r["time"]) for r in survey) <= min(float(r["time"]) for r in rows)
+    assert all(int(r["n_frames"]) >= len(params.grid_um()) for r in rows)
+    with open(os.path.join(experiment_path, "acquisition.yaml")) as f:
+        saved = yaml.safe_load(f)
+    assert saved["autofocus"]["sample_plane_search"] == params.as_dict()
+
+
+@pytest.mark.parametrize("z_stacking_config", ["FROM CENTER", "FROM BOTTOM"])
+def test_multi_point_z_stack_with_sample_plane_search(z_stacking_config):
+    """A z-stack at every FOV around the plane the search finds: every plane of every FOV is imaged, and the
+    Cells on gel page reads how the stack was placed from the acquisition's own record."""
+    import os
+
+    from control.core.sample_plane_search import SamplePlaneSearchParams
+    from control.web.workflows.gel import _Record
+
+    control._def.MERGE_CHANNELS = False
+    scope = control.microscope.Microscope.build_from_global_config(True)
+    tt = TestAcquisitionTracker()
+    mpc = ts.get_test_multi_point_controller(microscope=scope, callbacks=tt.get_callbacks())
+    add_some_coordinates(mpc)
+    select_some_configs(mpc, scope.objective_store.current_objective)
+    mpc.set_NZ(5)
+    mpc.set_deltaZ(2.0)
+    mpc.set_z_stacking_config(z_stacking_config)
+    mpc.set_sample_plane_search(SamplePlaneSearchParams(min_um=0, max_um=30, step_um=6, fine_step_um=2))
+    assert mpc.sample_plane_search_problem() is None
+
+    mpc.run_acquisition()
+
+    assert tt.started_event.wait(5)
+    assert tt.finished_event.wait(120)
+    assert mpc.last_end_reason == "completed"
+    assert tt.image_count == mpc.get_acquisition_image_count() == 11 * 5 * len(mpc.selected_configurations)
+
+    stack = _Record(os.path.join(mpc.base_path, mpc.experiment_ID)).stack()
+    low, high = (-4.0, 4.0) if z_stacking_config == "FROM CENTER" else (0.0, 8.0)
+    assert stack == {
+        "nz": 5, "dz_um": 2.0, "from": z_stacking_config.split()[1].lower(), "low_um": low, "high_um": high}  # fmt: skip
+
+
+def test_a_survey_only_acquisition_images_nothing_and_the_option_is_for_that_acquisition_alone():
+    import csv
+    import os
+
+    from control.core import sample_plane_search
+    from control.core.sample_plane_search import SamplePlaneSearchParams
+
+    control._def.MERGE_CHANNELS = False
+    scope = control.microscope.Microscope.build_from_global_config(True)
+    tt = TestAcquisitionTracker()
+    mpc = ts.get_test_multi_point_controller(microscope=scope, callbacks=tt.get_callbacks())
+    add_some_coordinates(mpc)
+    select_some_configs(mpc, scope.objective_store.current_objective)
+    mpc.set_sample_plane_search(SamplePlaneSearchParams(min_um=0, max_um=30))
+    mpc.set_sample_plane_run(survey_only=True)
+
+    mpc.run_acquisition()
+
+    assert tt.started_event.wait(5) and tt.finished_event.wait(60)
+    assert mpc.last_end_reason == "completed" and tt.image_count == 0
+    assert (mpc.sample_plane_survey_only, mpc.sample_plane_map_path) == (False, None)  # the next one is ordinary
+    with open(os.path.join(mpc.base_path, mpc.experiment_ID, sample_plane_search.CSV_NAME), newline="") as f:
+        rows = list(csv.DictReader(f))
+    assert rows and {r["phase"] for r in rows} == {"survey"}
+
+
+def test_a_map_to_start_from_that_is_not_there_refuses_the_start(tmp_path):
+    mpc = _controller_with_sample_plane_search()
+    mpc.set_sample_plane_run(map_path=str(tmp_path / "gone.csv"))
+    assert not mpc.run_acquisition()
+    assert mpc.sample_plane_map_path is None
+
+
+def test_a_sample_plane_search_that_cannot_run_is_refused_before_the_acquisition_starts():
+    mpc = _controller_with_sample_plane_search()
+    assert mpc._sample_plane_search_problem() is None
+    assert mpc.validate_acquisition_settings()
+
+    mpc.set_sample_plane_search(None)
+    assert mpc._sample_plane_search_problem() is None
+
+    mpc = _controller_with_sample_plane_search(step_um=0)
+    assert "step must be above 0" in mpc._sample_plane_search_problem()
+    assert not mpc.validate_acquisition_settings()
+
+    # the channel the sample is found in: any of the objective, imaged or not
+    names = [m.name for m in mpc.liveController.get_channels(mpc.objectiveStore.current_objective)]
+    mpc = _controller_with_sample_plane_search(channel=names[-1])
+    assert names[-1] not in [c.name for c in mpc.selected_configurations]
+    assert mpc._sample_plane_search_problem() is None
+    mpc = _controller_with_sample_plane_search(channel="No such channel")
+    assert "'No such channel', which is not a channel of the" in mpc._sample_plane_search_problem()
+    assert not mpc.validate_acquisition_settings()
+
+    # the top of the range must be within the z travel, from where z is
+    z_max_mm = mpc.stage.get_config().Z_AXIS.MAX_POSITION
+    room_um = (z_max_mm - mpc.stage.get_pos().z_mm) * 1000
+    mpc = _controller_with_sample_plane_search(max_um=room_um + 50)
+    assert "past the top of its travel" in mpc._sample_plane_search_problem()
+
+    mpc = _controller_with_sample_plane_search()
+    mpc.set_piezo_z_range_um((20.0, 26.0))
+    assert "Set Range" in mpc._sample_plane_search_problem()
+
+    mpc = _controller_with_sample_plane_search()
+    mpc.set_selected_configurations([])
+    assert "select a channel" in mpc._sample_plane_search_problem()
+
+
+def test_a_piezo_only_z_cannot_run_the_sample_plane_search(monkeypatch):
+    mpc = _controller_with_sample_plane_search()
+    monkeypatch.setattr(control._def, "IS_PIEZO_ONLY", True)
+    assert "piezo only" in mpc._sample_plane_search_problem()

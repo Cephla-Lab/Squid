@@ -161,4 +161,5 @@ jobs:
 ## See Also
 
 - [MCP Integration](mcp_integration.md) - Control via Claude Code / AI agents
+- [Web Workflows](web-workflows.md) - Pages in a browser that run one kind of workflow each
 - [Configuration System](configuration-system.md) - Setting up imaging channels and profiles

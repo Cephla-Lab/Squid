@@ -23,6 +23,8 @@ import squid.logging
 from control.core.config import ConfigRepository
 from control.core.core import TrackingController, LiveController
 from control.core.multi_point_controller import MultiPointController
+from control.core import sample_plane_search
+from control.core.sample_plane_search import SamplePlaneSearchParams
 from control.core.mosaic_utils import format_well_id
 from control.core.geometry_utils import calculate_well_coverage, default_scan_shape, get_effective_well_size
 from control.microcontroller import Microcontroller
@@ -1240,6 +1242,188 @@ class _LaserAfPerStackMixin:
         self.multipointController.set_laser_af_per_stack(self.laser_af_per_stack_to_start())
 
 
+class ToggleSwitch(QAbstractButton):
+    """An on/off switch with its label next to it: checked is on."""
+
+    _TRACK_W, _TRACK_H, _GAP = 34, 18, 8
+
+    def __init__(self, text: str = "", parent=None):
+        super().__init__(parent)
+        self.setCheckable(True)
+        self.setText(text)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+
+    def sizeHint(self):
+        metrics = self.fontMetrics()
+        return QSize(
+            self._TRACK_W + self._GAP + metrics.horizontalAdvance(self.text()) + 2,
+            max(self._TRACK_H, metrics.height()) + 4,
+        )
+
+    def minimumSizeHint(self):
+        return self.sizeHint()
+
+    def paintEvent(self, _event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        palette = self.palette()
+        top = (self.height() - self._TRACK_H) / 2
+        on = self.isChecked()
+        track = palette.color(QPalette.Highlight) if on else palette.color(QPalette.Mid)
+        if not self.isEnabled():
+            track.setAlphaF(0.4)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(track)
+        painter.drawRoundedRect(QRectF(0, top, self._TRACK_W, self._TRACK_H), self._TRACK_H / 2, self._TRACK_H / 2)
+        knob = self._TRACK_H - 4
+        painter.setBrush(QColor("white"))
+        painter.drawEllipse(QRectF(self._TRACK_W - knob - 2 if on else 2, top + 2, knob, knob))
+        painter.setPen(palette.color(QPalette.WindowText if self.isEnabled() else QPalette.Mid))
+        text_left = self._TRACK_W + self._GAP
+        painter.drawText(
+            QRect(text_left, 0, self.width() - text_left, self.height()), Qt.AlignVCenter | Qt.AlignLeft, self.text()
+        )
+        if self.hasFocus():
+            painter.setPen(QPen(palette.color(QPalette.Highlight), 1, Qt.DotLine))
+            painter.setBrush(Qt.NoBrush)
+            painter.drawRoundedRect(QRectF(0.5, 0.5, self.width() - 1, self.height() - 1), 3, 3)
+
+
+class _SamplePlaneSearchMixin:
+    """What an acquisition tab holds of the sample plane search (at every FOV, find the plane above the
+    reference plane where the sample is sharpest: cells on a gel), and the "Use Workflow" switch.
+
+    The search has no control in the tab. It is set on the Cells on gel page and started there
+    (docs/web-workflows.md): the tab keeps its settings, which the page shows and changes, and whether the
+    acquisition being started runs with it. That is so for one acquisition at a time: one the page starts, or
+    the next one after an acquisition file that has the search was loaded.
+
+    The "Use Workflow" switch hands this tab's acquisition over to the page: the tab still defines what is
+    imaged, with laser AF on and a z-stack From Center as the workflow needs them, and its start button reads
+    "Open Workflow" and opens the page, until the switch is off again. The page is not opened a second time
+    while one is open in a browser.
+
+    Host widgets have ``multipointController`` with ``set_sample_plane_search(params or None)``, add
+    ``self.switch_useWorkflow`` to their action buttons, connect their Start button to
+    ``_start_acquisition_clicked``, and call ``set_sample_plane_search_on(None)`` when an acquisition ends.
+    """
+
+    def _create_sample_plane_search_controls(self):
+        self._sample_plane_search_params = sample_plane_search.default_params()
+        self._sample_plane_search_on = False
+        self.switch_useWorkflow = ToggleSwitch("Use Workflow")
+        self.switch_useWorkflow.setVisible(False)  # until Squid has web workflows to use
+        self.switch_useWorkflow.toggled.connect(lambda on: self._use_workflow_toggled(on))
+        self._open_workflow_page: Optional[Callable[..., str]] = None
+        self._workflow_title = "workflow"
+
+    def set_workflow_opener(self, open_page: Callable[..., str], title: str, tooltip: str):
+        """Show the "Use Workflow" switch. open_page(again=False) opens the workflow's page in the browser and
+        says what happened: "opened", "open" (one is open already, and no other was opened: again=True opens
+        one all the same), or "failed" (the pages could not be started)."""
+        self._open_workflow_page, self._workflow_title = open_page, title
+        self.switch_useWorkflow.setToolTip(tooltip)
+        self.switch_useWorkflow.setVisible(True)
+
+    def workflow_in_use(self) -> bool:
+        """This tab's acquisition is handed over to the workflow's page, which starts it."""
+        return self.switch_useWorkflow.isChecked()
+
+    def _start_button_text(self) -> str:
+        """What the start button says while no acquisition runs: with the workflow in use, it opens the page."""
+        return "Open\n Workflow " if self.workflow_in_use() else "Start\n Acquisition "
+
+    def _use_workflow_toggled(self, on: bool):
+        if on and self._open_workflow_page is not None and self._open_workflow_page() == "failed":
+            self.switch_useWorkflow.setChecked(False)  # the pages could not be started: said by the opener
+            return
+        if not self.btn_startAcquisition.isChecked():  # checked: an acquisition runs, and the button stops it
+            self.btn_startAcquisition.setText(self._start_button_text())
+            self.set_sample_plane_search_on(None)  # who starts has changed: a loaded file's search is not carried over
+        if on:
+            self.set_up_for_workflow()
+
+    def set_up_for_workflow(self):
+        """What the workflow needs of this tab, where the tab can set it: laser AF on, a z-stack From Center."""
+        laser_af = getattr(self, "checkbox_withReflectionAutofocus", None)
+        controller = getattr(self.multipointController, "laserAutoFocusController", None)
+        # Without a reference laser AF cannot run: the page says to set one, rather than this turning it on.
+        has_reference = bool(getattr(getattr(controller, "laser_af_properties", None), "has_reference", False))
+        if laser_af is not None and laser_af.isEnabled() and has_reference and not laser_af.isChecked():
+            laser_af.setChecked(True)
+        z_mode = getattr(self, "combobox_z_mode", None)  # the wellplate tab's; the flexible tab has combobox_z_stack
+        if z_mode is not None:
+            if self.checkbox_z.isChecked() and z_mode.currentText() != "From Center":
+                z_mode.setCurrentText("From Center")
+        else:
+            centre = self.combobox_z_stack.findData("FROM CENTER")
+            if centre >= 0:
+                self.combobox_z_stack.setCurrentIndex(centre)
+
+    def _start_acquisition_clicked(self, pressed: bool):
+        """The start button pressed. With the workflow in use it opens the workflow's page, where the run is
+        started; when a page is open already, it asks before opening another."""
+        if pressed and self.workflow_in_use():
+            self.btn_startAcquisition.setChecked(False)
+            if self._open_workflow_page is not None and self._open_workflow_page() == "open":
+                again = QMessageBox.question(
+                    self,
+                    "Open Workflow",
+                    f"The {self._workflow_title} page is already open in the browser.\n\nOpen it again?",
+                    QMessageBox.Yes | QMessageBox.No,
+                    QMessageBox.No,
+                )
+                if again == QMessageBox.Yes:
+                    self._open_workflow_page(True)
+            return
+        self.toggle_acquisition(pressed)
+
+    def sample_plane_search_to_start(self) -> Optional[SamplePlaneSearchParams]:
+        return self._sample_plane_search_params if self._sample_plane_search_on else None
+
+    def _push_sample_plane_search(self):
+        self.multipointController.set_sample_plane_search(self.sample_plane_search_to_start())
+
+    def sample_plane_search_channels(self) -> List[str]:
+        """The channels the sample can be found in: every channel of the objective in use."""
+        controller = self.multipointController
+        try:
+            objective = controller.objectiveStore.current_objective
+            return [str(channel.name) for channel in controller.liveController.get_channels(objective)]
+        except Exception:
+            return []
+
+    def set_sample_plane_search_on(self, params: Optional[SamplePlaneSearchParams]):
+        """Run the acquisition that is started next with the search and these settings; None: without it, and
+        the settings stay as they are for the next time."""
+        if params is not None:
+            self._sample_plane_search_params = params
+            self._sample_plane_search_settings_changed()
+        self._sample_plane_search_on = params is not None
+        self._push_sample_plane_search()
+
+    def _load_sample_plane_search(self, params: Optional[SamplePlaneSearchParams]):
+        """A loaded acquisition file's setting: with the search, the next acquisition runs with it, as the file
+        says; without, not."""
+        self.set_sample_plane_search_on(params)
+        if params is not None:
+            self._log.info(
+                "The acquisition file has the sample plane search on: the next acquisition runs with it, "
+                f"in {params.channel or 'the first channel'}, {params.min_um:g} to {params.max_um:g} um above "
+                "the reference plane."
+            )
+
+    def set_sample_plane_search_settings(self, params: SamplePlaneSearchParams):
+        """Change the search's settings, as the page does; whether the search is on stays as it is."""
+        self._sample_plane_search_params = params
+        self._push_sample_plane_search()
+        self._sample_plane_search_settings_changed()
+
+    def _sample_plane_search_settings_changed(self):
+        """For a host that remembers its settings between sessions."""
+
+
 class _ApplyChannelOffsetMixin:
     """Mixin providing the laser-AF per-channel Z-offset checkbox + handlers.
 
@@ -1542,6 +1726,17 @@ class PreferencesDialog(QDialog):
             self._get_config_bool("GENERAL", "enable_flexible_multipoint", True)
         )
         layout.addRow("Enable Flexible Multipoint *:", self.flexible_multipoint_checkbox)
+
+        # Web workflows: the pages in the browser that each run one kind of acquisition (docs/web-workflows.md)
+        self.web_workflows_checkbox = QCheckBox()
+        self.web_workflows_checkbox.setChecked(
+            self._get_config_bool("GENERAL", "enable_web_workflows", control._def.ENABLE_WEB_WORKFLOWS)
+        )
+        self.web_workflows_checkbox.setToolTip(
+            "Squid's workflow pages, such as Cells on gel: the Use Workflow switch in the acquisition tabs and\n"
+            "Settings > Enable Web Workflows. Off, Squid has neither and serves no pages."
+        )
+        layout.addRow("Enable Web Workflows *:", self.web_workflows_checkbox)
 
         # Z-stack order dropdown (Channel First / Z First) next to Nz in the acquisition tabs. Applies live.
         self.z_stack_order_dropdown_checkbox = QCheckBox()
@@ -2512,6 +2707,9 @@ class PreferencesDialog(QDialog):
             "true" if self.flexible_multipoint_checkbox.isChecked() else "false",
         )
         self.config.set(
+            "GENERAL", "enable_web_workflows", "true" if self.web_workflows_checkbox.isChecked() else "false"
+        )
+        self.config.set(
             "GENERAL",
             "enable_z_stack_order_selection",
             "true" if self.z_stack_order_dropdown_checkbox.isChecked() else "false",
@@ -2907,6 +3105,12 @@ class PreferencesDialog(QDialog):
         if old_val != new_val:
             # The tab is made once, when the window is built.
             changes.append(("Enable Flexible Multipoint *", str(old_val), str(new_val), True))
+
+        old_val = self._get_config_bool("GENERAL", "enable_web_workflows", control._def.ENABLE_WEB_WORKFLOWS)
+        new_val = self.web_workflows_checkbox.isChecked()
+        if old_val != new_val:
+            # The switch, the menu items and the server are made once, when Squid starts.
+            changes.append(("Enable Web Workflows *", str(old_val), str(new_val), True))
 
         old_val = self._get_config_bool("GENERAL", "enable_z_stack_order_selection", False)
         new_val = self.z_stack_order_dropdown_checkbox.isChecked()
@@ -7549,7 +7753,9 @@ class WellSelectionWidget(QTableWidget):
         self.setStyleSheet(style)
 
 
-class FlexibleMultiPointWidget(AcquisitionYAMLDropMixin, _ApplyChannelOffsetMixin, _LaserAfPerStackMixin, QFrame):
+class FlexibleMultiPointWidget(
+    AcquisitionYAMLDropMixin, _ApplyChannelOffsetMixin, _LaserAfPerStackMixin, _SamplePlaneSearchMixin, QFrame
+):
 
     signal_acquisition_started = Signal(bool)  # true = started, false = finished
     signal_acquisition_channels = Signal(list)  # list channels
@@ -7756,6 +7962,7 @@ class FlexibleMultiPointWidget(AcquisitionYAMLDropMixin, _ApplyChannelOffsetMixi
 
         self._create_apply_channel_offset_checkbox()
         self._create_laser_af_per_stack_checkbox()
+        self._create_sample_plane_search_controls()
 
         self.checkbox_genAFMap = QCheckBox("Generate Focus Map")
         self.checkbox_genAFMap.setChecked(False)
@@ -7926,6 +8133,7 @@ class FlexibleMultiPointWidget(AcquisitionYAMLDropMixin, _ApplyChannelOffsetMixi
 
         button_layout = QVBoxLayout()
         button_layout.addWidget(self.btn_snap_images)
+        button_layout.addWidget(self.switch_useWorkflow, alignment=Qt.AlignHCenter)
         button_layout.addWidget(self.btn_startAcquisition)
 
         grid_acquisition = QHBoxLayout()
@@ -7995,7 +8203,7 @@ class FlexibleMultiPointWidget(AcquisitionYAMLDropMixin, _ApplyChannelOffsetMixi
         self.checkbox_usePiezo.toggled.connect(self.multipointController.set_use_piezo)
         self.checkbox_skipSaving.toggled.connect(self.multipointController.set_skip_saving)
         self.btn_setSavingDir.clicked.connect(self.set_saving_dir)
-        self.btn_startAcquisition.clicked.connect(self.toggle_acquisition)
+        self.btn_startAcquisition.clicked.connect(self._start_acquisition_clicked)
         self.multipointController.acquisition_finished.connect(self.acquisition_is_finished)
         self.list_configurations.itemSelectionChanged.connect(self.emit_selected_channels)
 
@@ -8221,6 +8429,7 @@ class FlexibleMultiPointWidget(AcquisitionYAMLDropMixin, _ApplyChannelOffsetMixi
         self.multipointController.set_af_flag(self.checkbox_withAutofocus.isChecked())
         self.multipointController.set_reflection_af_flag(self.checkbox_withReflectionAutofocus.isChecked())
         self.multipointController.set_laser_af_per_stack(self.laser_af_per_stack_to_start())
+        self.multipointController.set_sample_plane_search(self.sample_plane_search_to_start())
         self.multipointController.set_base_path(self.lineEdit_savingDir.text())
         self.multipointController.set_skip_saving(self.checkbox_skipSaving.isChecked())
         self.multipointController.set_widget_type("flexible")
@@ -8699,6 +8908,7 @@ class FlexibleMultiPointWidget(AcquisitionYAMLDropMixin, _ApplyChannelOffsetMixi
         if set_button_checked:
             self.btn_startAcquisition.setChecked(True)
         self.btn_startAcquisition.setText("Stop\n Acquisition ")
+        self.switch_useWorkflow.setEnabled(False)  # who starts the next run is not changed during this one
         # emit signals
         self.signal_acquisition_started.emit(True)
         self.signal_acquisition_shape.emit(nz, delta_z_um)
@@ -8736,7 +8946,9 @@ class FlexibleMultiPointWidget(AcquisitionYAMLDropMixin, _ApplyChannelOffsetMixi
 
         self.signal_acquisition_started.emit(False)
         self.btn_startAcquisition.setChecked(False)
-        self.btn_startAcquisition.setText("Start\n Acquisition ")
+        self.btn_startAcquisition.setText(self._start_button_text())
+        self.switch_useWorkflow.setEnabled(True)
+        self.set_sample_plane_search_on(None)  # it was for this acquisition
         self.setEnabled_all(True)
         self.is_current_acquisition_widget = False
 
@@ -8873,6 +9085,7 @@ class FlexibleMultiPointWidget(AcquisitionYAMLDropMixin, _ApplyChannelOffsetMixi
             self.checkbox_withAutofocus.setChecked(yaml_data.contrast_af)
             self.checkbox_withReflectionAutofocus.setChecked(yaml_data.laser_af)
             self.checkbox_laserAfPerStack.setChecked(yaml_data.laser_af_per_stack)
+            self._load_sample_plane_search(yaml_data.sample_plane_search)
 
             # Load positions if present
             if yaml_data.flexible_positions:
@@ -8963,7 +9176,12 @@ def _warn_if_coordinates_stale(widget, stamp):
 
 
 class WellplateMultiPointWidget(
-    AcquisitionYAMLDropMixin, _ApplyChannelOffsetMixin, _LaserAfPerStackMixin, _ZRangeMixin, QFrame
+    AcquisitionYAMLDropMixin,
+    _ApplyChannelOffsetMixin,
+    _LaserAfPerStackMixin,
+    _SamplePlaneSearchMixin,
+    _ZRangeMixin,
+    QFrame,
 ):
 
     signal_acquisition_started = Signal(bool)
@@ -9204,6 +9422,7 @@ class WellplateMultiPointWidget(
 
         self._create_apply_channel_offset_checkbox()
         self._create_laser_af_per_stack_checkbox()
+        self._create_sample_plane_search_controls()
 
         self.checkbox_usePiezo = QCheckBox("Piezo Z-Stack")
         self.checkbox_usePiezo.setChecked(MULTIPOINT_USE_PIEZO_FOR_ZSTACKS)
@@ -9455,6 +9674,7 @@ class WellplateMultiPointWidget(
 
         button_layout = QVBoxLayout()
         button_layout.addWidget(self.btn_snap_images)
+        button_layout.addWidget(self.switch_useWorkflow, alignment=Qt.AlignHCenter)
         button_layout.addWidget(self.btn_startAcquisition)
 
         bottom_right = QHBoxLayout()
@@ -9505,7 +9725,7 @@ class WellplateMultiPointWidget(
 
         # Connections
         self.btn_setSavingDir.clicked.connect(self.set_saving_dir)
-        self.btn_startAcquisition.clicked.connect(self.toggle_acquisition)
+        self.btn_startAcquisition.clicked.connect(self._start_acquisition_clicked)
         self.entry_deltaZ.valueChanged.connect(self.set_deltaZ)
         self.entry_NZ.valueChanged.connect(self.multipointController.set_NZ)
         self.entry_dt.valueChanged.connect(self.multipointController.set_deltat)
@@ -9574,6 +9794,20 @@ class WellplateMultiPointWidget(
         self.checkbox_laserAfPerStack.toggled.connect(self.save_multipoint_widget_config_to_cache)
         self._update_apply_channel_offset_enable_state(self.checkbox_withReflectionAutofocus.isChecked())
 
+    def _sample_plane_search_settings_changed(self):
+        self.save_multipoint_widget_config_to_cache()
+
+    def _restore_sample_plane_search(self, settings: dict):
+        """The search's settings as they were when Squid closed; settings that no longer hold are dropped. The
+        search itself is off: it is on for the acquisitions the page starts."""
+        saved = settings.get("sample_plane_search_settings")
+        if saved is not None:
+            try:
+                self._sample_plane_search_params = SamplePlaneSearchParams.from_dict(saved)
+            except ValueError as e:
+                self._log.warning(f"Ignoring the saved sample plane search settings: {e}")
+        self._push_sample_plane_search()
+
     def enable_manual_ROI(self):
         self._mosaic_layers_initialized = True
         self._apply_manual_ROI_state()
@@ -9621,6 +9855,7 @@ class WellplateMultiPointWidget(
                 "contrast_af": self.checkbox_withAutofocus.isChecked(),
                 "laser_af": self.checkbox_withReflectionAutofocus.isChecked(),
                 "laser_af_per_stack": self.checkbox_laserAfPerStack.isChecked(),
+                "sample_plane_search_settings": self._sample_plane_search_params.as_dict(),
             }
 
             with open("cache/multipoint_widget_config.yaml", "w") as f:
@@ -9695,6 +9930,7 @@ class WellplateMultiPointWidget(
             self.checkbox_withAutofocus.setChecked(settings.get("contrast_af", False))
             self.checkbox_withReflectionAutofocus.setChecked(settings.get("laser_af", False))
             self.checkbox_laserAfPerStack.setChecked(settings.get("laser_af_per_stack", False))
+            self._restore_sample_plane_search(settings)
 
             # Unblock signals
             self.checkbox_xy.blockSignals(False)
@@ -10267,6 +10503,8 @@ class WellplateMultiPointWidget(
         # Disable and uncheck reflection autofocus checkbox if Z-range is visible
         if is_visible:
             self.checkbox_withReflectionAutofocus.setChecked(False)
+            # Nor the sample plane search: the range is absolute z, the search puts each FOV at its own height.
+            self.set_sample_plane_search_on(None)
         self.checkbox_withReflectionAutofocus.setEnabled(not is_visible)
         # Enable/disable NZ entry based on the inverse of is_visible
         self.entry_NZ.setEnabled(not is_visible)
@@ -10610,6 +10848,7 @@ class WellplateMultiPointWidget(
         self.multipointController.set_af_flag(self.checkbox_withAutofocus.isChecked())
         self.multipointController.set_reflection_af_flag(self.checkbox_withReflectionAutofocus.isChecked())
         self.multipointController.set_laser_af_per_stack(self.laser_af_per_stack_to_start())
+        self.multipointController.set_sample_plane_search(self.sample_plane_search_to_start())
         self.multipointController.set_base_path(self.lineEdit_savingDir.text())
         self.multipointController.set_skip_saving(self.checkbox_skipSaving.isChecked())
         self.multipointController.set_widget_type("wellplate")
@@ -10696,6 +10935,7 @@ class WellplateMultiPointWidget(
         if set_button_checked:
             self.btn_startAcquisition.setChecked(True)
         self.btn_startAcquisition.setText("Stop\n Acquisition ")
+        self.switch_useWorkflow.setEnabled(False)  # who starts the next run is not changed during this one
         # Emit signals to notify other components
         self.signal_acquisition_started.emit(True)
         self.signal_acquisition_shape.emit(nz, delta_z_um)
@@ -10731,7 +10971,9 @@ class WellplateMultiPointWidget(
         self.signal_acquisition_started.emit(False)
         self.is_current_acquisition_widget = False
         self.btn_startAcquisition.setChecked(False)
-        self.btn_startAcquisition.setText("Start\n Acquisition ")
+        self.btn_startAcquisition.setText(self._start_button_text())
+        self.switch_useWorkflow.setEnabled(True)
+        self.set_sample_plane_search_on(None)  # it was for this acquisition
         if self.focusMapWidget is not None and self.focusMapWidget.focus_points:
             self.focusMapWidget.disable_updating_focus_points_on_signal()
         self.reset_coordinates()
@@ -11045,6 +11287,7 @@ class WellplateMultiPointWidget(
             self.checkbox_withAutofocus.setChecked(yaml_data.contrast_af)
             self.checkbox_withReflectionAutofocus.setChecked(yaml_data.laser_af)
             self.checkbox_laserAfPerStack.setChecked(yaml_data.laser_af_per_stack)
+            self._load_sample_plane_search(yaml_data.sample_plane_search)
 
             # XY mode - set to Select Wells for wellplate YAML
             if yaml_data.xy_mode in ["Current Position", "Select Wells", "Manual", "Load Coordinates"]:

@@ -917,6 +917,40 @@ class MicroscopeControlServer:
         return result
 
     @schema_method
+    def _cmd_get_sample_plane_search_status(
+        self,
+        last_fovs: int = Field(0, description="Also return the rows of this many of the latest FOVs (0: none)"),
+    ) -> Dict[str, Any]:
+        """How the sample plane search (cells on a gel) of the running or the latest
+        acquisition is going: how many FOVs were surveyed and imaged, how many had their cells found, the search
+        frames and time per FOV, and its issues, each with a level ("problem": images are affected; "warning"),
+        a message that says what to do, and the number of FOVs. For watching a run: poll it, and stop the
+        acquisition (abort_acquisition) or tell the person when a problem shows. Thumbnails of what each FOV
+        focused on are in the sample_plane_search folder of the acquisition's folder."""
+        import os
+
+        from control.core import sample_plane_search
+
+        if not self.multipoint_controller:
+            raise RuntimeError("MultiPointController not available")
+        controller = self.multipoint_controller
+        result: Dict[str, Any] = {"in_progress": bool(controller.acquisition_in_progress()), "folder": None}
+        if not (controller.base_path and controller.experiment_ID):
+            return result
+        folder = os.path.join(controller.base_path, controller.experiment_ID)
+        path = os.path.join(folder, sample_plane_search.CSV_NAME)
+        if not os.path.isfile(path):
+            return result  # no acquisition yet, or one without the search
+        rows = sample_plane_search.read_rows(path)
+        result["folder"] = folder
+        result.update(sample_plane_search.health(rows, controller.sample_plane_search))
+        if last_fovs > 0:
+            keep = ("phase", "time_point", "region", "fov", "x_mm", "y_mm", "outcome", "height_um", "predicted_um",
+                    "method", "n_frames", "search_time_s", "reference_ok", "thumbnail")  # fmt: skip
+            result["last_fovs"] = [{name: row.get(name) for name in keep} for row in rows[-int(last_fovs) :]]
+        return result
+
+    @schema_method
     def _cmd_abort_acquisition(self) -> Dict[str, Any]:
         """Abort the current running acquisition."""
         if not self.multipoint_controller:

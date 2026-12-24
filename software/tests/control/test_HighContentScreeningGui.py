@@ -1646,3 +1646,342 @@ def test_performance_mode_keeps_mosaic_fed_and_shows_it_at_completion(qtbot, mon
     win.toggleAcquisitionStart(False)
     assert win.imageDisplayTabs.isTabEnabled(mosaic_idx)
     assert win.imageDisplayTabs.currentWidget() is mosaic
+
+
+# ----------------------------------------------------------------------------- web workflows
+
+
+def _error_of(function):
+    """The exception function() raises, or None."""
+    try:
+        function()
+    except Exception as e:
+        return e
+    return None
+
+
+def test_the_cells_on_gel_page_starts_a_survey_through_the_acquisition_tab(qtbot, confirm_exit_yes, tmp_path):
+    """The web workflow against the real window: its setup is read and its start is made on the GUI thread, by the
+    acquisition tab, from a thread of the web server."""
+    import csv
+    import os
+
+    from control.core import sample_plane_search
+    from control.core.sample_plane_search import SamplePlaneSearchParams
+    from control.web.server import WorkflowError
+    from control.web.squid_host import GuiCalls, SquidGelHost
+    from control.web.workflows.gel import GelWorkflow
+
+    gui = _gui(qtbot)
+    tab = gui.wellplateMultiPointWidget
+    gui.recordTabWidget.setCurrentWidget(tab)
+    mpc = gui.multipointController
+    host = SquidGelHost(gui, mpc, gui.scanCoordinates, gui.microscope.objective_store, GuiCalls())
+    workflow = GelWorkflow(host, SamplePlaneSearchParams(min_um=0, max_um=30, survey_spacing_mm=5.0))
+
+    def from_a_server_thread(call):
+        """Run call() off the GUI thread, as a request does, while this thread keeps the window alive."""
+        out = {}
+
+        def target():
+            try:
+                out["value"] = call()
+            except Exception as e:
+                out["error"] = e
+
+        thread = threading.Thread(target=target)
+        thread.start()
+        qtbot.waitUntil(lambda: not thread.is_alive(), timeout=30000)
+        if "error" in out:
+            raise out["error"]
+        return out["value"]
+
+    # nothing chosen yet: the page says what is missing, in the words of Squid's tab, and does not start
+    for item in tab.list_configurations.selectedItems():
+        item.setSelected(False)
+    tab.base_path_is_set = False
+    setup = from_a_server_thread(host.setup)
+    assert setup["tab"] == "Wellplate Multipoint" and setup["channels"] == []
+    assert any("channels" in p for p in setup["problems"]) and any("folder to save" in p for p in setup["problems"])
+    with pytest.raises(WorkflowError):
+        from_a_server_thread(lambda: workflow.start("survey"))
+    assert not mpc.acquisition_in_progress()
+
+    tab.list_configurations.item(0).setSelected(True)
+    tab.lineEdit_savingDir.setText(str(tmp_path))
+    tab.base_path_is_set = True
+    tab.checkbox_withReflectionAutofocus.setChecked(False)
+    tab.checkbox_xy.setChecked(True)  # before the region: checking it lays the tab's own wells out
+    stage = gui.stage.get_config()
+    gui.scanCoordinates.clear_regions()
+    gui.scanCoordinates.add_flexible_region(
+        "gel", stage.X_AXIS.MAX_POSITION / 2, stage.Y_AXIS.MAX_POSITION / 2, stage.Z_AXIS.MAX_POSITION / 2, 3, 3, 10
+    )
+    assert len(gui.scanCoordinates.region_fov_coordinates["gel"]) == 9
+    # The handoff: the tab's acquisition is the page's to start once Use Workflow is on in the tab, which also
+    # sets the z-stack as the workflow needs it. Until then the page starts nothing.
+    tab.checkbox_z.setChecked(True)
+    tab.entry_NZ.setValue(3)
+    tab.combobox_z_mode.setCurrentText("From Bottom")
+    setup = from_a_server_thread(host.setup)
+    assert not setup["handed_over"] and any("Turn on Use Workflow" in p for p in setup["problems"])
+    assert any("Choose From Center" in p for p in setup["problems"])
+    with pytest.raises(WorkflowError, match="Use Workflow"):
+        from_a_server_thread(lambda: workflow.start("survey"))
+    tab.switch_useWorkflow.setChecked(True)
+    assert tab.combobox_z_mode.currentText() == "From Center"
+    setup = from_a_server_thread(host.setup)
+    assert setup["handed_over"] and setup["problems"] == [] and len(setup["channels"]) == 1
+    assert setup["stack"]["from"] == "center" and any("Simulation" in n for n in setup["notes"])
+    assert from_a_server_thread(lambda: workflow.state())["plan"]["n_fovs"] == 9
+
+    # On a microscope the workflow needs laser AF: off, or on without a reference, it does not start.
+    mpc.microscope._simulated = False
+    try:
+        assert any("Turn Laser AF on" in p for p in from_a_server_thread(host.setup)["problems"])
+        tab.checkbox_withReflectionAutofocus.setChecked(True)
+        assert any("has no reference" in p for p in from_a_server_thread(host.setup)["problems"])
+        tab.checkbox_withReflectionAutofocus.setChecked(False)
+    finally:
+        mpc.microscope._simulated = True
+    tab.combobox_z_mode.setCurrentText("From Bottom")
+    assert any("Choose From Center" in p for p in from_a_server_thread(host.setup)["problems"])
+    tab.combobox_z_mode.setCurrentText("From Center")
+
+    # With the workflow in use, the tab's start button opens the workflow's page, and starts nothing.
+    assert tab.btn_startAcquisition.text().split() == ["Open", "Workflow"]
+    opened = []
+    tab._open_workflow_page = lambda again=False: opened.append(again) or "opened"
+    tab.btn_startAcquisition.click()
+    assert opened == [False]
+    assert not mpc.acquisition_in_progress() and not tab.btn_startAcquisition.isChecked()
+
+    # the search's settings are the tab's: the page shows them, and one changed on the page is changed there
+    settings_before = tab._sample_plane_search_params
+    assert from_a_server_thread(lambda: workflow.state())["params"]["max_um"] == tab._sample_plane_search_params.max_um
+    from_a_server_thread(lambda: workflow.set_params({"max_um": 30, "min_um": 0}))
+    assert (tab._sample_plane_search_params.min_um, tab._sample_plane_search_params.max_um) == (0, 30)
+    assert tab.sample_plane_search_to_start() is None  # the search is turned on by starting, not by a setting
+    assert not hasattr(tab, "checkbox_samplePlaneSearch")  # and the tab has no control of its own for it
+
+    # the channel the cells are found in is chosen on the page, from the objective's: here one that is not imaged
+    objective = gui.microscope.objective_store.current_objective
+    assert setup["channels_available"] == [c.name for c in gui.liveController.get_channels(objective)]
+    search_channel = next(name for name in setup["channels_available"] if name not in setup["channels"])
+    from_a_server_thread(lambda: workflow.set_params({"channel": search_channel}))
+    assert tab._sample_plane_search_params.channel == search_channel
+    assert from_a_server_thread(host.setup)["problems"] == []
+
+    started = from_a_server_thread(lambda: workflow.start("survey"))
+    assert started["started"] == "survey" and os.path.isdir(started["folder"])
+    assert tab.sample_plane_search_to_start() is not None and tab.btn_startAcquisition.isChecked()
+    qtbot.waitUntil(lambda: not mpc.acquisition_in_progress(), timeout=60000)
+    qtbot.waitUntil(lambda: not tab.btn_startAcquisition.isChecked(), timeout=10000)
+
+    assert mpc.last_end_reason == "completed" and mpc.last_image_count == 0  # a survey images nothing
+    # the search was on for the run the page started, and is off again: Start Acquisition in Squid runs without it
+    qtbot.waitUntil(lambda: tab.sample_plane_search_to_start() is None, timeout=10000)
+    assert mpc.sample_plane_search is None
+    with open(os.path.join(started["folder"], sample_plane_search.CSV_NAME), newline="") as f:
+        rows = list(csv.DictReader(f))
+    assert rows and {r["phase"] for r in rows} == {"survey"} and {r["region"] for r in rows} == {"gel"}
+    assert {r["channel"] for r in rows} == {search_channel}
+    state = from_a_server_thread(lambda: workflow.state())
+    assert state["acquisition"]["last_finished"] == "survey" and state["shown"]["n_rows"] == len(rows)
+    assert {r["ch"] for r in state["rows"]} == {search_channel}
+
+    # After the survey a FOV that was not visited can be looked at from the page: the stage goes there, one frame
+    # is taken in the channel the cells are found in at the height asked for, and z is back where it was.
+    the_stage = mpc.microscope.stage
+    x_mm, y_mm = float(rows[0]["x_mm"]) + 0.5, float(rows[0]["y_mm"]) + 0.5
+    z_before = the_stage.get_pos().z_mm
+    frame = from_a_server_thread(lambda: host.look(x_mm, y_mm, 12.0, search_channel))
+    assert frame is not None and frame.ndim >= 2 and frame.size > 0
+    pos = the_stage.get_pos()
+    assert abs(pos.x_mm - x_mm) < 0.01 and abs(pos.y_mm - y_mm) < 0.01 and abs(pos.z_mm - z_before) < 0.001
+    assert mpc.microscope.stage_motion.holder is None  # the stage is given back
+    # not while anything else has the stage, and not in a channel the objective does not have
+    hold = mpc.microscope.stage_motion.take("a test holds the stage")
+    refused = from_a_server_thread(lambda: _error_of(lambda: host.look(x_mm, y_mm, 12.0, search_channel)))
+    hold.release()
+    assert "The stage is in use: a test holds the stage" in str(refused)
+    assert "not a channel" in str(from_a_server_thread(lambda: _error_of(lambda: host.look(x_mm, y_mm, 12.0, "No"))))
+    # through the page, when the survey found cells: at the height its map gives at that FOV
+    heights = from_a_server_thread(lambda: workflow.surface())["regions"].get("gel")
+    if heights:  # the survey found cells, and its region is still the one to image
+        unvisited = next(i for i, h in enumerate(heights) if h is not None and i not in {int(r["fov"]) for r in rows})
+        taken = from_a_server_thread(lambda: workflow.look("gel", unvisited))
+        assert taken["h"] == heights[unvisited] and taken["ch"] == search_channel
+        assert from_a_server_thread(lambda: workflow.get("look", {"region": "gel", "fov": str(unvisited)})).body
+
+    # a channel this objective does not have is said on the page before anything is started
+    from_a_server_thread(lambda: workflow.set_params({"channel": "No such channel"}))
+    assert any("'No such channel'" in p for p in from_a_server_thread(host.setup)["problems"])
+    # after the run the button opens the page again, and the switch can be turned off: the tab starts its own
+    assert tab.btn_startAcquisition.text().split() == ["Open", "Workflow"] and tab.switch_useWorkflow.isEnabled()
+    tab.switch_useWorkflow.setChecked(False)
+    assert tab.btn_startAcquisition.text().split() == ["Start", "Acquisition"]
+    tab._open_workflow_page = None
+    # the tab remembers its settings for the next start of Squid: as they were
+    tab.set_sample_plane_search_settings(settings_before)
+
+
+def test_the_settings_menu_turns_the_web_workflows_on_and_off(qtbot, confirm_exit_yes, monkeypatch):
+    import urllib.request
+    import webbrowser
+
+    from qtpy.QtWidgets import QApplication, QMenuBar
+
+    from control.web.squid_host import install_web_workflows
+
+    gui = _gui(qtbot)
+    menu_bar = QMenuBar(gui)
+    menu_bar.addMenu("Settings")
+    opened = []
+    monkeypatch.setattr(webbrowser, "open", opened.append)
+    monkeypatch.setattr(control._def, "WEB_SERVER_PORT", 0)  # any free port
+
+    server = install_web_workflows(QApplication.instance(), gui, gui.microscope, menu_bar, start=False)
+    try:
+        actions = {a.text(): a for a in menu_bar.actions()[0].menu().actions() if a.text()}
+        toggle, open_page = actions["Enable Web Workflows"], actions["Open Web Workflows in Browser"]
+        assert not server.is_running() and not toggle.isChecked() and not open_page.isEnabled()
+
+        toggle.setChecked(True)
+        assert server.is_running() and server.local_only and open_page.isEnabled() and opened == [server.url]
+        with urllib.request.urlopen(server.url + "w/gel/", timeout=5) as response:
+            assert b"Cells on gel" in response.read()
+
+        toggle.setChecked(False)
+        assert not server.is_running() and not open_page.isEnabled()
+
+        # The "Use Workflow" switch in both acquisition tabs: it hands the tab's acquisition over to the Cells
+        # on gel page and opens it, with the pages turned on when they are off.
+        opened.clear()
+        for tab in (gui.wellplateMultiPointWidget, gui.flexibleMultiPointWidget):
+            assert not tab.switch_useWorkflow.isHidden() and "Cells on gel" in tab.switch_useWorkflow.toolTip()
+            assert not tab.workflow_in_use()
+            # The search is the page's: the tab has no control of its own for it, and it is off.
+            assert not hasattr(tab, "checkbox_samplePlaneSearch") and tab.sample_plane_search_to_start() is None
+            assert tab.switch_useWorkflow.isEnabled()
+        gui.wellplateMultiPointWidget.switch_useWorkflow.click()
+        assert gui.wellplateMultiPointWidget.workflow_in_use()
+        assert server.is_running() and toggle.isChecked() and open_page.isEnabled()
+        gui.flexibleMultiPointWidget.switch_useWorkflow.click()
+        assert opened == [server.url + "w/gel/"] * 2
+        flexible = gui.flexibleMultiPointWidget
+        assert flexible.workflow_in_use() and flexible.combobox_z_stack.currentData() == "FROM CENTER"
+        for tab in (gui.wellplateMultiPointWidget, gui.flexibleMultiPointWidget):
+            tab.switch_useWorkflow.click()
+            assert not tab.workflow_in_use()
+        assert server.is_running() and len(opened) == 2  # turning the switch off leaves the pages as they are
+
+        # No second page while one is open in a browser: the switch opens none, and the start button, which
+        # reads Open Workflow while the switch is on, asks first.
+        tab = gui.wellplateMultiPointWidget
+        server.page_seen("gel", "a-page")
+        tab.switch_useWorkflow.click()
+        assert tab.workflow_in_use() and len(opened) == 2
+        assert tab.btn_startAcquisition.text().split() == ["Open", "Workflow"]
+        answers, asked = [QMessageBox.No, QMessageBox.Yes], []
+        exit_question = QMessageBox.question  # the fixture's, which answers the question on closing the window
+        monkeypatch.setattr(QMessageBox, "question", lambda *args: asked.append(args[2]) or answers.pop(0))
+        tab.btn_startAcquisition.click()
+        assert len(asked) == 1 and "already open" in asked[0] and len(opened) == 2
+        tab.btn_startAcquisition.click()
+        assert len(asked) == 2 and opened[2:] == [server.url + "w/gel/"]
+        server.page_closed("gel", "a-page")  # closed: the button opens it without asking
+        tab.btn_startAcquisition.click()
+        assert len(asked) == 2 and len(opened) == 4
+        assert not tab.btn_startAcquisition.isChecked() and not gui.multipointController.acquisition_in_progress()
+        tab.switch_useWorkflow.click()
+        assert tab.btn_startAcquisition.text().split() == ["Start", "Acquisition"]
+        monkeypatch.setattr(QMessageBox, "question", exit_question)
+        with urllib.request.urlopen(opened[0], timeout=5) as response:
+            assert b"Cells on gel" in response.read()
+    finally:
+        server.stop()
+
+
+def test_a_call_the_window_did_not_get_to_in_time_never_runs(qtbot):
+    """A start that timed out behind a dialog must not happen when the dialog is closed."""
+    from control.web.server import WorkflowError
+    from control.web.squid_host import GuiCalls
+
+    calls = GuiCalls()
+    ran, out = [], {}
+
+    def ask(timeout_s):
+        try:
+            out["value"] = calls.run(lambda: ran.append(1) or "answer", timeout_s=timeout_s)
+        except WorkflowError as e:
+            out["error"] = e
+
+    thread = threading.Thread(target=ask, args=(0.2,))
+    thread.start()
+    thread.join()  # this thread, the window's, was busy all that time
+    assert out["error"].status == 503
+    qtbot.wait(100)  # the window's thread is free again: the withdrawn call is dropped
+    assert ran == []
+
+    out.clear()
+    thread = threading.Thread(target=ask, args=(10,))
+    thread.start()
+    qtbot.waitUntil(lambda: not thread.is_alive(), timeout=5000)
+    assert out == {"value": "answer"} and ran == [1]
+    assert calls.run(lambda: "direct") == "direct"  # on the window's own thread: run in place
+
+
+@pytest.mark.parametrize(
+    "plate_format, first", [("6 well plate", (0, 0)), ("96 well plate", (2, 3)), ("384 well plate", (4, 6))]
+)
+def test_the_cells_on_gel_map_draws_the_plate_where_squid_images_its_wells(
+    qtbot, confirm_exit_yes, plate_format, first
+):
+    """Any plate: the wells the page draws are the wells Squid goes to, by name and by place."""
+    from qtpy.QtWidgets import QTableWidgetSelectionRange
+
+    from control.core import sample_plane_search
+    from control.web.squid_host import GuiCalls, SquidGelHost
+    from control.web.workflows.gel import GelWorkflow
+
+    gui = _gui(qtbot)
+    tab = gui.wellplateMultiPointWidget
+    gui.recordTabWidget.setCurrentWidget(tab)
+    # The stage's first position has to have reached the navigation view before it can redraw for another plate.
+    qtbot.waitUntil(lambda: gui.navigationViewer.x_mm is not None, timeout=10000)
+    # The plate is chosen as a user does, whichever one this computer's Squid was left on: the table the wells
+    # are selected in follows the choice.
+    formats = gui.wellplateFormatWidget.comboBox
+    loaded = formats.currentData()
+    formats.setCurrentIndex(formats.findData(plate_format))
+    assert gui.scanCoordinates.format == plate_format
+    tab.checkbox_xy.setChecked(True)
+    tab.combobox_xy_mode.setCurrentText("Select Wells")
+    row, col = first
+    gui.wellSelectionWidget.clearSelection()
+    gui.wellSelectionWidget.setRangeSelected(QTableWidgetSelectionRange(row, col, row + 1, col + 1), True)
+    qtbot.waitUntil(lambda: len(gui.scanCoordinates.region_fov_coordinates) == 4, timeout=5000)
+
+    host = SquidGelHost(gui, gui.multipointController, gui.scanCoordinates, gui.microscope.objective_store, GuiCalls())
+    workflow = GelWorkflow(host)
+    plan = workflow.plan()
+    plate, fov_mm = plan["plate"], plan["fov_mm"]
+
+    settings = control._def.get_wellplate_settings(plate_format)
+    assert (plate["rows"], plate["cols"]) == (settings["rows"], settings["cols"])
+    assert len(plate["wells"]) == settings["rows"] * settings["cols"] and fov_mm > 0
+    assert len(plan["regions"]) == 4 and set(plan["regions"]) <= set(plate["wells"])
+    for name, fovs in plan["regions"].items():
+        assert plate["wells"][name] == pytest.approx(gui.scanCoordinates.region_centers[name][:2]), name
+        assert (
+            max(np.hypot(*(np.array(fov) - plate["wells"][name])) for fov in fovs) <= plate["well_size_mm"] / 2 + fov_mm
+        )
+    # the survey looks into the plate's wells too, at one FOV or more
+    survey = plan["survey"]
+    assert survey and set(survey) <= set(plan["regions"])
+    assert survey == sample_plane_search.survey_plan(plan["regions"], 5.0, 9)
+    assert max(map(len, survey.values())) <= 9  # the limit of the survey FOVs in a well
+    # a FOV or more in every well selected, but for wells closer together than the survey's spacing (384 wells)
+    assert len(survey) == (2 if plate_format == "384 well plate" else 4)
+    formats.setCurrentIndex(formats.findData(loaded))  # the window remembers its plate for the next start
