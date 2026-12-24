@@ -14,7 +14,7 @@ from dataclasses import dataclass, fields, replace
 from pathlib import Path
 from typing import Optional
 
-from qtpy.QtCore import QObject, Qt
+from qtpy.QtCore import QEvent, QObject, Qt
 from qtpy.QtGui import QBrush, QColor, QFont, QFontDatabase, QPalette
 from qtpy.QtWidgets import QApplication, QWidget
 
@@ -702,6 +702,28 @@ def _install_dock_theme(tokens: Optional[Tokens]) -> None:
                 pass
 
 
+# Check boxes and radio buttons, whose Fusion indicator is filled with the palette's Base colour.
+_INDICATOR_CLASSES = ("QCheckBox", "QRadioButton")
+# Styles the platform's per-class indicator palettes are made for; under any other style they are reset.
+_NATIVE_WINDOWS_STYLES = ("windows11", "windowsvista")
+
+
+def _match_indicator_palettes(app: QApplication) -> None:
+    """Give check boxes and radio buttons the application palette when the platform hands them their own.
+
+    In Windows dark mode Qt 6's Windows platform theme gives QCheckBox and QRadioButton a class palette whose Base
+    is the accent colour, for the windows11 style that fills a checked box with it. Fusion fills every indicator
+    with Base, so under Fusion each box is a solid accent square whether it is checked or not. Light mode, macOS and
+    Linux give no such palette and are left untouched.
+    """
+    if app.style() is None or app.style().name().lower() in _NATIVE_WINDOWS_STYLES:
+        return
+    palette = app.palette()
+    for cls in _INDICATOR_CLASSES:
+        if QApplication.palette(cls) != palette:
+            app.setPalette(palette, cls)
+
+
 class ThemeManager(QObject):
     """Applies Dark or Classic to the application. The GUI picks one at startup; a change needs a restart."""
 
@@ -712,6 +734,16 @@ class ThemeManager(QObject):
         self._default_palette = QPalette(app.palette())
         self._current = "classic"
         self._skinned_applied = False
+        # The platform reloads its per-class palettes when the OS colour scheme changes; redo the indicator fix then,
+        # and restyle the Classic widgets whose colours depend on the palette.
+        app.installEventFilter(self)
+
+    def eventFilter(self, obj, event) -> bool:
+        if obj is self._app and event.type() == QEvent.ApplicationPaletteChange:
+            _match_indicator_palettes(self._app)
+            if self._current == "classic":
+                _restyle_palette_roles()
+        return False
 
     @property
     def current(self) -> str:
@@ -765,6 +797,7 @@ class ThemeManager(QObject):
             app.setFont(font)
             app.setStyleSheet(sheet)
             _install_dock_theme(tokens)
+        _match_indicator_palettes(app)
         self._current = theme
 
 
@@ -819,14 +852,38 @@ def save_theme_choice(ini_path: Optional[str], choice: str) -> bool:
 # Roles: one name per meaning, rendered as today's literal in Classic and as a stylesheet rule otherwise
 # ---------------------------------------------------------------------------
 
-_LAVENDER = "background-color: #C2C2FF"
+# Text on Classic's light fills is pinned dark. Classic has no palette of its own, so on a dark OS colour scheme
+# (Windows dark mode, which Qt 6 hands to Fusion; likewise a dark macOS or Linux desktop theme) the palette's text
+# is white and a fill that only sets the background leaves white text on lavender or peach. Disabled text stays
+# about 4:1 on every fill below, readable and still plainly lighter than the enabled black.
+_FILL_TEXT = "#000000"
+_FILL_TEXT_DISABLED = "#5c5c5c"
+
+
+def _light_fill(background: str, extra: str = "") -> str:
+    """A widget stylesheet filling the widget with ``background`` and keeping its text dark in every state."""
+    return (
+        f"* {{ background-color: {background}; color: {_FILL_TEXT};{extra} }} "
+        f"*:disabled {{ color: {_FILL_TEXT_DISABLED}; }}"
+    )
+
+
+_LAVENDER = _light_fill("#C2C2FF")
+
+# Classic status text sits on the palette's window colour, which is light (#f0f0f0) or, on a dark OS colour scheme,
+# dark (#1e1e1e). No colour reaches 4.5:1 on both, so neutral and info text come from the palette (Link follows the
+# system accent on Windows: 8.3:1 light, 10.8:1 dark here). No palette role is an orange, so set_role picks the
+# warning orange by the application's window colour: a dark orange on a light window (4.7:1; the old "orange" was
+# 1.7:1) and the old "orange" on a dark one (8.4:1).
+_STATUS_WARN_ON_LIGHT = "#a85400"
+_STATUS_WARN_ON_DARK = "#ffa500"
 
 # role (or "role:state") -> the literal stylesheet the call sites use today. Several roles may share a literal.
 CLASSIC_STYLES = {
     "primary": _LAVENDER,
     "action": _LAVENDER,
-    "action:on": "background-color: #C2FFC2",
-    "action-bold": "background-color: #C2C2FF; font-weight: bold;",
+    "action:on": _light_fill("#C2FFC2"),
+    "action-bold": _light_fill("#C2C2FF", " font-weight: bold;"),
     "note": "color: #666;",
     "note-gray": "color: gray;",
     "note-engine": "color: #707b7c;",
@@ -844,19 +901,56 @@ CLASSIC_STYLES = {
     "status-ok": "color: green;",
     "status-bad": "color: red;",
     "status-idle": "color: gray;",
-    "status-neutral": "color: black;",
-    "status-info": "color: blue;",
-    "status-warn": "color: orange;",
+    "status-neutral": "color: palette(window-text);",
+    "status-info": "color: palette(link);",
+    "status-warn": f"color: {_STATUS_WARN_ON_LIGHT};",
     "mono-note": "font-family: monospace; color: gray;",
-    "alert-badge": "background-color: #FFB0B0; border: 1px solid #A00; padding: 2px 6px; font-weight: bold;",
+    "alert-badge": (
+        "background-color: #FFB0B0; color: #000000; border: 1px solid #A00; padding: 2px 6px; font-weight: bold;"
+    ),
     "banner-danger": "background-color: #FF6B6B; color: white; font-weight: bold; padding: 8px;",
     "banner-engine": "background-color: #c0392b; color: white; padding: 4px;",
-    "callout-warning": "background-color: #fff3cd; padding: 10px; border-radius: 4px;",
+    "callout-warning": "background-color: #fff3cd; color: #000000; padding: 10px; border-radius: 4px;",
     "card": "",
     "group-plain": "",
     # Format template: {cls} is the widget's class name (drag-and-drop highlight, see set_drop_target_feedback).
     "drop-target": " {cls} {{ border: 3px dashed #4a90d9; }}",
 }
+
+# Classic roles whose literal above is unreadable on a dark window (a dark OS colour scheme) -> the literal used
+# there. Picked from the application palette when the role is set.
+CLASSIC_DARK_WINDOW_STYLES = {
+    "status-warn": f"color: {_STATUS_WARN_ON_DARK};",
+}
+
+# A widget with a stylesheet keeps the palette it was polished with: an OS colour-scheme switch neither reaches it
+# nor re-resolves its palette(...) colours. Classic widgets whose role depends on the palette (a palette(...) colour
+# or a dark-window literal; none of them has states) carry the role in this property and are restyled when the
+# application palette changes.
+_PALETTE_ROLE_PROPERTY = "_classicPaletteRole"
+
+
+def _depends_on_palette(role: str) -> bool:
+    return role in CLASSIC_DARK_WINDOW_STYLES or "palette(" in CLASSIC_STYLES[role]
+
+
+def _on_dark_window(widget: QWidget) -> bool:
+    # The application palette rather than the widget's own, which a stylesheet freezes.
+    return QApplication.palette(widget).color(QPalette.Window).lightness() < 128
+
+
+def _classic_literal(widget: QWidget, role: str, **states: bool) -> str:
+    """The Classic literal for ``role`` on ``widget``: its dark-window one when the window is dark."""
+    if role in CLASSIC_DARK_WINDOW_STYLES and _on_dark_window(widget):
+        return CLASSIC_DARK_WINDOW_STYLES[role]
+    return classic_style(role, **states)
+
+
+def _restyle_palette_roles() -> None:
+    for widget in QApplication.allWidgets():
+        role = widget.property(_PALETTE_ROLE_PROPERTY)
+        if role:
+            widget.setStyleSheet(_classic_literal(widget, role))
 
 
 # Multipoint XY/Z/Time group frames. The literals are today's, moved verbatim from the multipoint widgets.
@@ -887,6 +981,10 @@ _XY_CONTROLS_STYLE = """
             }
             QFrame QPushButton {
                 background-color: #FFD9B3;
+                color: black;
+            }
+            QFrame QPushButton:disabled {
+                color: #5c5c5c;
             }
             QFrame QLabel {
                 background-color: transparent;
@@ -906,9 +1004,18 @@ _Z_CONTROLS_STYLE = """
             }
             QFrame QComboBox, QFrame QSpinBox, QFrame QDoubleSpinBox {
                 background-color: white;
+                color: black;
+            }
+            QFrame QComboBox:disabled, QFrame QSpinBox:disabled, QFrame QDoubleSpinBox:disabled {
+                background-color: palette(button);
+                color: palette(disabled-text);
             }
             QFrame QPushButton {
                 background-color: #C2D9FF;
+                color: black;
+            }
+            QFrame QPushButton:disabled {
+                color: #5c5c5c;
             }
             QFrame QLabel {
                 background-color: transparent;
@@ -928,9 +1035,18 @@ _TIME_CONTROLS_STYLE = """
             }
             QFrame QComboBox, QFrame QSpinBox, QFrame QDoubleSpinBox {
                 background-color: white;
+                color: black;
+            }
+            QFrame QComboBox:disabled, QFrame QSpinBox:disabled, QFrame QDoubleSpinBox:disabled {
+                background-color: palette(button);
+                color: palette(disabled-text);
             }
             QFrame QPushButton {
                 background-color: #C2FFC2;
+                color: black;
+            }
+            QFrame QPushButton:disabled {
+                color: #5c5c5c;
             }
             QFrame QLabel {
                 background-color: transparent;
@@ -990,9 +1106,13 @@ def set_role(widget: QWidget, role: str, **states: bool) -> None:
 
     States are independent dynamic properties, so others set elsewhere (``dropTarget``) are left alone.
     """
-    literal = classic_style(role, **states)
+    classic_style(role, **states)  # an unknown role raises KeyError in either theme
     if manager().is_classic():
-        widget.setStyleSheet(literal)
+        if _depends_on_palette(role):
+            widget.setProperty(_PALETTE_ROLE_PROPERTY, role)
+        elif widget.property(_PALETTE_ROLE_PROPERTY):
+            widget.setProperty(_PALETTE_ROLE_PROPERTY, None)
+        widget.setStyleSheet(_classic_literal(widget, role, **states))
         return
     # A state given on an earlier call but not this one is switched off rather than left stale.
     for name in widget.property("_roleStates") or []:
