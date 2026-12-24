@@ -104,8 +104,8 @@ class LiveController(QObject):
 
     def resolve_mcu_illumination(self, channel_config: "AcquisitionChannel") -> Tuple[int, float]:
         """(illumination source code, DAC percent) update_illumination() would send to the
-        controller for this channel: the intensity cap, then the calibration LUT, then the
-        wavelength -> TTL port mapping.
+        controller for this channel: the intensity cap and the widefield limit (_laser_intensity_to_send),
+        then the calibration LUT, then the wavelength -> TTL port mapping.
 
         A channel that is not a wavelength-addressed source (LED matrix, no illumination
         config) comes back as (its source code, 0.0); the source code tells the caller it is
@@ -117,7 +117,7 @@ class LiveController(QObject):
         wavelength = channel_config.get_illumination_wavelength(ill_config)
         if not wavelength:
             return channel_config.get_illumination_source_code(ill_config), 0.0
-        intensity = min(channel_config.illumination_intensity, self.get_intensity_cap_percent(channel_config))
+        intensity = self._laser_intensity_to_send(channel_config)
         return self.microscope.illumination_controller.resolve_mcu_illumination(wavelength, intensity)
 
     def _is_led_matrix(self) -> bool:
@@ -149,32 +149,39 @@ class LiveController(QObject):
             return 100.0
         return float(control._def.WIDEFIELD_MAX_INTENSITY_PERCENT)
 
+    def _laser_intensity_to_send(self, config: "AcquisitionChannel") -> float:
+        """A laser channel's intensity as its source is given it: held to the channel's cap. A calibrated source that
+        jumps on at a power above the widefield limit cannot go that low: it stays at 0 in widefield.
+
+        One place for both ways a laser gets its level: a channel switch (_send_laser_intensity) and the hardware
+        sequencer, which resolves a burst's channels up front (resolve_mcu_illumination)."""
+        intensity = config.illumination_intensity
+        cap = self.get_intensity_cap_percent(config)
+        if intensity > cap:
+            self._log.warning(
+                f"Clamping illumination intensity for '{config.name}' from {intensity}% to {cap}% "
+                "(channel max output, or the widefield limit)"
+            )
+            intensity = cap
+        limit = self._widefield_limit_percent()
+        if intensity > 0 and limit < 100.0:
+            lowest = float(self.get_intensity_description(config).get("lowest_percent", 0.0))
+            if lowest > limit:
+                self._log.warning(
+                    f"'{config.name}' stays off in widefield: its lowest power ({lowest:g}%) is above the widefield "
+                    f"limit ({limit:g}%)"
+                )
+                intensity = 0.0
+        return intensity
+
     def _send_laser_intensity(self) -> Tuple[Optional[int], float]:
-        """Send the current laser channel's intensity, held to its cap; returns the wavelength (None: not a laser channel,
-        nothing sent) and what was sent. A calibrated source that jumps on at a power above the widefield limit cannot go
-        that low: it stays at 0 in widefield."""
+        """Send the current laser channel's intensity (_laser_intensity_to_send); returns the wavelength (None: not a
+        laser channel, nothing sent) and what was sent."""
         with self._laser_level_lock:  # the channel is changed under it too: wavelength and intensity are of one channel
             wavelength = None if self._is_led_matrix() else self._get_illumination_wavelength()
             if not wavelength:
                 return None, 0.0
-            config = self.currentConfiguration
-            intensity = config.illumination_intensity
-            cap = self.get_intensity_cap_percent(config)
-            if intensity > cap:
-                self._log.warning(
-                    f"Clamping illumination intensity for '{config.name}' from {intensity}% to {cap}% "
-                    "(channel max output, or the widefield limit)"
-                )
-                intensity = cap
-            limit = self._widefield_limit_percent()
-            if intensity > 0 and limit < 100.0:
-                lowest = float(self.get_intensity_description(config).get("lowest_percent", 0.0))
-                if lowest > limit:
-                    self._log.warning(
-                        f"'{config.name}' stays off in widefield: its lowest power ({lowest:g}%) is above the widefield "
-                        f"limit ({limit:g}%)"
-                    )
-                    intensity = 0.0
+            intensity = self._laser_intensity_to_send(self.currentConfiguration)
             self.microscope.illumination_controller.set_intensity(wavelength, intensity)
             return wavelength, intensity
 
