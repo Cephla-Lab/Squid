@@ -9,6 +9,7 @@ it would have waited for it.
 Time is a fake clock, so the timeouts cost nothing and the lateness is exact.
 """
 
+import logging
 import threading
 import types
 from unittest.mock import MagicMock
@@ -126,6 +127,67 @@ def test_a_reader_later_than_the_time_it_would_have_waited_gets_a_timeout(clock)
     clock.sleep(0.300)  # the read timeout of this camera is 195 ms
 
     assert cam.read_camera_frame() is None
+
+
+def _late_read_lines(caplog):
+    return [record.getMessage() for record in caplog.records if "Late read" in record.getMessage()]
+
+
+def test_a_late_read_that_takes_its_frame_writes_how_late_it_was_to_the_log(clock, caplog):
+    """A read that takes its frame late returns like any other, so the log is the only place where late reads can be
+    counted and sized: one line each, with the time since the trigger and the age of the frame."""
+    cam = _camera(CameraAcquisitionMode.SOFTWARE_TRIGGER)
+    cam.send_trigger()
+    clock.sleep(0.003)
+    triggered_frame = _deliver_frame(cam, clock, frame_id=1)
+    clock.sleep(0.030)
+
+    with caplog.at_level(logging.DEBUG, logger="squid"):
+        assert cam.read_camera_frame() is triggered_frame
+
+    lines = _late_read_lines(caplog)
+    assert len(lines) == 1
+    assert "33.0 ms" in lines[0], "the read began 3 ms + 30 ms after the trigger"
+    assert "30.0 ms" in lines[0], "the frame came in 30 ms before the read"
+
+
+def test_a_read_that_finds_its_frame_still_fresh_writes_no_late_read_line(clock, caplog):
+    cam = _camera(CameraAcquisitionMode.SOFTWARE_TRIGGER)
+    cam.send_trigger()
+    clock.sleep(0.003)
+    triggered_frame = _deliver_frame(cam, clock, frame_id=1)
+    clock.sleep(0.005)
+
+    with caplog.at_level(logging.DEBUG, logger="squid"):
+        assert cam.read_camera_frame() is triggered_frame
+
+    assert _late_read_lines(caplog) == []
+
+
+def test_a_read_that_waits_for_its_frame_writes_no_late_read_line(clock, caplog):
+    cam = _camera(CameraAcquisitionMode.SOFTWARE_TRIGGER)
+    cam.send_trigger()
+    clock.sleep(0.001)
+    clock.during_next_time_call = lambda: _deliver_frame(cam, clock, frame_id=1)  # while the read waits
+
+    with caplog.at_level(logging.DEBUG, logger="squid"):
+        frame = cam.read_camera_frame()
+
+    assert frame is not None and frame.frame_id == 1
+    assert _late_read_lines(caplog) == []
+
+
+def test_a_read_that_times_out_writes_no_late_read_line(clock, caplog):
+    cam = _camera(CameraAcquisitionMode.SOFTWARE_TRIGGER)
+    cam.send_trigger()
+    clock.sleep(0.003)
+    _deliver_frame(cam, clock, frame_id=1)
+    clock.sleep(0.300)  # the read timeout of this camera is 195 ms
+
+    with caplog.at_level(logging.DEBUG, logger="squid"):
+        assert cam.read_camera_frame() is None
+
+    assert _late_read_lines(caplog) == []
 
 
 def test_a_trigger_sent_during_a_read_does_not_bring_an_earlier_frame_back_within_reach(clock):
