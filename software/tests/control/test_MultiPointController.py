@@ -599,7 +599,7 @@ def test_progress_while_waiting_for_the_next_time_point_is_that_of_the_one_just_
         time.sleep(0.05)
     time.sleep(1.0)  # the worker has left the time point and waits for the next one
     waiting = mpc.acquisition_progress()
-    mpc.request_abort_aquisition()
+    mpc.request_abort_acquisition()
     assert tt.finished_event.wait(30)
     mpc.thread.join(10)
 
@@ -620,7 +620,7 @@ def test_a_fov_whose_stack_was_aborted_is_not_counted_as_done():
     def abort_at_the_first_image(frame, info):
         if not seen:
             seen["worker"] = mpc.multiPointWorker
-            mpc.request_abort_aquisition()
+            mpc.request_abort_acquisition()
 
     callbacks = dataclasses.replace(mpc.callbacks, signal_new_image=abort_at_the_first_image)
     mpc.callbacks = callbacks
@@ -712,7 +712,7 @@ def test_saving_settings_changed_after_startup_apply_to_the_next_acquisition(tmp
 def test_user_abort_reports_user_abort():
     scope, tt, mpc = _controller_with_tracker()
     mpc.run_acquisition()
-    mpc.request_abort_aquisition()
+    mpc.request_abort_acquisition()
     assert tt.finished_event.wait(30)
     mpc.thread.join(10)
 
