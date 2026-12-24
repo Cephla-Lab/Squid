@@ -65,6 +65,20 @@ class ChannelCopyError(Exception):
         self.leftover = leftover
 
 
+def _set_checked(model: BaseModel, field: str, value: Any) -> None:
+    """model.field = value, as loading a file reads it. Raises ValueError for a value that the model refuses.
+
+    The models do not check an assignment. Without this, such a value (an intensity of 101, an exposure of 0) is
+    saved, and the saved file can then not be loaded: every channel setting of its objective is lost at the next
+    start."""
+    try:
+        checked = type(model).model_validate({**model.model_dump(), field: value})
+    except ValidationError as e:
+        problems = "; ".join(f"{'.'.join(str(part) for part in error['loc'])}: {error['msg']}" for error in e.errors())
+        raise ValueError(f"{value!r} is not allowed ({problems})") from e
+    setattr(model, field, getattr(checked, field))
+
+
 def _objective_channel_from_general(ch: AcquisitionChannel) -> AcquisitionChannel:
     """Build a per-objective channel entry seeded from a general.yaml channel.
 
@@ -916,6 +930,9 @@ class ConfigRepository:
 
         Returns:
             True if update was successful, False otherwise
+
+        Raises:
+            ValueError: for a value that the setting does not allow (see _set_checked). Nothing is saved.
         """
         profile = profile or self._current_profile
         if not profile:
@@ -976,10 +993,10 @@ class ConfigRepository:
                 from control.default_config_generator import build_confocal_settings_from_config
 
                 acq_channel.confocal_hardware_settings = build_confocal_settings_from_config(self.get_confocal_config())
-            setattr(acq_channel.confocal_hardware_settings, field, value)
+            _set_checked(acq_channel.confocal_hardware_settings, field, value)
         elif location == "channel":
             # Top-level channel field — single value regardless of confocal_mode
-            setattr(acq_channel, field, value)
+            _set_checked(acq_channel, field, value)
         elif confocal_mode:
             # Write to confocal_override — create it if it doesn't exist
             if acq_channel.confocal_override is None:
@@ -1000,19 +1017,19 @@ class ConfigRepository:
             if location == "camera":
                 if acq_channel.confocal_override.camera_settings is None:
                     acq_channel.confocal_override.camera_settings = acq_channel.camera_settings.model_copy()
-                setattr(acq_channel.confocal_override.camera_settings, field, value)
+                _set_checked(acq_channel.confocal_override.camera_settings, field, value)
             elif location == "illumination":
                 if acq_channel.confocal_override.illumination_settings is None:
                     acq_channel.confocal_override.illumination_settings = IlluminationSettings(
                         intensity=acq_channel.illumination_settings.intensity,
                     )
-                acq_channel.confocal_override.illumination_settings.intensity = value
+                _set_checked(acq_channel.confocal_override.illumination_settings, field, value)
         else:
             # Write to base settings (existing behavior)
             if location == "camera":
-                setattr(acq_channel.camera_settings, field, value)
+                _set_checked(acq_channel.camera_settings, field, value)
             elif location == "illumination":
-                acq_channel.illumination_settings.intensity = value
+                _set_checked(acq_channel.illumination_settings, field, value)
 
         # Save
         self.save_objective_config(profile, objective, obj_config)

@@ -1380,6 +1380,35 @@ class TestUpdateChannelSettingConfocal:
         assert obj.channels[0].camera_settings.gain_mode == 5.0  # base unchanged
         assert obj.channels[0].confocal_override.camera_settings.gain_mode == 8.0
 
+    @pytest.mark.parametrize("confocal_mode", [False, True])
+    @pytest.mark.parametrize(
+        "setting, value",
+        [
+            ("ExposureTime", 0.0),
+            ("IlluminationIntensity", 101.0),
+            ("AnalogGain", -1.0),
+            ("IlluminationIris", 150.0),
+            ("EmissionIris", -5.0),
+            ("ZOffset", "not a number"),
+        ],
+    )
+    def test_a_value_the_saved_file_could_not_be_loaded_with_is_refused(
+        self, repo_with_confocal, tmp_path, setting, value, confocal_mode
+    ):
+        """Such a file loses every channel setting of its objective at the next start."""
+        path = tmp_path / "user_profiles" / "default" / "channel_configs" / "20x.yaml"
+        before = path.read_bytes()
+
+        with pytest.raises(ValueError):
+            repo_with_confocal.update_channel_setting("20x", "488nm", setting, value, confocal_mode=confocal_mode)
+
+        assert path.read_bytes() == before
+        again = ConfigRepository(base_path=tmp_path)
+        again.set_profile("default")
+        assert again.get_objective_config("20x") is not None
+        # and the repository that refused holds what is saved, not the refused value
+        assert repo_with_confocal.get_objective_config("20x") == again.get_objective_config("20x")
+
     def test_confocal_creates_override_if_missing(self, repo_with_confocal):
         """confocal_mode=True creates confocal_override when channel has none."""
         # Remove confocal_override by rewriting YAML without it

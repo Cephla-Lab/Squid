@@ -109,3 +109,35 @@ def test_a_channel_that_does_not_exist_is_refused_and_nothing_is_saved(scope, pr
 
     assert not reply["success"] and "not found" in reply["error"]
     assert {path: path.read_bytes() for path in folder.rglob("*") if path.is_file()} == before
+
+
+@pytest.mark.parametrize(
+    "command, params",
+    [
+        ("set_illumination_intensity", {"intensity": 101.0}),
+        ("set_exposure", {"exposure_ms": 0.0}),
+    ],
+)
+def test_a_value_the_profile_cannot_hold_is_refused_and_nothing_is_saved(scope, profile_restored, command, params):
+    """A saved 101 % or 0 ms makes the objective's file unreadable: every channel setting is lost at the next start."""
+    server = _server(scope)
+    one, _ = _two_channels(scope)
+    _ok(server, "set_channel", channel_name=one)
+    folder = scope.config_repo.user_profiles_path
+    before = {path: path.read_bytes() for path in folder.rglob("*") if path.is_file()}
+    was = (scope.camera.get_exposure_time(), scope.live_controller.currentConfiguration.illumination_intensity)
+
+    reply = server._execute(command, {"channel": one, **params})
+
+    assert not reply["success"], reply
+    assert {path: path.read_bytes() for path in folder.rglob("*") if path.is_file()} == before
+    now = (scope.camera.get_exposure_time(), scope.live_controller.currentConfiguration.illumination_intensity)
+    assert now == was  # the camera and the light were not given it either
+
+
+@pytest.mark.parametrize("command", ["set_exposure", "set_illumination_intensity"])
+def test_a_client_reads_a_whole_sentence_as_the_commands_description(scope, command):
+    """get_schemas gives the first line of the docstring: it has to stand alone."""
+    description = _ok(_server(scope), "get_schemas")["schemas"][command]["description"]
+
+    assert description.endswith("."), description
