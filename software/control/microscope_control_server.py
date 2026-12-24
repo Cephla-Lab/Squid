@@ -598,10 +598,18 @@ class MicroscopeControlServer:
 
     @schema_method
     def _cmd_get_channels(self) -> Dict[str, Any]:
-        """Get list of available imaging channels for the current objective."""
+        """Get list of available imaging channels for the current objective, and in "settings" the exposure
+        (ms) and the illumination intensity (%) that each one is imaged with."""
         objective = self.microscope.objective_store.current_objective
-        channels = self.microscope.live_controller.get_channels(objective)
-        return {"objective": objective, "channels": [ch.name for ch in channels] if channels else []}
+        channels = self.microscope.live_controller.get_channels(objective) or []
+        return {
+            "objective": objective,
+            "channels": [ch.name for ch in channels],
+            "settings": {
+                ch.name: {"exposure_ms": ch.exposure_time, "illumination_intensity": ch.illumination_intensity}
+                for ch in channels
+            },
+        }
 
     @schema_method
     def _cmd_set_exposure(
@@ -668,9 +676,11 @@ class MicroscopeControlServer:
 
     @schema_method
     def _cmd_get_status(self) -> Dict[str, Any]:
-        """Get comprehensive microscope status including position, objective, and camera settings."""
+        """Get comprehensive microscope status including position, objective, the selected channel (null before
+        one is selected), and camera settings."""
         pos = self.microscope.stage.get_pos()
         objective = self.microscope.objective_store.current_objective
+        selected = self.microscope.live_controller.currentConfiguration
 
         status = {
             "position": {
@@ -679,6 +689,7 @@ class MicroscopeControlServer:
                 "z_mm": pos.z_mm,
             },
             "objective": objective,
+            "channel": selected.name if selected is not None else None,
             "camera": {
                 "exposure_ms": self.microscope.camera.get_exposure_time(),
             },
