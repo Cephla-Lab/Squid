@@ -1,9 +1,12 @@
+import collections
+import gc
 import logging as py_logging
 import logging.handlers
 import os.path
 import queue
 import threading
-from typing import List, Optional, Tuple, Type
+import time
+from typing import Callable, List, Optional, Tuple, Type
 from types import TracebackType
 import sys
 import platformdirs
@@ -14,7 +17,7 @@ _baseline_log_format = (
 )
 _baseline_log_dateformat = "%Y-%m-%d %H:%M:%S"
 
-# Public aliases for use by other modules (e.g., WarningErrorWidget in control/widgets.py)
+# Public aliases for use by other modules (e.g., WarningErrorWidget in control.widgets)
 LOG_FORMAT = _baseline_log_format
 LOG_DATEFORMAT = _baseline_log_dateformat
 
@@ -212,6 +215,11 @@ def add_file_logging(log_filename, replace_existing=False):
     return True
 
 
+class _AddedFileHandler(py_logging.FileHandler):
+    """What add_file_handler() attaches: the log file of one run (an acquisition, a protocol run), as against the
+    session's rotating log of add_file_logging()."""
+
+
 def add_file_handler(log_filename, replace_existing=False, level=py_logging.DEBUG) -> Optional[py_logging.Handler]:
     """
     Attach a plain FileHandler to the squid root logger and return it, so callers can later remove/close it.
@@ -238,7 +246,7 @@ def add_file_handler(log_filename, replace_existing=False, level=py_logging.DEBU
 
     os.makedirs(os.path.dirname(abs_path), exist_ok=True)
 
-    new_handler = logging.FileHandler(abs_path, encoding="utf-8", errors="replace")
+    new_handler = _AddedFileHandler(abs_path, encoding="utf-8", errors="replace")
     new_handler.setLevel(level)
     new_handler.setFormatter(py_logging.Formatter(fmt=_baseline_log_format, datefmt=_baseline_log_dateformat))
     new_handler.addFilter(_thread_id_filter)
@@ -269,6 +277,21 @@ def remove_handler(handler: py_logging.Handler) -> None:
         handler.close()
     except Exception as e:
         log.warning(f"Failed to close handler {handler_desc}: {e}")
+
+
+def remove_added_file_handlers() -> None:
+    """
+    Remove and close, in this process, every handler that add_file_handler() attached.
+
+    For a subprocess forked from the main process. It inherits the log files of the runs under way at that moment
+    and can outlive them, so anything it logged later would land in the files of runs that have ended. The main
+    process has its own handlers for those files and is not affected.
+    """
+    root_logger = get_logger()
+    for handler in list(root_logger.handlers):
+        if isinstance(handler, _AddedFileHandler):
+            root_logger.removeHandler(handler)
+            handler.close()
 
 
 def get_current_log_file_path() -> Optional[str]:
@@ -364,3 +387,74 @@ class BufferingHandler(py_logging.Handler):
             except queue.Empty:
                 break
         return messages
+
+
+class GcPauseLogger:
+    """Writes a log line for each Python garbage collection that stopped the process for threshold_s or longer.
+
+    A collection of the oldest generation walks every container object the process holds, and no thread runs while
+    it does. In a process that has piled up millions of objects that takes seconds, long enough for a hardware wait
+    to time out, and all the log showed of it was a gap. With this the log names the pause, and pauses that get
+    longer over a run show that something is piling up.
+
+    The collector calls _on_gc() in whichever thread set the collection off, wherever that thread happens to be:
+    possibly inside a logging handler that holds its lock (BufferingHandler's queue). Logging from there could
+    deadlock, so _on_gc() only notes the pause and a thread of this object's own writes the line (log_pending).
+    """
+
+    MAX_PENDING = 100  # pauses noted and not yet logged; beyond this the oldest are dropped
+    POLL_INTERVAL_S = 1.0  # how often the logging thread looks for noted pauses
+
+    def __init__(self, threshold_s: float = 0.2, clock: Callable[[], float] = time.perf_counter):
+        self._log = get_logger(self.__class__.__name__)
+        self._threshold_s = threshold_s
+        self._clock = clock
+        self._collection_started: Optional[float] = None
+        self._pending = collections.deque(maxlen=self.MAX_PENDING)
+        self._stop_requested = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+
+    def start(self) -> None:
+        if self._thread is not None:
+            return
+        self._stop_requested.clear()
+        gc.callbacks.append(self._on_gc)
+        self._thread = threading.Thread(target=self._log_until_stopped, name="GcPauseLogger", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        """Stop watching the collector, and write out the pauses noted so far."""
+        if self._thread is None:
+            return
+        gc.callbacks.remove(self._on_gc)
+        self._stop_requested.set()
+        self._thread.join()
+        self._thread = None
+        self.log_pending()
+
+    def _log_until_stopped(self) -> None:
+        while not self._stop_requested.wait(self.POLL_INTERVAL_S):
+            self.log_pending()
+
+    def _on_gc(self, phase: str, info: dict) -> None:
+        # Called by the collector: no logging and no locks in here (see the class docstring).
+        if phase == "start":
+            self._collection_started = self._clock()
+        elif self._collection_started is not None:
+            took_s = self._clock() - self._collection_started
+            self._collection_started = None
+            if took_s >= self._threshold_s:
+                self._pending.append((info.get("generation"), took_s))
+
+    def log_pending(self) -> None:
+        """Write a line for each pause noted since the last call."""
+        while True:
+            try:
+                generation, took_s = self._pending.popleft()
+            except IndexError:
+                return
+            self._log.warning(
+                f"Python garbage collection (generation {generation}) stopped every thread of this process for"
+                f" {took_s:.2f} [s]. Hardware waits can time out during such a pause; pauses that get longer over a"
+                " run mean objects are piling up in memory."
+            )

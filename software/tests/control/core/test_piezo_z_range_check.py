@@ -52,6 +52,7 @@ def test_a_from_top_stack_below_zero_is_refused_with_the_overrun():
 def _controller(piezo_z_range_um, use_piezo=True, nz=4, delta_z_mm=0.002):
     c = MultiPointController.__new__(MultiPointController)
     c._log = MagicMock()
+    c.do_autofocus = False
     c.do_reflection_af = False
     c.use_piezo = use_piezo
     c.piezo = PiezoStage(MagicMock(), {"OBJECTIVE_PIEZO_RANGE_UM": 300})
