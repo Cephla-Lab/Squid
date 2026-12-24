@@ -22,6 +22,7 @@ import squid.stage.cephla
 import squid.stage.utils
 from control._def import STARTUP_STATE_MIN_FIRMWARE
 from control.firmware_sim_serial import FirmwareSimSerial
+from control.objective_turret_controller import ObjectiveTurret4PosControllerSimulation
 from control.startup_homing import StartupHoming
 
 
@@ -1144,6 +1145,30 @@ def test_reset_objective_turret_is_locked_and_refused_while_the_stage_homes(qtbo
         assert reset_action.isEnabled() is enabled_before
 
     assert refusals == ["The stage is homing. Reset the objective turret once it has finished."] * 2
+
+
+def test_reset_objective_turret_shows_the_objective_in_place_afterwards(qtbot, confirm_exit_yes, monkeypatch):
+    """A reset that fails leaves the turret without a known objective, so the dropdown shows none (picking the old one
+    again must move it); one that succeeds shows the objective it went back to."""
+    gui = _gui(qtbot)
+    objective = gui.objectiveStore.current_objective
+    changer = ObjectiveTurret4PosControllerSimulation(positions={objective: 1})
+    changer.move_to_objective(objective)
+    monkeypatch.setattr(gui, "objective_changer", changer)
+    monkeypatch.setattr(gui.objectivesWidget, "objective_changer", changer)
+    warnings = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda parent, title, text, *args, **kwargs: warnings.append(text))
+    dropdown = gui.objectivesWidget.dropdown
+
+    with monkeypatch.context() as failing:
+        failing.setattr(changer, "move_to_objective", unittest.mock.Mock(side_effect=RuntimeError("drive alarm")))
+        gui.resetObjectiveTurret()
+    assert len(warnings) == 1 and "drive alarm" in warnings[0]
+    assert dropdown.currentText() == ""
+
+    gui.resetObjectiveTurret()
+    assert len(warnings) == 1
+    assert dropdown.currentText() == objective == changer.current_objective
 
 
 @pytest.mark.parametrize("start_on_piezo", [False, True])

@@ -2480,6 +2480,7 @@ class HighContentScreeningGui(QMainWindow):
                 "Reset Objective Turret",
                 f"Failed to reset objective turret:\n{exc}",
             )
+        self.objectivesWidget.show_objective_in_place()
 
     def _get_actual_acquisition_path(self) -> str:
         """Get the actual acquisition path (base_path + experiment_ID with timestamp)."""

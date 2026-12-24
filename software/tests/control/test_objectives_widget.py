@@ -1,14 +1,15 @@
 """ObjectivesWidget runs the objective changer off the GUI thread (see on_objective_changed)."""
 
+import json
 import threading
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 from qtpy.QtCore import QObject, Signal
-from qtpy.QtWidgets import QMessageBox
+from qtpy.QtWidgets import QMessageBox, QWidget
 
 import tests.control.test_stubs as ts
-from control.widgets import ObjectivesWidget
+from control.widgets import ObjectivesWidget, SampleSettingsWidget
 from control.widgets_z_lift import LiftMotionGuard, LoadingPositionButton
 from squid.abc import Pos
 
@@ -68,6 +69,130 @@ def test_failed_switch_warns_reverts_and_reenables(qtbot):
     assert store.current_objective == store.default_objective
     assert widget.dropdown.currentText() == store.default_objective
     warning.assert_called_once()
+
+
+class _ForgetfulChanger:
+    """Like the turret: a rotation that fails partway leaves no current objective, and asking for the objective
+    already in place returns without moving."""
+
+    def __init__(self, current_objective="20x"):
+        self.current_objective = current_objective
+        self.fail_with = None
+        self.rotations = []
+
+    def move_to_objective(self, objective_name):
+        if objective_name == self.current_objective:
+            return
+        self.current_objective = None
+        self.rotations.append(objective_name)
+        if self.fail_with is not None:
+            raise self.fail_with
+        self.current_objective = objective_name
+
+    def reset(self, objective_name):
+        self.current_objective = None
+        self.move_to_objective(objective_name)
+
+
+def _widget_after_a_failed_rotation(qtbot, **kwargs):
+    """20x was in place, and the rotation to 10x failed partway. Returns the widget, its changer and the warning."""
+    changer = _ForgetfulChanger()
+    changer.fail_with = RuntimeError("drive alarm")
+    widget = ObjectivesWidget(ts.get_test_objective_store(), changer, **kwargs)
+    qtbot.addWidget(widget)
+    with patch.object(QMessageBox, "warning") as warning:
+        widget.dropdown.setCurrentText("10x")
+        qtbot.waitUntil(widget.dropdown.isEnabled, timeout=3000)
+    warning.assert_called_once()
+    changer.fail_with = None
+    return widget, changer, warning.call_args.args[2]
+
+
+def test_after_a_failed_rotation_picking_the_previous_objective_moves_the_changer(qtbot):
+    widget, changer, warning_text = _widget_after_a_failed_rotation(qtbot)
+
+    assert widget.dropdown.currentText() == ""
+    assert "drive alarm" in warning_text and "objective in place is unknown" in warning_text
+
+    with qtbot.waitSignal(widget.signal_objective_changed, timeout=3000):
+        widget.dropdown.setCurrentText("20x")
+    assert changer.rotations == ["10x", "20x"]
+    assert widget.dropdown.currentText() == "20x"
+
+
+def test_a_switch_that_fails_before_the_changer_turns_keeps_the_objective_shown(qtbot):
+    changer = _ForgetfulChanger()
+    changer.move_to_objective = Mock(side_effect=KeyError("no slot"), __name__="move_to_objective")
+    widget = ObjectivesWidget(ts.get_test_objective_store(), changer)
+    qtbot.addWidget(widget)
+
+    with patch.object(QMessageBox, "warning") as warning:
+        widget.dropdown.setCurrentText("10x")
+        qtbot.waitUntil(widget.dropdown.isEnabled, timeout=3000)
+
+    assert widget.dropdown.currentText() == "20x"
+    assert "unknown" not in warning.call_args.args[2]
+
+
+def test_a_refused_switch_does_not_bring_back_an_objective_the_changer_lost(qtbot):
+    guard = LiftMotionGuard(_FakeStageUtils())
+    widget, changer, _ = _widget_after_a_failed_rotation(qtbot, lift_motion_guard=guard)
+
+    assert guard.claim()  # a lift move
+    with patch.object(QMessageBox, "warning") as warning:
+        widget.dropdown.setCurrentText("20x")
+    warning.assert_called_once()
+
+    assert changer.rotations == ["10x"]
+    assert widget.dropdown.currentText() == ""
+
+
+def test_a_reset_outside_the_widget_shows_the_objective_it_went_back_to(qtbot):
+    widget, changer, _ = _widget_after_a_failed_rotation(qtbot)
+    emitted = []
+    widget.signal_objective_changed.connect(lambda: emitted.append(True))
+
+    changer.reset("20x")
+    widget.show_objective_in_place()
+
+    assert widget.dropdown.currentText() == "20x"
+    assert changer.rotations == ["10x", "20x"]  # shown, not moved again
+    assert emitted == []
+
+
+def test_a_refresh_during_a_switch_leaves_its_target_shown(qtbot):
+    # The end of the switch reads its target from the dropdown.
+    store = ts.get_test_objective_store()
+    changer = _BlockingChanger()
+    changer.current_objective = None  # as the turret's is while it turns
+    widget = ObjectivesWidget(store, changer)
+    qtbot.addWidget(widget)
+
+    with qtbot.waitSignal(widget.signal_objective_changed, timeout=3000):
+        widget.dropdown.setCurrentText("10x")
+        widget.show_objective_in_place()
+        assert widget.dropdown.currentText() == "10x"
+        changer.release.set()
+
+    assert store.current_objective == "10x"
+
+
+def test_saved_settings_keep_the_last_known_objective_when_none_is_shown(qtbot, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    widget, _, _ = _widget_after_a_failed_rotation(qtbot)
+    formats = _FakeWellplateFormatWidget()
+    settings = SampleSettingsWidget(widget, formats)
+    qtbot.addWidget(settings)
+
+    formats.signalWellplateSettings.emit()
+
+    saved = json.loads((tmp_path / "cache" / "objective_and_sample_format.txt").read_text())
+    assert saved == {"objective": "20x", "wellplate_format": "384 well plate"}
+
+
+class _FakeWellplateFormatWidget(QWidget):
+    signalWellplateSettings = Signal()
+    wellplate_format = "384 well plate"
 
 
 class _RecordingServo:
