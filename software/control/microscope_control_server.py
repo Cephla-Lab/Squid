@@ -889,19 +889,21 @@ class MicroscopeControlServer:
 
     @schema_method
     def _cmd_get_acquisition_status(self) -> Dict[str, Any]:
-        """Get the status of the current acquisition. While one runs: the time point (of how many), the FOVs
-        done in it (of how many), and the images acquired so far."""
+        """Get the status of the current acquisition: "starting" from an accepted start until its first time
+        point begins (in_progress is true already), then "running", else "idle". While one runs: the time point (of
+        how many), the FOVs done in it (of how many), and the images acquired so far."""
         if not self.multipoint_controller:
             raise RuntimeError("MultiPointController not available")
 
-        # Progress first: it is only there while a run is in progress, so a run that starts between the two
-        # questions cannot be reported as idle together with its progress.
+        # Starting first, then progress: a run that goes on to the next state between the questions is then
+        # still reported, and never as idle together with its progress.
+        starting = self.multipoint_controller.acquisition_starting()
         progress = self.multipoint_controller.acquisition_progress()
-        in_progress = progress is not None or self.multipoint_controller.acquisition_in_progress()
+        running = progress is not None or self.multipoint_controller.acquisition_in_progress()
 
         result = {
-            "in_progress": in_progress,
-            "status": "running" if in_progress else "idle",
+            "in_progress": starting or running,
+            "status": "running" if running else "starting" if starting else "idle",
         }
 
         # current_timepoint, total_timepoints, fovs_done, total_fovs, images_acquired
@@ -918,11 +920,13 @@ class MicroscopeControlServer:
 
     @schema_method
     def _cmd_abort_acquisition(self) -> Dict[str, Any]:
-        """Abort the current running acquisition."""
+        """Abort the current acquisition, also one that is still starting: it then ends before its first image."""
         if not self.multipoint_controller:
             raise RuntimeError("MultiPointController not available")
 
-        if not self.multipoint_controller.acquisition_in_progress():
+        # Starting first: see _cmd_get_acquisition_status.
+        starting = self.multipoint_controller.acquisition_starting()
+        if not (starting or self.multipoint_controller.acquisition_in_progress()):
             raise RuntimeError("No acquisition in progress")
 
         # Use the controller's abort mechanism (handle both spellings for compatibility)
