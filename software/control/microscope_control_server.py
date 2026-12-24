@@ -722,8 +722,9 @@ class MicroscopeControlServer:
         save_path: Optional[str] = Field(None, description="File path to save the image"),
         use_last_frame: bool = Field(True, description="Use last captured frame instead of triggering new capture"),
     ) -> Dict[str, Any]:
-        """Acquire an image from the laser autofocus camera. A new capture (use_last_frame false) is refused while an
-        acquisition runs: its laser autofocus uses that camera."""
+        """Acquire an image from the laser autofocus camera. A new capture is refused while an acquisition runs.
+
+        A new capture is one with use_last_frame false: the acquisition's laser autofocus uses that camera."""
         if not use_last_frame:
             self._refuse_during_acquisition()
         if not self.microscope.addons.camera_focus:

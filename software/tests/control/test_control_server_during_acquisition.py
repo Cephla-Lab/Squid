@@ -123,3 +123,14 @@ def test_stop_live_sent_during_an_acquisition_is_refused_and_the_acquisition_goe
     assert [(reply["success"], reply["error"]) for reply in replies] == [(False, REFUSED)]
     assert mpc.last_end_reason == "completed"
     assert server._execute("stop_live", {})["success"] is True  # accepted again once it has ended
+
+
+@pytest.mark.parametrize("command", [*CHANGES, "turn_off_illumination"])
+def test_a_client_reads_a_whole_sentence_as_the_commands_description(command):
+    """get_schemas gives the first line of the docstring: it has to stand alone, and say that the command is refused."""
+    from control.microscope_control_server import MicroscopeControlServer
+
+    description = getattr(MicroscopeControlServer, f"_cmd_{command}")._schema["description"]
+
+    assert description.endswith("."), description
+    assert "refused" in description.lower(), description
