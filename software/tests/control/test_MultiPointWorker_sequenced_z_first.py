@@ -90,7 +90,7 @@ def _worker(channels, z_stack_order, *, failing=(), laser_af_per_stack=False, nz
         wait_timeout_s=5.0,
         illum_lead_us=0,
     )
-    w._sequenced_bursts = burst_plans(z_stack_order, len(plans))
+    w._sequenced_bursts = burst_plans(w._stack_order_in_effect(), len(plans))
     w.camera.get_strobe_time.return_value = 0.0
     w._burst_dispatcher = MagicMock()
     w.update_coordinates_dataframe = MagicMock()
@@ -266,22 +266,20 @@ def test_a_failed_flat_burst_on_a_piezo_system_leaves_the_piezo_alone():
     w._ask_user_to_intervene.assert_called_once()
 
 
-def test_a_single_plane_z_first_acquisition_runs_one_burst_per_channel_of_one_flat_program():
-    """At one plane the Z FIRST model holds: one burst per channel, each selecting its channel of the ONE flat
-    program the controller holds (the emission filter and laser AF per stack happen between bursts, as for a
-    stack), with no stack start and the piezo's record untouched."""
+def test_a_single_plane_acquisition_runs_one_burst_of_every_channel_whatever_the_stack_order():
+    """One plane has no stack order: with Z FIRST left selected it is still ONE burst of every channel of the flat
+    program, as the software path takes one plane channel by channel - not one burst per channel with host work
+    between them. No channel is selected, there is no stack start and the piezo's record is untouched."""
     w = _worker([A, B], "Z FIRST", nz=1)
 
     w._acquire_sequenced_stack("A1", "/tmp", 0, af_succeeded=True)
 
-    assert [run["channel"] for run in w.runs] == [0, 1]
-    assert [run["program_channels"] for run in w.runs] == [2, 2]
-    assert [run["uploads"] for run in w.runs] == [1, 1]  # one upload, held across the bursts
-    assert [run["stack_start"] for run in w.runs] == [0, 0]
-    assert [run["captures"] for run in w.runs] == [[(0, "A", 0, START_UM)], [(0, "B", 1, START_UM)]]
-    assert [run["exposure_ms"] for run in w.runs] == [A.exposure_time, B.exposure_time]
+    assert [run["channel"] for run in w.runs] == [None]  # the whole program runs, no channel selected
+    assert [run["program_channels"] for run in w.runs] == [2]
+    assert [run["stack_start"] for run in w.runs] == [0]
+    assert [run["captures"] for run in w.runs] == [[(0, "A", 0, START_UM), (0, "B", 1, START_UM)]]
     assert w.z_piezo_um == START_UM
-    assert w.update_coordinates_dataframe.call_count == 1  # one plane, written after the first burst only
+    assert w.update_coordinates_dataframe.call_count == 1  # one plane
 
 
 def _from_center_worker_whose_controller_never_reports_the_cancel_over():

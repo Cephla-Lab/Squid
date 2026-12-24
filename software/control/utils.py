@@ -10,7 +10,6 @@ import statistics
 import time
 import threading
 import uuid
-from dataclasses import dataclass
 
 import cv2
 import git
@@ -330,6 +329,37 @@ def write_ini_atomically(config, path: str):
             pass
 
 
+def save_general_ini_values(ini_path: Optional[str], updates: dict, comment: str) -> bool:
+    """Set `updates` (key -> value) in [GENERAL] of the ini at ini_path, keeping every other line and comment, and
+    write it with write_ini_atomically (the ini is either untouched or fully replaced; a read-only ini is refused).
+    A missing [GENERAL] is added. False, with the ini untouched, if there is no ini, it cannot be read or written, or the
+    edited text would not read back as the old settings plus `updates` (values continued on indented lines can do that).
+    """
+    if not ini_path:
+        return False
+    from configparser import ConfigParser, Error as ConfigParserError
+
+    try:
+        if not pathlib.Path(ini_path).is_file():
+            return False
+        text = pathlib.Path(ini_path).read_text(encoding="utf-8")
+        parser = ConfigParser()
+        parser.read_string(text)  # refuse an ini Squid could not read back
+        if not parser.has_section("GENERAL"):
+            text = text + ("" if text.endswith("\n") or not text else "\n") + "\n[GENERAL]\n"
+        new_text, _ = update_ini_text(text, updates, comment)
+        new_parser = ConfigParser()
+        new_parser.read_string(new_text)
+        expected = {section: dict(parser.items(section, raw=True)) for section in parser.sections()}
+        expected.setdefault("GENERAL", dict(parser.defaults())).update({k.lower(): str(v) for k, v in updates.items()})
+        if {section: dict(new_parser.items(section, raw=True)) for section in new_parser.sections()} != expected:
+            return False
+        write_ini_atomically(new_text, ini_path)
+        return True
+    except (OSError, UnicodeDecodeError, ConfigParserError, ValueError):
+        return False
+
+
 def _give_the_access_of(path: str, new_path: str):
     """Give new_path the group and permission bits of path, so a shared ini stays as usable to its other users as
     writing it in place left it. The group goes only where this user may set it (a member of that group); otherwise
@@ -471,19 +501,14 @@ def find_spot_location(
             if len(peak_locations) > 1:
                 raise ValueError(f"Found {len(peak_locations)} peaks but expected single peak")
             peak_x = peak_locations[0]
-        elif mode == SpotDetectionMode.DUAL_RIGHT:
-            peak_x = peak_locations[-1]
-        elif mode == SpotDetectionMode.DUAL_LEFT:
+        elif mode == SpotDetectionMode.MULTI_LEFT:
             peak_x = peak_locations[0]
         elif mode == SpotDetectionMode.MULTI_RIGHT:
             peak_x = peak_locations[-1]
         elif mode == SpotDetectionMode.MULTI_SECOND_RIGHT:
-            raise NotImplementedError("MULTI_SECOND_RIGHT is not supported")
-            # if len(peak_locations) < 2:
-            #     raise ValueError("Not enough peaks for MULTI_SECOND_RIGHT mode")
-            # peak_x = peak_locations[-2]
-            # (peak_x, _) = _calculate_spot_centroid(cropped_image, peak_x, peak_y, p)
-            # peak_x = peak_x - p["spot_spacing"]
+            if len(peak_locations) < 2:
+                raise ValueError(f"Found {len(peak_locations)} peak but expected at least two")
+            peak_x = peak_locations[-2]
         else:
             raise ValueError(f"Unknown spot detection mode: {mode}")
 
@@ -674,19 +699,20 @@ def get_directory_disk_usage(directory: pathlib.Path) -> int:
 
 
 class TimingManager:
-    @dataclass
-    class TimingPair:
-        start: float
-        stop: float
-
-        def elapsed(self):
-            return self.stop - self.start
-
     class Timer:
+        # How many of its most recent intervals a Timer keeps, for the median in its report. The report's count,
+        # total, mean, min and max come from running totals, so what a Timer holds does not grow with the length of
+        # a run. It must not: a full garbage collection walks everything that is kept, with every thread stopped.
+        MAX_KEPT_INTERVALS = 1000
+
         def __init__(self, name):
             self._log = squid.logging.get_logger(self.__class__.__name__)
             self._name = name
-            self._timing_pairs: List[TimingManager.TimingPair] = []
+            self._recent_intervals = collections.deque(maxlen=self.MAX_KEPT_INTERVALS)
+            self._count = 0
+            self._total = 0.0
+            self._min = float("inf")
+            self._max = float("-inf")
             self._last_start: Optional[float] = None
 
         def __enter__(self):
@@ -705,38 +731,32 @@ class TimingManager:
             if not self._last_start:
                 self._log.error(f"Timer={self._name} got stop() without start() first.")
                 return
-            this_pair = TimingManager.TimingPair(self._last_start, time.perf_counter())
-            self._timing_pairs.append(this_pair)
-            self._log.debug(f"Stopping name={self._name} with elapsed={this_pair.elapsed()} [s]")
+            elapsed = time.perf_counter() - self._last_start
+            self._count += 1
+            self._total += elapsed
+            self._min = min(self._min, elapsed)
+            self._max = max(self._max, elapsed)
+            self._recent_intervals.append(elapsed)
+            self._log.debug(f"Stopping name={self._name} with elapsed={elapsed} [s]")
             self._last_start = None
 
-        def get_intervals(self):
-            return [tp.elapsed() for tp in self._timing_pairs]
+        def get_intervals(self) -> List[float]:
+            """The most recent intervals, oldest first: at most MAX_KEPT_INTERVALS of them."""
+            return list(self._recent_intervals)
 
         def get_report(self):
-            intervals = self.get_intervals()
+            if not self._count:
+                return f"{self._name:>30}: (N=0, total=N/A [s]): mean=N/A [s], median=N/A [s], min/max=N/A [s]"
 
-            def mean(i):
-                if not len(i):
-                    return "N/A"
-                return f"{statistics.mean(i):.4f}"
-
-            def median(i):
-                if not len(i):
-                    return "N/A"
-                return f"{statistics.median(i):.4f}"
-
-            def min_max(i):
-                if not len(i):
-                    return "N/A"
-                return f"{min(i):.4f}/{max(i):.4f}"
-
-            def total_time(i):
-                if not len(i):
-                    return "N/A"
-                return f"{sum(intervals):.4f}"
-
-            return f"{self._name:>30}: (N={len(intervals)}, total={total_time(intervals)} [s]): mean={mean(intervals)} [s], median={median(intervals)} [s], min/max={min_max(intervals)} [s]"
+            # The median is the one figure that needs the intervals themselves, so it is of those still kept.
+            recent = self.get_intervals()
+            median_label = "median" if len(recent) == self._count else f"median (last {len(recent)})"
+            return (
+                f"{self._name:>30}: (N={self._count}, total={self._total:.4f} [s]): "
+                f"mean={self._total / self._count:.4f} [s], "
+                f"{median_label}={statistics.median(recent):.4f} [s], "
+                f"min/max={self._min:.4f}/{self._max:.4f} [s]"
+            )
 
     def __init__(self, name):
         self._name = name

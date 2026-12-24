@@ -310,7 +310,8 @@ def test_wait_until_ready_arms_enables_and_waits_for_tok_on_use():
     assert engine.get_latest_status().channels["L1"].state == LineState.READY
 
 
-def test_warming_up_resends_tec_on_once():
+def test_warming_up_resends_tec_on_once(monkeypatch):
+    monkeypatch.setattr(LaserEngineV2, "TEC_RETRY_S", 0.1)  # the first steps of the wait come sooner than that
     engine, fake = _opened(tok_delay_polls=10_000)
     engine.on_startup()
     assert engine.wait_until_ready(["L1"], timeout_s=0.3) is False

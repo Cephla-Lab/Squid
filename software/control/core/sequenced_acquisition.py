@@ -143,8 +143,10 @@ def piezo_step_lsb(delta_um: float, range_um: float, flip: bool) -> int:
     Truncated toward zero like piezo_um_to_dac(), never rounded up: the controller repeats this
     one step per layer, and a step rounded up can put the last layer of a stack that fills the
     piezo's range past DAC 65535 (0, 150, 300 um on a 300 um piezo: 2 x 32768 = 65536), which the
-    controller refuses as STACK_OUT_OF_RANGE. Truncating keeps every layer at or below the
-    software path's own truncated target, so a stack the range check accepts always runs.
+    controller refuses as STACK_OUT_OF_RANGE. Truncating keeps every layer between the stack's
+    start and the software path's own truncated target for it - at or below the target on the way
+    up, at or above it on the way down (from 20 um, two steps of -1.5 um on a 300 um piezo end at
+    DAC 3715, the software target is 3713) - so a stack the range check accepts always runs.
     """
     step = int(65535 * delta_um / range_um)
     return -step if flip else step

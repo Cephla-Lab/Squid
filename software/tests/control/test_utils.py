@@ -57,38 +57,51 @@ def test_single_spot_detection():
     assert abs(detected_y - spot_y) < 5
 
 
-def test_dual_spot_detection():
-    # Create test image with two spots
-    spots = [(280, 240), (360, 240)]
-    image = create_test_image(spots)
+@pytest.mark.parametrize(
+    "mode, spots_x, picked_x",
+    [
+        (SpotDetectionMode.MULTI_LEFT, [200, 280, 360], 200),
+        (SpotDetectionMode.MULTI_RIGHT, [200, 280, 360], 360),
+        (SpotDetectionMode.MULTI_SECOND_RIGHT, [200, 280, 360], 280),
+        (SpotDetectionMode.MULTI_LEFT, [280, 360], 280),
+        (SpotDetectionMode.MULTI_RIGHT, [280, 360], 360),
+        (SpotDetectionMode.MULTI_SECOND_RIGHT, [280, 360], 280),
+        (SpotDetectionMode.MULTI_LEFT, [320], 320),
+        (SpotDetectionMode.MULTI_RIGHT, [320], 320),
+    ],
+)
+def test_multi_spot_detection(mode, spots_x, picked_x):
+    image = create_test_image([(x, 240) for x in spots_x])
 
-    # Test right spot detection
-    result = find_spot_location(image, mode=SpotDetectionMode.DUAL_RIGHT)
-    assert result is not None
-    detected_x, detected_y = result
-    assert abs(detected_x - spots[1][0]) < 5
+    detected_x, detected_y = find_spot_location(image, mode=mode)
 
-    # Test left spot detection
-    result = find_spot_location(image, mode=SpotDetectionMode.DUAL_LEFT)
-    assert result is not None
-    detected_x, detected_y = result
-    assert abs(detected_x - spots[0][0]) < 5
+    assert abs(detected_x - picked_x) < 5
+    assert abs(detected_y - 240) < 5
 
 
-def test_multi_spot_detection():
-    # Create test image with multiple spots
-    spots = [(200, 240), (280, 240), (360, 240)]
-    image = create_test_image(spots)
+def test_second_right_spot_needs_two_spots():
+    image = create_test_image([(320, 240)])
 
-    # Test rightmost spot detection
-    result = find_spot_location(image, mode=SpotDetectionMode.MULTI_RIGHT)
-    assert result
-    detected_x, detected_y = result
-    assert abs(detected_x - spots[2][0]) < 5
+    with pytest.raises(ValueError, match="Found 1 peak"):
+        find_spot_location(image, mode=SpotDetectionMode.MULTI_SECOND_RIGHT)
 
-    # Test second from right spot detection
-    with pytest.raises(NotImplementedError):
-        result = find_spot_location(image, mode=SpotDetectionMode.MULTI_SECOND_RIGHT)
+
+def test_spot_detection_modes():
+    assert [mode.value for mode in SpotDetectionMode] == ["single", "multi_left", "multi_right", "multi_second_right"]
+
+
+@pytest.mark.parametrize(
+    "former_name, mode",
+    [("dual_left", SpotDetectionMode.MULTI_LEFT), ("dual_right", SpotDetectionMode.MULTI_RIGHT)],
+)
+def test_former_name_of_a_spot_detection_mode_is_still_read(former_name, mode):
+    """Saved profiles and .ini files have them."""
+    assert SpotDetectionMode(former_name) is mode
+
+
+def test_unknown_spot_detection_mode_is_an_error():
+    with pytest.raises(ValueError):
+        SpotDetectionMode("dual_centre")
 
 
 def test_invalid_inputs():
@@ -398,3 +411,77 @@ def test_an_ini_reached_through_a_symlink_keeps_the_link(tmp_path):
     control.utils.write_ini_atomically(_ini(new="2"), str(link))
     assert link.is_symlink()
     assert _read_general(target) == {"new": "2"}
+
+
+class _FakeClock:
+    """Stands in for the time module inside control.utils, so a Timer measures the intervals a test gives it."""
+
+    def __init__(self):
+        self.now = 100.0
+
+    def perf_counter(self):
+        return self.now
+
+
+def _record_intervals(timer, clock, durations):
+    for duration in durations:
+        timer.start()
+        clock.now += duration
+        timer.stop()
+
+
+_KEPT = 10  # the Timers below keep this many intervals, so that a few dozen are enough to pass the limit
+
+
+@pytest.fixture
+def timer_and_clock(monkeypatch):
+    """A Timer that keeps _KEPT intervals, and the clock it reads: a test moves the clock by hand."""
+    clock = _FakeClock()
+    monkeypatch.setattr(control.utils, "time", clock)
+    monkeypatch.setattr(control.utils.TimingManager.Timer, "MAX_KEPT_INTERVALS", _KEPT)
+    return control.utils.TimingManager("t").get_timer("per image"), clock
+
+
+def test_timer_keeps_a_bounded_number_of_intervals(timer_and_clock):
+    """A multi-day acquisition stops its timers millions of times. A Timer that keeps something for every interval
+    grows without limit, and every full garbage collection then has to walk all of it with every thread stopped:
+    after 8 days that pause was long enough to time out a stage move. So a Timer keeps a fixed number of them."""
+    timer, clock = timer_and_clock
+
+    _record_intervals(timer, clock, [0.5] * (5 * _KEPT))
+
+    assert len(timer.get_intervals()) == _KEPT
+
+
+def test_timer_keeps_the_most_recent_intervals(timer_and_clock):
+    timer, clock = timer_and_clock
+    durations = [1.0 + i for i in range(_KEPT + 3)]
+
+    _record_intervals(timer, clock, durations)
+
+    assert timer.get_intervals() == pytest.approx(durations[3:])
+
+
+def test_timer_report_covers_intervals_it_no_longer_keeps(timer_and_clock):
+    """The count, total, mean, min and max in the report are for every interval of the run, including the ones
+    dropped to stay bounded: the longest and the shortest here are both among the dropped ones."""
+    timer, clock = timer_and_clock
+    durations = [8.0, 0.25] + [1.0] * (_KEPT + 6)
+
+    _record_intervals(timer, clock, durations)
+
+    n, total = len(durations), sum(durations)
+    report = timer.get_report()
+    assert f"(N={n}, total={total:.4f} [s])" in report
+    assert f"mean={total / n:.4f} [s]" in report
+    assert "min/max=0.2500/8.0000 [s]" in report
+
+
+def test_timer_report_says_when_its_median_is_of_recent_intervals_only(timer_and_clock):
+    timer, clock = timer_and_clock
+
+    _record_intervals(timer, clock, [3.0] * _KEPT)
+    assert "median=3.0000 [s]" in timer.get_report()  # every interval is still kept: the median is of all of them
+
+    _record_intervals(timer, clock, [1.0] * _KEPT)
+    assert f"median (last {_KEPT})=1.0000 [s]" in timer.get_report()

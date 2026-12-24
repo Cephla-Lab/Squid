@@ -13,6 +13,7 @@ import pandas as pd
 
 from control._def import *
 import control._def
+import control.piezo
 from control import utils
 from control.slack_notifier import TimepointStats, AcquisitionStats
 from control.core.auto_focus_controller import AutoFocusController
@@ -33,9 +34,11 @@ from control.models import AcquisitionChannel
 from squid.abc import AbstractCamera, CameraFrame, CameraFrameFormat
 import squid.acquisition_state
 import squid.stage.utils
+from squid.exceptions import SquidReplyTimeout
 from control.rcm_scan_trigger import ConfocalScanFailedError
 import squid.logging
 import control.core.job_processing
+from control.sequencer_program import SeqError
 from control.core.pending_captures import PendingCaptures
 from control.core.burst_dispatcher import BurstDispatcher
 from control.core.sequenced_acquisition import (
@@ -75,6 +78,7 @@ from control.core.mosaic_utils import (
     parse_well_id,
 )
 from control.core.backpressure import BackpressureController, BackpressureValues
+from control.core.laser_af_record import LaserAFRecord
 from squid.config import CameraPixelFormat
 
 # Module-level logger for static methods
@@ -107,6 +111,8 @@ def _z_steps_below_center(nz: int) -> int:
 
 
 class MultiPointWorker:
+    _laser_af_record: Optional[LaserAFRecord] = None  # laser_af.csv; None: not recorded
+
     def __init__(
         self,
         scope: Microscope,
@@ -178,6 +184,10 @@ class MultiPointWorker:
         self.experiment_ID = acquisition_parameters.experiment_ID
         self.base_path = acquisition_parameters.base_path
         self.experiment_path = os.path.join(self.base_path or "", self.experiment_ID or "")
+        if self.do_reflection_af and control._def.LASER_AF_SAVE_RECORD and self.experiment_ID:
+            self._laser_af_record = LaserAFRecord(
+                self.experiment_path, save_frames=bool(control._def.LASER_AF_SAVE_FRAMES)
+            )
         self.selected_configurations = acquisition_parameters.selected_configurations
 
         # Pre-compute acquisition metadata that remains constant throughout the run.
@@ -648,17 +658,21 @@ class MultiPointWorker:
             self._run_state_fatal = True
             raise
         finally:
-            # We do this above, but there are some paths that skip the proper end of the acquisition so make
-            # sure to always wait for final images here before removing our callback.
-            self._wait_for_outstanding_callback_images()
-            self._log.debug(self._timing.get_report())
-            if this_image_callback_id:
-                self.camera.remove_frame_callback(this_image_callback_id)
+            try:
+                # We do this above, but there are some paths that skip the proper end of the acquisition so make
+                # sure to always wait for final images here before removing our callback.
+                self._wait_for_outstanding_callback_images()
+                self._log.debug(self._timing.get_report())
+                if this_image_callback_id:
+                    self.camera.remove_frame_callback(this_image_callback_id)
 
-            if self._burst_dispatcher is not None:
-                self._burst_dispatcher.stop()  # drained just above; this ends its thread
-                self._burst_dispatcher = None
-            self._finish_jobs()
+                if self._burst_dispatcher is not None:
+                    self._burst_dispatcher.stop()  # drained just above; this ends its thread
+                    self._burst_dispatcher = None
+                self._finish_jobs()
+            finally:
+                # Even when the teardown above raises: the record's rows are on disk, its summary should be too.
+                self._close_laser_af_record()
 
             # Determine why the acquisition ended (drives the watchdog + the in-process finish msg).
             reason = self.end_reason = self._compute_end_reason()
@@ -748,9 +762,13 @@ class MultiPointWorker:
 
     def _drain_validated_bursts(self) -> None:
         """Validated bursts still being handed to the save jobs are outstanding frames too. A validated
-        burst is never dropped, on an abort either - as captured frames are saved in software mode."""
-        if self._burst_dispatcher is not None and not self._burst_dispatcher.drain(self._frame_wait_timeout_s() + 60):
-            self._log.warning("Timed out waiting for validated bursts to reach the save jobs!")
+        burst is never dropped while the save jobs take frames, on an abort either - as captured frames are
+        saved in software mode. The wait has no limit of its own, so a time point never ends with frames of it
+        still on their way; a save that has stopped ends the hand-over itself (_dispatch_burst)."""
+        if self._burst_dispatcher is None:
+            return
+        while not self._burst_dispatcher.drain(60):
+            self._log.warning("Still handing validated bursts to the save jobs.")
 
     def _wait_for_outstanding_callback_images(self):
         self._drain_validated_bursts()
@@ -928,7 +946,7 @@ class MultiPointWorker:
         if self.piezo_z_range_um is not None:
             piezo_min_um, piezo_max_um = self.piezo_z_range_um
             self.piezo.move_to(piezo_max_um if self.z_stacking_config == "FROM TOP" else piezo_min_um)
-            self._sleep(MULTIPOINT_PIEZO_DELAY_MS / 1000)
+            self._sleep(control._def.MULTIPOINT_PIEZO_DELAY_MS / 1000)
 
         self.z_pos = self.stage.get_pos().z_mm  # zpos at the beginning of the scan
 
@@ -953,7 +971,73 @@ class MultiPointWorker:
 
         self.coordinates_pd = pd.concat([self.coordinates_pd, new_row], ignore_index=True)
 
-    def move_to_coordinate(self, coordinate_mm, region_id, fov):
+    # The stage's reply was lost or unreadable (in the Prior driver: the '$,S' status polled during a move, or the
+    # position 'P' read once it stopped): SquidReplyTimeout when no readable reply came within the driver's timeout,
+    # ValueError from a reply that could not be parsed. The moves are to absolute targets, so making them again goes
+    # to the same place. Not retried: a plain SquidTimeout (wait_for_idle: the stage is still busy, stuck or moving),
+    # a plain TimeoutError (the microcontroller's move may still be running), CommandAborted, StageMotionRefused, an
+    # error the controller reported (a limit), and anything else.
+    _RETRIABLE_FOV_MOVE_ERRORS = (SquidReplyTimeout, ValueError)
+    # How often a retry asks the stage whether it stopped (MULTIPOINT_FOV_MOVE_RETRY_STOP_WAIT_S)
+    _FOV_MOVE_RETRY_STOP_POLL_S = 0.05
+
+    def move_to_coordinate(self, coordinate_mm, region_id, fov) -> bool:
+        """Move to a FOV, making the move again after a lost stage reply (MULTIPOINT_FOV_MOVE_RETRIES times).
+
+        A lost reply can come while the move is still running, so a retry first needs the stage to report afresh
+        that it stopped; a stage still moving, or one whose state cannot be read, is not commanded again.
+
+        Returns True once at the FOV, False if an abort came while a failed move waited to be made again: the move
+        error is then not raised, so the run ends as the abort it is. With retries off, a failed move always raises."""
+        retries = max(0, int(control._def.MULTIPOINT_FOV_MOVE_RETRIES))
+        attempt = 0
+        while True:
+            try:
+                self._move_to_coordinate_once(coordinate_mm, region_id, fov)
+                return True
+            except self._RETRIABLE_FOV_MOVE_ERRORS as e:
+                if retries and self.abort_requested_fn():
+                    return self._fov_move_given_up_on_abort(region_id, fov, e)
+                if attempt >= retries:
+                    raise
+                attempt += 1
+                self._sleep(control._def.MULTIPOINT_FOV_MOVE_RETRY_DELAY_S)
+                if self.abort_requested_fn():
+                    return self._fov_move_given_up_on_abort(region_id, fov, e)
+                stop_wait_s = control._def.MULTIPOINT_FOV_MOVE_RETRY_STOP_WAIT_S
+                stopped = self._stage_reports_stopped_within(stop_wait_s)
+                # An abort that came during the wait ends the run, also when the stage reports it stopped.
+                if self.abort_requested_fn():
+                    return self._fov_move_given_up_on_abort(region_id, fov, e)
+                if not stopped:
+                    self._log.error(
+                        f"Move to region {region_id} fov {fov} failed ({type(e).__name__}: {e}) and the stage did "
+                        f"not report it stopped within {stop_wait_s} s: not moving it again"
+                    )
+                    raise
+                self._log.warning(
+                    f"Move to region {region_id} fov {fov} failed ({type(e).__name__}: {e}); the stage reports "
+                    f"stopped, moving again (retry {attempt} of {retries})"
+                )
+
+    def _fov_move_given_up_on_abort(self, region_id, fov, error: Exception) -> bool:
+        self._log.warning(
+            f"Move to region {region_id} fov {fov} failed ({type(error).__name__}: {error}); not moving again: the "
+            "acquisition was aborted"
+        )
+        return False
+
+    def _stage_reports_stopped_within(self, timeout_s: float) -> bool:
+        """True once the stage reports afresh that it stopped (AbstractStage.reports_stopped); False if it has not
+        within timeout_s. An abort ends the wait early (False); the caller decides what the abort means."""
+        deadline = time.monotonic() + timeout_s
+        while not self.stage.reports_stopped():
+            if time.monotonic() >= deadline or self.abort_requested_fn():
+                return False
+            self._sleep(self._FOV_MOVE_RETRY_STOP_POLL_S)
+        return True
+
+    def _move_to_coordinate_once(self, coordinate_mm, region_id, fov):
         x_mm = coordinate_mm[0]
         y_mm = coordinate_mm[1]
 
@@ -1029,7 +1113,10 @@ class MultiPointWorker:
         Prints a summary, then returns True if the result was successful or False otherwise.
         """
         if job_result.exception is not None:
-            self._log.error(f"Error while running job {job_result.job_id}: {job_result.exception}")
+            # The save subprocess does not write to this acquisition's log files: its traceback comes with the result.
+            traceback_text = job_result.exception_traceback
+            details = f"\n{traceback_text.rstrip()}" if traceback_text else ""
+            self._log.error(f"Error while running job {job_result.job_id}: {job_result.exception}{details}")
             self._acquisition_error_count += 1
 
             # Send Slack error notification
@@ -1221,7 +1308,10 @@ class MultiPointWorker:
                         return
 
                 with self._timing.get_timer("move_to_coordinate"):
-                    self.move_to_coordinate(coordinate_mm, region_id, fov)
+                    at_fov = self.move_to_coordinate(coordinate_mm, region_id, fov)
+                if not at_fov:  # aborted while a failed move waited to be made again
+                    self.handle_acquisition_abort(current_path)
+                    return
                 with self._timing.get_timer("acquire_at_position"):
                     self.acquire_at_position(region_id, current_path, fov)
 
@@ -1242,14 +1332,29 @@ class MultiPointWorker:
         self._applied_config = None
         af_succeeded = self.perform_autofocus(region_id, fov)
         if not af_succeeded:
+            stage_z_mm = self.stage.get_pos().z_mm
+            if self.piezo is None:
+                current_z = f"z={stage_z_mm} [mm]"
+            else:
+                # The laser AF focuses with the piezo whenever the scope has one, so the stage z alone (0 on a
+                # stage with no z) does not say where this FOV is imaged. piezo.position is the tracked value,
+                # not a hardware read; the worker's z_piezo_um is stale here (re-read below) or not yet set.
+                current_z = f"piezo z={self.piezo.position:.2f} [um], stage z={stage_z_mm} [mm]"
             self._log.error(
-                f"Autofocus failed in acquire_at_position.  Continuing to acquire anyway using the current z position (z={self.stage.get_pos().z_mm} [mm])"
+                f"Autofocus failed in acquire_at_position.  Continuing to acquire anyway using the current z position ({current_z})"
             )
 
         if self.use_piezo:
             # Re-read the piezo: laser AF moves it directly, bypassing this cache, and the
             # From Center move below and every stack step start from the cached value.
             self.z_piezo_um = self.piezo.position
+
+        if (self.do_reflection_af or self.do_autofocus) and self.Nt > 1:
+            # Where the stage comes back to for this FOV at the next time point, and where that time point's
+            # autofocus starts from: the FOV's focus. Read before the stack is prepared - a From Center stage
+            # stack goes half a stack down from here, and a FOV whose autofocus is skipped or fails at the next
+            # time point is imaged from this z as it is.
+            self._last_time_point_z_pos[(region_id, fov)] = self.stage.get_pos().z_mm
 
         # A stepper-sequenced stack prepares itself (_ensure_at_stepper_stack_bottom): the reference is read
         # before the move down, and no move is made when the stage still rests on the bottom of the FOV before.
@@ -1272,10 +1377,13 @@ class MultiPointWorker:
                 # the bottom, every FOV would start half a stack below the previous one. Not under a
                 # controller that may still be running the stack: the piezo is its until its word comes.
                 self.move_z_back_after_stack(0)
-            self._timepoint_fov_count += 1
+            # As below: a FOV the run was aborted in is not finished. Every burst that is given up aborts the
+            # run (the intervention, a controller that did not stop, the user's abort) and saves nothing.
+            if not self.abort_requested_fn():
+                self._timepoint_fov_count += 1
             return
 
-        if self.z_stack_order == "Z FIRST" and self.NZ > 1:
+        if self._stack_order_in_effect() == "Z FIRST":
             z_steps_taken = self._acquire_z_first(region_id, current_path, fov, af_succeeded)
         else:
             z_steps_taken = self._acquire_channel_first(region_id, current_path, fov, af_succeeded)
@@ -1328,6 +1436,12 @@ class MultiPointWorker:
                 z_steps_taken += 1
         return z_steps_taken
 
+    def _stack_order_in_effect(self) -> str:
+        """Z FIRST is an order of a stack's planes: each channel's whole stack before the next channel's. One plane
+        has no such order, so it is taken channel by channel whatever is selected - by the software loop and by
+        the bursts alike (one burst of every channel), and judged for eligibility as such."""
+        return "Z FIRST" if self.z_stack_order == "Z FIRST" and self.NZ > 1 else "CHANNEL FIRST"
+
     def _acquire_z_first(self, region_id, current_path, fov, af_succeeded) -> int:
         """For each selected channel, acquire the whole z stack before switching to the next channel.
 
@@ -1343,9 +1457,10 @@ class MultiPointWorker:
                 if self.abort_requested_fn():
                     break
                 if config_idx > 0:
-                    self._move_z_to_stack_start(stack_start)
+                    re_anchor = self.laser_af_per_stack and self.do_reflection_af
+                    self._move_z_to_stack_start(stack_start, before_laser_af=re_anchor)
                     z_steps_taken = 0
-                    if self.laser_af_per_stack and self.do_reflection_af:
+                    if re_anchor:
                         if self.abort_requested_fn():
                             break
                         af_succeeded = self._re_anchor_before_stack(config, region_id, fov, af_succeeded)
@@ -1391,14 +1506,15 @@ class MultiPointWorker:
         metadata = {"x": acquire_pos.x_mm, "y": acquire_pos.y_mm, "z": acquire_pos.z_mm}
         self._log.info(f"Acquiring image: ID={file_ID}, Metadata={metadata}")
 
-        if z_level == 0 and (self.do_reflection_af or self.do_autofocus) and self.Nt > 1:
-            self._last_time_point_z_pos[(region_id, fov)] = acquire_pos.z_mm
-
         # laser af characterization mode
         if self.laser_auto_focus_controller and self.laser_auto_focus_controller.characterization_mode:
             image = self.laser_auto_focus_controller.get_image()
-            saving_path = os.path.join(current_path, file_ID + "_laser af camera" + ".bmp")
-            iio.imwrite(saving_path, image)
+            if image is None:
+                # get_image() has logged why. The image is diagnostic: the z level is acquired without it.
+                self._log.warning(f"Laser AF characterization: no focus-camera frame for {file_ID}, no image saved.")
+            else:
+                saving_path = os.path.join(current_path, file_ID + "_laser af camera" + ".bmp")
+                iio.imwrite(saving_path, image)
 
         return acquire_pos
 
@@ -1484,7 +1600,7 @@ class MultiPointWorker:
             return
 
         plans = self._channel_plans()
-        bursts = burst_plans(self.z_stack_order, len(plans))
+        bursts = burst_plans(self._stack_order_in_effect(), len(plans))
         width, height = self.camera.get_resolution()
         frames_per_burst = self.NZ * max((len(plan.channel_indices) for plan in bursts), default=0)
         z_axis = self.stage.get_config().Z_AXIS
@@ -1501,7 +1617,7 @@ class MultiPointWorker:
             byte_budget=int(control._def.ACQUISITION_MAX_PENDING_MB * 1024 * 1024),
             use_ready_line=control._def.SEQUENCER_USE_CAMERA_READY_LINE,
             camera_drives_ready_line=control._def.CAMERA_TRIGGER_READY_OUTPUT,
-            z_stack_order=self.z_stack_order,
+            z_stack_order=self._stack_order_in_effect(),
             nz=self.NZ,
             dz_um=self.deltaZ * 1000,
             piezo_range_um=self.piezo.range_um if self.piezo is not None else None,
@@ -1520,13 +1636,18 @@ class MultiPointWorker:
             and self.laser_auto_focus_controller.characterization_mode
         ):
             reason = "laser autofocus characterization mode saves an extra image per z level"
+        if reason is None and not self.camera.level_trigger_global_reset_active():
+            reason = (
+                "the camera has not confirmed LEVEL trigger + global reset (its driver does not implement it, or the "
+                "switch to hardware trigger did not put it there)"
+            )
         if reason is not None:
             self._log.warning(
                 f"Hardware-sequenced acquisition is enabled, but this acquisition runs software-sequenced: {reason}."
             )
             return
 
-        bursts = burst_plans(self.z_stack_order, len(plans))
+        bursts = burst_plans(self._stack_order_in_effect(), len(plans))
         self._burst_channel_plans = plans
         self._stack_plan = StackPlan.for_acquisition(
             nz=self.NZ,
@@ -1634,9 +1755,17 @@ class MultiPointWorker:
             self.camera.set_analog_gain(configs[0].analog_gain)
         except NotImplementedError:
             pass
-        self.liveController.apply_emission_filter(
-            next((config for config in configs if config.filter_position), configs[0])
-        )
+        filter_config = next((config for config in configs if config.filter_position), configs[0])
+        if self.liveController.apply_emission_filter(filter_config) is False:
+            # A channel switch of the software path tries again at the next switch; a burst has none. Nothing is
+            # run through the filter that was left in place: the user is told, which ends the run before the burst.
+            unit = self.liveController.emission_filter_unit()
+            self._ask_user_to_intervene(
+                f"Hardware-sequenced acquisition stopped: the {unit.name if unit else 'emission filter unit'} could "
+                f"not be set for channel '{filter_config.name}' before an image burst (the log has the unit's "
+                "error), so the burst's images would have been taken through the filter that was in place. "
+                "Check the unit, then restart the acquisition."
+            )
         self._burst_configs = tuple(configs)
         self._applied_config = None
 
@@ -1666,11 +1795,17 @@ class MultiPointWorker:
             if (channel.camera_mask >> cam_index) & 1
         )
 
+    # The channel selector of the SEQ_RUN last sent (None: every channel of the program).
+    _channel_of_last_run: Optional[int] = None
+
     def _overdue_cancel_wait_s(self) -> float:
         """How long a cancelled run can still take: the exposure in flight (never truncated), the return
-        move's wait, and a margin."""
+        move's wait, and a margin. The exposure in flight is one of the run's own channels: of the one a Z FIRST
+        burst selected, or the longest of the program."""
         program = self._sequenced_program
-        longest_step_s = max(self._step_time_us(program, channel) for channel in program.channels) / 1e6
+        selected = self._channel_of_last_run
+        channels = program.channels if selected is None else [program.channels[selected]]
+        longest_step_s = max(self._step_time_us(program, channel) for channel in channels) / 1e6
         return longest_step_s + program.wait_timeout_us / 1e6 + 5.0
 
     def _stop_unresolved_sequence(self, why: str) -> bool:
@@ -1692,8 +1827,8 @@ class MultiPointWorker:
             # device is gone). That is no word that the run is over either; the wait below still listens for the
             # run's own completion, and without it the hardware stays the controller's, as after an unanswered cancel.
             self._log.error(f"The cancel of the hardware sequence could not be sent: {e!r}")
-        deadline = time.time() + self._overdue_cancel_wait_s()
-        while time.time() < deadline:
+        deadline = time.monotonic() + self._overdue_cancel_wait_s()
+        while time.monotonic() < deadline:
             if self.microcontroller.reported_idle_since_last_command():
                 return True
             self._sleep(0.005)
@@ -1731,14 +1866,14 @@ class MultiPointWorker:
     def _wait_for_sequence(self, timeout_s: float) -> None:
         """Wait for the pending SEQ_RUN. A user abort cancels the run (the controller finishes
         the exposure in progress, never truncates it) and the wait continues until it ends."""
-        deadline = time.time() + timeout_s
+        deadline = time.monotonic() + timeout_s
         cancel_sent = False
         while self.microcontroller.is_busy():
             if not cancel_sent and self.abort_requested_fn():
                 self._log.info("Abort requested: cancelling the running hardware sequence.")
                 self.microcontroller.seq_cancel()
                 cancel_sent = True
-            if time.time() > deadline:
+            if time.monotonic() > deadline:
                 raise TimeoutError(f"The hardware sequence did not finish within {timeout_s:.1f} s.")
             self._sleep(0.005)
         # Surfaces CommandAborted (with the decoded sequencer error) if the run failed.
@@ -1763,11 +1898,13 @@ class MultiPointWorker:
             collected.append((camera_frame, dataclasses.replace(info, capture_time=time.time())))
 
         run_error: Optional[Exception] = None
+        command_fault: Optional[Exception] = None
         first_gap = None
         try:
             self._ready_for_next_trigger.clear()
             self._pending_captures.expect(captures, stream_generation=self.camera.stream_generation(), deliver=collect)
             try:
+                self._channel_of_last_run = channel
                 self.microcontroller.seq_run(stack_start, channel)
                 self._wait_for_sequence(self._sequenced_burst_timeout_s(channel))
             except CommandAborted as e:
@@ -1790,6 +1927,17 @@ class MultiPointWorker:
                         f"the hardware sequence overran the host's deadline ({e}) and the controller did not "
                         "report it over after the cancel"
                     )
+            except Exception as e:
+                # Neither the controller's word nor the host's deadline: a command of the run failed on its way
+                # (the serial write of SEQ_RUN, or of the abort's cancel, raised). Whether the controller is
+                # running the burst is not known, as after a link that failed under it.
+                run_error = command_fault = e
+                self._log.exception("A command of the hardware sequence failed on its way.")
+                if not self._stop_unresolved_sequence("A command of the hardware sequence failed on its way"):
+                    raise ControllerDidNotStop(
+                        f"a command of the hardware sequence failed on its way ({e!r}) and the controller did not "
+                        "report it over after the cancel"
+                    )
             # The last frames may still be on their way over USB. What can still arrive is bounded
             # by what the controller FIRED, not by what was expected: a run it refused (interlock
             # open, stack out of range) fired nothing, and waiting for "the last expected frame"
@@ -1800,20 +1948,33 @@ class MultiPointWorker:
                 # way to pairing finds no batch (or the retry's, for a later run) and pairs with nothing.
                 self._log.warning("Timed out waiting for the frame callback to finish after the hardware sequence.")
         finally:
-            first_gap = self._pending_captures.first_gap
+            # The batch is closed before it is asked for its gap: a late frame paired in between would be in
+            # the count with its gap unseen.
             self._pending_captures.drop_remaining()
+            first_gap = self._pending_captures.first_gap
             self._ready_for_next_trigger.set()
 
-        reason = burst_failure_reason(
-            self.microcontroller.seq_status, expected=len(captures), received=len(collected), first_gap=first_gap
-        )
-        if reason is None and run_error is not None:
+        status = self.microcontroller.seq_status
+        reason = burst_failure_reason(status, expected=len(captures), received=len(collected), first_gap=first_gap)
+        if command_fault is not None:
+            # The status is the controller's answer to the cancel, not the cause.
+            reason = f"a command of the hardware sequence failed on its way ({command_fault!r})" + (
+                f"; {reason}" if reason else ""
+            )
+        elif reason is None and run_error is not None:
             reason = f"the controller reported an error: {run_error}"
         if reason is not None:
-            return self._discard_failed_burst(reason)
+            # A cancel the host sent to end an overrun or a failed link (run_error) is not the abort's.
+            cancelled_by_abort = (
+                run_error is None
+                and self.abort_requested_fn()
+                and status is not None
+                and status.error == SeqError.CANCELED
+            )
+            return self._discard_failed_burst(reason, cancelled_by_abort=cancelled_by_abort)
         return collected, None
 
-    def _discard_failed_burst(self, reason: str) -> Tuple[None, str]:
+    def _discard_failed_burst(self, reason: str, *, cancelled_by_abort: bool = False) -> Tuple[None, str]:
         """Nothing of a failed burst reaches a save job - and nothing of it may reach the NEXT burst.
 
         A frame the controller fired can still be on its way (a late frame is one of the ways a burst
@@ -1823,9 +1984,28 @@ class MultiPointWorker:
         afterwards stamped with the run before, and the retry's batch (queued for the new run) refuses it
         at pairing - also when its callback was already running when this burst was given up.
         """
-        self._log.warning(f"Hardware-sequenced burst failed and was discarded (nothing saved): {reason}.")
-        self.camera.stop_streaming()
-        self.camera.start_streaming()
+        if cancelled_by_abort:
+            # What the user asked for, not a fault: the abort cancelled the run (_wait_for_sequence) and the
+            # controller says so. Any other ending during an abort is still reported as the failure it is.
+            self._log.info(f"Hardware-sequenced burst cancelled by the abort and discarded (nothing saved): {reason}.")
+        else:
+            self._log.warning(f"Hardware-sequenced burst failed and was discarded (nothing saved): {reason}.")
+        try:
+            answers = {"stop_streaming": self.camera.stop_streaming(), "start_streaming": self.camera.start_streaming()}
+            refused = [call for call, answer in answers.items() if answer is False]
+            if refused:
+                # The Hamamatsu driver answers False where the others raise.
+                raise RuntimeError(f"the camera driver answered False to {' and '.join(refused)} (the log has why)")
+        except Exception as e:
+            # Without the restart a frame of this burst may still arrive, so there is no retry: the user is told,
+            # which ends the run. The burst is still returned as a failed one, not raised: the controller's run is
+            # over, and the caller puts back what a failed run leaves where it stopped (the piezo).
+            self._log.exception("The camera's stream could not be restarted after the failed burst.")
+            self._ask_user_to_intervene(
+                f"Hardware-sequenced acquisition stopped: the camera's stream could not be restarted after a failed "
+                f"image burst ({reason}): {e!r}. Nothing from the failed burst was saved. Check the camera "
+                "connection, then restart the acquisition."
+            )
         return None, reason
 
     def _wait_for_fired_frames(self, collected: list, *, expected: int) -> None:
@@ -1836,23 +2016,63 @@ class MultiPointWorker:
             # The ready flag is set when the last expected frame was PAIRED.
             self._ready_for_next_trigger.wait(self._frame_wait_timeout_s())
             return
-        deadline = time.time() + self._frame_wait_timeout_s()
-        while len(collected) < fired and time.time() < deadline:
+        deadline = time.monotonic() + self._frame_wait_timeout_s()
+        while len(collected) < fired and time.monotonic() < deadline:
             time.sleep(0.005)
 
+    # Since when the save jobs have neither made room nor kept up; None while they do either.
+    _save_stopped_since: Optional[float] = None
+    _jobs_before_last_hand_over: Optional[int] = None
+
     def _dispatch_burst(self, burst) -> None:
-        """Runs on the burst dispatcher's thread: one validated burst into the save / display pipeline."""
+        """Runs on the burst dispatcher's thread: one validated burst into the save / display pipeline.
+
+        The save jobs' backpressure paces it. A frame they made no room for within the backpressure timeout is
+        handed over anyway, as in the software path - until, for the frame timeout + 60 s, they have neither made
+        room nor once kept up with a frame: finished as many jobs as it gave them, so that no more are waiting
+        than before it was handed over. Then the save has stopped, or is so slow that it falls further behind
+        with every frame: the user is told what was not handed over and the hand-over fails, which discards the
+        bursts behind it and ends the run (BurstDispatcher). That time runs on from one burst to the next: a
+        burst of one or two frames is over before it has passed."""
         frames, first_index = burst
         for index, (camera_frame, info) in enumerate(frames):
             if self._backpressure.should_throttle():
-                if not self._backpressure.wait_for_capacity():
+                waiting_since = time.monotonic()
+                made_room = self._backpressure.wait_for_capacity()
+                if not made_room:
                     self._log.error(
                         f"Backpressure timeout - disk I/O cannot keep up. Stats: {self._backpressure.get_stats()}"
                     )
+                if made_room or self._save_jobs_kept_up():
+                    self._save_stopped_since = None
+                else:
+                    if self._save_stopped_since is None:
+                        self._save_stopped_since = waiting_since
+                    stopped_s = time.monotonic() - self._save_stopped_since
+                    if stopped_s >= self._frame_wait_timeout_s() + 60:
+                        self._ask_user_to_intervene(
+                            f"Hardware-sequenced acquisition stopped: for {stopped_s:.0f} s the save jobs neither "
+                            f"made room for another frame nor kept up with the frames they were given. Of the "
+                            f"validated image burst of region {info.region_id} FOV {info.fov}, {index} of "
+                            f"{len(frames)} frames were handed over; the rest of it and every burst after it were "
+                            "not. Check the disk and its free space, then restart the acquisition."
+                        )
+                        raise RuntimeError("the save jobs stopped taking frames")
+            else:
+                self._save_stopped_since = None
+            self._jobs_before_last_hand_over = self._backpressure.get_pending_jobs()
             self._dispatch_frame(camera_frame, info)
             self.callbacks.signal_region_progress(
                 RegionProgressUpdate(current_fov=first_index + index + 1, region_fovs=self.total_scans)
             )
+
+    def _save_jobs_kept_up(self) -> bool:
+        """True when no more jobs are waiting than before the last frame was handed over: the save jobs finished
+        what that frame gave them, whenever in between - while it was handed over or during the wait after it.
+        Every job runner counts into the one number, so a runner that still finishes its jobs does not make up
+        for one that stopped."""
+        before = self._jobs_before_last_hand_over
+        return before is not None and self._backpressure.get_pending_jobs() <= before
 
     def _ask_user_to_intervene(self, message: str) -> None:
         """The acquisition cannot continue on its own, so the user decides what happens next.
@@ -1871,6 +2091,40 @@ class MultiPointWorker:
         self._abort_due_to_error()
 
     def _acquire_sequenced_stack(self, region_id, current_path, fov, af_succeeded: bool) -> None:
+        """One FOV's hardware-sequenced stack (_acquire_stack_in_bursts). An error out of it still ends the run,
+        after the piezo is put back where the FOV was anchored. A flat program drives no axis: nothing was
+        moved, so nothing is put back (and a system without a piezo has no piezo position to read)."""
+        if not self._stack_plan.drives_piezo:
+            self._acquire_stack_in_bursts(region_id, current_path, fov, af_succeeded)
+            return
+        stack_bottom_um = self.z_piezo_um
+        try:
+            self._acquire_stack_in_bursts(region_id, current_path, fov, af_succeeded)
+        except Exception as stack_error:
+            self._put_piezo_back_after_stack_error(stack_bottom_um, stack_error)
+            raise
+
+    def _put_piezo_back_after_stack_error(self, stack_bottom_um: float, stack_error: Exception) -> None:
+        """An error is on its way out of a hardware-sequenced stack (the upload was refused, the camera is gone).
+        The piezo can be anywhere in the stack - a failed run leaves it at the plane it stopped at - while the
+        cache says the stack's bottom, and From Center has not climbed back: put it where the FOV was anchored,
+        as every other way out of the stack does, so that the next acquisition starts where the cache says.
+        Not under a controller that may still be running the stack. Never raises: the stack's error is the one
+        that ends the run."""
+        try:
+            if self.hardware_sequence_unresolved():
+                return
+            self.z_piezo_um = stack_bottom_um
+            self.piezo.move_to(stack_bottom_um)
+            if self.NZ > 1 and self.z_stacking_config == "FROM CENTER":
+                self.move_z_back_after_stack(0)
+        except Exception as restore_error:
+            self._log.error(
+                f"The piezo could not be put back after the hardware-sequenced stack ended on an error: "
+                f"{restore_error!r}. The stack's error: {stack_error!r}"
+            )
+
+    def _acquire_stack_in_bursts(self, region_id, current_path, fov, af_succeeded: bool) -> None:
         """One FOV's stack as hardware-sequenced bursts: one (CHANNEL FIRST) or one per channel (Z FIRST).
 
         Between Z FIRST bursts the host does what the software Z FIRST loop does between channels:
@@ -2171,11 +2425,68 @@ class MultiPointWorker:
             self._log.info("laser reflection af")
             if self._stepper_stack is not None:
                 self._go_up_to_held_reference()  # the attempt starts from the focus, not the stack bottom
-            if not self._laser_af_anchor(region_id, fov, restore_on_failure=False):
+            record = self._laser_af_record_start()
+            af_succeeded = self._laser_af_anchor(region_id, fov, restore_on_failure=False)
+            self._laser_af_record_add(record, region_id, fov, af_succeeded)
+            if not af_succeeded:
                 self._laser_af_failures += 1
                 return False
             self._laser_af_successes += 1
         return True
+
+    def _close_laser_af_record(self) -> None:
+        """Close laser_af.csv and write laser_af_summary.json (and its lines in the log). Never raises."""
+        if self._laser_af_record is None:
+            return
+        try:
+            self._laser_af_record.close()
+        except Exception:
+            self._log.exception("Could not summarize the laser AF record")
+
+    def _laser_af_z_um(self) -> float:
+        """The focus height for the laser AF record: stage z, plus the piezo when laser AF moves the piezo (um)."""
+        piezo = getattr(self.laser_auto_focus_controller, "piezo", None)
+        return self.stage.get_pos().z_mm * 1000 + (piezo.position if piezo is not None else 0.0)
+
+    def _laser_af_record_start(self) -> Optional[Tuple[float, float]]:
+        """(start time, z before) of a laser AF call to record, or None when there is no record."""
+        if self._laser_af_record is None:
+            return None
+        try:
+            return time.time(), self._laser_af_z_um()
+        except Exception:
+            self._log.exception("laser AF record: could not read z before the AF")
+            return time.time(), math.nan
+
+    def _laser_af_record_add(self, record, region_id, fov, ok, channel_name=None) -> None:
+        """One row of laser_af.csv for the laser AF call that _laser_af_record_start() began. Never raises."""
+        if record is None:
+            return
+        start_time, z_before_um = record
+        try:
+            laser_af = self.laser_auto_focus_controller
+            pos = self.stage.get_pos()
+            row = {
+                "time": round(start_time, 3),
+                "time_point": self.time_point,
+                "region": region_id,
+                "fov": fov,
+                "channel": channel_name or "",
+                "x_mm": round(pos.x_mm, 4),
+                "y_mm": round(pos.y_mm, 4),
+                "z_before_um": round(z_before_um, 3),
+                "z_after_um": round(self._laser_af_z_um(), 3),
+                "displacement_um": round(float(laser_af.last_displacement_um), 3),
+                "z_search": getattr(laser_af, "last_search", ""),
+                "z_search_found_um": round(float(getattr(laser_af, "last_search_found_z_um", math.nan)), 3),
+                "correlation": round(float(laser_af.last_correlation), 4),
+                "ok": bool(ok),
+                "target_um": self.region_laser_af_offsets.get(region_id, 0.0),
+                "af_time_s": round(time.time() - start_time, 3),
+            }
+            self._laser_af_record.add(row, laser_af.last_frame)  # None when this call read no frame
+        except Exception:
+            self._log.exception(f"laser AF record: could not record region '{region_id}' FOV {fov}")
 
     def _laser_af_anchor(self, region_id, fov, *, restore_on_failure: bool, channel_name=None) -> bool:
         """Closed-loop laser AF to the reference plane, then the region's open-loop offset. True on success.
@@ -2191,10 +2502,10 @@ class MultiPointWorker:
         piezo cache is re-read on every outcome, since the laser AF controller moves the piezo directly
         (its _move_z). The per-FOV caller re-reads the cache itself in acquire_at_position.
         """
+        # The controller moves the piezo whenever the scope has one (its _move_z), whichever actuator runs
+        # the stack; so the restore below must follow the controller, not use_piezo.
+        af_moves_piezo = self.laser_auto_focus_controller.piezo is not None
         if restore_on_failure:
-            # The controller moves the piezo whenever the scope has one (its _move_z), whichever actuator runs
-            # the stack; so the restore must follow the controller, not use_piezo.
-            af_moves_piezo = getattr(self.laser_auto_focus_controller, "piezo", None) is not None
             pre_af = self.piezo.position if af_moves_piezo else self.stage.get_pos().z_mm
         try:
             target_um = self.region_laser_af_offsets.get(region_id, 0.0)
@@ -2213,19 +2524,19 @@ class MultiPointWorker:
             )
             self._save_laser_af_diagnostic(region_id, fov, channel_name)  # best effort: never blocks the restore
             af_succeeded = False
-        if restore_on_failure:
-            if not af_succeeded:
-                if af_moves_piezo:
-                    self.piezo.move_to(pre_af)
-                    if self.liveController.trigger_mode == TriggerMode.SOFTWARE:
-                        self._sleep(MULTIPOINT_PIEZO_DELAY_MS / 1000)
-                else:
-                    self.stage.move_z_to(pre_af)
-                # Settle as prepare_z_stack does, in both trigger modes: after a partial AF move and its
-                # rollback the next exposure must not start before the actuator has settled.
-                self._sleep(squid.stage.utils.z_stabilization_time_s())
-            if self.use_piezo:
-                self.z_piezo_um = self.piezo.position
+        if restore_on_failure and not af_succeeded:
+            if af_moves_piezo:
+                self.piezo.move_to(pre_af)
+                self._sleep(self._piezo_settle_s())
+            else:
+                self.stage.move_z_to(pre_af)
+            # Settle as prepare_z_stack does, in both trigger modes: after a partial AF move and its
+            # rollback the next exposure must not start before the actuator has settled.
+            self._sleep(squid.stage.utils.z_stabilization_time_s())
+        # The controller settles every piezo move it makes before the next frame (the correction before its
+        # verification image, the return after a failure, the open-loop region offset): nothing is owed here.
+        if restore_on_failure and self.use_piezo:
+            self.z_piezo_um = self.piezo.position
         if af_succeeded:
             self._stepper_stack = None  # Z has a new reference
         elif self._stepper_stack is not None:
@@ -2239,13 +2550,20 @@ class MultiPointWorker:
 
         Named per region and FOV, plus the channel for a per-stack re-AF, so one failure never overwrites another.
         """
+        image = self.laser_auto_focus_controller.image
+        if image is None:
+            self._log.warning(
+                f"Laser AF for region '{region_id}' FOV {fov} captured no focus-camera frame before it failed: "
+                "no focus-camera frame to save."
+            )
+            return
         try:
             file_ID = f"{region_id}_{fov:0{FILE_ID_PADDING}}"
             if channel_name:
                 file_ID += "_" + channel_name.replace(" ", "_")
             file_ID += "_focus_camera.bmp"
             saving_path = os.path.join(self.base_path, self.experiment_ID, str(self.time_point), file_ID)
-            iio.imwrite(saving_path, self.laser_auto_focus_controller.image)
+            iio.imwrite(saving_path, image)
         except Exception as e:
             self._log.warning(f"Could not save the laser AF focus-camera image for region '{region_id}': {e}")
 
@@ -2261,7 +2579,10 @@ class MultiPointWorker:
 
         prepare_stack=False: the caller prepares the stack itself from the new anchor (a stepper-sequenced stack).
         """
-        if self._laser_af_anchor(region_id, fov, restore_on_failure=True, channel_name=config.name):
+        record = self._laser_af_record_start()
+        anchored = self._laser_af_anchor(region_id, fov, restore_on_failure=True, channel_name=config.name)
+        self._laser_af_record_add(record, region_id, fov, anchored, config.name)
+        if anchored:
             # The AF consumed the previous channel's offset: Z is at the anchored plane again.
             self._current_z_offset_um = 0.0
             self._laser_af_per_stack_successes += 1
@@ -2287,8 +2608,7 @@ class MultiPointWorker:
             # has no z to move, and on a stage + piezo system a stage move here was never undone.
             self.z_piezo_um -= self.deltaZ * 1000 * _z_steps_below_center(self.NZ)
             self.piezo.move_to(self.z_piezo_um)
-            if self.liveController.trigger_mode == TriggerMode.SOFTWARE:
-                self._sleep(MULTIPOINT_PIEZO_DELAY_MS / 1000)
+            self._sleep(self._piezo_settle_s())
         else:
             self.stage.move_z(-self.deltaZ * _z_steps_below_center(self.NZ))
             self._sleep(squid.stage.utils.z_stabilization_time_s())
@@ -2319,8 +2639,7 @@ class MultiPointWorker:
             # the hardware never reached, biasing every subsequent z_stack step.
             self.piezo.move_to(clamped)
             self.z_piezo_um = clamped
-            if self.liveController.trigger_mode == TriggerMode.SOFTWARE:
-                self._sleep(MULTIPOINT_PIEZO_DELAY_MS / 1000)
+            self._sleep(self._piezo_settle_s())
             self._log.info(
                 f"[z-offset] moved {actual_delta_um:+.2f} µm via piezo; piezo at {self.z_piezo_um:.2f} µm, "
                 f"actual stage z = {self.stage.get_pos().z_mm:.5f} mm"
@@ -2650,6 +2969,34 @@ class MultiPointWorker:
         if self.liveController.trigger_mode == TriggerMode.SOFTWARE:
             self.liveController.turn_off_illumination()
 
+    def _piezo_settle_s(self, *, before_laser_af: bool = False) -> float:
+        """The wait a piezo move owes before the next light comes on, net of what the trigger path provides.
+
+        Only one path provides anything: a hardware-triggered exposure the controller strobes, where the light
+        comes on the camera's strobe time after the trigger edge (a rolling shutter's readout; nothing, or only
+        the trigger latency, under global reset). Every other next light comes on at once and gets the whole
+        MULTIPOINT_PIEZO_DELAY_MS: a software-triggered exposure (the light is on before the trigger), a
+        confocal scan the scan unit runs and triggers the camera from, continuous illumination, and a frame of
+        the laser AF camera: the measurement a Z FIRST re-anchor makes right after the move back to the stack
+        start (before_laser_af), or the characterization capture of every z level, which can follow any move of
+        the stack path (so in that mode no move gets the strobe credit).
+        """
+        controller_strobes_the_next_light = (
+            not before_laser_af
+            and not self._characterization_capture_follows()
+            and self.liveController.trigger_mode == TriggerMode.HARDWARE
+            and not self._scan_unit_triggers_camera()
+        )
+        light_on_delay_ms = self.camera.get_strobe_time() if controller_strobes_the_next_light else 0.0
+        return control.piezo.settle_time_s(light_on_delay_ms=light_on_delay_ms)
+
+    def _characterization_capture_follows(self) -> bool:
+        """Laser-AF characterization saves a frame of the laser AF camera at every z level before the main camera
+        exposes (_begin_z_level), and the controller turns the AF laser on at once for it. It can follow a stack
+        step, the From Center half stack or a channel offset: every piezo move in that mode waits the whole delay
+        (a later channel's stack in Z FIRST has no capture, and waits it too; the mode is a diagnostic)."""
+        return bool(self.laser_auto_focus_controller and self.laser_auto_focus_controller.characterization_mode)
+
     def _sleep(self, sec):
         time_to_sleep = max(sec, 1e-6)
         # self._log.debug(f"Sleeping for {time_to_sleep} [s]")
@@ -2819,26 +3166,23 @@ class MultiPointWorker:
         if self.use_piezo:
             self.z_piezo_um += self.deltaZ * 1000
             self.piezo.move_to(self.z_piezo_um)
-            if (
-                self.liveController.trigger_mode == TriggerMode.SOFTWARE
-            ):  # for hardware trigger, delay is in waiting for the last row to start exposure
-                self._sleep(MULTIPOINT_PIEZO_DELAY_MS / 1000)
+            self._sleep(self._piezo_settle_s())
         else:
             self.stage.move_z(self.deltaZ)
             self._sleep(squid.stage.utils.z_stabilization_time_s())
 
-    def _move_z_to_stack_start(self, stack_start: float):
+    def _move_z_to_stack_start(self, stack_start: float, *, before_laser_af: bool = False):
         """Return to the first z level of the stack (z-first order, between channels).
 
         An absolute move to the recorded start (piezo um, or stage mm): a relative move back would not
         exactly undo the stack's steps, since the stage rounds each move to whole microsteps, and the
-        error would build up channel after channel.
+        error would build up channel after channel. before_laser_af: a per-stack re-anchor follows, so the
+        next light is the AF laser and the piezo settle cannot be netted against the camera's strobe.
         """
         if self.use_piezo:
             self.z_piezo_um = stack_start
             self.piezo.move_to(self.z_piezo_um)
-            if self.liveController.trigger_mode == TriggerMode.SOFTWARE:
-                self._sleep(MULTIPOINT_PIEZO_DELAY_MS / 1000)
+            self._sleep(self._piezo_settle_s(before_laser_af=before_laser_af))
         else:
             self.stage.move_z_to(stack_start)
             self._sleep(squid.stage.utils.z_stabilization_time_s())
@@ -2854,9 +3198,6 @@ class MultiPointWorker:
         if self.use_piezo:
             self.z_piezo_um = self.z_piezo_um + self.deltaZ * 1000 * steps_to_start
             self.piezo.move_to(self.z_piezo_um)
-            if (
-                self.liveController.trigger_mode == TriggerMode.SOFTWARE
-            ):  # for hardware trigger, delay is in waiting for the last row to start exposure
-                self._sleep(MULTIPOINT_PIEZO_DELAY_MS / 1000)
+            self._sleep(self._piezo_settle_s())
         else:
             self.stage.move_z(self.deltaZ * steps_to_start)
