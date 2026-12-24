@@ -404,8 +404,10 @@ class ToupcamCamera(AbstractCamera):
                     read_buffer, pixel_size_bytes * 8, None
                 )  # the second camera is number of bits per pixel - ignored in RAW mode
             except toupcam.HRESULTException as ex:
-                # TODO(imo): Propagate error in some way and handle
-                self._log.error("pull image failed, hr=0x{:x}".format(ex.hr))
+                # The read buffer still holds the image before this one: nothing of it is delivered. Whoever waits
+                # for this frame times out, as for any frame that never comes.
+                self._log.error("pull image failed, hr=0x{:x}: the frame is lost, nothing is delivered".format(ex.hr))
+                return
             pull_done_ns = time.perf_counter_ns()
 
             this_frame_id = (self._current_frame.frame_id if self._current_frame else 0) + 1
