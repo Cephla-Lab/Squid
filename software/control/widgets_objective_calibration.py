@@ -6,8 +6,8 @@ AI-docs objective-pixel-size design §6.1 and objective-offset design §6.8. The
 ends, puts the objective, XY and Z back. Nothing is written until "Apply and save", which replaces
 only the measured objectives' pixel_size blocks, and, when offsets were measured, the
 offset_calibration section and every objective's offset block, in
-machine_configs/objective_calibration.yaml. This version records the calibrations; nothing applies
-them yet (B2 and C2).
+machine_configs/objective_calibration.yaml. A save or clear updates the ObjectiveStore and fires one
+signal_calibration_changed with what changed; the GUI refreshes what depends on the pixel size.
 """
 
 import time
@@ -80,7 +80,8 @@ GUIDANCE = (
     "objective, with the stage away from its travel limits. Avoid repeating patterns (a grating, a single "
     "bar group), bare glass and unstained cells in brightfield: they cannot be matched or focused reliably. "
     "A tilt s adds up to s × W/2 to the Z offsets, with W half the smallest field of view. "
-    "Saved calibrations are recorded for review; this version does not apply them yet."
+    "A saved pixel size is used everywhere in place of the nominal one while it stays valid. Saved offsets are "
+    "recorded with each acquisition; they do not move the stage."
 )
 ORIENTATION_MESSAGE = (
     "Camera orientation does not match the mosaic; XY offsets were not saved. "
@@ -217,6 +218,10 @@ def frame_pixmap(image: np.ndarray, longer_side_px: int = FRAME_VIEW_PX) -> QPix
 
 
 class ObjectiveCalibrationDialog(QDialog):
+    # The calibration-changed notification (spec B §4.6): emitted once per Apply and save or Clear,
+    # after the store is updated, with the ObjectiveStore's CalibrationChange payload.
+    signal_calibration_changed = Signal(object)
+
     def __init__(
         self,
         hardware,
@@ -234,6 +239,7 @@ class ObjectiveCalibrationDialog(QDialog):
         default_channel: Optional[str] = None,
         busy_reason: Optional[Callable[[], Optional[str]]] = None,
         after_run: Optional[Callable[[], None]] = None,
+        objective_store=None,
         parent=None,
     ):
         super().__init__(parent)
@@ -241,6 +247,7 @@ class ObjectiveCalibrationDialog(QDialog):
         self.hardware = hardware
         self.specs = {spec.name: spec for spec in specs}
         self.config_repo = config_repo
+        self.objective_store = objective_store  # updated on save; None in tools without a live store
         self.tube_lens_mm = tube_lens_mm
         self._get_declared = get_declared
         self._get_mounting = get_mounting or (lambda name: ("none", None))
@@ -846,6 +853,7 @@ class ObjectiveCalibrationDialog(QDialog):
         self._refresh_saved()
         self._set_running(False)
         self._say(" ".join([f"Saved {' and '.join(saved_what)}."] + notes))
+        self._apply_to_store()
 
     def _clear(self):
         if self._running() or self.file_error or self.saved is None:
@@ -876,6 +884,14 @@ class ObjectiveCalibrationDialog(QDialog):
         self.saved = cleared
         self._refresh_saved()
         self._say(f"Cleared the saved pixel size of {', '.join(names)}.")
+        self._apply_to_store()
+
+    def _apply_to_store(self):
+        """Spec B §4.6: the store follows the saved file, then one notification says what changed."""
+        if self.objective_store is None:
+            return
+        change = self.objective_store.set_calibration(self.saved)
+        self.signal_calibration_changed.emit(change)
 
     def _clear_offsets(self):
         """Spec C §5: removes only the offset section and blocks; the pixel-size records stay."""
@@ -896,6 +912,7 @@ class ObjectiveCalibrationDialog(QDialog):
         self.saved = cleared
         self._refresh_saved()
         self._say("Cleared the saved objective offsets.")
+        self._apply_to_store()
 
     # ---------------------------------------------------------------- Qt
     def reject(self):
