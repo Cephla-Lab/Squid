@@ -125,12 +125,24 @@ def test_stop_live_sent_during_an_acquisition_is_refused_and_the_acquisition_goe
     assert server._execute("stop_live", {})["success"] is True  # accepted again once it has ended
 
 
-@pytest.mark.parametrize("command", [*CHANGES, "turn_off_illumination"])
-def test_a_client_reads_a_whole_sentence_as_the_commands_description(command):
-    """get_schemas gives the first line of the docstring: it has to stand alone, and say that the command is refused."""
+def _description(command):
+    """What a client reads about a command: get_schemas gives the first line of the docstring."""
     from control.microscope_control_server import MicroscopeControlServer
 
-    description = getattr(MicroscopeControlServer, f"_cmd_{command}")._schema["description"]
+    return getattr(MicroscopeControlServer, f"_cmd_{command}")._schema["description"]
+
+
+@pytest.mark.parametrize("command", list(CHANGES))
+def test_a_client_reads_that_the_command_is_refused_while_an_acquisition_runs(command):
+    description = _description(command)
+
+    assert description.endswith("."), description  # a whole sentence: the line has to stand alone
+    assert "efused while an acquisition runs" in description, description
+    assert "never" not in description.lower(), description
+
+
+def test_a_client_reads_that_turning_the_light_off_is_never_refused():
+    description = _description("turn_off_illumination")
 
     assert description.endswith("."), description
-    assert "refused" in description.lower(), description
+    assert "Never refused" in description, description
