@@ -1014,6 +1014,40 @@ def test_a_user_abort_during_a_stepper_burst_ends_where_the_software_run_ends(se
     assert final_z == software_z
 
 
+def test_a_stepper_run_that_ends_on_an_unexpected_error_is_brought_back_to_its_start_position(
+    sequencing_setup, monkeypatch
+):
+    """An error out of the second FOV's stack (its frames cannot be handed over) ends the run with the stage on
+    that stack's top plane. The worker moves nothing more; the acquisition's end brings the stage to its start
+    position, as after every run, so Z is left neither in the stack nor on its bottom."""
+    from control.core.burst_dispatcher import BurstDispatcher
+
+    kwargs = dict(monkeypatch=monkeypatch, z_stacking_config="FROM CENTER", n_regions=2, **STEPPER)
+    _, _, software_z = run_acquisition(FLUORESCENCE, sequenced=False, **kwargs)
+    submit = BurstDispatcher.submit
+    submitted = []
+
+    def fail_at_the_second_fov(self, burst):
+        submitted.append(1)
+        if len(submitted) == 2:
+            raise RuntimeError("injected: the frames cannot be handed over")
+        return submit(self, burst)
+
+    monkeypatch.setattr(BurstDispatcher, "submit", fail_at_the_second_fov)
+    moves = _record_z_moves(monkeypatch)
+
+    tracker, status, final_z = run_acquisition(FLUORESCENCE, sequenced=True, **kwargs)
+
+    assert len(submitted) == 2 and len(tracker.images) == NZ * len(FLUORESCENCE)  # the first FOV's images only
+    # After the preparation: the first FOV's return to the bottom, nothing from the worker after the error, then
+    # the controller's move to the start position.
+    names = [name for name, _ in moves]
+    assert names[names.index("move_z") + 1 :] == ["move_z_to", "move_z_to"]
+    bottom_mm, start_mm = moves[-2][1], moves[-1][1]
+    assert start_mm == pytest.approx(bottom_mm + DZ_UM / 1000)  # half a stack above the bottom: one step for NZ = 3
+    assert final_z == software_z
+
+
 def test_z_first_on_a_stepper_runs_one_burst_per_channel_from_the_bottom(
     sequencing_setup, simulated_emission_wheel, monkeypatch
 ):

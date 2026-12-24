@@ -644,6 +644,21 @@ def test_a_failed_return_after_a_failed_autofocus_stops_the_acquisition():
     assert w._stepper_stack is None
 
 
+def test_an_unexpected_error_out_of_the_stack_ends_the_run_and_the_worker_moves_nothing_more():
+    """An error on its way out of a stack (here the frames cannot be handed over) is the one that ends the run.
+    A stepper stack has no piezo to put back, and the worker sends the stage nothing either: the acquisition's
+    end moves it to its start position, as after every run (MultiPointController)."""
+    w = _worker()
+    w._burst_dispatcher.submit.side_effect = RuntimeError("the save pipeline is gone")
+
+    with pytest.raises(RuntimeError, match="the save pipeline is gone"):
+        w.acquire_at_position("A1", "/tmp", 0)
+
+    assert w.stage.z_moves() == ["move_z"]  # the preparation; nothing after the burst
+    assert w.microcontroller.z == BOTTOM + (NZ - 1) * DZ_USTEPS  # where the program ended
+    w._log.error.assert_not_called()  # nothing was tried on a piezo that is not there
+
+
 def test_a_bottom_within_5_um_of_the_z_floor_is_warned_about_once():
     """The stage cannot overshoot below the floor, so the return there is not backlash-compensated, as in the
     software path. Said once per acquisition, with the bottom and the limit."""
