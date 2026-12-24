@@ -115,6 +115,14 @@ Shape: `(FOV, T, C, Z, Y, X)` where:
   "_squid": {
     "structure": "5D-TCZYX",
     "pixel_size_um": 0.5,
+    "pixel_size_source": "calibrated",
+    "image_to_stage": {
+      "matrix_um_per_px": [[0.49995, -0.00707], [0.00707, 0.49995]],
+      "camera_rotation_deg": 0.81,
+      "xy_offset_um": [10.4, 66.8],
+      "reference_objective": "4x",
+      "xy_offset_reason": ""
+    },
     "compression": "fast",
     "acquisition_complete": true
   }
@@ -124,6 +132,20 @@ Shape: `(FOV, T, C, Z, Y, X)` where:
 `acquisition_complete` is written when the acquisition ends. It is `true` only when every planned plane of that
 array was written: every time point, channel and z (and every FOV in 6D mode). It is `false` while the
 acquisition runs, and stays `false` after an abort, a failed save or a skipped time point.
+
+`image_to_stage` says how the image lies on the stage, measured in **Utils > Objective Calibration**. It is `null`
+without a valid calibration. The same record is in `acquisition parameters.json`, and in `acquisition.yaml` under
+`objective`. A pixel `p` = (column, row) from the image centre, in an image taken at stage position `S` (µm), is at
+
+```
+S + matrix_um_per_px · p - xy_offset_um
+```
+
+The matrix holds the pixel size and the camera's rotation (`camera_rotation_deg` repeats the angle for reading).
+`xy_offset_um` is the objective's offset from `reference_objective`: with it, images of different objectives share
+one set of stage coordinates. When the offset is unknown it is `null`, never zero, and `xy_offset_reason` says why;
+positions are then right within that objective only. In Python, `squid.objective_calibration.placement.ImagePlacement`
+reads the record and gives the affine of each image. Squid does not rotate or shift the saved pixels.
 
 Each array's own `zarr.json` carries `dimension_names` matching the axes
 (`["t", "c", "z", "y", "x"]`, or `["fov", "t", "c", "z", "y", "x"]` in 6D mode), as OME-NGFF 0.5 requires.

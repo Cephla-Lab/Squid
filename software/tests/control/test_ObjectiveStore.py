@@ -3,12 +3,17 @@ import pytest
 
 import tests.control.test_stubs as ts
 import control._def
-from control.core.objective_store import CalibrationChange, ObjectiveStore
+from control.core.objective_store import CalibrationChange, ObjectiveStore, OffsetSetup
 from control.models.objective_calibration_config import (
     TRANSFORM_CHANGED,
     CurrentSetup,
     ImageTransform,
+    Mounting,
+    OffsetCalibrationSection,
+    OffsetCameraKey,
+    OffsetRecord,
     build_pixel_record,
+    merge_offset_records,
     merge_pixel_records,
 )
 from squid.objective_calibration.engine import PixelSizeSummary
@@ -249,3 +254,86 @@ def test_a_record_for_an_objective_not_in_the_list_is_ignored():
     store = _store(_calibration(**{"4x": _record(0.188, "20x")}))
     assert store.pixel_size_source("20x") == "nominal"
     assert "4x" in store.invalid_calibrations()
+
+
+# ---------------------------------------------------------------- image_placement: rotation and XY offset
+
+MOUNTINGS = {
+    "10x": Mounting(changer="nimotion_turret", position=1),
+    "20x": Mounting(changer="nimotion_turret", position=2),
+}
+CAMERA = OffsetCameraKey(camera=SETUP.camera_key, binning=1, roi=[0, 0, 6224, 4168], image_transform=ImageTransform())
+ROTATED = 0.05 * np.array([[0.9999, -0.01414], [0.01414, 0.9999]])  # +0.81 degrees
+
+
+def _placement_store(offset_setup, *, with_20x=True, provider=None):
+    provider = provider or _Setup()
+    record = _record(0.188, "20x").model_copy(update={"matrix_norm": ROTATED.tolist()})
+    config = _calibration(**{"10x": _record(0.376, "10x"), "20x": record})
+    section = OffsetCalibrationSection(
+        reference_objective="10x",
+        reference_mounting=MOUNTINGS["10x"],
+        measured_at="2026-10-09T10:00:00",
+        channel="BF",
+        cycles=3,
+        camera_key=CAMERA,
+    )
+    offset = OffsetRecord(
+        mounting=MOUNTINGS["20x"],
+        dx_um=14.5,
+        dy_um=29.7,
+        dz_um=18.0,
+        match_score=0.9,
+        runner_up_ratio=0.2,
+        focus_peak_rise=3.0,
+    )
+    config = merge_offset_records(config, section, {"20x": offset} if with_20x else {})
+    return ObjectiveStore(
+        OBJECTIVES,
+        "20x",
+        calibration=config,
+        current_setup=provider.current,
+        get_declared=_declared,
+        binned_sensor_pixel_um=lambda: provider.binned,
+        offset_setup=offset_setup,
+    )
+
+
+def test_placement_has_the_rotation_and_the_offset_to_the_reference():
+    store = _placement_store(lambda: OffsetSetup(MOUNTINGS, CAMERA))
+    placement = store.image_placement("20x")
+    np.testing.assert_allclose(placement.matrix_um_per_px, ROTATED * SENSOR_UM)
+    assert placement.camera_rotation_deg == pytest.approx(0.81, abs=0.001)
+    assert placement.xy_offset_um == (14.5, 29.7) and placement.reference_objective == "10x"
+    reference = store.image_placement("10x")
+    assert reference.xy_offset_um == (0.0, 0.0) and reference.reference_objective == "10x"
+
+
+def test_an_roi_change_or_a_remounted_objective_drops_the_offset_and_keeps_the_rotation():
+    now = {"setup": OffsetSetup(MOUNTINGS, CAMERA)}
+    store = _placement_store(lambda: now["setup"])
+    assert store.image_placement("20x").xy_offset_um is not None
+    now["setup"] = OffsetSetup(MOUNTINGS, CAMERA.model_copy(update={"roi": [8, 0, 6216, 4168]}))
+    placement = store.image_placement("20x")  # read live: nobody told the store
+    assert placement.xy_offset_um is None and "ROI" in placement.xy_offset_reason
+    assert placement.camera_rotation_deg == pytest.approx(0.81, abs=0.001)
+    moved = {**MOUNTINGS, "20x": Mounting(changer="nimotion_turret", position=3)}
+    now["setup"] = OffsetSetup(moved, CAMERA)
+    assert "remounted" in store.image_placement("20x").xy_offset_reason
+
+
+def test_an_unknown_offset_is_never_reported_as_zero():
+    store = _placement_store(lambda: OffsetSetup(MOUNTINGS, CAMERA), with_20x=False)
+    placement = store.image_placement("20x")
+    assert placement.xy_offset_um is None and "20x is not in the offset calibration" in placement.xy_offset_reason
+
+    def broken():
+        raise RuntimeError("camera gone")
+
+    assert "camera gone" in _placement_store(broken).image_placement("20x").xy_offset_reason
+
+
+def test_no_placement_without_a_valid_matrix():
+    assert _store().image_placement("20x") is None
+    flipped = _placement_store(lambda: OffsetSetup(MOUNTINGS, CAMERA), provider=_Setup(FLIPPED))
+    assert flipped.image_placement("20x") is None

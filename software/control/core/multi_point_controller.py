@@ -24,7 +24,7 @@ from control.core.multi_point_utils import (
     piezo_z_range_problem,
 )
 from control.core.scan_coordinates import ScanCoordinates
-from control.core.acquisition_settings import pixel_size_metadata
+from control.core.acquisition_settings import image_to_stage_metadata, pixel_size_metadata
 from control.core.laser_auto_focus_controller import LaserAutofocusController
 from control.core.live_controller import LiveController
 from control.microscope import Microscope
@@ -645,6 +645,7 @@ class MultiPointController:
         # The effective pixel size and where it came from (spec B §4.7); the stitchers prefer it to
         # reconstructing a nominal value from the fields above.
         acquisition_parameters.update(pixel_size_metadata(self.objectiveStore, self.camera))
+        acquisition_parameters.update(image_to_stage_metadata(self.objectiveStore))
         acquisition_parameters["confocal_mode"] = self.liveController.is_confocal_mode()
         acquisition_parameters["illumination"] = {
             channel.name: self.liveController.get_intensity_description(channel)
@@ -1054,6 +1055,7 @@ class MultiPointController:
                 "magnification": objective_dict.get("magnification"),
                 "NA": objective_dict.get("NA"),
                 **pixel_size_metadata(self.objectiveStore, self.camera),
+                **image_to_stage_metadata(self.objectiveStore),
                 "camera_binning": list(self.camera.get_binning()) if hasattr(self.camera, "get_binning") else None,
                 "sensor_pixel_size_um": self.camera.get_pixel_size_binned_um(),
             }

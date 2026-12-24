@@ -52,6 +52,7 @@ class ZarrAcquisitionConfig:
         dtype: NumPy dtype for the data
         pixel_size_um: Physical pixel size in micrometers
         pixel_size_source: "calibrated" or "nominal" (spec B §4.7 provenance; None when unknown)
+        image_to_stage: How the images lie on the stage (ImagePlacement.to_metadata; None when uncalibrated)
         z_step_um: Z step size in micrometers (optional)
         time_increment_s: Time between timepoints in seconds (optional)
         channel_names: List of channel names for metadata
@@ -66,6 +67,7 @@ class ZarrAcquisitionConfig:
     dtype: np.dtype
     pixel_size_um: float
     pixel_size_source: Optional[str] = None
+    image_to_stage: Optional[dict] = None
     z_step_um: Optional[float] = None
     time_increment_s: Optional[float] = None
     channel_names: List[str] = field(default_factory=list)
@@ -618,6 +620,7 @@ class ZarrWriter:
                 "structure": structure,
                 "pixel_size_um": config.pixel_size_um,
                 "pixel_size_source": config.pixel_size_source,
+                "image_to_stage": config.image_to_stage,
                 "z_step_um": config.z_step_um,
                 "time_increment_s": config.time_increment_s,
                 "chunk_mode": config.chunk_mode.value,

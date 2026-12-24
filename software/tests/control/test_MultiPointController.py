@@ -840,6 +840,7 @@ def test_acquisition_yaml_has_region_fovs_and_the_protocol_section(tmp_path):
     objective = data["objective"]
     assert objective["pixel_size_source"] == "nominal"
     assert objective["pixel_calibration_measured_at"] is None
+    assert objective["image_to_stage"] is None
     assert objective["pixel_size_um"] == pytest.approx(
         scope.objective_store.get_pixel_size_factor() * scope.camera.get_pixel_size_binned_um()
     )
@@ -1111,6 +1112,7 @@ def test_acquisition_parameters_json_records_the_pixel_size_and_its_source(tmp_p
         params = json.load(f)
     assert params["pixel_size_source"] == "nominal"
     assert params["pixel_calibration_measured_at"] is None
+    assert params["image_to_stage"] is None
     assert params["pixel_size_um"] == pytest.approx(
         scope.objective_store.get_pixel_size_factor() * scope.camera.get_pixel_size_binned_um()
     )

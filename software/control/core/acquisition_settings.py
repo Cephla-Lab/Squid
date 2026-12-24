@@ -225,6 +225,13 @@ def pixel_size_metadata(objective_store, camera) -> dict:
     }
 
 
+def image_to_stage_metadata(objective_store) -> dict:
+    """How the current objective's images lie on the stage (squid.objective_calibration.placement), for the
+    same files as pixel_size_metadata: matrix with the camera rotation, and XY offset. None when uncalibrated."""
+    placement = objective_store.image_placement(objective_store.current_objective)
+    return {"image_to_stage": placement.to_metadata() if placement is not None else None}
+
+
 def pixel_size_um_from_acquisition_parameters(params: dict) -> float:
     """The pixel size an acquisition was taken at, from its acquisition parameters.json (spec B §4.7):
     the recorded `pixel_size_um` when present, else the legacy reconstruction from the nominal optics

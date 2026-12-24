@@ -15,12 +15,16 @@ import control._def
 import squid.logging
 from control.models.objective_calibration_config import (
     CurrentSetup,
+    Mounting,
     ObjectiveCalibrationConfig,
+    OffsetCameraKey,
     PixelSizeRecord,
     Validity,
+    offset_validity,
     pixel_size_validity,
 )
 from squid.objective_calibration.pixel_size import decompose
+from squid.objective_calibration.placement import ImagePlacement
 
 PIXEL_SIZE = "pixel_size"  # the quantity B saves; C adds "xy_offsets" and "z_offsets"
 
@@ -34,6 +38,15 @@ class CalibrationChange:
     validity_flipped: bool
 
 
+@dataclass(frozen=True)
+class OffsetSetup:
+    """What the saved XY offsets are checked against (spec C §4-5): each installed objective's mounting and
+    the camera, its image transform and its ROI, as they are now."""
+
+    mountings: Dict[str, Mounting]
+    camera_key: OffsetCameraKey
+
+
 class ObjectiveStore:
     def __init__(
         self,
@@ -44,6 +57,7 @@ class ObjectiveStore:
         current_setup: Optional[Callable[[], CurrentSetup]] = None,
         get_declared: Optional[Callable[[str], dict]] = None,
         binned_sensor_pixel_um: Optional[Callable[[], float]] = None,
+        offset_setup: Optional[Callable[[], OffsetSetup]] = None,
     ):
         """Without `calibration` and `current_setup` (tests, tools) every objective is nominal.
 
@@ -51,6 +65,8 @@ class ObjectiveStore:
             transform), read at every validity evaluation.
         get_declared: the declared optics of an objective (spec A §4.5; raises KeyError).
         binned_sensor_pixel_um: the camera's live binned pixel, for pixel_matrix().
+        offset_setup: the mountings and camera key now, read by every image_placement() call, so an ROI or
+            binning change needs no notification.
         """
         self._log = squid.logging.get_logger(self.__class__.__name__)
         self.objectives_dict = objectives_dict
@@ -59,6 +75,7 @@ class ObjectiveStore:
         self._current_setup = current_setup
         self._get_declared = get_declared or control._def.get_declared
         self._binned_sensor_pixel_um = binned_sensor_pixel_um
+        self._offset_setup = offset_setup
         self._calibration: Optional[ObjectiveCalibrationConfig] = None
         self._records: Dict[str, PixelSizeRecord] = {}
         self._validity: Dict[str, Validity] = {}
@@ -104,6 +121,37 @@ class ObjectiveStore:
         if validity is None or not validity.directional or self._binned_sensor_pixel_um is None:
             return None
         return np.asarray(self._records[name].matrix_norm, dtype=float) * self._binned_sensor_pixel_um()
+
+    def image_placement(self, name: str) -> Optional[ImagePlacement]:
+        """How images taken with this objective now lie on the stage: pixel size and camera rotation, and the
+        XY offset to the reference objective when that is valid too. None without a valid matrix."""
+        matrix = self.pixel_matrix(name)
+        if matrix is None:
+            return None
+        offset_um, reference, reason = self._xy_offset(name)
+        return ImagePlacement(tuple(tuple(float(v) for v in row) for row in matrix), offset_um, reference, reason)
+
+    def _xy_offset(self, name: str) -> Tuple[Optional[Tuple[float, float]], Optional[str], str]:
+        """(offset um, reference objective, ""), or (None, None, why not)."""
+        section = self._calibration.offset_calibration if self._calibration is not None else None
+        if section is None:
+            return None, None, "not calibrated"
+        if self._offset_setup is None:
+            return None, None, "no camera setup available to validate the offsets against"
+        try:
+            setup = self._offset_setup()
+        except Exception as e:  # noqa: BLE001 - a record of the run must not stop the run
+            self._log.error(f"Cannot validate the objective offsets: {e}")
+            return None, None, f"camera setup unavailable ({e})"
+        validity = offset_validity(self._calibration, setup.mountings, setup.camera_key)
+        if not validity.xy:
+            return None, None, validity.reason
+        if name == section.reference_objective:
+            return (0.0, 0.0), name, ""
+        entry = self._calibration.objectives.get(name)
+        if entry is None or entry.offset is None:
+            return None, None, f"{name} is not in the offset calibration"
+        return (entry.offset.dx_um, entry.offset.dy_um), section.reference_objective, ""
 
     def orientation_matches_mosaic(self) -> Optional[bool]:
         """Whether the valid matrices share the mosaic's orientation (F = I); None without any."""

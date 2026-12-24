@@ -55,6 +55,7 @@ from control.core.mosaic_utils import (
     calculate_overlap_pixels,
     parse_well_id,
 )
+from control.core.acquisition_settings import image_to_stage_metadata
 from control.core.backpressure import BackpressureController, BackpressureValues
 from control.core.laser_af_record import LaserAFRecord
 from squid.config import CameraPixelFormat
@@ -176,9 +177,11 @@ class MultiPointWorker:
             else:
                 self._pixel_size_um = None
             self._pixel_size_source = self.objectiveStore.pixel_size_source(self.objectiveStore.current_objective)
+            self._image_to_stage = image_to_stage_metadata(self.objectiveStore)["image_to_stage"]
         except Exception:
             self._pixel_size_um = None
             self._pixel_size_source = None
+            self._image_to_stage = None
         self._time_increment_s = self.dt if self.Nt > 1 and self.dt > 0 else None
         self._physical_size_z_um = abs(self.deltaZ) * 1000 if self.NZ > 1 else None
         self.timestamp_acquisition_started = acquisition_parameters.acquisition_start_time
@@ -334,6 +337,7 @@ class MultiPointWorker:
                 region_fov_counts=region_fov_counts,
                 pixel_size_um=self._pixel_size_um,
                 pixel_size_source=self._pixel_size_source,
+                image_to_stage=self._image_to_stage,
                 z_step_um=self._physical_size_z_um,
                 time_increment_s=self._time_increment_s,
                 channel_names=channel_names,

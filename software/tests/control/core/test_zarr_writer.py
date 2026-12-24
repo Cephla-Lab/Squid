@@ -432,6 +432,7 @@ class TestZarrWriter:
             dtype=np.uint16,
             pixel_size_um=0.19364,
             pixel_size_source="calibrated",
+            image_to_stage={"matrix_um_per_px": [[0.19, 0.0], [0.0, 0.19]], "xy_offset_um": [1.0, 2.0]},
             channel_names=["BF"],
         )
         writer = ZarrWriter(config)
@@ -442,6 +443,7 @@ class TestZarrWriter:
             attrs = json.load(f)["attributes"]["_squid"]
         assert attrs["pixel_size_um"] == pytest.approx(0.19364)
         assert attrs["pixel_size_source"] == "calibrated"
+        assert attrs["image_to_stage"]["xy_offset_um"] == [1.0, 2.0]
 
         # an older caller that gives no provenance records None, not a guess
         legacy = ZarrAcquisitionConfig(

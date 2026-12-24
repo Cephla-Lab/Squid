@@ -398,7 +398,6 @@
  "tests/control/test_microscope.py": [
   "F401 `control.microcontroller.Microcontroller` imported but unused",
   "F401 `control.microcontroller.SimSerial` imported but unused",
-  "F401 `squid.config` imported but unused",
   "F401 `tests.control.test_microcontroller.get_test_micro` imported but unused"
  ],
  "tests/control/test_migration_script.py": [

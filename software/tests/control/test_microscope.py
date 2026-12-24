@@ -6,8 +6,10 @@ import control.microscope
 import control._def
 import squid.stage.cephla
 import squid.config
+from control.core.acquisition_settings import image_to_stage_metadata
 from control.microcontroller import Microcontroller, SimSerial
 from control.microscope import _should_simulate
+from control.objective_calibration_hardware import image_transform
 from squid.camera.utils import SimulatedCamera
 from tests.control.test_microcontroller import get_test_micro
 
@@ -379,6 +381,13 @@ def test_the_microscope_hands_the_saved_calibration_and_camera_to_the_objective_
         binned_um = scope.camera.get_pixel_size_binned_um()
         assert scope.get_image_pixel_size_um() == pytest.approx(nominal * 1.03 * binned_um)
         assert store.pixel_matrix(name) is not None
+        # the record written with an acquisition: the matrix at the live binning, and no invented offset
+        recorded = image_to_stage_metadata(store)["image_to_stage"]
+        assert recorded["matrix_um_per_px"][0][0] == pytest.approx(nominal * 1.03 * binned_um)
+        assert recorded["xy_offset_um"] is None and recorded["xy_offset_reason"] == "not calibrated"
+        setup = store._offset_setup()  # the live mountings and camera key can be read
+        assert set(setup.mountings) == set(control._def.OBJECTIVES)
+        assert setup.camera_key.image_transform.flip == image_transform(squid.config.get_camera_config())[1]
         assert scope.objective_calibration_error == ""
     finally:
         scope.close()
