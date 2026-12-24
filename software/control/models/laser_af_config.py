@@ -9,7 +9,7 @@ import base64
 from typing import List, Optional
 
 import numpy as np
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 import control._def as _def
 from control._def import SpotDetectionMode
@@ -52,9 +52,23 @@ class LaserAFConfig(BaseModel):
         default_factory=lambda: SpotDetectionMode(_def.LASER_AF_SPOT_DETECTION_MODE),
         description="Spot detection mode",
     )
-    displacement_success_window_um: float = Field(
-        default_factory=lambda: _def.DISPLACEMENT_SUCCESS_WINDOW_UM,
-        description="Acceptable displacement window in um",
+    search_for_spot: bool = Field(
+        default_factory=lambda: _def.LASER_AF_SEARCH_FOR_SPOT,
+        description="Search for the spot in z when an autofocus move does not find it",
+    )
+    search_range_down_um: float = Field(
+        default_factory=lambda: float(_def.LASER_AF_SEARCH_RANGE_DOWN_UM),
+        ge=0,
+        description="How far below where the move started the search goes, in um",
+    )
+    search_range_up_um: float = Field(
+        default_factory=lambda: float(_def.LASER_AF_SEARCH_RANGE_UP_UM),
+        ge=0,
+        description="How far above where the move started the search goes, in um (up is toward the sample)",
+    )
+    displacement_success_window_pixels: float = Field(
+        default_factory=lambda: float(_def.DISPLACEMENT_SUCCESS_WINDOW_PIXELS),
+        description="A spot further than this from the reference x is not accepted, in pixels",
     )
 
     # Spot detection
@@ -107,6 +121,14 @@ class LaserAFConfig(BaseModel):
     reference_image_dtype: Optional[str] = Field(None, description="Data type of reference image array")
 
     model_config = {"extra": "forbid"}
+
+    @model_validator(mode="before")
+    @classmethod
+    def _drop_the_success_window_in_um(cls, data):
+        """Profiles saved before the window was in pixels have it in um. It was never applied."""
+        if isinstance(data, dict) and "displacement_success_window_um" in data:
+            data = {key: value for key, value in data.items() if key != "displacement_success_window_um"}
+        return data
 
     def get_spot_detection_mode(self) -> SpotDetectionMode:
         """Get the SpotDetectionMode enum value."""

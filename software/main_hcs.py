@@ -5,13 +5,11 @@ import os
 import signal
 import sys
 
-from squid.qt_binding import SUPPORTED_QT_APIS, select_qt_api
-
-# Before the first qtpy import, which fixes the binding: --qt-api, then SQUID_QT_API, then [GENERAL] qt_api in the
-# configuration ini, then PyQt5.
-QT_API, QT_API_SOURCE = select_qt_api(sys.argv)
+# Squid runs on PyQt6 only. Set before the first qtpy import, which fixes the binding.
+os.environ["QT_API"] = "pyqt6"
 
 # qt libraries
+from qtpy.QtCore import Qt
 from qtpy.QtWidgets import *
 from qtpy.QtGui import *
 
@@ -39,8 +37,12 @@ if USE_TERMINAL_CONSOLE:
     from control.console import ConsoleThread
 
 if ENABLE_MCP_SERVER_SUPPORT:
-    from control.microscope_control_server import MicroscopeControlServer
-    from control.widgets_claude import ClaudeApiKeyDialog, load_claude_api_key_from_cache
+    from control.microscope_control_server import MicroscopeControlServer, python_exec_enabled_at_startup
+    from control.widgets_claude import (
+        ClaudeApiKeyDialog,
+        add_python_exec_menu_actions,
+        load_claude_api_key_from_cache,
+    )
     import shlex
     import subprocess
     import shutil
@@ -56,17 +58,30 @@ if __name__ == "__main__":
         "--start-server", help="Auto-start the MCP control server for programmatic control", action="store_true"
     )
     parser.add_argument(
+        "--enable-python-exec",
+        help="With --start-server: start with the MCP python_exec command enabled, without the confirmation dialog "
+        "(e.g. for an unattended relaunch). Whoever can reach the control server (by default only this computer) can "
+        "then run Python in Squid.",
+        action="store_true",
+    )
+    parser.add_argument(
         "--skip-init",
         help="Skip hardware initialization and homing (for restart after settings change)",
         action="store_true",
     )
-    parser.add_argument(
-        "--qt-api",
-        choices=SUPPORTED_QT_APIS,
-        help="Qt binding to run on (default: the SQUID_QT_API environment variable, else [GENERAL] qt_api in the "
-        "configuration ini, else pyqt5)",
-    )
     args = parser.parse_args()
+    if args.enable_python_exec and not args.start_server:
+        parser.error("--enable-python-exec needs --start-server")
+    if args.enable_python_exec and not ENABLE_MCP_SERVER_SUPPORT:
+        parser.error("--enable-python-exec: MCP support is off (enable_mcp_server_support in the machine .ini)")
+
+    # This GUI embeds several napari viewers (Live, Multichannel, Mosaic), each
+    # backed by its own vispy/OpenGL canvas, in a single process. Multiple vispy
+    # canvases must share one OpenGL context or vispy misroutes GLIR draw commands
+    # between them and rendering fails with "Cannot SIZE object N because it does
+    # not exist" (the mosaic image never appears). This attribute MUST be set
+    # before the QApplication is constructed. See napari's multiple-viewer example.
+    QApplication.setAttribute(Qt.ApplicationAttribute.AA_ShareOpenGLContexts, True)
 
     # Construct QApplication first so the single-instance check can show a
     # QMessageBox before any other startup side effects (logging, migration).
@@ -85,7 +100,8 @@ if __name__ == "__main__":
 
     # Single-instance check before file logging or migration so a losing
     # second instance does not interleave log output or race the migration.
-    lock_result = acquire_single_instance_lock()
+    # --skip-init: restarted from inside Squid, and the old process may still be on its way out.
+    lock_result = acquire_single_instance_lock(wait_s=10.0 if args.skip_init else 0.0)
     if lock_result.lock is None:
         if lock_result.busy:
             QMessageBox.critical(
@@ -119,10 +135,14 @@ if __name__ == "__main__":
         log.error("Couldn't setup logging to file!")
         sys.exit(1)
 
+    # A long garbage collection stops every thread, and hardware waits time out meanwhile: put it in the log.
+    gc_pause_logger = squid.logging.GcPauseLogger()
+    gc_pause_logger.start()
+
     log.info(f"Squid Repository State: {control.utils.get_squid_repo_state_description()}")
     import qtpy
 
-    log.info(f"Qt binding: {qtpy.API_NAME}, Qt {qtpy.QT_VERSION} (from {QT_API_SOURCE})")
+    log.info(f"Qt binding: {qtpy.API_NAME}, Qt {qtpy.QT_VERSION}")
 
     # Auto-migrate legacy acquisition configurations if present
     run_auto_migration()
@@ -192,6 +212,7 @@ if __name__ == "__main__":
             scan_coordinates=win.scanCoordinates,
             gui=win,
         )
+        win.control_server = control_server
         # Ensure clean shutdown of control server socket on app exit
         app.aboutToQuit.connect(control_server.stop)
 
@@ -205,6 +226,18 @@ if __name__ == "__main__":
 
         # Load cached Anthropic API key for Claude Code
         load_claude_api_key_from_cache()
+
+        # python_exec on from the start, without the confirmation dialog: only when --enable-python-exec or the saved
+        # keep_mcp_python_exec_enabled asks for it (an unattended relaunch must not wait on a dialog).
+        python_exec_reason = python_exec_enabled_at_startup(
+            args.enable_python_exec, control._def.KEEP_MCP_PYTHON_EXEC_ENABLED
+        )
+        if python_exec_reason:
+            control_server.set_python_exec_enabled(True, source=python_exec_reason)
+            log.warning(
+                f"MCP python_exec is ENABLED at startup ({python_exec_reason}), without the confirmation dialog: "
+                f"MCP clients on {CONTROL_SERVER_HOST}:{CONTROL_SERVER_PORT} can run arbitrary Python in Squid"
+            )
 
         # Auto-start server if --start-server flag is provided
         if args.start_server:
@@ -223,7 +256,7 @@ if __name__ == "__main__":
             # Control server toggle
             control_server_action = QAction("Enable MCP Control Server", win)
             control_server_action.setCheckable(True)
-            control_server_action.setChecked(False)
+            control_server_action.setChecked(control_server.is_running())  # on already with --start-server
             control_server_action.setToolTip("Start/stop the MCP control server for Claude Code integration")
 
             def on_control_server_toggled(checked):
@@ -236,35 +269,8 @@ if __name__ == "__main__":
             control_server_action.toggled.connect(on_control_server_toggled)
             settings_menu.addAction(control_server_action)
 
-            # Python exec toggle
-            python_exec_action = QAction("Enable MCP Python Exec", win)
-            python_exec_action.setCheckable(True)
-            python_exec_action.setChecked(False)
-            python_exec_action.setToolTip("Allow MCP clients (e.g., Claude Code) to execute arbitrary Python code")
-
-            def on_python_exec_toggled(checked):
-                if checked:
-                    reply = QMessageBox.warning(
-                        win,
-                        "Security Warning",
-                        "Enabling MCP Python Exec allows AI agents to execute arbitrary Python code "
-                        "with full access to microscope hardware and system resources.\n\n"
-                        "Only enable this if you trust the connected MCP client.\n\n"
-                        "Warning: Even trusted clients can execute code that may cause unintended "
-                        "damage to hardware or samples due to bugs or mistakes.\n\n"
-                        "Do you want to continue?",
-                        QMessageBox.Yes | QMessageBox.No,
-                        QMessageBox.No,
-                    )
-                    if reply == QMessageBox.Yes:
-                        control_server.set_python_exec_enabled(True)
-                    else:
-                        python_exec_action.setChecked(False)
-                else:
-                    control_server.set_python_exec_enabled(False)
-
-            python_exec_action.toggled.connect(on_python_exec_toggled)
-            settings_menu.addAction(python_exec_action)
+            # Python exec toggle, and the saved setting that keeps it on across restarts
+            add_python_exec_menu_actions(settings_menu, win, control_server)
 
             # Add Set Anthropic API Key action
             def open_api_key_dialog():
@@ -485,5 +491,6 @@ if __name__ == "__main__":
     except Exception as e:
         log.warning(f"Error during shutdown abort handling: {e}")
 
+    gc_pause_logger.stop()  # writes out the pauses noted since its thread last looked
     logging.shutdown()  # Flush log handlers before os._exit() bypasses Python cleanup
     os._exit(exit_code)

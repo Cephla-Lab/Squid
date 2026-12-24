@@ -15,7 +15,7 @@ from control.core.scan_coordinates import (
     ClearedScanCoordinates,
 )
 
-os.environ["QT_API"] = "pyqt5"
+os.environ["QT_API"] = "pyqt6"
 import re
 import time
 from enum import Enum, auto
@@ -725,7 +725,7 @@ class HighContentScreeningGui(QMainWindow):
                 accept_new_frame_fn=lambda: self.liveController_focus_camera.is_live
             )
             self.imageDisplayWindow_focus = core.ImageDisplayWindow(
-                liveController=self.liveController, show_LUT=False, autoLevels=False
+                liveController=self.liveController, show_LUT=False, autoLevels=False, refit_on_new_frame_size=True
             )
             self.displacementMeasurementController = core_displacement_measurement.DisplacementMeasurementController()
             self.laserAutofocusController = LaserAutofocusController(
@@ -760,6 +760,7 @@ class HighContentScreeningGui(QMainWindow):
         self.slackSettingsDialog: Optional[SlackSettingsDialog] = None
         self.workflowRunnerDialog = None
         self.workflowRunner = None
+        self.control_server = None  # the MCP control server, set by main_hcs.py
 
         # Load Slack settings from cache
         load_slack_settings_from_cache()
@@ -1217,7 +1218,10 @@ class HighContentScreeningGui(QMainWindow):
                 self.liveController,
                 liveControlWidget=self.liveControlWidget,
             )
-            self.imageDisplayWindow_focus = core.ImageDisplayWindow(liveController=self.liveController)
+            # the focus camera switches between its crop region and its whole sensor
+            self.imageDisplayWindow_focus = core.ImageDisplayWindow(
+                liveController=self.liveController, refit_on_new_frame_size=True
+            )
 
         self.imageDisplayWindow = self._create_live_image_display()
         if self.live_only_mode:
@@ -1357,7 +1361,12 @@ class HighContentScreeningGui(QMainWindow):
             # NDV and napari both use vispy for OpenGL rendering. Initializing NDV first
             # can cause OpenGL context conflicts since both libraries share vispy state.
             self.ndviewerTab = None
-            if control._def.ENABLE_NDVIEWER:
+            if control._def.ENABLE_NDVIEWER and not widgets.NDViewerTab.viewer_importable():
+                self.log.warning(
+                    "NDViewer tab unavailable: the ndviewer_light submodule is not checked out "
+                    "(git submodule update --init software/control/ndviewer_light)"
+                )
+            elif control._def.ENABLE_NDVIEWER:
                 try:
                     self.ndviewerTab = widgets.NDViewerTab()
                     self.imageDisplayTabs.addTab(self.ndviewerTab, "NDViewer")
@@ -1377,7 +1386,8 @@ class HighContentScreeningGui(QMainWindow):
                 self.log.debug("NDViewer tab not available, FOV click navigation disabled")
 
             # Gallery of the acquisitions saved under the saving folder: one opens in the NDViewer tab, shows
-            # in the file browser, or hands its settings back to the multipoint tab it was run from.
+            # in the file browser, or hands its settings back to the multipoint tab it was run from. Its tab is
+            # hidden while Squid has no viewer to open one with (_update_gallery_tab_visibility).
             from control.widgets_gallery import AcquisitionGalleryWidget
 
             self.acquisitionGalleryWidget = AcquisitionGalleryWidget(
@@ -1385,7 +1395,7 @@ class HighContentScreeningGui(QMainWindow):
             )
             self.imageDisplayTabs.addTab(self.acquisitionGalleryWidget, "Gallery")
             self._set_gallery_open_in_squid(acquiring=False)
-            self._refresh_ndviewer_launcher()
+            self._refresh_viewers()
 
             # z plot
             self.zPlotWidget = widgets.SurfacePlotWidget()
@@ -1605,7 +1615,6 @@ class HighContentScreeningGui(QMainWindow):
         self.setupSingleWindowLayout()
 
         # Add RAM monitor widget to left side of status bar
-        # Status bar is hidden when RAM monitoring is disabled
         # Visibility update is deferred to showEvent since status bar isn't visible until window is shown
         if self.ramMonitorWidget is not None:
             self.statusBar().addWidget(self.ramMonitorWidget)  # Left-aligned
@@ -1616,12 +1625,15 @@ class HighContentScreeningGui(QMainWindow):
             self.statusBar().addWidget(self.backpressureMonitorWidget)  # Left-aligned
 
         # Add warning/error display widget to status bar
-        # Auto-hides when no messages pending
+        # Auto-hides when no messages pending, and a pending message shows the status bar
         if self.warningErrorWidget is not None:
             self.statusBar().addWidget(self.warningErrorWidget)  # Left-aligned
+            self.warningErrorWidget.signal_messages_changed.connect(self._update_status_bar_visibility)
 
         # A transient message (e.g. "Stage homed") shows the status bar for as long as it is displayed
-        self.statusBar().messageChanged.connect(lambda _message: self._update_status_bar_visibility())
+        # A bound method, not a lambda: under PyQt6 a garbage collection can free a lambda slot while the window's
+        # C++ side still lives (a closed window awaiting deletion), and its status-bar timer then calls freed memory.
+        self.statusBar().messageChanged.connect(self._on_status_bar_message_changed)
 
     def _getMainWindowMinimumSize(self):
         """
@@ -1683,6 +1695,8 @@ class HighContentScreeningGui(QMainWindow):
                 lambda: self.imageDisplayTabs.setCurrentWidget(self.fluidicsDisplayTab)
             )
             self.fluidicsProtocolWidget.signal_run_notification.connect(self._handle_fluidics_notification)
+            # the record tab's height is fitted to its page; refit it when the run card or HELD panel appears
+            self.fluidicsProtocolWidget.signal_size_changed.connect(lambda: self.resizeCurrentTab(self.recordTabWidget))
 
         self.profileWidget.signal_profile_changed.connect(self.liveControlWidget.refresh_mode_list)
 
@@ -1716,10 +1730,26 @@ class HighContentScreeningGui(QMainWindow):
             self.movement_updater.piezo_z_um.connect(self.piezoWidget.update_displacement_um_display)
         self.multipointController.signal_set_display_tabs.connect(self.setAcquisitionDisplayTabs)
 
-        # Unified mosaic widget save hooks: route the controller's start/finish
-        # signals over here, where self.unifiedMosaicWidget is reachable.
+        # Unified mosaic widget: save hooks and its data feed. The feed is not part of
+        # napari_connections because performance mode keeps it connected: the canvas still
+        # builds during the run and only its redraw is deferred, by keeping the tab hidden
+        # until the run finishes (UnifiedMosaicWidget.showEvent, toggleAcquisitionStart).
         self.multipointController.signal_acquisition_save_target.connect(self._on_acquisition_save_target)
         self.multipointController.timepoint_finished.connect(self._on_timepoint_finished)
+        if self.unifiedMosaicWidget is not None:
+            self.multipointController.mosaic_tile_update.connect(self.unifiedMosaicWidget.updateTile)
+            self.unifiedMosaicWidget.signal_coordinates_clicked.connect(self.move_from_click_mm)
+            self.unifiedMosaicWidget.signal_clear_viewer.connect(self.navigationViewer.clear_slide)
+            # plate_view_init can be emitted from the acquisition worker thread; the slot
+            # needs to run on the main thread.
+            self.multipointController.plate_view_init.connect(
+                self.unifiedMosaicWidget.setPlateLayout, Qt.QueuedConnection
+            )
+            if ENABLE_WELLPLATE_MULTIPOINT:  # ROI shape drawing in mosaic mode
+                self.wellplateMultiPointWidget.signal_manual_shape_mode.connect(
+                    self.unifiedMosaicWidget.enable_shape_drawing
+                )
+                self.unifiedMosaicWidget.signal_shape_drawn.connect(self.wellplateMultiPointWidget.update_manual_shape)
 
         # Laser engine readiness gate — modal progress dialog while waiting at timepoint boundaries.
         self.multipointController.signal_laser_engine_waiting.connect(self._show_laser_engine_dialog)
@@ -1781,7 +1811,9 @@ class HighContentScreeningGui(QMainWindow):
             self.multipointController.signal_acquisition_progress.connect(self._on_gallery_acquisition_progress)
             self.multipointController.signal_region_progress.connect(self._on_gallery_region_progress)
             self.multipointController.acquisition_finished.connect(self._refresh_gallery_after_acquisition)
-            QTimer.singleShot(0, gallery.offer_initial_import)
+            # Not while the tab is hidden for lack of a viewer: _update_gallery_tab_visibility offers it then.
+            if self.imageDisplayTabs.isTabVisible(self.imageDisplayTabs.indexOf(gallery)):
+                QTimer.singleShot(0, gallery.offer_initial_import)
 
         self.recordTabWidget.currentChanged.connect(self.onTabChanged)
         if not self.live_only_mode:
@@ -1851,18 +1883,58 @@ class HighContentScreeningGui(QMainWindow):
                 self.laserAutofocusSettingWidget.show_cross_correlation_result
             )
 
+            # A run reads the laser autofocus settings and owns the focus camera and z: both panels are locked from
+            # preparing until it finishes, like Live and Snap above.
+            def lock_laser_af_panels(running: bool):
+                self.laserAutofocusSettingWidget.set_acquisition_running(running)
+                self.laserAutofocusControlWidget.set_acquisition_running(running)
+
+            self.multipointController.acquisition_preparing.connect(lambda: lock_laser_af_panels(True))
+            self.multipointController.signal_acquisition_start.connect(lambda: lock_laser_af_panels(True))
+            self.multipointController.acquisition_finished.connect(lambda: lock_laser_af_panels(False))
+
+            def slot_full_sensor_view(enabled: bool):
+                # while the focus camera streams its whole sensor, outline where the crop region sits
+                settings = self.laserAutofocusController.laser_af_properties
+                if enabled and self.laserAutofocusController.is_initialized:
+                    self.imageDisplayWindow_focus.show_region_outline(
+                        settings.x_offset, settings.y_offset, settings.width, settings.height
+                    )
+                else:
+                    self.imageDisplayWindow_focus.hide_region_outline()
+
+            self.laserAutofocusController.signal_full_sensor_view_changed.connect(slot_full_sensor_view)
+
+            def slot_initialize_region(region):
+                # While the area that Initialize will search is being selected, it is drawn on the frame of the whole
+                # sensor, and a click on the frame moves it. None: it is not being selected.
+                self.imageDisplayWindow_focus.set_point_selection(region is not None)
+                if region is None:
+                    self.imageDisplayWindow_focus.hide_selected_region()
+                else:
+                    self.imageDisplayWindow_focus.show_selected_region(*region)
+
+            self.laserAutofocusSettingWidget.signal_initialize_region.connect(slot_initialize_region)
+            self.imageDisplayWindow_focus.signal_point_selected.connect(
+                self.laserAutofocusSettingWidget.set_initialize_region_centre
+            )
+
             self.streamHandler_focus_camera.signal_new_frame_received.connect(
                 self.liveController_focus_camera.on_new_frame
             )
             self.streamHandler_focus_camera.image_to_display.connect(self.imageDisplayWindow_focus.display_image)
 
-            self.streamHandler_focus_camera.image_to_display.connect(
-                self.displacementMeasurementController.update_measurement
-            )
-            self.displacementMeasurementController.signal_plots.connect(self.waveformDisplay.plot)
-            self.displacementMeasurementController.signal_readings.connect(
-                self.displacementMeasurementWidget.display_readings
-            )
+            # The legacy displacement measurement computes a whole-frame centroid on the GUI
+            # thread for every live frame, which makes full-sensor focus-camera live crawl.
+            # Only run it when its windows are actually shown.
+            if SHOW_LEGACY_DISPLACEMENT_MEASUREMENT_WINDOWS:
+                self.streamHandler_focus_camera.image_to_display.connect(
+                    self.displacementMeasurementController.update_measurement
+                )
+                self.displacementMeasurementController.signal_plots.connect(self.waveformDisplay.plot)
+                self.displacementMeasurementController.signal_readings.connect(
+                    self.displacementMeasurementWidget.display_readings
+                )
             self.laserAutofocusController.image_to_display.connect(self.imageDisplayWindow_focus.display_image)
 
             # Add connection for piezo position updates
@@ -1872,6 +1944,13 @@ class HighContentScreeningGui(QMainWindow):
                 )
 
         if ENABLE_SPINNING_DISK_CONFOCAL:
+            self.spinningDiskConfocalWidget.prepare_for_widefield = self.liveController.prepare_for_widefield
+            for signal, running in (
+                (self.multipointController.acquisition_preparing, True),
+                (self.multipointController.signal_acquisition_start, True),
+                (self.multipointController.acquisition_finished, False),
+            ):
+                signal.connect(lambda running=running: self.spinningDiskConfocalWidget.set_acquisition_running(running))
             self.spinningDiskConfocalWidget.signal_toggle_confocal_widefield.connect(
                 self.liveController.toggle_confocal_widefield
             )
@@ -1927,7 +2006,10 @@ class HighContentScreeningGui(QMainWindow):
         self.movement_update_timer.start()
 
     def makeNapariConnections(self):
-        """Collect the (signal, slot[, connection_type]) pairs that feed the napari display widgets."""
+        """Collect the (signal, slot[, connection_type]) pairs that performance mode disconnects.
+
+        That is the multichannel view's feed; the mosaic's is permanent (see make_connections).
+        """
         self.napari_connections = []
 
         if not self.live_only_mode:
@@ -1971,34 +2053,6 @@ class HighContentScreeningGui(QMainWindow):
                     ),
                 ]
 
-            # Unified mosaic/plate view connections.
-            # plate_view_init uses Qt.QueuedConnection because it can be emitted from
-            # the acquisition worker thread; the slot needs to run on the main thread.
-            if self.unifiedMosaicWidget is not None:
-                self.napari_connections += [
-                    (self.multipointController.mosaic_tile_update, self.unifiedMosaicWidget.updateTile),
-                    (self.unifiedMosaicWidget.signal_coordinates_clicked, self.move_from_click_mm),
-                    (self.unifiedMosaicWidget.signal_clear_viewer, self.navigationViewer.clear_slide),
-                    (
-                        self.multipointController.plate_view_init,
-                        self.unifiedMosaicWidget.setPlateLayout,
-                        Qt.QueuedConnection,
-                    ),
-                ]
-
-                # ROI shape drawing in mosaic mode (wellplate flow only).
-                if ENABLE_WELLPLATE_MULTIPOINT:
-                    self.napari_connections += [
-                        (
-                            self.wellplateMultiPointWidget.signal_manual_shape_mode,
-                            self.unifiedMosaicWidget.enable_shape_drawing,
-                        ),
-                        (
-                            self.unifiedMosaicWidget.signal_shape_drawn,
-                            self.wellplateMultiPointWidget.update_manual_shape,
-                        ),
-                    ]
-
             # Make initial connections
             self.updateNapariConnections()
 
@@ -2007,23 +2061,27 @@ class HighContentScreeningGui(QMainWindow):
             self.multipointController.acquisition_finished.connect(self.napariMultiChannelWidget.finishAcquisition)
 
     def updateNapariConnections(self):
-        """Performance mode disconnects the napari display widgets; leaving it reconnects them."""
+        """Performance mode disconnects the multichannel napari view; leaving it reconnects it.
+
+        Disconnect first so repeated calls are idempotent: plain connect() stacks a second
+        connection instead of raising. (Qt.UniqueConnection would do this but can't be OR'd
+        with the requested connection type under PyQt6.)
+        """
         for signal, slot, *connection_type in self.napari_connections:
             try:
-                if self.performance_mode:
-                    signal.disconnect(slot)
-                else:
-                    signal.connect(slot, *connection_type)
+                signal.disconnect(slot)
             except TypeError:
-                pass  # not connected / already connected
+                pass  # not connected yet
+            if not self.performance_mode:
+                signal.connect(slot, *connection_type)
 
-    def toggleNapariTabs(self):
-        # Enable/disable Napari tabs based on performance mode
+    def _set_napari_tabs_enabled(self, enabled: bool):
+        """Enable or disable the napari display tabs; disabling also returns to Live View."""
         for i in range(1, self.imageDisplayTabs.count()):
             if self.imageDisplayTabs.tabText(i) not in (self.LASER_BASED_FOCUS_TAB_NAME, self.FLUIDICS_TAB_NAME):
-                self.imageDisplayTabs.setTabEnabled(i, not self.performance_mode)
+                self.imageDisplayTabs.setTabEnabled(i, enabled)
 
-        if self.performance_mode:
+        if not enabled:
             self.imageDisplayTabs.setCurrentIndex(0)  # Live View
 
     def togglePerformanceMode(self):
@@ -2031,7 +2089,7 @@ class HighContentScreeningGui(QMainWindow):
         button_txt = "Disable" if self.performance_mode else "Enable"
         self.performanceModeToggle.setText(button_txt + " Performance Mode")
         self.updateNapariConnections()
-        self.toggleNapariTabs()
+        self._set_napari_tabs_enabled(not self.performance_mode)
         self.signal_performance_mode_changed.emit(self.performance_mode)
         print(f"Performance mode {'enabled' if self.performance_mode else 'disabled'}")
 
@@ -2215,12 +2273,15 @@ class HighContentScreeningGui(QMainWindow):
                 on_restart=self.restart_application,
                 stage=self.stage,
             )
+            self._widefield_limit_applied = control._def.WIDEFIELD_MAX_INTENSITY_PERCENT
+            dialog.signal_config_changed.connect(self._reapply_widefield_limit)
             dialog.signal_config_changed.connect(self._update_ram_monitor_visibility)
             dialog.signal_config_changed.connect(
                 lambda: self.navigationWidget.set_click_to_move(control._def.ENABLE_CLICK_TO_MOVE)
             )
-            # The ndviewer_light location preference applies live: the gallery re-resolves the launcher.
-            dialog.signal_config_changed.connect(self._refresh_ndviewer_launcher)
+            # The ndviewer_light location preference applies live: the gallery re-resolves the launcher, and its
+            # tab comes or goes with it.
+            dialog.signal_config_changed.connect(self._refresh_viewers)
             # The Z-stack order dropdown preference applies live: the tabs re-read the flag.
             for tab in (self.wellplateMultiPointWidget, self.flexibleMultiPointWidget, self.templateMultiPointWidget):
                 if tab is not None:
@@ -2228,6 +2289,17 @@ class HighContentScreeningGui(QMainWindow):
             dialog.exec_()
         else:
             self.log.warning("No configuration file found")
+
+    def _reapply_widefield_limit(self) -> None:
+        """A changed widefield laser limit applies to the live channel at once; an acquisition takes it at its next channel
+        switch."""
+        limit = control._def.WIDEFIELD_MAX_INTENSITY_PERCENT
+        if not ENABLE_SPINNING_DISK_CONFOCAL or limit == self._widefield_limit_applied:
+            return
+        self._widefield_limit_applied = limit
+        config = self.liveControlWidget.currentConfiguration
+        if config is not None and not self.multipointController.acquisition_in_progress():
+            self.liveControlWidget.select_new_microscope_mode_by_name(config.name)
 
     def _setup_slack_notifier(self):
         """Initialize the Slack notifier and wire up connections."""
@@ -2931,7 +3003,7 @@ class HighContentScreeningGui(QMainWindow):
         widget.setEnabled(True)
         if not widget.btn_startAcquisition.isChecked():
             widget.btn_startAcquisition.setChecked(True)
-            widget.toggle_acquisition(True)
+            widget.toggle_acquisition(True, ask_about_restart=False)
 
     def _handle_acquisition_tab_error(self):
         """Handle error when current tab does not support acquisition."""
@@ -3118,9 +3190,6 @@ class HighContentScreeningGui(QMainWindow):
             self.toggleWellSelector(False)
 
     def onWellplateChanged(self, format_):
-        if isinstance(format_, QVariant):
-            format_ = format_.value()
-
         # TODO(imo): Not sure why glass slide is so special here?  It seems like it's just a "1 well plate".
         if format_ == "glass slide":
             self.toggleWellSelector(False)
@@ -3237,12 +3306,24 @@ class HighContentScreeningGui(QMainWindow):
                 self.live_scan_grid_was_on = False
             # NOTE: RAM monitor widget is connected via multipointController.signal_acquisition_start
             # which fires AFTER the memory monitor is created (see make_connections)
+
+            # Performance mode: hide the napari tabs for the run so the mosaic canvas builds
+            # without rendering (the previous run's completion re-enabled them).
+            if self.performance_mode:
+                self._set_napari_tabs_enabled(False)
         else:
             self.log.info("FINISHED ACQUISITION")
             if self.live_scan_grid_was_on:
                 self.toggle_live_scan_grid(on=True)
                 self.live_scan_grid_was_on = False
             # NOTE: RAM monitor widget is disconnected via multipointController.acquisition_finished
+
+            # Performance mode: show the assembled mosaic once, now that the run is done;
+            # becoming visible flushes its deferred redraw (UnifiedMosaicWidget.showEvent).
+            if self.performance_mode:
+                self._set_napari_tabs_enabled(True)
+                if self.unifiedMosaicWidget is not None:
+                    self.imageDisplayTabs.setCurrentWidget(self.unifiedMosaicWidget)
 
         # click to move off during acquisition
         self.navigationWidget.set_click_to_move(not acquisition_started)
@@ -3292,8 +3373,12 @@ class HighContentScreeningGui(QMainWindow):
 
         self._update_status_bar_visibility()
 
+    def _on_status_bar_message_changed(self, _message: str) -> None:
+        self._update_status_bar_visibility()
+
     def _update_status_bar_visibility(self):
-        """Show or hide status bar based on whether any monitor widgets should be visible."""
+        """Show the status bar while there is something in it: the RAM monitor, the backpressure monitor, a pending
+        warning or error, or a transient message. With nothing in it, it is hidden."""
         warning_has_messages = self.warningErrorWidget is not None and self.warningErrorWidget.has_messages()
         self.statusBar().setVisible(
             self._ram_monitor_should_show
@@ -3758,6 +3843,36 @@ class HighContentScreeningGui(QMainWindow):
         self._ndviewer_launcher = resolution
         self.acquisitionGalleryWidget.set_open_in_window(resolution.command is not None, resolution.reason)
 
+    def _refresh_viewers(self) -> None:
+        """At startup and when the Preferences change: look for ndviewer_light again, then show or hide the
+        Gallery tab."""
+        self._refresh_ndviewer_launcher()
+        self._update_gallery_tab_visibility()
+
+    def _update_gallery_tab_visibility(self) -> None:
+        """The Gallery tab is shown only while Squid has a viewer to open an acquisition with: the NDViewer tab,
+        or an ndviewer_light it can start in a window. Without one the tab is hidden and the first-launch import
+        is not offered; the history is recorded all the same, so the runs are there once a viewer is.
+
+        Not called when the tab is shown (a tab must not vanish as the user opens it): a viewer that went away
+        since startup disables Open in window, which says why."""
+        gallery = self.acquisitionGalleryWidget
+        if gallery is None:  # live-only mode: no gallery and no display tabs, and the Preferences still call this
+            return
+        index = self.imageDisplayTabs.indexOf(gallery)
+        launcher = self._ndviewer_launcher
+        has_viewer = self.ndviewerTab is not None or (launcher is not None and launcher.command is not None)
+        if has_viewer == self.imageDisplayTabs.isTabVisible(index):
+            return
+        self.imageDisplayTabs.setTabVisible(index, has_viewer)
+        if has_viewer:
+            self.log.info("Gallery tab shown: a viewer for saved acquisitions is available")
+            QTimer.singleShot(0, gallery.offer_initial_import)
+        else:
+            reason = launcher.reason if launcher is not None else "ndviewer_light could not be looked for"
+            self.log.info(f"Gallery tab hidden: no viewer for saved acquisitions ({reason})")
+            gallery.withdraw_initial_import()  # a folder check still running asks nothing when it comes back
+
     def _open_acquisition_in_window(self, folder: str) -> None:
         if self._ndviewer_launcher is None:
             self._refresh_ndviewer_launcher()
@@ -3807,6 +3922,17 @@ class HighContentScreeningGui(QMainWindow):
         protocol_name = getattr(getattr(resolved, "protocol", None), "name", None) or run_name
         self.historyRecorder.protocol_started(run_dir, run_name, protocol_name)
 
+    def _restart_args(self) -> list:
+        """The command of the new process: the original arguments and --skip-init. Without --enable-python-exec when
+        python_exec is off now: the operator has switched it off since."""
+        argv = list(sys.argv)
+        if self.control_server is not None and not self.control_server.is_python_exec_enabled():
+            # argparse also takes a shortened option (--enable)
+            argv = argv[:1] + [a for a in argv[1:] if len(a) <= 2 or not "--enable-python-exec".startswith(a)]
+        if "--skip-init" not in argv:
+            argv.append("--skip-init")
+        return [sys.executable] + argv
+
     def restart_application(self):
         """Restart the application with --skip-init flag.
 
@@ -3821,10 +3947,7 @@ class HighContentScreeningGui(QMainWindow):
 
         self.log.info("Restarting application with --skip-init...")
 
-        # Build new args list, preserving original arguments but adding --skip-init
-        args = [sys.executable] + sys.argv
-        if "--skip-init" not in args:
-            args.append("--skip-init")
+        args = self._restart_args()
 
         # Clean up hardware BEFORE spawning new process to release resources
         self._cleanup_for_restart()
@@ -3840,12 +3963,13 @@ class HighContentScreeningGui(QMainWindow):
                 f"Failed to restart the application.\n\nError: {e}\n\n"
                 "The application will now close. Please restart manually.",
             )
-            # Still quit since hardware is already cleaned up
-            QApplication.instance().quit()
+            # Still exit since hardware is already cleaned up
+            QApplication.exit(0)
             return
 
-        # Quit the application
-        QApplication.instance().quit()
+        # exit(), not quit(): on Qt 6 quit() first closes every window, so closeEvent would ask "Are you sure you want to
+        # exit?" (and clean up a second time) while the new process finds the single-instance lock still held.
+        QApplication.exit(0)
 
     def _cleanup_common(self, for_restart: bool = False):
         """Common cleanup logic shared between closeEvent and restart.
@@ -3901,6 +4025,14 @@ class HighContentScreeningGui(QMainWindow):
                 self.multipointController.close()
             except Exception:
                 self.log.exception(f"Error closing multipoint controller during {context}")
+
+        # Stop the Slack notifier's worker thread. It is a plain daemon thread, so
+        # without this it outlives the window (and, in the test suite, the test).
+        if self.slackNotifier is not None:
+            try:
+                self.slackNotifier.close()
+            except Exception:
+                self.log.exception(f"Error closing Slack notifier during {context}")
 
         # Clean up NDViewer
         if self.ndviewerTab is not None:

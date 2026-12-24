@@ -12,6 +12,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 from qtpy.QtCore import QSize, Qt
 from qtpy.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QDoubleSpinBox,
     QFrame,
@@ -226,6 +227,17 @@ class LaserEngineV2Widget(QWidget):
         self.notice_label.setWordWrap(True)
         layout.addWidget(self.notice_label)
 
+        despeckler_row = QHBoxLayout()  # [x] Despecklers   On: goes off 15 min after the last use
+        self.despeckler_checkbox = QCheckBox("Despecklers")  # not an On / Off button: that reads as state or as action
+        self.despeckler_checkbox.setToolTip("An acquisition, tracking or a power calibration always switches them on")
+        self.despeckler_checkbox.clicked.connect(lambda on: self.switch_despecklers(on))
+        despeckler_row.addWidget(self.despeckler_checkbox)
+        self.despeckler_note = QLabel("")
+        theme.set_role(self.despeckler_note, "note-engine")
+        despeckler_row.addWidget(self.despeckler_note, 1)
+        layout.addLayout(despeckler_row)
+        self._update_despeckler_switch()
+
         lines_box = QFrame()  # the header row names it; a group-box title would cost a row
         lines_box.setFrameShape(QFrame.StyledPanel)
         grid = QGridLayout(lines_box)
@@ -351,6 +363,28 @@ class LaserEngineV2Widget(QWidget):
             QMessageBox.warning(self, "Laser engine", str(e))
             return False
         return True
+
+    # ---- despecklers -------------------------------------------------------------------------------------------------
+    def switch_despecklers(self, on: bool) -> None:
+        self._run(lambda: self._engine.set_despecklers(on))
+        self._update_despeckler_switch()  # also after a refusal: the click has already flipped the checkbox
+
+    def _update_despeckler_switch(self) -> None:
+        """Locked while an acquisition, tracking or a calibration images: those always run the despecklers."""
+        control = self._engine.despeckler_control()
+        if control.failed:
+            note = "Off: the engine did not switch them on"
+        elif control.locked_by:
+            note = f"On: in use ({', '.join(control.locked_by)})"
+        elif control.on:
+            note = f"On: goes off {self._engine.DESPECKLER_IDLE_OFF_S / 60:.0f} min after the last use"
+        elif control.off_by_operator:
+            note = "Off: until you tick it, or the next acquisition"
+        else:
+            note = "Off: comes on with the next live view or acquisition"
+        self.despeckler_checkbox.setChecked(control.on)
+        self.despeckler_checkbox.setEnabled(not control.locked_by and not self._engine.is_connection_lost())
+        self.despeckler_note.setText(note)
 
     # ---- 560 nm laser power, idle-off and shutter mode ---------------------------------------------------------------
     def set_source_power(self) -> None:
@@ -480,9 +514,11 @@ class LaserEngineV2Widget(QWidget):
             row.setpoint.setText(setpoint)
             row.max.setText(maximum)
             row.reason.setText(info.reason)
+        self._update_despeckler_switch()
         self._update_source_box()
 
     def _on_lost(self, message: str) -> None:
         self._show_engine_state(None, True)
+        self._update_despeckler_switch()
         self.state_pill.setToolTip(message)
         self._on_notice(f"Connection lost: {message}")
