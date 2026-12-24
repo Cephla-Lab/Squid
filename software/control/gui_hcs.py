@@ -665,6 +665,11 @@ class HighContentScreeningGui(QMainWindow):
     # (success, error message) of a Home stage run in its worker thread, delivered on the GUI thread
     signal_home_stage_finished = Signal(bool, str)
 
+    # The field of view changed size without an objective change (a pixel-size calibration was saved,
+    # cleared or lost its validity). Spec B §4.6: connected to exactly the FOV-size listeners, not to
+    # signal_objective_changed, which also resets laser AF and re-applies live mode.
+    signal_fov_size_changed = Signal()
+
     def __init__(
         self,
         microscope: control.microscope.Microscope,
@@ -742,11 +747,15 @@ class HighContentScreeningGui(QMainWindow):
             self.microscope._laser_af_controller = self.laserAutofocusController
 
         self.live_only_mode = live_only_mode or LIVE_ONLY_MODE
+        self.is_simulation = is_simulation
         self.is_live_scan_grid_on = False
         self.live_scan_grid_was_on = None
         self.performance_mode = False
         self.napari_connections = []
         self.well_selector_visible = False  # Add this line to track well selector visibility
+        # Acquisition tabs whose FOV grid or coverage is stale after a pixel-size change while they were
+        # inactive; refreshed when they become current (spec B §4.6 refresh rule).
+        self._fov_size_dirty_tabs = set()
 
         self.multipointController: QtMultiPointController = None
         self.streamHandler: core.QtStreamHandler = None
@@ -823,6 +832,7 @@ class HighContentScreeningGui(QMainWindow):
         self.load_widgets()
         self.setup_layout()
         self.make_connections()
+        self._warn_about_invalid_pixel_calibration()
 
         # Emit initial performance mode state to sync widgets
         self.signal_performance_mode_changed.emit(self.performance_mode)
@@ -978,6 +988,10 @@ class HighContentScreeningGui(QMainWindow):
             filter_wheel_tuning_action.setMenuRole(QAction.NoRole)
             filter_wheel_tuning_action.triggered.connect(self.openFilterWheelTuning)
             utils_menu.addAction(filter_wheel_tuning_action)
+        objective_calibration_action = QAction("Objective Calibration...", self)
+        objective_calibration_action.setMenuRole(QAction.NoRole)
+        objective_calibration_action.triggered.connect(self.openObjectiveCalibration)
+        utils_menu.addAction(objective_calibration_action)
 
         illumination_calibration_action = QAction("Illumination Power Calibration...", self)
         illumination_calibration_action.setMenuRole(QAction.NoRole)
@@ -1714,6 +1728,7 @@ class HighContentScreeningGui(QMainWindow):
         self.objectivesWidget.signal_objective_changed.connect(self.navigationViewer.redraw_fov)
         self.objectivesWidget.signal_swap_active.connect(self._on_objective_swap_active)
         self.cameraSettingWidget.signal_binning_changed.connect(self.navigationViewer.redraw_fov)
+        self.make_fov_size_connections()
         # Sensor mode changes (readout speed) can shift the valid exposure range;
         # refresh the exposure control the user actually sees (LiveControlWidget's),
         # since CameraSettingsWidget's own exposure entry is hidden here
@@ -2092,6 +2107,73 @@ class HighContentScreeningGui(QMainWindow):
         self._set_napari_tabs_enabled(not self.performance_mode)
         self.signal_performance_mode_changed.emit(self.performance_mode)
         print(f"Performance mode {'enabled' if self.performance_mode else 'disabled'}")
+
+    # ---------------------------------------------------------------- pixel-size calibration (spec B §4.4, §4.6)
+    def make_fov_size_connections(self):
+        """signal_fov_size_changed reaches exactly the FOV-size listeners: the navigation FOV, tracking's
+        pixel size and the scan planning of the current acquisition tab (inactive tabs are marked dirty).
+        Camera settings changed through the GUI re-check the calibration's validity."""
+        self.signal_fov_size_changed.connect(self.navigationViewer.redraw_fov)
+        self.signal_fov_size_changed.connect(self._mark_inactive_tabs_fov_size_dirty)
+        if self.trackingControlWidget is not None:
+            self.signal_fov_size_changed.connect(self.trackingControlWidget.update_pixel_size)
+        if ENABLE_WELLPLATE_MULTIPOINT:
+            # refreshes grid and coverage only while its tab is current
+            self.signal_fov_size_changed.connect(self.wellplateMultiPointWidget.handle_objective_change)
+        if ENABLE_FLEXIBLE_MULTIPOINT:
+            # refreshes the grid only while visible
+            self.signal_fov_size_changed.connect(self.flexibleMultiPointWidget.update_fov_positions)
+        self.cameraSettingWidget.signal_binning_changed.connect(self._refresh_pixel_calibration_validity)
+        self.cameraSettingWidget.signal_sensor_mode_changed.connect(self._refresh_pixel_calibration_validity)
+
+    def _on_calibration_changed(self, change):
+        """The calibration-changed notification (an ObjectiveStore.CalibrationChange)."""
+        self.log.info(
+            f"Objective calibration changed: {sorted(change.quantities)}, validity flipped: {change.validity_flipped}"
+        )
+        if "pixel_size" not in change.quantities:
+            return
+        if self.unifiedMosaicWidget is not None:
+            # the tiles were placed at the old scale; drawn shapes are in mm and stay
+            self.unifiedMosaicWidget.clear_image_layers()
+        self.signal_fov_size_changed.emit()
+
+    def _refresh_pixel_calibration_validity(self):
+        """Spec B §4.4 trigger: camera settings changed through the GUI. The factor is binning-free, so
+        a binning change leaves everything in place; only a changed camera setup flips validity."""
+        change = self.objectiveStore.refresh_validity()
+        if change.quantities:
+            self._on_calibration_changed(change)
+
+    def _mark_inactive_tabs_fov_size_dirty(self):
+        """The shared scanCoordinates belongs to the current acquisition tab: the others refresh their
+        grid and coverage when they become current (onTabChanged), never now."""
+        current = self.recordTabWidget.currentWidget()
+        for widget in (self.wellplateMultiPointWidget, self.flexibleMultiPointWidget):
+            if widget is not None and widget is not current:
+                self._fov_size_dirty_tabs.add(widget)
+
+    def _warn_about_invalid_pixel_calibration(self):
+        """Once at startup (spec B §4.4): a saved pixel-size calibration that is not valid for this
+        camera and optics, or a calibration file that cannot be read, is used nominally and said so."""
+        lines = self.objectiveStore.calibration_warnings()
+        file_error = getattr(self.microscope, "objective_calibration_error", "")
+        if file_error:
+            lines.insert(0, file_error)
+        if not lines:
+            return
+        # Not modal: a modal box here would hold construction, and with it a scripted or --start-server start.
+        self._calibration_warning = QMessageBox(
+            QMessageBox.Warning,
+            "Objective Calibration",
+            "The saved objective calibration is not fully in use:\n\n"
+            + "\n".join(lines)
+            + "\n\nRecalibrate under Utils > Objective Calibration.",
+            QMessageBox.Ok,
+            self,
+        )
+        self._calibration_warning.setModal(False)
+        self._calibration_warning.show()
 
     def _on_acquisition_save_target(self, save_target):
         """Route the controller's per-run save dir to the unified widget."""
@@ -3104,6 +3186,94 @@ class HighContentScreeningGui(QMainWindow):
             # suffix, tooltip and cap of the live intensity control follow a saved calibration
             self.liveControlWidget.update_ui_for_mode(self.liveController.currentConfiguration)
 
+    def openObjectiveCalibration(self):
+        """Open Utils > Objective Calibration...: measure each mounted objective's pixel size and
+        pixel->stage matrix, and the Z and XY offsets between objectives
+        (control/widgets_objective_calibration.py). Under --simulation it runs on the synthetic
+        microscope: the simulated camera's frames do not follow the stage."""
+        from control.objective_calibration_hardware import MicroscopeCalibrationHardware, simulation_hardware
+        from control.widgets_objective_calibration import ObjectiveCalibrationDialog
+        from squid.objective_calibration.engine import ObjectiveSpec
+
+        # Before the adapter is built: it snapshots the current objective, which is stale mid-switch.
+        reason = self.objective_calibration_busy_reason()
+        if reason:
+            QMessageBox.information(self, "Objective Calibration", reason)
+            return
+
+        binned_px_um = self.camera.get_pixel_size_binned_um()
+        specs = [
+            ObjectiveSpec(
+                name,
+                info["magnification"],
+                info["NA"],
+                ObjectiveStore.calculate_pixel_size_factor(info, control._def.TUBE_LENS_MM) * binned_px_um,
+            )
+            for name, info in self.objectiveStore.objectives_dict.items()
+        ]
+        start_objective = self.objectiveStore.current_objective
+        if self.is_simulation:
+            hardware, after_run, manual_switch = simulation_hardware(specs, start_objective, binned_px_um), None, False
+        else:
+            adapter = MicroscopeCalibrationHardware(
+                self.microscope,
+                camera_config=squid.config.get_camera_config(),
+                objective_changer=self.objective_changer,
+            )
+            hardware, after_run, manual_switch = adapter, adapter.restore_mode, not adapter.has_changer
+
+        config_repo = self.microscope.config_repo
+        if self.is_simulation:
+            config_repo = config_repo.simulation_calibration_repository()
+
+        current = self.liveController.currentConfiguration
+        dialog = ObjectiveCalibrationDialog(
+            hardware,
+            specs,
+            [channel.name for channel in self.liveController.get_channels(start_objective)],
+            config_repo,
+            tube_lens_mm=control._def.TUBE_LENS_MM,
+            get_declared=control._def.get_declared,
+            fine_metric=lambda crop: float(
+                control.utils.calculate_focus_measure(crop, control._def.FOCUS_MEASURE_OPERATOR)
+            ),
+            get_mounting=control._def.get_mounting,
+            pos2_offset_um=(
+                control._def.XERYON_OBJECTIVE_SWITCHER_POS_2_OFFSET_MM * 1000.0 if control._def.USE_XERYON else 0.0
+            ),
+            max_step_um=control._def.MAX_OBJECTIVE_Z_STEP_MM * 1000.0,
+            manual_switch=manual_switch,
+            default_channel=current.name if current is not None else None,
+            busy_reason=self.objective_calibration_busy_reason,
+            after_run=after_run,
+            objective_store=self.objectiveStore,
+            parent=self,
+        )
+        # Directly, not through napari_connections: performance mode must not disconnect it (spec B §4.6).
+        dialog.signal_calibration_changed.connect(self._on_calibration_changed)
+        dialog.exec_()
+        dropdown = self.objectivesWidget.dropdown if self.objectivesWidget is not None else None
+        if dropdown is not None and dropdown.currentText() != self.objectiveStore.current_objective:
+            # A failed restore left another objective in place: show it, and let the app follow it.
+            dropdown.blockSignals(True)
+            dropdown.setCurrentText(self.objectiveStore.current_objective)
+            dropdown.blockSignals(False)
+            self.objectivesWidget.signal_objective_changed.emit()
+
+    def objective_calibration_busy_reason(self):
+        """Why Utils > Objective Calibration must not start now, or None. An objective switch (the
+        dropdown is disabled while it runs on a helper thread) or a contrast autofocus would put two
+        threads on the turret and Z."""
+        if self.liveController is not None and self.liveController.is_live:
+            return "Live view is running. Stop it before calibrating."
+        if self.multipointController is not None and self.multipointController.acquisition_in_progress():
+            return "An acquisition is running."
+        if self.objectivesWidget is not None and not self.objectivesWidget.dropdown.isEnabled():
+            return "An objective switch is in progress; wait for it to finish."
+        if self.autofocusController is not None and self.autofocusController.autofocus_in_progress:
+            return "Autofocus is running; wait for it to finish."
+        return None
+
     def openFilterWheelConfigEditor(self):
         """Open the filter wheel configuration dialog"""
         dialog = widgets.FilterWheelConfiguratorDialog(self.microscope.config_repo, self)
@@ -3146,6 +3316,12 @@ class HighContentScreeningGui(QMainWindow):
         self.scanCoordinates.clear_regions()
 
         if is_wellplate_acquisition:
+            if self.wellplateMultiPointWidget in self._fov_size_dirty_tabs:
+                # The FOV size changed while this tab was inactive: the grid is regenerated below as on
+                # every activation; the coverage (read-only, from scan size and FOV) needs it too.
+                self._fov_size_dirty_tabs.discard(self.wellplateMultiPointWidget)
+                if self.wellplateMultiPointWidget.combobox_xy_mode.currentText() == "Select Wells":
+                    self.wellplateMultiPointWidget.update_coverage_from_scan_size()
             if self.wellplateMultiPointWidget.combobox_xy_mode.currentText() == "Manual":
                 # trigger manual shape update
                 if self.wellplateMultiPointWidget.shapes_mm:
@@ -3154,7 +3330,8 @@ class HighContentScreeningGui(QMainWindow):
                 # trigger wellplate update
                 self.wellplateMultiPointWidget.update_coordinates()
         elif is_flexible_acquisition:
-            # trigger flexible regions update
+            # trigger flexible regions update (also what a dirty flexible tab needs)
+            self._fov_size_dirty_tabs.discard(self.flexibleMultiPointWidget)
             self.flexibleMultiPointWidget.update_fov_positions()
 
         self.toggleWellSelector(is_wellplate_acquisition and self.wellSelectionWidget.format != "glass slide")
