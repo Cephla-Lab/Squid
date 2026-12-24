@@ -1990,6 +1990,36 @@ class MultiPointWorker:
         self._abort_due_to_error()
 
     def _acquire_sequenced_stack(self, region_id, current_path, fov, af_succeeded: bool) -> None:
+        """One FOV's hardware-sequenced stack (_acquire_stack_in_bursts). An error out of it still ends the run,
+        after the piezo is put back where the FOV was anchored."""
+        stack_bottom_um = self.z_piezo_um
+        try:
+            self._acquire_stack_in_bursts(region_id, current_path, fov, af_succeeded)
+        except Exception as stack_error:
+            self._put_piezo_back_after_stack_error(stack_bottom_um, stack_error)
+            raise
+
+    def _put_piezo_back_after_stack_error(self, stack_bottom_um: float, stack_error: Exception) -> None:
+        """An error is on its way out of a hardware-sequenced stack (the upload was refused, the camera is gone).
+        The piezo can be anywhere in the stack - a failed run leaves it at the plane it stopped at - while the
+        cache says the stack's bottom, and From Center has not climbed back: put it where the FOV was anchored,
+        as every other way out of the stack does, so that the next acquisition starts where the cache says.
+        Not under a controller that may still be running the stack. Never raises: the stack's error is the one
+        that ends the run."""
+        try:
+            if self.hardware_sequence_unresolved():
+                return
+            self.z_piezo_um = stack_bottom_um
+            self.piezo.move_to(stack_bottom_um)
+            if self.NZ > 1 and self.z_stacking_config == "FROM CENTER":
+                self.move_z_back_after_stack(0)
+        except Exception as restore_error:
+            self._log.error(
+                f"The piezo could not be put back after the hardware-sequenced stack ended on an error: "
+                f"{restore_error!r}. The stack's error: {stack_error!r}"
+            )
+
+    def _acquire_stack_in_bursts(self, region_id, current_path, fov, af_succeeded: bool) -> None:
         """One FOV's stack as hardware-sequenced bursts: one (CHANNEL FIRST) or one per channel (Z FIRST).
 
         Between Z FIRST bursts the host does what the software Z FIRST loop does between channels:
