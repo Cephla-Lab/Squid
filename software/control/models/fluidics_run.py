@@ -37,6 +37,7 @@ class StepRecord(BaseModel):
     row_indices: List[int] = Field(default_factory=list)
     attempts: List[AttemptRecord] = Field(default_factory=list)
     skipped: bool = False
+    accepted: bool = False  # its last attempt (completed_with_errors) was accepted at its hold: the step is done
 
 
 class RunCursor(BaseModel):
