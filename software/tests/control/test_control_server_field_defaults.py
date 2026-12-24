@@ -1,8 +1,11 @@
-"""Control server commands get their declared defaults for the parameters a request leaves out.
+"""Control server commands get what their ``Field(...)`` declarations say: defaults and limits.
 
 A command's ``Field(...)`` defaults are schema metadata. Python itself hands a left-out parameter the pydantic
 ``FieldInfo`` object, so before ``schema_method`` filled in the real defaults, ``move_to`` with only x and y went on
 to move Z to a ``FieldInfo``.
+
+The limits (``ge``, ``le``) were schema metadata too: the schema told a client that the exposure is 0.1 to
+10000 ms, and the server set 0.01 ms when asked.
 """
 
 import inspect
@@ -102,6 +105,24 @@ def test_a_left_out_required_parameter_is_refused_by_name(running_server, micros
     assert "channel_name" in reply["error"]
 
 
+def test_an_exposure_below_its_declared_minimum_is_refused_by_name(running_server, microscope):
+    reply = _send(running_server.port, "set_exposure", {"exposure_ms": 0.01})
+
+    microscope.camera.set_exposure_time.assert_not_called()
+    assert reply is not None and not reply["success"], reply
+    assert "exposure_ms" in reply["error"] and "0.1" in reply["error"]
+
+
+def test_an_intensity_above_its_declared_maximum_is_refused_by_name(running_server, microscope):
+    reply = _send(
+        running_server.port, "set_illumination_intensity", {"channel": "BF LED matrix full", "intensity": 130}
+    )
+
+    microscope.set_illumination_intensity.assert_not_called()
+    assert reply is not None and not reply["success"], reply
+    assert "intensity" in reply["error"] and "100" in reply["error"]
+
+
 # --- Called directly ------------------------------------------------------------------------------------------------
 
 
@@ -144,6 +165,59 @@ def test_the_schema_still_lists_required_parameters_and_defaults():
     assert "default" not in schema["parameters"]["optional_none"]
 
 
+@schema_method
+def _limited_command(
+    both: float = Field(..., description="0.1 to 100", ge=0.1, le=100),
+    lowest_only: int = Field(1, description="1 or more", ge=1),
+    optional: Optional[float] = Field(None, description="5 or less, when given", le=5),
+):
+    return (both, lowest_only, optional)
+
+
+@pytest.mark.parametrize(
+    "given, name",
+    [
+        ({"both": 0.09}, "both"),
+        ({"both": 100.5}, "both"),
+        ({"both": float("nan")}, "both"),  # json.loads reads NaN, and no comparison with it is true
+        ({"both": 1.0, "lowest_only": 0}, "lowest_only"),
+        ({"both": 1.0, "optional": 5.1}, "optional"),
+    ],
+)
+def test_a_value_outside_its_declared_limits_raises_value_error_naming_it(given, name):
+    with pytest.raises(ValueError, match=f"^{name} "):
+        _limited_command(**given)
+
+
+@pytest.mark.parametrize(
+    "given",
+    [{"both": 0.1}, {"both": 100}, {"both": 1.0, "lowest_only": 1}, {"both": 1.0, "optional": 5}],
+)
+def test_a_value_at_a_declared_limit_is_accepted(given):
+    _limited_command(**given)
+
+
+def test_a_value_given_by_position_is_checked_too():
+    with pytest.raises(ValueError, match="^both "):
+        _limited_command(1000.0)
+
+
+def test_a_left_out_optional_parameter_is_not_checked_against_its_limits():
+    assert _limited_command(both=1.0) == (1.0, 1, None)
+
+
+def test_a_numpy_number_is_checked_like_a_python_one():
+    with pytest.raises(ValueError, match="^lowest_only "):
+        _limited_command(both=np.float64(1.0), lowest_only=np.int64(0))
+
+
+def test_the_error_says_the_limits_and_the_value():
+    with pytest.raises(ValueError) as refused:
+        _limited_command(both=250.0)
+
+    assert str(refused.value) == "both must be 0.1 to 100, and 250.0 was given"
+
+
 _COMMAND_NAMES = sorted(
     name for name, _ in inspect.getmembers(MicroscopeControlServer, inspect.isfunction) if name.startswith("_cmd_")
 )
@@ -169,3 +243,32 @@ def test_every_command_gets_real_values_for_the_parameters_left_out(name):
 
     assert all(received[param] is value for param, value in required.items())
     assert [param for param, value in received.items() if isinstance(value, FieldInfo)] == []
+
+
+def _limits_in_the_schemas():
+    """(command, parameter, a value just outside) for every limit that a command's schema tells its clients."""
+    for name in _COMMAND_NAMES:
+        for parameter, info in getattr(MicroscopeControlServer, name)._schema["parameters"].items():
+            if "minimum" in info:
+                yield name, parameter, info["minimum"] - 1
+            if "maximum" in info:
+                yield name, parameter, info["maximum"] + 1
+
+
+@pytest.mark.parametrize("name, parameter, outside", list(_limits_in_the_schemas()))
+def test_no_command_runs_with_a_value_outside_a_limit_in_its_schema(name, parameter, outside):
+    """Each command's own signature, run through schema_method with a body that records whether it ran."""
+    signature = inspect.signature(getattr(MicroscopeControlServer, name).__wrapped__)
+    ran = []
+
+    def body(*args, **kwargs):
+        ran.append(True)
+
+    body.__signature__ = signature
+    command = schema_method(body)
+    given = {param: object() for param in command._schema["required"]} | {parameter: outside}
+
+    with pytest.raises(ValueError, match=f"^{parameter} "):
+        command("server", **given)
+
+    assert ran == []

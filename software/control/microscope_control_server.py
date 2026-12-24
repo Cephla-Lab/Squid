@@ -12,6 +12,7 @@ import contextlib
 import functools
 import inspect
 import json
+import numbers
 import socket
 import threading
 import time
@@ -82,6 +83,34 @@ def _call_default(default):
     return default
 
 
+def _declared_limits(default):
+    """The lowest and the highest value that a parameter's Field() allows (ge, le). None for a limit it leaves out."""
+    if PYDANTIC_AVAILABLE and isinstance(default, FieldInfo):
+        # Pydantic v2 stores constraints in metadata
+        lowest = [meta.ge for meta in default.metadata if getattr(meta, "ge", None) is not None]
+        highest = [meta.le for meta in default.metadata if getattr(meta, "le", None) is not None]
+        return (lowest[-1] if lowest else None), (highest[-1] if highest else None)
+    if not PYDANTIC_AVAILABLE and isinstance(default, dict):  # the fallback Field() above
+        return default.get("ge"), default.get("le")
+    return None, None
+
+
+def _refuse_outside_limits(name, value, lowest, highest):
+    """Raises ValueError for a number outside the limits that its parameter declares. None (a parameter left out)
+    and a value that is no number go on to the command as they are."""
+    if isinstance(value, bool) or not isinstance(value, numbers.Real):
+        return
+    # "not lowest <= value", never "value < lowest": no comparison with NaN is true, and NaN is inside no limits
+    if (lowest is not None and not lowest <= value) or (highest is not None and not value <= highest):
+        if highest is None:
+            allowed = f"{lowest} or more"
+        elif lowest is None:
+            allowed = f"{highest} or less"
+        else:
+            allowed = f"{lowest} to {highest}"
+        raise ValueError(f"{name} must be {allowed}, and {value} was given")
+
+
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 5050
 MAX_BUFFER_SIZE = 1 * 1024 * 1024  # 1 MB limit to prevent memory exhaustion
@@ -139,15 +168,20 @@ def schema_method(func: Callable) -> Callable:
             ...
 
     A parameter the call leaves out gets its Field()'s default, and a required one left out is a TypeError naming
-    it. (Python alone would hand the method the FieldInfo object itself.)
+    it. (Python alone would hand the method the FieldInfo object itself.) A number outside its parameter's ge/le
+    limits is a ValueError naming it, and the command does not run.
     """
     sig = inspect.signature(func)
     call_sig = sig.replace(parameters=[p.replace(default=_call_default(p.default)) for p in sig.parameters.values()])
+    limits = {name: _declared_limits(param.default) for name, param in sig.parameters.items()}
+    limits = {name: declared for name, declared in limits.items() if declared != (None, None)}
 
     @functools.wraps(func)
     def wrapper(*args, **kwargs):
         bound = call_sig.bind(*args, **kwargs)
         bound.apply_defaults()
+        for name, (lowest, highest) in limits.items():
+            _refuse_outside_limits(name, bound.arguments[name], lowest, highest)
         return func(*bound.args, **bound.kwargs)
 
     # Extract schema information from function signature
@@ -208,20 +242,15 @@ def schema_method(func: Callable) -> Callable:
         if PYDANTIC_AVAILABLE and isinstance(default, FieldInfo):
             if default.description:
                 param_info["description"] = default.description
-            # Pydantic v2 stores constraints in metadata
-            for meta in default.metadata:
-                if hasattr(meta, "ge") and meta.ge is not None:
-                    param_info["minimum"] = meta.ge
-                if hasattr(meta, "le") and meta.le is not None:
-                    param_info["maximum"] = meta.le
         elif isinstance(default, dict) and "description" in default:
             # Fallback Field dict
             if default.get("description"):
                 param_info["description"] = default["description"]
-            if default.get("ge") is not None:
-                param_info["minimum"] = default["ge"]
-            if default.get("le") is not None:
-                param_info["maximum"] = default["le"]
+        lowest, highest = limits.get(param_name, (None, None))  # the same limits that the call checks
+        if lowest is not None:
+            param_info["minimum"] = lowest
+        if highest is not None:
+            param_info["maximum"] = highest
 
         call_default = call_sig.parameters[param_name].default
         if call_default is inspect.Parameter.empty:
