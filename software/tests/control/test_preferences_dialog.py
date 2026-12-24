@@ -619,7 +619,11 @@ class TestSaveAndCloseWorkflow:
 
         getattr(dialog, checkbox).setChecked(True)
         dialog.accept = MagicMock()
-        with patch.object(dialog, "_offer_restart_dialog") as mock_restart_dialog:
+        # The live half of Save is not what is tested, and it would leave this dialog's values (the saving
+        # path, the limits, ...) in control._def for the tests that run after this one.
+        with patch.object(dialog, "_offer_restart_dialog") as mock_restart_dialog, patch.object(
+            dialog, "_apply_live_settings"
+        ):
             dialog._save_and_close()
 
         dialog.accept.assert_called_once()
@@ -627,6 +631,34 @@ class TestSaveAndCloseWorkflow:
         saved_config = ConfigParser()
         saved_config.read(temp_config_file)
         assert saved_config.get("GENERAL", ini_key) == "true"
+
+    @pytest.mark.parametrize(
+        "checkbox, label",
+        [
+            ("hardware_sequenced_acquisition_checkbox", "Hardware-Sequenced Acquisition"),
+            ("sequencer_camera_ready_line_checkbox", "Sequencer Uses Camera Ready Line"),
+        ],
+    )
+    def test_a_sequencer_opt_in_changed_on_its_own_is_a_change(
+        self, qtbot, monkeypatch, sample_config, temp_config_file, checkbox, label
+    ):
+        """Save writes nothing when it finds no change, so each sequencer opt-in has to count as one (and as
+        one that needs a restart, as its row says)."""
+        import control._def
+
+        monkeypatch.setattr(control._def, "USE_HARDWARE_SEQUENCED_ACQUISITION", False)
+        monkeypatch.setattr(control._def, "SEQUENCER_USE_CAMERA_READY_LINE", False)
+        dialog = control.widgets.PreferencesDialog(sample_config, temp_config_file)
+        qtbot.addWidget(dialog)
+
+        getattr(dialog, checkbox).setChecked(True)
+
+        assert dialog._get_changes() == [(label, "False", "True", True)]
+
+    def test_the_ready_line_tooltip_names_the_camera_setting_it_needs(self, preferences_dialog):
+        """The sequencer refuses the ready line unless the camera's trigger-ready output is on as well; the
+        tooltip that asks for the wiring has to ask for that setting too."""
+        assert "Camera Trigger Ready Output" in preferences_dialog.sequencer_camera_ready_line_checkbox.toolTip()
 
 
 class TestUIInitialization:

@@ -742,9 +742,13 @@ class MultiPointWorker:
 
     def _drain_validated_bursts(self) -> None:
         """Validated bursts still being handed to the save jobs are outstanding frames too. A validated
-        burst is never dropped, on an abort either - as captured frames are saved in software mode."""
-        if self._burst_dispatcher is not None and not self._burst_dispatcher.drain(self._frame_wait_timeout_s() + 60):
-            self._log.warning("Timed out waiting for validated bursts to reach the save jobs!")
+        burst is never dropped while the save jobs take frames, on an abort either - as captured frames are
+        saved in software mode. The wait has no limit of its own, so a time point never ends with frames of it
+        still on their way; a save that has stopped ends the hand-over itself (_dispatch_burst)."""
+        if self._burst_dispatcher is None:
+            return
+        while not self._burst_dispatcher.drain(60):
+            self._log.warning("Still handing validated bursts to the save jobs.")
 
     def _wait_for_outstanding_callback_images(self):
         self._drain_validated_bursts()
@@ -1335,7 +1339,10 @@ class MultiPointWorker:
                 # the bottom, every FOV would start half a stack below the previous one. Not under a
                 # controller that may still be running the stack: the piezo is its until its word comes.
                 self.move_z_back_after_stack(0)
-            self._timepoint_fov_count += 1
+            # As below: a FOV the run was aborted in is not finished. Every burst that is given up aborts the
+            # run (the intervention, a controller that did not stop, the user's abort) and saves nothing.
+            if not self.abort_requested_fn():
+                self._timepoint_fov_count += 1
             return
 
         if self.z_stack_order == "Z FIRST" and self.NZ > 1:
@@ -1569,6 +1576,11 @@ class MultiPointWorker:
             and self.laser_auto_focus_controller.characterization_mode
         ):
             reason = "laser autofocus characterization mode saves an extra image per z level"
+        if reason is None and not self.camera.level_trigger_global_reset_active():
+            reason = (
+                "the camera has not confirmed LEVEL trigger + global reset (its driver does not implement it, or the "
+                "switch to hardware trigger did not put it there)"
+            )
         if reason is not None:
             self._log.warning(
                 f"Hardware-sequenced acquisition is enabled, but this acquisition runs software-sequenced: {reason}."
@@ -1649,9 +1661,17 @@ class MultiPointWorker:
             self.camera.set_analog_gain(configs[0].analog_gain)
         except NotImplementedError:
             pass
-        self.liveController.apply_emission_filter(
-            next((config for config in configs if config.filter_position), configs[0])
-        )
+        filter_config = next((config for config in configs if config.filter_position), configs[0])
+        if self.liveController.apply_emission_filter(filter_config) is False:
+            # A channel switch of the software path tries again at the next switch; a burst has none. Nothing is
+            # run through the filter that was left in place: the user is told, which ends the run before the burst.
+            unit = self.liveController.emission_filter_unit()
+            self._ask_user_to_intervene(
+                f"Hardware-sequenced acquisition stopped: the {unit.name if unit else 'emission filter unit'} could "
+                f"not be set for channel '{filter_config.name}' before an image burst (the log has the unit's "
+                "error), so the burst's images would have been taken through the filter that was in place. "
+                "Check the unit, then restart the acquisition."
+            )
         self._burst_configs = tuple(configs)
         self._applied_config = None
 
@@ -1707,8 +1727,8 @@ class MultiPointWorker:
             # device is gone). That is no word that the run is over either; the wait below still listens for the
             # run's own completion, and without it the hardware stays the controller's, as after an unanswered cancel.
             self._log.error(f"The cancel of the hardware sequence could not be sent: {e!r}")
-        deadline = time.time() + self._overdue_cancel_wait_s()
-        while time.time() < deadline:
+        deadline = time.monotonic() + self._overdue_cancel_wait_s()
+        while time.monotonic() < deadline:
             if self.microcontroller.reported_idle_since_last_command():
                 return True
             self._sleep(0.005)
@@ -1740,14 +1760,14 @@ class MultiPointWorker:
     def _wait_for_sequence(self, timeout_s: float) -> None:
         """Wait for the pending SEQ_RUN. A user abort cancels the run (the controller finishes
         the exposure in progress, never truncates it) and the wait continues until it ends."""
-        deadline = time.time() + timeout_s
+        deadline = time.monotonic() + timeout_s
         cancel_sent = False
         while self.microcontroller.is_busy():
             if not cancel_sent and self.abort_requested_fn():
                 self._log.info("Abort requested: cancelling the running hardware sequence.")
                 self.microcontroller.seq_cancel()
                 cancel_sent = True
-            if time.time() > deadline:
+            if time.monotonic() > deadline:
                 raise TimeoutError(f"The hardware sequence did not finish within {timeout_s:.1f} s.")
             self._sleep(0.005)
         # Surfaces CommandAborted (with the decoded sequencer error) if the run failed.
@@ -1809,8 +1829,10 @@ class MultiPointWorker:
                 # way to pairing finds no batch (or the retry's, for a later run) and pairs with nothing.
                 self._log.warning("Timed out waiting for the frame callback to finish after the hardware sequence.")
         finally:
-            first_gap = self._pending_captures.first_gap
+            # The batch is closed before it is asked for its gap: a late frame paired in between would be in
+            # the count with its gap unseen.
             self._pending_captures.drop_remaining()
+            first_gap = self._pending_captures.first_gap
             self._ready_for_next_trigger.set()
 
         status = self.microcontroller.seq_status
@@ -1844,8 +1866,22 @@ class MultiPointWorker:
             self._log.info(f"Hardware-sequenced burst cancelled by the abort and discarded (nothing saved): {reason}.")
         else:
             self._log.warning(f"Hardware-sequenced burst failed and was discarded (nothing saved): {reason}.")
-        self.camera.stop_streaming()
-        self.camera.start_streaming()
+        try:
+            answers = {"stop_streaming": self.camera.stop_streaming(), "start_streaming": self.camera.start_streaming()}
+            refused = [call for call, answer in answers.items() if answer is False]
+            if refused:
+                # The Hamamatsu driver answers False where the others raise.
+                raise RuntimeError(f"the camera driver answered False to {' and '.join(refused)} (the log has why)")
+        except Exception as e:
+            # Without the restart a frame of this burst may still arrive, so there is no retry: the user is told,
+            # which ends the run. The burst is still returned as a failed one, not raised: the controller's run is
+            # over, and the caller puts back what a failed run leaves where it stopped (the piezo).
+            self._log.exception("The camera's stream could not be restarted after the failed burst.")
+            self._ask_user_to_intervene(
+                f"Hardware-sequenced acquisition stopped: the camera's stream could not be restarted after a failed "
+                f"image burst ({reason}): {e!r}. Nothing from the failed burst was saved. Check the camera "
+                "connection, then restart the acquisition."
+            )
         return None, reason
 
     def _wait_for_fired_frames(self, collected: list, *, expected: int) -> None:
@@ -1856,23 +1892,63 @@ class MultiPointWorker:
             # The ready flag is set when the last expected frame was PAIRED.
             self._ready_for_next_trigger.wait(self._frame_wait_timeout_s())
             return
-        deadline = time.time() + self._frame_wait_timeout_s()
-        while len(collected) < fired and time.time() < deadline:
+        deadline = time.monotonic() + self._frame_wait_timeout_s()
+        while len(collected) < fired and time.monotonic() < deadline:
             time.sleep(0.005)
 
+    # Since when the save jobs have neither made room nor kept up; None while they do either.
+    _save_stopped_since: Optional[float] = None
+    _jobs_before_last_hand_over: Optional[int] = None
+
     def _dispatch_burst(self, burst) -> None:
-        """Runs on the burst dispatcher's thread: one validated burst into the save / display pipeline."""
+        """Runs on the burst dispatcher's thread: one validated burst into the save / display pipeline.
+
+        The save jobs' backpressure paces it. A frame they made no room for within the backpressure timeout is
+        handed over anyway, as in the software path - until, for the frame timeout + 60 s, they have neither made
+        room nor once kept up with a frame: finished as many jobs as it gave them, so that no more are waiting
+        than before it was handed over. Then the save has stopped, or is so slow that it falls further behind
+        with every frame: the user is told what was not handed over and the hand-over fails, which discards the
+        bursts behind it and ends the run (BurstDispatcher). That time runs on from one burst to the next: a
+        burst of one or two frames is over before it has passed."""
         frames, first_index = burst
         for index, (camera_frame, info) in enumerate(frames):
             if self._backpressure.should_throttle():
-                if not self._backpressure.wait_for_capacity():
+                waiting_since = time.monotonic()
+                made_room = self._backpressure.wait_for_capacity()
+                if not made_room:
                     self._log.error(
                         f"Backpressure timeout - disk I/O cannot keep up. Stats: {self._backpressure.get_stats()}"
                     )
+                if made_room or self._save_jobs_kept_up():
+                    self._save_stopped_since = None
+                else:
+                    if self._save_stopped_since is None:
+                        self._save_stopped_since = waiting_since
+                    stopped_s = time.monotonic() - self._save_stopped_since
+                    if stopped_s >= self._frame_wait_timeout_s() + 60:
+                        self._ask_user_to_intervene(
+                            f"Hardware-sequenced acquisition stopped: for {stopped_s:.0f} s the save jobs neither "
+                            f"made room for another frame nor kept up with the frames they were given. Of the "
+                            f"validated image burst of region {info.region_id} FOV {info.fov}, {index} of "
+                            f"{len(frames)} frames were handed over; the rest of it and every burst after it were "
+                            "not. Check the disk and its free space, then restart the acquisition."
+                        )
+                        raise RuntimeError("the save jobs stopped taking frames")
+            else:
+                self._save_stopped_since = None
+            self._jobs_before_last_hand_over = self._backpressure.get_pending_jobs()
             self._dispatch_frame(camera_frame, info)
             self.callbacks.signal_region_progress(
                 RegionProgressUpdate(current_fov=first_index + index + 1, region_fovs=self.total_scans)
             )
+
+    def _save_jobs_kept_up(self) -> bool:
+        """True when no more jobs are waiting than before the last frame was handed over: the save jobs finished
+        what that frame gave them, whenever in between - while it was handed over or during the wait after it.
+        Every job runner counts into the one number, so a runner that still finishes its jobs does not make up
+        for one that stopped."""
+        before = self._jobs_before_last_hand_over
+        return before is not None and self._backpressure.get_pending_jobs() <= before
 
     def _ask_user_to_intervene(self, message: str) -> None:
         """The acquisition cannot continue on its own, so the user decides what happens next.

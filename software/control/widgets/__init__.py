@@ -1925,8 +1925,9 @@ class PreferencesDialog(QDialog):
         self.sequencer_camera_ready_line_checkbox.setToolTip(
             "Hardware-sequenced acquisition: fire each trigger only when the camera's trigger-ready\n"
             "output says it is ready (new controller, Teensy pin 18). Off: the controller models\n"
-            "readiness from a fixed readout time instead. Only turn this on if the line is wired -\n"
-            "otherwise every run times out."
+            "readiness from a fixed readout time instead. Only turn this on with\n"
+            '"Camera Trigger Ready Output" on as well (without it the acquisition stops with an error\n'
+            "before the first trigger) and with the line wired (otherwise every run times out)."
         )
         hw_layout.addRow("Sequencer Uses Camera Ready Line *:", self.sequencer_camera_ready_line_checkbox)
 
@@ -3119,6 +3120,20 @@ class PreferencesDialog(QDialog):
         new_val = self.camera_trigger_ready_output_checkbox.isChecked()
         if old_val != new_val:
             changes.append(("Camera Trigger Ready Output", str(old_val), str(new_val), True))
+
+        old_val = self._get_config_bool(
+            "GENERAL", "use_hardware_sequenced_acquisition", control._def.USE_HARDWARE_SEQUENCED_ACQUISITION
+        )
+        new_val = self.hardware_sequenced_acquisition_checkbox.isChecked()
+        if old_val != new_val:
+            changes.append(("Hardware-Sequenced Acquisition", str(old_val), str(new_val), True))
+
+        old_val = self._get_config_bool(
+            "GENERAL", "sequencer_use_camera_ready_line", control._def.SEQUENCER_USE_CAMERA_READY_LINE
+        )
+        new_val = self.sequencer_camera_ready_line_checkbox.isChecked()
+        if old_val != new_val:
+            changes.append(("Sequencer Uses Camera Ready Line", str(old_val), str(new_val), True))
 
         # LED matrix factors (live update)
         old_val = self._get_config_float("GENERAL", "led_matrix_r_factor", 1.0)
