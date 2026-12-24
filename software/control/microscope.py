@@ -1038,7 +1038,8 @@ class Microscope:
 
         Turns on illumination, triggers the camera, reads the frame, and turns off
         illumination. The trigger mode (software vs hardware) is determined by the
-        live controller configuration.
+        live controller configuration. Starts the camera's stream if it is off (stop_live()
+        ends it), and leaves it on.
 
         Returns:
             The acquired image as a numpy array.
@@ -1048,20 +1049,23 @@ class Microscope:
         """
         using_software_trigger = self.live_controller.trigger_mode == control._def.TriggerMode.SOFTWARE
 
+        if not self.camera.get_is_streaming():
+            self.camera.start_streaming()  # most cameras refuse a trigger without their stream
+
         with self.live_controller.use_current_channel("acquire_image") as light:  # wakes the line, opens its shutter
             if not light.wait_until_ready():  # e.g. the 560 restarting after its idle-off: no dark image
                 raise RuntimeError("Failed to acquire image: the illumination did not become ready")
-            # turn on illumination and send trigger
-            if using_software_trigger:
-                self.live_controller.turn_on_illumination()
-                self._wait_for_microcontroller()
-                self.camera.send_trigger()
-            elif self.live_controller.trigger_mode == control._def.TriggerMode.HARDWARE:
-                self.low_level_drivers.microcontroller.send_hardware_trigger(
-                    control_illumination=True, illumination_on_time_us=self.camera.get_exposure_time() * 1000
-                )
+            try:  # from before the light is on: a trigger that fails must not leave it on
+                # turn on illumination and send trigger
+                if using_software_trigger:
+                    self.live_controller.turn_on_illumination()
+                    self._wait_for_microcontroller()
+                    self.camera.send_trigger()
+                elif self.live_controller.trigger_mode == control._def.TriggerMode.HARDWARE:
+                    self.low_level_drivers.microcontroller.send_hardware_trigger(
+                        control_illumination=True, illumination_on_time_us=self.camera.get_exposure_time() * 1000
+                    )
 
-            try:
                 # read a frame from camera
                 image = self.camera.read_frame()
                 if image is None:

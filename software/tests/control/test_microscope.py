@@ -1,5 +1,7 @@
+from types import SimpleNamespace
 from unittest.mock import patch, MagicMock
 
+import numpy as np
 import pytest
 
 import control.microscope
@@ -8,6 +10,7 @@ import squid.stage.cephla
 import squid.config
 from control.microcontroller import Microcontroller, SimSerial
 from control.microscope import _should_simulate
+from squid.abc import CameraError
 from squid.camera.utils import SimulatedCamera
 from tests.control.test_microcontroller import get_test_micro
 
@@ -319,5 +322,86 @@ def test_acquire_single_fov_z_stack_order(tmp_path, z_stack_order):
         planes = {name: [z for n, z in shots if n == name] for name in channel_names}
         assert len({tuple(zs) for zs in planes.values()}) == 1, planes
         assert scope.stage.get_pos().z_mm == pytest.approx(z_start)
+    finally:
+        scope.close()
+
+
+class _CameraThatNeedsItsStream:
+    """As the Andor, FLIR, Hamamatsu, Photometrics and Tucsen cameras: no trigger without the stream."""
+
+    def __init__(self, streaming: bool):
+        self.streaming = streaming
+
+    def get_is_streaming(self):
+        return self.streaming
+
+    def start_streaming(self):
+        self.streaming = True
+
+    def send_trigger(self):
+        if not self.streaming:
+            raise CameraError("Camera is not streaming, cannot send trigger.")
+
+    def read_frame(self):
+        return np.zeros((2, 2), dtype=np.uint16)
+
+
+def _scope_for_one_image(camera, wait_for_microcontroller=lambda: None):
+    """What Microscope.acquire_image uses of a microscope, with the software trigger."""
+    live = MagicMock()
+    live.trigger_mode = control._def.TriggerMode.SOFTWARE
+    scope = SimpleNamespace(
+        live_controller=live, camera=camera, _wait_for_microcontroller=wait_for_microcontroller, _log=MagicMock()
+    )
+    return scope, live
+
+
+def test_acquire_image_turns_the_light_off_when_the_camera_refuses_the_trigger():
+    camera = MagicMock()
+    camera.send_trigger.side_effect = CameraError("no trigger")
+    scope, live = _scope_for_one_image(camera)
+
+    with pytest.raises(CameraError):
+        control.microscope.Microscope.acquire_image(scope)
+
+    live.turn_on_illumination.assert_called_once()
+    live.turn_off_illumination.assert_called_once()
+
+
+def test_acquire_image_turns_the_light_off_when_the_microcontroller_does_not_finish():
+    def stays_busy():
+        raise TimeoutError("the microcontroller is still busy")
+
+    scope, live = _scope_for_one_image(MagicMock(), wait_for_microcontroller=stays_busy)
+
+    with pytest.raises(TimeoutError):
+        control.microscope.Microscope.acquire_image(scope)
+
+    live.turn_off_illumination.assert_called_once()
+
+
+def test_acquire_image_starts_the_stream_of_a_camera_that_is_not_streaming():
+    """Microscope.stop_live() ends the stream: before this, the next image failed on these cameras."""
+    camera = _CameraThatNeedsItsStream(streaming=False)
+    scope, live = _scope_for_one_image(camera)
+
+    image = control.microscope.Microscope.acquire_image(scope)
+
+    assert image.shape == (2, 2)
+    assert camera.streaming
+    live.turn_off_illumination.assert_called_once()
+
+
+def test_acquire_image_after_stop_live_on_the_simulated_microscope():
+    scope = control.microscope.Microscope.build_from_global_config(True)
+    try:
+        scope.start_live()
+        scope.stop_live()
+        assert not scope.camera.get_is_streaming()
+
+        image = scope.acquire_image()
+
+        assert image is not None
+        assert scope.camera.get_is_streaming()
     finally:
         scope.close()
