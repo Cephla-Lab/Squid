@@ -1707,11 +1707,17 @@ class MultiPointWorker:
             if (channel.camera_mask >> cam_index) & 1
         )
 
+    # The channel selector of the SEQ_RUN last sent (None: every channel of the program).
+    _channel_of_last_run: Optional[int] = None
+
     def _overdue_cancel_wait_s(self) -> float:
         """How long a cancelled run can still take: the exposure in flight (never truncated), the return
-        move's wait, and a margin."""
+        move's wait, and a margin. The exposure in flight is one of the run's own channels: of the one a Z FIRST
+        burst selected, or the longest of the program."""
         program = self._sequenced_program
-        longest_step_s = max(self._step_time_us(program, channel) for channel in program.channels) / 1e6
+        selected = self._channel_of_last_run
+        channels = program.channels if selected is None else [program.channels[selected]]
+        longest_step_s = max(self._step_time_us(program, channel) for channel in channels) / 1e6
         return longest_step_s + program.wait_timeout_us / 1e6 + 5.0
 
     def _stop_unresolved_sequence(self, why: str) -> bool:
@@ -1804,6 +1810,7 @@ class MultiPointWorker:
             self._ready_for_next_trigger.clear()
             self._pending_captures.expect(captures, stream_generation=self.camera.stream_generation(), deliver=collect)
             try:
+                self._channel_of_last_run = channel
                 self.microcontroller.seq_run(stack_start, channel)
                 self._wait_for_sequence(self._sequenced_burst_timeout_s(channel))
             except CommandAborted as e:

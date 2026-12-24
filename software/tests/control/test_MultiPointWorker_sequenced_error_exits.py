@@ -1,13 +1,18 @@
-"""Ways out of a hardware-sequenced stack that are not the controller's word: an error on its way up.
+"""Ways out of a hardware-sequenced stack that are not the controller's word: an error on its way up, and the wait
+for a controller that was told to stop.
 
 The worker and its channels are the Z FIRST tests' (a bare MultiPointWorker whose burst runner is replaced).
 """
 
+import threading
 from unittest.mock import MagicMock
 
 import pytest
 
-from tests.control.test_MultiPointWorker_sequenced_z_first import DZ_UM, START_UM, A, B, _worker
+from control.core.multi_point_worker import MultiPointWorker
+from control.core.pending_captures import PendingCaptures
+from control.sequencer_program import SeqError, SeqState, SequencerStatus
+from tests.control.test_MultiPointWorker_sequenced_z_first import DZ_UM, START_UM, A, B, _channel, _worker
 
 
 def _from_center_worker_on_its_way_into_a_stack():
@@ -90,3 +95,36 @@ def test_a_stack_that_ends_on_an_error_under_a_controller_that_did_not_stop_leav
 
     assert [w.piezo._mc.set_piezo_um.call_count] == moves_at_the_error
     w.move_z_back_after_stack.assert_not_called()
+
+
+def test_the_wait_for_a_cancelled_single_channel_burst_is_sized_on_the_channel_that_ran():
+    """After a cancel the controller still finishes the exposure in flight, so the host waits one exposure step
+    (plus the return move's wait and a margin) for its word. A Z FIRST burst runs one channel: the step that can be
+    in flight is that channel's, not the longest of the program - a 5 ms channel's burst beside a 2 s channel was
+    given 2 s more before the controller was called gone."""
+    slow = _channel("slow", exposure_ms=2000)
+    w = _worker([A, slow], "Z FIRST")
+    w._run_sequenced_burst = MultiPointWorker._run_sequenced_burst.__get__(w)
+    w._ready_for_next_trigger = threading.Event()
+    w._ready_for_next_trigger.set()
+    w._image_callback_idle = threading.Event()
+    w._image_callback_idle.set()
+    w._pending_captures = PendingCaptures()
+    w._sequence_unresolved = False
+    w._frame_wait_timeout_s = lambda: 0.001
+    w._sleep = lambda seconds: None
+    w._ensure_uploaded(w._burst_program())
+
+    def overrun(timeout):
+        raise TimeoutError("the hardware sequence did not finish")
+
+    w._wait_for_sequence = overrun
+    w.microcontroller.reported_idle_since_last_command.return_value = True  # its word comes at once: no real wait
+    w.microcontroller.seq_status = SequencerStatus(SeqState.DONE, SeqError.CANCELED, 0, 0)
+    waits = {}
+    for channel in (0, 1, None):
+        w.microcontroller.seq_cancel.side_effect = lambda: waits.__setitem__(channel, w._overdue_cancel_wait_s())
+        w._run_sequenced_burst([MagicMock()], 1000, channel)
+
+    assert waits[1] - waits[0] == pytest.approx((2000 - 5) / 1000)
+    assert waits[None] == waits[1], "a burst of every channel can have the longest step in flight"
