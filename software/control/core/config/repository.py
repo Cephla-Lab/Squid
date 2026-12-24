@@ -15,6 +15,7 @@ Organization:
 - Cache Management: cache control
 """
 
+import threading
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Type, TypeVar, Union
 
@@ -63,6 +64,20 @@ class ChannelCopyError(Exception):
     def __init__(self, cause: Exception, leftover: Dict[str, OSError]):
         super().__init__(str(cause) or type(cause).__name__)
         self.leftover = leftover
+
+
+def _set_checked(model: BaseModel, field: str, value: Any) -> None:
+    """model.field = value, as loading a file reads it. Raises ValueError for a value that the model refuses.
+
+    The models do not check an assignment. Without this, such a value (an intensity of 101, an exposure of 0) is
+    saved, and the saved file can then not be loaded: every channel setting of its objective is lost at the next
+    start."""
+    try:
+        checked = type(model).model_validate({**model.model_dump(), field: value})
+    except ValidationError as e:
+        problems = "; ".join(f"{'.'.join(str(part) for part in error['loc'])}: {error['msg']}" for error in e.errors())
+        raise ValueError(f"{value!r} is not allowed ({problems})") from e
+    setattr(model, field, getattr(checked, field))
 
 
 def _objective_channel_from_general(ch: AcquisitionChannel) -> AcquisitionChannel:
@@ -132,6 +147,10 @@ class ConfigRepository:
         self._current_profile: Optional[str] = None
         self._machine_cache: Dict[str, Any] = {}
         self._profile_cache: Dict[str, Any] = {}
+        # Held from reading an objective's channel configuration to saving the changed copy. A change saves the
+        # whole file, and changes come from more than one thread (the window's, and each control-server
+        # client's): without it, of two changes at the same moment the one saved first is lost.
+        self._objective_configs_lock = threading.RLock()
 
     # ═══════════════════════════════════════════════════════════════════════════
     # GENERIC I/O
@@ -816,30 +835,31 @@ class ConfigRepository:
         added_names = [name for name in new_by_name if name not in old_names]
 
         failed_objectives: List[str] = []
-        for objective in self.get_available_objectives(profile):
-            obj_config = self.get_objective_config(objective, profile)
-            if obj_config is None:
-                continue
-            existing_names = {ch.name for ch in obj_config.channels}
-            removed_names = [name for name in existing_names if name not in new_by_name]
-            to_seed = [name for name in added_names if name not in existing_names]
-            if not removed_names and not to_seed:
-                continue
+        with self._objective_configs_lock:
+            for objective in self.get_available_objectives(profile):
+                obj_config = self.get_objective_config(objective, profile)
+                if obj_config is None:
+                    continue
+                existing_names = {ch.name for ch in obj_config.channels}
+                removed_names = [name for name in existing_names if name not in new_by_name]
+                to_seed = [name for name in added_names if name not in existing_names]
+                if not removed_names and not to_seed:
+                    continue
 
-            # Mutate a copy so a failed save cannot leave unsaved changes in the cache.
-            updated = obj_config.model_copy(deep=True)
-            updated.channels = [ch for ch in updated.channels if ch.name in new_by_name]
-            updated.channels.extend(_objective_channel_from_general(new_by_name[name]) for name in to_seed)
-            try:
-                self.save_objective_config(profile, objective, updated)
-            except (OSError, yaml.YAMLError) as e:
-                logger.error(f"Failed to sync channel list to objective '{objective}': {e}")
-                failed_objectives.append(objective)
-                continue
-            if to_seed:
-                logger.info(f"Seeded channel(s) into objective '{objective}': " + ", ".join(to_seed))
-            if removed_names:
-                logger.info(f"Removed channel(s) from objective '{objective}': " + ", ".join(removed_names))
+                # Mutate a copy so a failed save cannot leave unsaved changes in the cache.
+                updated = obj_config.model_copy(deep=True)
+                updated.channels = [ch for ch in updated.channels if ch.name in new_by_name]
+                updated.channels.extend(_objective_channel_from_general(new_by_name[name]) for name in to_seed)
+                try:
+                    self.save_objective_config(profile, objective, updated)
+                except (OSError, yaml.YAMLError) as e:
+                    logger.error(f"Failed to sync channel list to objective '{objective}': {e}")
+                    failed_objectives.append(objective)
+                    continue
+                if to_seed:
+                    logger.info(f"Seeded channel(s) into objective '{objective}': " + ", ".join(to_seed))
+                if removed_names:
+                    logger.info(f"Removed channel(s) from objective '{objective}': " + ", ".join(removed_names))
 
         return failed_objectives
 
@@ -916,7 +936,23 @@ class ConfigRepository:
 
         Returns:
             True if update was successful, False otherwise
+
+        Raises:
+            ValueError: for a value that the setting does not allow (see _set_checked). Nothing is saved.
         """
+        with self._objective_configs_lock:
+            return self._update_channel_setting(objective, channel_name, setting, value, profile, confocal_mode)
+
+    def _update_channel_setting(
+        self,
+        objective: str,
+        channel_name: str,
+        setting: str,
+        value: Any,
+        profile: Optional[str],
+        confocal_mode: bool,
+    ) -> bool:
+        """update_channel_setting, for a caller that holds the lock: it reads, changes and saves."""
         profile = profile or self._current_profile
         if not profile:
             logger.warning("Cannot update: no profile set")
@@ -976,10 +1012,10 @@ class ConfigRepository:
                 from control.default_config_generator import build_confocal_settings_from_config
 
                 acq_channel.confocal_hardware_settings = build_confocal_settings_from_config(self.get_confocal_config())
-            setattr(acq_channel.confocal_hardware_settings, field, value)
+            _set_checked(acq_channel.confocal_hardware_settings, field, value)
         elif location == "channel":
             # Top-level channel field — single value regardless of confocal_mode
-            setattr(acq_channel, field, value)
+            _set_checked(acq_channel, field, value)
         elif confocal_mode:
             # Write to confocal_override — create it if it doesn't exist
             if acq_channel.confocal_override is None:
@@ -1000,19 +1036,19 @@ class ConfigRepository:
             if location == "camera":
                 if acq_channel.confocal_override.camera_settings is None:
                     acq_channel.confocal_override.camera_settings = acq_channel.camera_settings.model_copy()
-                setattr(acq_channel.confocal_override.camera_settings, field, value)
+                _set_checked(acq_channel.confocal_override.camera_settings, field, value)
             elif location == "illumination":
                 if acq_channel.confocal_override.illumination_settings is None:
                     acq_channel.confocal_override.illumination_settings = IlluminationSettings(
                         intensity=acq_channel.illumination_settings.intensity,
                     )
-                acq_channel.confocal_override.illumination_settings.intensity = value
+                _set_checked(acq_channel.confocal_override.illumination_settings, field, value)
         else:
             # Write to base settings (existing behavior)
             if location == "camera":
-                setattr(acq_channel.camera_settings, field, value)
+                _set_checked(acq_channel.camera_settings, field, value)
             elif location == "illumination":
-                acq_channel.illumination_settings.intensity = value
+                _set_checked(acq_channel.illumination_settings, field, value)
 
         # Save
         self.save_objective_config(profile, objective, obj_config)

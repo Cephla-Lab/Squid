@@ -6,6 +6,8 @@ import pytest
 from pathlib import Path
 import tempfile
 import shutil
+import threading
+import time
 
 import yaml
 
@@ -1379,6 +1381,61 @@ class TestUpdateChannelSettingConfocal:
         obj = repo_with_confocal.get_objective_config("20x")
         assert obj.channels[0].camera_settings.gain_mode == 5.0  # base unchanged
         assert obj.channels[0].confocal_override.camera_settings.gain_mode == 8.0
+
+    @pytest.mark.parametrize("confocal_mode", [False, True])
+    @pytest.mark.parametrize(
+        "setting, value",
+        [
+            ("ExposureTime", 0.0),
+            ("IlluminationIntensity", 101.0),
+            ("AnalogGain", -1.0),
+            ("IlluminationIris", 150.0),
+            ("EmissionIris", -5.0),
+            ("ZOffset", "not a number"),
+        ],
+    )
+    def test_a_value_the_saved_file_could_not_be_loaded_with_is_refused(
+        self, repo_with_confocal, tmp_path, setting, value, confocal_mode
+    ):
+        """Such a file loses every channel setting of its objective at the next start."""
+        path = tmp_path / "user_profiles" / "default" / "channel_configs" / "20x.yaml"
+        before = path.read_bytes()
+
+        with pytest.raises(ValueError):
+            repo_with_confocal.update_channel_setting("20x", "488nm", setting, value, confocal_mode=confocal_mode)
+
+        assert path.read_bytes() == before
+        again = ConfigRepository(base_path=tmp_path)
+        again.set_profile("default")
+        assert again.get_objective_config("20x") is not None
+        # and the repository that refused holds what is saved, not the refused value
+        assert repo_with_confocal.get_objective_config("20x") == again.get_objective_config("20x")
+
+    def test_two_changes_at_the_same_time_are_both_saved(self, repo_with_confocal, tmp_path):
+        """The control server changes a setting on its own thread; the window, or another client, may change
+        another setting of the same objective at that moment. Each one saves the whole file."""
+        repo = repo_with_confocal
+        save = repo.save_objective_config
+        first_is_saving = threading.Event()
+
+        def save_with_a_slow_first_time(profile, objective, config):
+            if not first_is_saving.is_set():
+                first_is_saving.set()
+                time.sleep(0.3)  # the second change comes in here
+            save(profile, objective, config)
+
+        repo.save_objective_config = save_with_a_slow_first_time
+        first = threading.Thread(target=repo.update_channel_setting, args=("20x", "488nm", "ExposureTime", 99.0))
+        first.start()
+        assert first_is_saving.wait(5)
+
+        repo.update_channel_setting("20x", "488nm", "IlluminationIntensity", 55.0)
+        first.join(5)
+
+        again = ConfigRepository(base_path=tmp_path)
+        again.set_profile("default")
+        channel = again.get_objective_config("20x").channels[0]
+        assert (channel.camera_settings.exposure_time_ms, channel.illumination_settings.intensity) == (99.0, 55.0)
 
     def test_confocal_creates_override_if_missing(self, repo_with_confocal):
         """confocal_mode=True creates confocal_override when channel has none."""
