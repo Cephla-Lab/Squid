@@ -287,6 +287,13 @@ class ToupcamCamera(AbstractCamera):
         # it receives a frame.
         self._trigger_sent = False
         self._last_trigger_timestamp = 0
+        # The time of a software trigger, until the next read_camera_frame(): see the late reader there.
+        self._unread_software_trigger_time: Optional[float] = None
+        # (frame id, time) of the moment the SDK reported the current frame, written just before the frame. Not
+        # CameraFrame.timestamp, which is taken after the image has been pulled from the SDK.
+        # This time and the trigger's are time.perf_counter()'s, which only runs forward: the computer's clock
+        # (time.time()) can be set back, and a frame from before a trigger would then count as later than it.
+        self._current_frame_received: Optional[Tuple[int, float]] = None
 
         # _raw_camera_stream_started keeps track of the ToupcamCamera <-> hardware stream. This should always be running,
         # because it is how we get notified by the camera that new frames are available.  Our _on_frame_callback
@@ -382,6 +389,9 @@ class ToupcamCamera(AbstractCamera):
         This is the callback that we have the toupcam software call when a frame is ready.  It should always be running.
         """
         callback_start_ns = time.perf_counter_ns()
+        # When the frame came in: before the camera is taken as ready for the next trigger, and before the image is
+        # pulled from the SDK (see the late reader in read_camera_frame).
+        received_time = time.perf_counter()
         with self._raw_frame_callback_lock:
             # Since we are receiving a frame callback, we know things are setup properly.
             self._raw_camera_stream_started = True
@@ -445,6 +455,10 @@ class ToupcamCamera(AbstractCamera):
             # Before releasing the lock, set the new current fram with the incremented frame id so other methods can
             # see we have a new frame. This should be the only place we modify _current_frame outside of init, and
             # since we hold a lock this whole time, we know that the frame id is still correct.
+            # The record of when it came in goes first: a read takes the frame, then the record, with no lock, so it
+            # can find the record of a newer frame than the one it holds (which then says nothing about that frame,
+            # see _current_frame_and_its_received_time), never of an older one.
+            self._current_frame_received = (this_frame_id, received_time)
             self._current_frame = current_frame
 
         # Propagate the local copy so we are sure it's the correct frame that goes out.
@@ -641,6 +655,9 @@ class ToupcamCamera(AbstractCamera):
             self._start_raw_camera_stream()
 
     def stop_streaming(self):
+        # First, not after the SDK has stopped: a trigger that send_trigger() drops while a settings change holds
+        # the stream stopped must not leave its caller's read the frame of the trigger before.
+        self._unread_software_trigger_time = None
         self._camera.Stop()
         self._raw_camera_stream_started = False
         self._trigger_sent = False  # a frame in flight is lost with the stream; don't wait out its timeout
@@ -925,6 +942,9 @@ class ToupcamCamera(AbstractCamera):
             self._hw_trigger_fn(illumination_time)
         elif self.get_acquisition_mode() == CameraAcquisitionMode.SOFTWARE_TRIGGER:
             self._log.debug("Sending software trigger..")
+            # Before the camera gets the trigger: the frame callback runs on the SDK's thread, and the frame of this
+            # trigger must come in at a later time than this one (see the late reader in read_camera_frame).
+            self._unread_software_trigger_time = time.perf_counter()
             self._camera.Trigger(1)
 
         self._last_trigger_timestamp = time.time()
@@ -1001,19 +1021,78 @@ class ToupcamCamera(AbstractCamera):
         )
 
     def read_camera_frame(self):
+        # When this read began, on the clock of the trigger and frame times. How late the read is, for the late reader
+        # below, is counted to here and not to the moment of the comparison: the steps in between can take a while.
+        read_entry_time = time.perf_counter()
+
         # TODO(imo): Seems like the timeout should be something passed in, not hard coded.
         timeout_s = (self.get_exposure_time() / 1000) * 1.02 + 4
+
+        # One view of the last software trigger and of the frame for the whole read: a trigger sent from another
+        # thread meanwhile, with its later time, never makes an earlier frame count as just triggered.
+        software_trigger_time = self._unread_software_trigger_time
+        self._unread_software_trigger_time = None
+        cached_frame, cached_frame_received_time = self._current_frame_and_its_received_time()
+
+        # The late reader: a caller that was held up after send_trigger() can get here after its frame. In software
+        # trigger mode only send_trigger() makes the camera expose, so that frame is the one the caller asked for,
+        # and no other is coming: waiting for the next frame would time out with the frame in hand. It is taken by
+        # the first read after the trigger only, and only within the time that read would have waited for it.
+        # Hardware triggers also reach the camera straight from the microcontroller (contrast AF), unseen here, so
+        # in that mode a frame that is already here cannot be told from an earlier trigger's: the read waits.
+        # The frame must have come in later than the trigger was sent, not merely as late. It is judged by the time
+        # it came in, not by the time in the frame: that one is taken after the image has been pulled from the SDK,
+        # when the next trigger can already be out. Both times are read from a clock that only runs forward.
+        if (
+            software_trigger_time is not None
+            and cached_frame_received_time is not None
+            and cached_frame_received_time > software_trigger_time
+            and read_entry_time - software_trigger_time <= timeout_s
+        ):
+            # The frame can be that of a trigger sent from another thread since this read began as well.
+            self._end_claim_on_frame_received_at(cached_frame_received_time)
+            return cached_frame
+
         timeout_end_time_s = time.time() + timeout_s
-        starting_frame_id = self.get_frame_id()
+        starting_frame_id = cached_frame.frame_id if cached_frame else -1
 
         while time.time() < timeout_end_time_s:
             if self.get_frame_id() != starting_frame_id:
-                return self._current_frame
+                frame, frame_received_time = self._current_frame_and_its_received_time()
+                self._end_claim_on_frame_received_at(frame_received_time)
+                return frame
             time.sleep(0.001)
 
         self._log.error(f"Timed out after {timeout_s} [s] waiting for a frame.")
 
         return None
+
+    def _end_claim_on_frame_received_at(self, frame_received_time: Optional[float]) -> None:
+        """For a read that is about to return a frame: ends the claim of a software trigger on that frame. A trigger
+        sent from another thread during the read (while it waited, or between its look at the last trigger and its
+        look at the frame) still has its claim, and the frame is that trigger's if it came in later than the trigger:
+        the claim ends here, or the next read would be given the same frame once more. The claim of a trigger sent
+        after the frame came in stays."""
+        # No lock around the check and the clearing, because send_trigger() must never wait for a read: a trigger
+        # sent between the two loses its claim, and a late read after it waits for the next frame, as every read did
+        # before. It is never given a wrong frame.
+        unread_software_trigger_time = self._unread_software_trigger_time
+        if (
+            unread_software_trigger_time is not None
+            and frame_received_time is not None
+            and frame_received_time > unread_software_trigger_time
+        ):
+            self._unread_software_trigger_time = None
+
+    def _current_frame_and_its_received_time(self) -> Tuple[Optional[CameraFrame], Optional[float]]:
+        """The current frame and the time it came in from the SDK. No time when the record is of another frame:
+        such a frame is not known to be later than any trigger."""
+        # The frame first, then the record: the frame callback writes them in the opposite order.
+        frame = self._current_frame
+        received = self._current_frame_received
+        if frame is None or received is None or received[0] != frame.frame_id:
+            return frame, None
+        return frame, received[1]
 
     def get_frame_id(self) -> int:
         return self._current_frame.frame_id if self._current_frame else -1
@@ -1073,6 +1152,7 @@ class ToupcamCamera(AbstractCamera):
         else:
             raise ValueError(f"Do not know how to handle {acquisition_mode=}")
         self._camera.put_Option(toupcam.TOUPCAM_OPTION_TRIGGER, trigger_option_value)
+        self._unread_software_trigger_time = None
         self._set_global_reset(acquisition_mode)
 
         if acquisition_mode == CameraAcquisitionMode.HARDWARE_TRIGGER:
