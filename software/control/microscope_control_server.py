@@ -598,8 +598,10 @@ class MicroscopeControlServer:
 
     @schema_method
     def _cmd_get_channels(self) -> Dict[str, Any]:
-        """Get list of available imaging channels for the current objective, and in "settings" the exposure
-        (ms) and the illumination intensity (%) that each one is imaged with."""
+        """Get the imaging channels of the current objective, and each one's exposure and illumination intensity.
+
+        "settings" has, for each channel, the exposure (ms) and the illumination intensity (%) that it is imaged
+        with."""
         objective = self.microscope.objective_store.current_objective
         channels = self.microscope.live_controller.get_channels(objective) or []
         return {
@@ -676,8 +678,9 @@ class MicroscopeControlServer:
 
     @schema_method
     def _cmd_get_status(self) -> Dict[str, Any]:
-        """Get comprehensive microscope status including position, objective, the selected channel (null before
-        one is selected), and camera settings."""
+        """Get comprehensive microscope status: position, objective, the selected channel, and camera settings.
+
+        "channel" is null before a channel is selected."""
         pos = self.microscope.stage.get_pos()
         objective = self.microscope.objective_store.current_objective
         selected = self.microscope.live_controller.currentConfiguration

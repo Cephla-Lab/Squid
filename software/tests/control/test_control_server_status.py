@@ -5,6 +5,8 @@ the camera's exposure only, and get_channels the names only. A client that had n
 in Squid's window) could not know what the next image would be taken with.
 """
 
+import pytest
+
 from tests.control.test_stage_motion_exclusion import _server, scope  # noqa: F401
 
 
@@ -54,3 +56,14 @@ def test_get_channels_gives_each_channels_exposure_and_intensity(scope):
         }
     # Not one value for all: the channels of the test configuration differ in their intensity.
     assert len({setting["illumination_intensity"] for setting in result["settings"].values()}) > 1
+
+
+@pytest.mark.parametrize("command, word", [("get_status", "channel"), ("get_channels", "exposure")])
+def test_a_client_reads_a_whole_sentence_as_the_commands_description(command, word):
+    """get_schemas gives the first line of the docstring: it has to stand alone, and name what the answer has."""
+    from control.microscope_control_server import MicroscopeControlServer
+
+    description = getattr(MicroscopeControlServer, f"_cmd_{command}")._schema["description"]
+
+    assert description.endswith("."), description
+    assert word in description, description
