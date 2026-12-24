@@ -243,6 +243,24 @@ class StackPlan:
             return 0
         return piezo_step_lsb(z_offset_um, self.piezo_range_um, self.piezo_flip)
 
+    def _piezo_dz_um(self, dz_um: float) -> float:
+        """The step a PIEZO stack takes per layer, signed: dz_lsb() back in um, whichever way the DAC counts.
+        0 for any other plan: its program does not move the piezo, and a flat one may have no piezo range."""
+        if not self.drives_piezo:
+            return 0.0
+        counts = -self.dz_lsb(dz_um) if self.piezo_flip else self.dz_lsb(dz_um)
+        return counts * self.piezo_range_um / 65535
+
+    def piezo_step_um(self, dz_um: float) -> float:
+        """The spacing a PIEZO stack really has: the requested step, truncated to whole DAC counts."""
+        return abs(self._piezo_dz_um(dz_um))
+
+    def piezo_plane_z_um(self, start_um: float, layer: int, dz_um: float) -> float:
+        """Where the controller puts the piezo for a layer of a stack that started with it at start_um: whole
+        DAC counts from there. It repeats the one truncated step per layer, so the truncation adds up: at
+        0.1 um on a 300 um piezo the 100th plane is 0.38 um short of the request."""
+        return start_um + layer * self._piezo_dz_um(dz_um)
+
     def stepper_step_um(self, dz_um: float) -> float:
         """The spacing a STEPPER stack really has: the requested step, quantized to whole microsteps."""
         return abs(self.z_axis.convert_to_real_units(self.dz_lsb(dz_um))) * 1000

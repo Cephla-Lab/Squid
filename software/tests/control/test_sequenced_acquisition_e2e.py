@@ -32,6 +32,9 @@ from squid.config import FilterWheelConfig, FilterWheelControllerVariant
 FLUORESCENCE = ["Fluorescence 405 nm Ex", "Fluorescence 488 nm Ex"]
 NZ = 3
 DZ_UM = 1.5
+# What the controller steps a piezo stack by per layer: whole DAC counts (327 of 327.675 on the 300 um piezo). A
+# sequenced stack's frames are recorded there; the software stack's, at the z each plane was asked for.
+STEP_UM = int(65535 * DZ_UM / control._def.OBJECTIVE_PIEZO_RANGE_UM) * control._def.OBJECTIVE_PIEZO_RANGE_UM / 65535
 
 
 class Tracker:
@@ -208,7 +211,7 @@ def test_sequenced_and_software_sequenced_deliver_the_same_image_set(sequencing_
     ]
     # the piezo z recorded per image follows the stack, and the piezo is back where it started
     assert [z_um for _, _, _, z_um in sequenced.images] == pytest.approx(
-        [20 + z * DZ_UM for z in range(NZ) for _ in FLUORESCENCE]
+        [20 + z * STEP_UM for z in range(NZ) for _ in FLUORESCENCE]
     )
     assert piezo_um == pytest.approx(20)
 
@@ -246,7 +249,7 @@ def test_a_from_top_stack_steps_the_piezo_down_in_the_program_as_in_the_metadata
     [program] = uploaded
     assert program.loop.dz == piezo_step_lsb(-DZ_UM, control._def.OBJECTIVE_PIEZO_RANGE_UM, False)
     piezo_um = [z for _, _, _, z in tracker.images]  # z 0, 0, 1, 1, 2, 2
-    assert piezo_um[len(FLUORESCENCE)] - piezo_um[0] == pytest.approx(-DZ_UM)  # the metadata steps down too
+    assert piezo_um[len(FLUORESCENCE)] - piezo_um[0] == pytest.approx(-STEP_UM)  # the metadata steps down too
 
 
 @pytest.mark.parametrize("order", ["CHANNEL FIRST", "Z FIRST"])
@@ -263,7 +266,9 @@ def test_a_from_center_stack_leaves_the_piezo_where_the_software_stack_does(sequ
 
     software_um = [z_um for _, _, _, z_um in software.images]
     assert sorted(software_um[: NZ * len(FLUORESCENCE)]) == pytest.approx([18.5, 18.5, 20.0, 20.0, 21.5, 21.5])
-    assert [z_um for _, _, _, z_um in sequenced.images] == pytest.approx(software_um)
+    # the same planes, each recorded where the controller put it: whole DAC counts above the stack bottom
+    where_the_controller_put_them = [18.5 + round((um - 18.5) / DZ_UM) * STEP_UM for um in software_um]
+    assert [z_um for _, _, _, z_um in sequenced.images] == pytest.approx(where_the_controller_put_them)
     assert sequenced_final_um == pytest.approx(software_final_um) == pytest.approx(20)
 
 
@@ -306,7 +311,7 @@ def test_a_z_first_acquisition_runs_one_single_channel_burst_per_channel(sequenc
         (z, name, file_id) for z, name, file_id, _ in software.images
     ]
     assert [z_um for _, _, _, z_um in sequenced.images] == pytest.approx(
-        [20 + z * DZ_UM for _ in FLUORESCENCE for z in range(NZ)]
+        [20 + z * STEP_UM for _ in FLUORESCENCE for z in range(NZ)]
     )
     assert piezo_um == pytest.approx(20)  # the controller returned the piezo after the last burst
     # one burst per channel, each from the stack start, each selecting its channel of the ONE uploaded program

@@ -25,6 +25,8 @@ NZ = 3
 DZ_UM = 1.5
 PIEZO_RANGE_UM = 300
 START_UM = 20.0
+# What the controller steps the piezo by per layer: whole DAC counts (327 of 327.675). The frames are recorded there.
+STEP_UM = int(65535 * DZ_UM / PIEZO_RANGE_UM) * PIEZO_RANGE_UM / 65535
 
 
 class _FakeStage:
@@ -134,8 +136,8 @@ def test_z_first_runs_one_single_channel_burst_per_channel_in_channel_order():
     w._acquire_sequenced_stack("A1", "/tmp", 0, af_succeeded=True)
 
     assert [r["captures"] for r in w.runs] == [
-        [(z, "A", 0, START_UM + z * DZ_UM) for z in range(NZ)],
-        [(z, "B", 1, START_UM + z * DZ_UM) for z in range(NZ)],
+        [(z, "A", 0, START_UM + z * STEP_UM) for z in range(NZ)],
+        [(z, "B", 1, START_UM + z * STEP_UM) for z in range(NZ)],
     ]
     # the controller returned the piezo after the first burst, so the second starts where the first did
     assert [r["stack_start"] for r in w.runs] == [EXPECTED_STACK_START] * 2
@@ -187,7 +189,7 @@ def test_channel_first_is_one_burst_of_every_channel():
     w._acquire_sequenced_stack("A1", "/tmp", 1, af_succeeded=True)
 
     assert [r["captures"] for r in w.runs] == [
-        [(z, name, idx, START_UM + z * DZ_UM) for z in range(NZ) for idx, name in enumerate("AB")]
+        [(z, name, idx, START_UM + z * STEP_UM) for z in range(NZ) for idx, name in enumerate("AB")]
     ] * 2
     assert [r["channel"] for r in w.runs] == [None, None]
     assert w.microcontroller.seq_upload.call_count == 1  # once, by the first burst; the second FOV re-uses it

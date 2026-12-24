@@ -1552,7 +1552,9 @@ class MultiPointWorker:
         )
         self._sequenced_bursts = bursts
         if self._stack_plan.drives_stepper:
-            self._record_stepper_z_spacing(self._stack_plan.stepper_step_um(self.deltaZ * 1000))
+            self._record_sequenced_z_spacing(self._stack_plan.stepper_step_um(self.deltaZ * 1000))
+        elif self._stack_plan.drives_piezo:
+            self._record_sequenced_z_spacing(self._stack_plan.piezo_step_um(self.deltaZ * 1000))
         # The program is uploaded now, after the camera is set up for the first burst (the program carries
         # the camera's strobe delay for that exposure), so firmware that refuses it fails the acquisition
         # here, before any FOV. A later burst uploads again only when its program differs from the one held.
@@ -1567,12 +1569,12 @@ class MultiPointWorker:
             "uploaded)."
         )
 
-    def _record_stepper_z_spacing(self, step_um: float) -> None:
+    def _record_sequenced_z_spacing(self, step_um: float) -> None:
         """The z spacing the saved files carry (OME PhysicalSizeZ, the Zarr z scale) is the step the controller
-        really takes: the requested one rounded to whole microsteps, as the per-plane positions are. The job
-        runners were given the requested spacing when they were created, before it was known that this run is
-        stepper-sequenced; they get the corrected info here, before the first frame is dispatched. (The requested
-        step stays in "acquisition parameters.json".)"""
+        really takes: the requested one rounded to whole microsteps (a stepper stack) or truncated to whole DAC
+        counts (a piezo stack), as the per-plane positions are. The job runners were given the requested spacing
+        when they were created, before it was known that this run is sequenced; they get the corrected info
+        here, before the first frame is dispatched. (The requested step stays in "acquisition parameters.json".)"""
         self._physical_size_z_um = step_um
         self.acquisition_info = dataclasses.replace(self.acquisition_info, physical_size_z_um=step_um)
         if self._zarr_writer_info is not None:
@@ -1936,7 +1938,9 @@ class MultiPointWorker:
                         position=plane_position(z_level),
                         z_index=z_level,
                         capture_time=time.time(),
-                        z_piezo_um=None if start_um is None else start_um + z_level * dz_um,
+                        z_piezo_um=(
+                            None if start_um is None else self._stack_plan.piezo_plane_z_um(start_um, z_level, dz_um)
+                        ),
                         configuration=configs[config_idx],
                         save_directory=current_path,
                         file_id=f"{region_id}_{fov:0{FILE_ID_PADDING}}_{z_level:0{FILE_ID_PADDING}}",
@@ -1999,9 +2003,8 @@ class MultiPointWorker:
             if burst_index == 0:
                 for z_level in range(self.NZ):
                     if self._stack_plan.drives_piezo:
-                        self.z_piezo_um = (
-                            start_um + z_level * dz_um
-                        )  # the coordinates table records the piezo z per level
+                        # the coordinates table records the piezo z per level, where the controller put it
+                        self.z_piezo_um = self._stack_plan.piezo_plane_z_um(start_um, z_level, dz_um)
                     self.update_coordinates_dataframe(region_id, z_level, plane_position(z_level), fov)
                     self.af_fov_count = self.af_fov_count + 1
             if self._stack_plan.drives_piezo:
