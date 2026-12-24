@@ -1026,7 +1026,10 @@ class MultiPointWorker:
         Prints a summary, then returns True if the result was successful or False otherwise.
         """
         if job_result.exception is not None:
-            self._log.error(f"Error while running job {job_result.job_id}: {job_result.exception}")
+            # The save subprocess does not write to this acquisition's log files: its traceback comes with the result.
+            traceback_text = job_result.exception_traceback
+            details = f"\n{traceback_text.rstrip()}" if traceback_text else ""
+            self._log.error(f"Error while running job {job_result.job_id}: {job_result.exception}{details}")
             self._acquisition_error_count += 1
 
             # Send Slack error notification
@@ -1250,6 +1253,13 @@ class MultiPointWorker:
             # From Center move below and every stack step start from the cached value.
             self.z_piezo_um = self.piezo.position
 
+        if (self.do_reflection_af or self.do_autofocus) and self.Nt > 1:
+            # Where the stage comes back to for this FOV at the next time point, and where that time point's
+            # autofocus starts from: the FOV's focus. Read before the stack is prepared - a From Center stage
+            # stack goes half a stack down from here, and a FOV whose autofocus is skipped or fails at the next
+            # time point is imaged from this z as it is.
+            self._last_time_point_z_pos[(region_id, fov)] = self.stage.get_pos().z_mm
+
         if self.NZ > 1:
             self.prepare_z_stack()
 
@@ -1370,14 +1380,15 @@ class MultiPointWorker:
         metadata = {"x": acquire_pos.x_mm, "y": acquire_pos.y_mm, "z": acquire_pos.z_mm}
         self._log.info(f"Acquiring image: ID={file_ID}, Metadata={metadata}")
 
-        if z_level == 0 and (self.do_reflection_af or self.do_autofocus) and self.Nt > 1:
-            self._last_time_point_z_pos[(region_id, fov)] = acquire_pos.z_mm
-
         # laser af characterization mode
         if self.laser_auto_focus_controller and self.laser_auto_focus_controller.characterization_mode:
             image = self.laser_auto_focus_controller.get_image()
-            saving_path = os.path.join(current_path, file_ID + "_laser af camera" + ".bmp")
-            iio.imwrite(saving_path, image)
+            if image is None:
+                # get_image() has logged why. The image is diagnostic: the z level is acquired without it.
+                self._log.warning(f"Laser AF characterization: no focus-camera frame for {file_ID}, no image saved.")
+            else:
+                saving_path = os.path.join(current_path, file_ID + "_laser af camera" + ".bmp")
+                iio.imwrite(saving_path, image)
 
         return acquire_pos
 
