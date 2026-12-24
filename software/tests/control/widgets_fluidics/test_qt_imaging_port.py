@@ -49,7 +49,8 @@ def test_start_runs_a_named_acquisition_to_completion(qtbot, qt_controller, tmp_
     assert result.end_reason == "completed" and result.folder == "R01_image"
     assert controller.base_path == str(tmp_path / "manual")  # the operator's path came back
     assert result.image_count > 0
-    assert (tmp_path / "R01_image" / ".done").exists()
+    # Written when the processes that save the images have ended, a moment after the acquisition.
+    qtbot.waitUntil(lambda: (tmp_path / "R01_image" / ".done").exists(), timeout=20000)
     assert len(channels_seen) == 1 and len(channels_seen[0]) == 1
     import yaml
 

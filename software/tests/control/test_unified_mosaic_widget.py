@@ -6,52 +6,10 @@ import pytest
 import control._def
 from qtpy.QtGui import QShowEvent
 from control.core.multi_point_utils import MosaicTileUpdate
-from control.widgets_mosaic import DisplayMode, UnifiedMosaicWidget, blit_tiles_to_canvas
+from control.widgets_mosaic import DisplayMode, UnifiedMosaicWidget
 
 
-class TestCanvasBlit:
-    def test_blit_single_tile(self):
-        canvas = np.zeros((200, 200), dtype=np.uint16)
-        tile = np.ones((50, 50), dtype=np.uint16) * 100
-        blit_tiles_to_canvas(canvas, [(tile, 10, 20)])
-        assert canvas[10, 20] == 100
-        assert canvas[59, 69] == 100
-        assert canvas[0, 0] == 0  # Outside tile
-
-    def test_blit_tile_at_canvas_edge(self):
-        """Tile extending past canvas edge should be clipped, not crash."""
-        canvas = np.zeros((100, 100), dtype=np.uint16)
-        tile = np.ones((50, 50), dtype=np.uint16) * 42
-        blit_tiles_to_canvas(canvas, [(tile, 80, 80)])
-        assert canvas[80, 80] == 42
-        assert canvas[99, 99] == 42  # Clipped region
-
-    def test_blit_multiple_tiles(self):
-        canvas = np.zeros((200, 400), dtype=np.uint16)
-        tile1 = np.ones((100, 100), dtype=np.uint16) * 10
-        tile2 = np.ones((100, 100), dtype=np.uint16) * 20
-        blit_tiles_to_canvas(canvas, [(tile1, 0, 0), (tile2, 0, 200)])
-        assert canvas[50, 50] == 10
-        assert canvas[50, 250] == 20
-
-    def test_blit_negative_offset_clips(self):
-        """Negative offsets must clip both src+dst, not wrap via NumPy slicing."""
-        canvas = np.zeros((100, 100), dtype=np.uint16)
-        tile = np.ones((50, 50), dtype=np.uint16) * 7
-        # Tile would extend from (-20, -20) to (30, 30); only [0:30, 0:30] should land.
-        blit_tiles_to_canvas(canvas, [(tile, -20, -20)])
-        assert canvas[0, 0] == 7
-        assert canvas[29, 29] == 7
-        assert canvas[30, 30] == 0  # outside the visible portion
-        # The far end of the canvas must be untouched (no NumPy wrap-around).
-        assert canvas[99, 99] == 0
-
-    def test_blit_fully_outside_is_noop(self):
-        canvas = np.zeros((100, 100), dtype=np.uint16)
-        tile = np.ones((50, 50), dtype=np.uint16) * 7
-        blit_tiles_to_canvas(canvas, [(tile, -100, -100), (tile, 200, 200)])
-        assert canvas.sum() == 0
-
+class TestDisplayMode:
     def test_display_mode_values(self):
         assert DisplayMode.MOSAIC.value == "mosaic"
         assert DisplayMode.PLATE.value == "plate"
@@ -111,7 +69,7 @@ class TestFullViewMagnificationPersistence:
         widget, obj = mosaic_widget
         widget.updateTile(_tile_update(np.full((100, 100), 200, dtype=np.uint8), 10.0, 10.0))
         assert widget.viewer_pixel_size_mm == pytest.approx(0.002)
-        low_nonzero = int(np.count_nonzero(widget.viewer.layers["BF"].data))
+        low_nonzero = int(np.count_nonzero(widget.canvas_array("BF")))
         assert low_nonzero > 0
 
         # Higher magnification, different location.
@@ -120,7 +78,7 @@ class TestFullViewMagnificationPersistence:
 
         assert widget.layers_initialized is True
         assert widget.viewer_pixel_size_mm == pytest.approx(0.002)  # constant, no re-init
-        total_nonzero = int(np.count_nonzero(widget.viewer.layers["BF"].data))
+        total_nonzero = int(np.count_nonzero(widget.canvas_array("BF")))
         assert total_nonzero > low_nonzero  # low-mag tile retained AND high-mag tile added
 
     def test_clears_when_target_pixel_size_changes(self, mosaic_widget, monkeypatch):
@@ -133,11 +91,11 @@ class TestFullViewMagnificationPersistence:
 
         assert widget.viewer_pixel_size_mm == pytest.approx(0.005)  # re-init at new target
         # Only the new tile remains (round(100 * 1.85 / 5) == 37), not a canvas spanning 10..30 mm.
-        assert widget.viewer.layers["BF"].data.shape == (37, 37)
+        assert widget.canvas_array("BF").shape == (37, 37)
 
-    def test_plate_view_still_uses_integer_downsample(self, qtbot, monkeypatch):
+    def test_plate_view_uses_the_same_pixel_size_as_full_view(self, qtbot, monkeypatch):
         monkeypatch.setattr(control._def, "MOSAIC_VIEW_TARGET_PIXEL_SIZE_UM", 2.0)
-        obj = _FakeObjectiveStore(factor=0.74)  # int(round(2/0.74)) == 3 -> 2.22 um
+        obj = _FakeObjectiveStore(factor=0.74)  # an integer downsample would give 3 x 0.74 = 2.22 um
         widget = UnifiedMosaicWidget(obj, _FakeCamera(), _FakeContrast())
         qtbot.addWidget(widget)
         widget.mode = DisplayMode.PLATE
@@ -157,8 +115,9 @@ class TestFullViewMagnificationPersistence:
                 well_col=0,
             )
         )
-        # Integer factor 3 -> 2.22 um, NOT the exact target 2.0 um.
-        assert widget.viewer_pixel_size_mm == pytest.approx(0.00222, abs=1e-5)
+        # One pixel grid for both views: exactly the target, whatever the objective.
+        assert widget.viewer_pixel_size_mm == pytest.approx(0.002)
+        assert widget.canvas_array("BF").shape == (400, 400)
 
 
 class TestZProjection:
@@ -167,38 +126,23 @@ class TestZProjection:
         widget, _ = mosaic_widget
         widget.updateTile(_tile_update(np.full((100, 100), 200, dtype=np.uint8), 10.0, 10.0, z_index=0))
         widget.updateTile(_tile_update(np.full((100, 100), 50, dtype=np.uint8), 10.0, 10.0, z_index=1))
-        assert int(widget.viewer.layers["BF"].data.max()) == 200
+        assert int(widget.canvas_array("BF").max()) == 200
         widget.updateTile(_tile_update(np.full((100, 100), 230, dtype=np.uint8), 10.0, 10.0, z_index=2))
-        assert int(widget.viewer.layers["BF"].data.max()) == 230
+        assert int(widget.canvas_array("BF").max()) == 230
 
     def test_last_plane_overwrites(self, mosaic_widget, monkeypatch):
         monkeypatch.setattr(control._def, "MOSAIC_Z_PROJECTION", control._def.ZProjectionMode.LAST_PLANE)
         widget, _ = mosaic_widget
         widget.updateTile(_tile_update(np.full((100, 100), 200, dtype=np.uint8), 10.0, 10.0, z_index=0))
         widget.updateTile(_tile_update(np.full((100, 100), 50, dtype=np.uint8), 10.0, 10.0, z_index=1))
-        assert int(widget.viewer.layers["BF"].data.max()) == 50
+        assert int(widget.canvas_array("BF").max()) == 50
 
     def test_first_plane_of_the_next_timepoint_replaces(self, mosaic_widget, monkeypatch):
         monkeypatch.setattr(control._def, "MOSAIC_Z_PROJECTION", control._def.ZProjectionMode.MIP)
         widget, _ = mosaic_widget
         widget.updateTile(_tile_update(np.full((100, 100), 200, dtype=np.uint8), 10.0, 10.0, z_index=0, time_point=0))
         widget.updateTile(_tile_update(np.full((100, 100), 50, dtype=np.uint8), 10.0, 10.0, z_index=0, time_point=1))
-        assert int(widget.viewer.layers["BF"].data.max()) == 50
-
-    def test_blit_max_combines_only_the_overlap(self):
-        canvas = np.zeros((100, 100), dtype=np.uint8)
-        canvas[0:50, 0:50] = 100
-        blit_tiles_to_canvas(canvas, [(np.full((50, 50), 30, dtype=np.uint8), 0, 0)], combine="max")
-        assert int(canvas[0:50, 0:50].max()) == 100 and int(canvas[0:50, 0:50].min()) == 100
-        blit_tiles_to_canvas(canvas, [(np.full((50, 50), 120, dtype=np.uint8), 0, 0)], combine="max")
-        assert int(canvas[0:50, 0:50].min()) == 120
-        assert int(canvas[50:, :].max()) == 0 and int(canvas[:, 50:].max()) == 0
-
-    def test_blit_rejects_unknown_combine(self):
-        with pytest.raises(ValueError):
-            blit_tiles_to_canvas(
-                np.zeros((10, 10), dtype=np.uint8), [(np.ones((2, 2), dtype=np.uint8), 0, 0)], combine="sum"
-            )
+        assert int(widget.canvas_array("BF").max()) == 50
 
 
 def test_z_projection_enum_round_trips():
@@ -225,19 +169,25 @@ def test_write_save_snapshot_emits_view_saved(mosaic_widget, qtbot, tmp_path):
 
 
 def test_a_deferred_tile_refresh_keeps_the_view(mosaic_widget, monkeypatch):
-    """While the tab is hidden, a tile redraw is deferred to showEvent. Showing the tab again must only
-    redraw: the user's pan/zoom is kept, as it is when the tab is visible. Only a deferred canvas
-    (re)allocation resets the view."""
+    """While the tab is hidden, tiles reach the stores and the redraw waits for showEvent. Showing the tab again
+    must only redraw: the user's pan/zoom is kept, as it is when the tab is visible. Only a canvas that changed
+    size while hidden resets the view."""
     widget, _ = mosaic_widget
     resets = []
     monkeypatch.setattr(widget, "resetView", lambda: resets.append("reset"))
     monkeypatch.setattr(widget, "_fit_view_to_plate", lambda: resets.append("fit"))
     assert not widget.isVisible()
+    tile = np.full((100, 100), 200, dtype=np.uint8)
 
-    widget._refresh_or_defer(lambda: None)  # an ordinary tile refresh
-    widget.showEvent(QShowEvent())
-    assert resets == []
-
-    widget._reset_view_or_defer(widget.resetView)  # the canvas grew
+    widget.updateTile(_tile_update(tile, 10.0, 10.0))  # the first tile makes the canvas
     widget.showEvent(QShowEvent())
     assert resets == ["reset"]
+
+    widget.updateTile(_tile_update(tile, 10.0, 10.0))  # an ordinary tile, same canvas
+    assert not widget._display_timer.isActive()  # hidden: nothing is scheduled
+    widget.showEvent(QShowEvent())
+    assert resets == ["reset"]
+
+    widget.updateTile(_tile_update(tile, 12.0, 12.0))  # the canvas grew
+    widget.showEvent(QShowEvent())
+    assert resets == ["reset", "reset"]
