@@ -1872,6 +1872,35 @@ class PreferencesDialog(QDialog):
         )
         hw_layout.addRow("Widefield Laser Limit:", self.widefield_limit_spinbox)
 
+        self.hardware_trigger_global_reset_checkbox = QCheckBox()
+        self.hardware_trigger_global_reset_checkbox.setChecked(
+            self._get_config_bool(
+                "GENERAL", "hardware_trigger_global_reset", control._def.HARDWARE_TRIGGER_GLOBAL_RESET
+            )
+        )
+        self.hardware_trigger_global_reset_checkbox.setToolTip(
+            "Put the sensor in GLOBAL RESET mode while hardware triggering.\n"
+            "Every row starts exposing at the trigger, so the per-frame wait for the last\n"
+            "row to start (rows x line interval) disappears. Readout is still rolling, so\n"
+            "the illumination must be off before readout starts.\n\n"
+            "Only has an effect when hardware_trigger_mode = LEVEL in the .ini file.\n"
+            "If the camera does not report the mode back, acquisition fails loudly rather\n"
+            "than falling back to rolling timing."
+        )
+        hw_layout.addRow("Hardware Trigger Global Reset *:", self.hardware_trigger_global_reset_checkbox)
+
+        self.camera_trigger_ready_output_checkbox = QCheckBox()
+        self.camera_trigger_ready_output_checkbox.setChecked(
+            self._get_config_bool("GENERAL", "camera_trigger_ready_output", control._def.CAMERA_TRIGGER_READY_OUTPUT)
+        )
+        self.camera_trigger_ready_output_checkbox.setToolTip(
+            "Configure the camera's trigger-ready output while hardware triggering, so the\n"
+            "controller can gate the next trigger on the camera being ready.\n"
+            "Hamamatsu: output trigger 1. ToupCam: GPIO1. Active low on both, so an\n"
+            "unplugged cable reads as not ready."
+        )
+        hw_layout.addRow("Camera Trigger Ready Output *:", self.camera_trigger_ready_output_checkbox)
+
         hw_group.content.addLayout(hw_layout)
         layout.addWidget(hw_group)
 
@@ -2560,6 +2589,16 @@ class PreferencesDialog(QDialog):
         limit = self._widefield_limit()
         if limit != 100.0 or self.config.has_option("GENERAL", "widefield_max_intensity_percent"):
             self.config.set("GENERAL", "widefield_max_intensity_percent", f"{limit:.12g}")
+        self.config.set(
+            "GENERAL",
+            "hardware_trigger_global_reset",
+            "true" if self.hardware_trigger_global_reset_checkbox.isChecked() else "false",
+        )
+        self.config.set(
+            "GENERAL",
+            "camera_trigger_ready_output",
+            "true" if self.camera_trigger_ready_output_checkbox.isChecked() else "false",
+        )
 
         # Advanced - Development Settings
         self.config.set(
@@ -3027,6 +3066,20 @@ class PreferencesDialog(QDialog):
         new_val = self.wheel_window_spinbox.value()
         if not self._floats_equal(old_val, new_val):
             changes.append(("Filter Wheel Completion Window", f"{old_val:g} \u00b0", f"{new_val:g} \u00b0", True))
+
+        old_val = self._get_config_bool(
+            "GENERAL", "hardware_trigger_global_reset", control._def.HARDWARE_TRIGGER_GLOBAL_RESET
+        )
+        new_val = self.hardware_trigger_global_reset_checkbox.isChecked()
+        if old_val != new_val:
+            changes.append(("Hardware Trigger Global Reset", str(old_val), str(new_val), True))
+
+        old_val = self._get_config_bool(
+            "GENERAL", "camera_trigger_ready_output", control._def.CAMERA_TRIGGER_READY_OUTPUT
+        )
+        new_val = self.camera_trigger_ready_output_checkbox.isChecked()
+        if old_val != new_val:
+            changes.append(("Camera Trigger Ready Output", str(old_val), str(new_val), True))
 
         # LED matrix factors (live update)
         old_val = self._get_config_float("GENERAL", "led_matrix_r_factor", 1.0)
