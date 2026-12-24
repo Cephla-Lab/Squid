@@ -56,6 +56,35 @@ def test_skip_init_skips_addon_homing():
         sim_scope.close()
 
 
+@pytest.mark.parametrize("homing_unfinished, homings", [(True, 1), (False, 0)])
+def test_restart_homes_a_turret_only_when_its_last_homing_never_finished(monkeypatch, homing_unfinished, homings):
+    # A software restart (--skip-init) trusts the turret's counter, unless the drive is still in
+    # homing mode: then the last homing was cut off and the drive finished (or abandoned) the search
+    # on its own, so its counter is in the drive's own frame, not the host's (bench 2026-10-10).
+    import control.objective_turret_controller as otc
+
+    monkeypatch.setattr(control._def, "USE_XERYON", False)
+    monkeypatch.setattr(control._def, "USE_OBJECTIVE_TURRET", True)
+    monkeypatch.setattr(
+        control.microscope,
+        "ObjectiveTurret4PosControllerSimulation",
+        otc.ObjectiveTurret4PosControllerSimulation,
+        raising=False,
+    )
+    homed = []
+    monkeypatch.setattr(
+        otc.ObjectiveTurret4PosControllerSimulation, "home", lambda self, timeout_s=None: homed.append(timeout_s)
+    )
+    monkeypatch.setattr(
+        otc.ObjectiveTurret4PosControllerSimulation, "homing_unfinished", property(lambda self: homing_unfinished)
+    )
+    scope = control.microscope.Microscope.build_from_global_config(True, skip_init=True)
+    try:
+        assert len(homed) == homings
+    finally:
+        scope.close()
+
+
 @patch("squid.config.get_filter_wheel_config")
 def test_prepare_for_use_skips_homing_when_flag_set(mock_get_fw_config):
     """Test that MicroscopeAddons.prepare_for_use skips home() calls when skip_init=True."""
@@ -204,3 +233,91 @@ class TestGetImagePixelSizeUm:
                 assert scope.get_image_pixel_size_um() is None
         finally:
             scope.close()
+
+
+def test_fluidics_ini_keys_exist():
+    # [SIMULATION] simulate_fluidics is parsed like the other SIMULATE_* keys. The local INI may
+    # legitimately override any of these (a fluidics machine runs with RUN_FLUIDICS = True), so only
+    # the keys' existence and types are asserted here.
+    assert isinstance(control._def.SIMULATE_FLUIDICS, bool)
+    assert isinstance(control._def.RUN_FLUIDICS, bool)
+    assert isinstance(control._def.FLUIDICS_CONFIG_PATH, str) and control._def.FLUIDICS_CONFIG_PATH
+
+
+def test_addons_fluidics_is_none_without_run_fluidics(monkeypatch):
+    monkeypatch.setattr(control._def, "RUN_FLUIDICS", False)
+    scope = control.microscope.Microscope.build_from_global_config(True)
+    try:
+        assert scope.addons.fluidics is None
+    finally:
+        scope.close()
+
+
+def test_run_fluidics_builds_an_uninitialized_simulated_service(monkeypatch):
+    pytest.importorskip("fluidics")
+    from control.fluidics_system import FluidicsService
+
+    # The import guard in control.microscope ran at import time with RUN_FLUIDICS=False, so bind the class
+    # explicitly; SIMULATE_FLUIDICS is honoured through _should_simulate like the other components.
+    monkeypatch.setattr(control._def, "RUN_FLUIDICS", True)
+    monkeypatch.setattr(control._def, "SIMULATE_FLUIDICS", True)
+    monkeypatch.setattr(control.microscope, "FluidicsService", FluidicsService, raising=False)
+    scope = control.microscope.Microscope.build_from_global_config(True)
+    try:
+        service = scope.addons.fluidics
+        assert isinstance(service, FluidicsService)
+        assert service.simulated is True
+        assert service.initialized is False
+        assert service.default_config_path == control._def.FLUIDICS_CONFIG_PATH
+    finally:
+        scope.close()
+
+
+def test_microscope_close_closes_the_fluidics_service():
+    class FakeService:
+        closed = 0
+
+        def close(self):
+            self.closed += 1
+            return []
+
+    scope = control.microscope.Microscope.build_from_global_config(True)
+    fake = FakeService()
+    scope.addons.fluidics = fake
+    scope.close()
+    scope.close()  # second close is a no-op
+    assert fake.closed == 1
+
+
+@pytest.mark.parametrize("z_stack_order", ["CHANNEL FIRST", "Z FIRST"])
+def test_acquire_single_fov_z_stack_order(tmp_path, z_stack_order):
+    scope = control.microscope.Microscope.build_from_global_config(True)
+    try:
+        objective = scope.objective_store.current_objective
+        channel_names = [ch.name for ch in scope.live_controller.get_channels(objective)][:3]
+        shots = []
+        real_set_mode = scope.live_controller.set_microscope_mode
+
+        def set_mode(config):
+            shots.append((config.name, round(scope.stage.get_pos().z_mm * 1000, 6)))
+            return real_set_mode(config)
+
+        scope.live_controller.set_microscope_mode = set_mode
+        scope.stage.move_z_to(1.0)  # inside the Z soft limits
+        z_start = scope.stage.get_pos().z_mm
+
+        paths = scope.acquire_single_fov(
+            channel_names, str(tmp_path), NZ=3, deltaZ_mm=0.002, z_stack_order=z_stack_order
+        )
+
+        assert len(paths) == 9
+        if z_stack_order == "Z FIRST":
+            assert [name for name, _ in shots] == [name for name in channel_names for _ in range(3)]
+        else:
+            assert [name for name, _ in shots] == channel_names * 3
+        # Every channel images the same planes, despite the stage rounding each move to microsteps.
+        planes = {name: [z for n, z in shots if n == name] for name in channel_names}
+        assert len({tuple(zs) for zs in planes.values()}) == 1, planes
+        assert scope.stage.get_pos().z_mm == pytest.approx(z_start)
+    finally:
+        scope.close()

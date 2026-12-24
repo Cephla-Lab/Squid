@@ -22,7 +22,6 @@ import time
 from dataclasses import dataclass
 
 import numpy as np
-import pytest
 
 import squid.abc
 from control.core.job_processing import (
@@ -254,3 +253,66 @@ class TestFindDeadRunners:
 
     def test_none_runner_entries_are_skipped(self):
         assert find_dead_runners([(SlowJob, None)]) == []
+
+
+class _SaveProcessThatStalls:
+    """A save process with images still to write that completes none of them."""
+
+    def __init__(self, pending: int):
+        self._pending = pending
+        self.killed = False
+
+    def pending_count(self) -> int:
+        return 0 if self.killed else self._pending
+
+    def has_pending(self) -> bool:
+        return self.pending_count() > 0
+
+    def is_alive(self) -> bool:
+        return not self.killed
+
+    def kill(self):
+        self.killed = True
+
+    def output_queue(self):
+        return None
+
+    def shutdown(self, timeout_s=1.0):
+        pass
+
+
+class TestTheRunReportsAbandonedImages:
+    """The end of a run says so when images were dropped: before, the run was reported as completed."""
+
+    @staticmethod
+    def _worker_at_its_end(runner):
+        import types
+
+        import squid.logging
+        from control.core.multi_point_worker import MultiPointWorker
+
+        worker = object.__new__(MultiPointWorker)
+        worker._log = squid.logging.get_logger("test_job_drain")
+        worker._job_runners = [(SlowJob, runner)]
+        worker._backpressure = types.SimpleNamespace(close=lambda: None)
+        worker._run_state_fatal = False
+        worker.abort_requested_fn = lambda: False
+        worker._acquisition_error_count = 0
+        return worker
+
+    def test_a_run_whose_last_images_were_abandoned_ends_with_errors(self):
+        runner = _SaveProcessThatStalls(pending=3)
+        worker = self._worker_at_its_end(runner)
+
+        worker._finish_jobs(stall_timeout_s=0.3)
+
+        assert runner.killed
+        assert worker._acquisition_error_count == 3
+        assert worker._compute_end_reason() == "completed_with_errors"
+
+    def test_a_run_whose_images_were_all_saved_ends_as_completed(self):
+        worker = self._worker_at_its_end(_SaveProcessThatStalls(pending=0))
+
+        worker._finish_jobs(stall_timeout_s=0.3)
+
+        assert worker._compute_end_reason() == "completed"

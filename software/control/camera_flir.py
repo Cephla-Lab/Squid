@@ -512,7 +512,6 @@ class FLIRCamera(AbstractCamera):
         self.device_info_dict = None
         self.device_index = 0
         self.camera = None  # PySpin CameraPtr type
-        self.is_color = False  # Will be determined from config
         self.gamma_lut = None
         self.contrast_lut = None
         self.color_correction_param = None
@@ -593,9 +592,12 @@ class FLIRCamera(AbstractCamera):
         self.camera.Init()
         self.nodemap = self.camera.GetNodeMap()
 
-        # Determine if color camera
-        self.is_color = CameraPixelFormat.is_color_format(camera_config.default_pixel_format)
-        if self.is_color and camera_config.default_white_balance_gains:
+        # White balance applies to a colour camera only (is_color itself is AbstractCamera's property, derived from
+        # the pixel format the camera is running; at this point the configured default is what it is about to run)
+        if (
+            CameraPixelFormat.is_color_format(camera_config.default_pixel_format)
+            and camera_config.default_white_balance_gains
+        ):
             wb = camera_config.default_white_balance_gains
             self.set_white_balance_gains(wb.r, wb.g, wb.b)
 
@@ -659,7 +661,6 @@ class FLIRCamera(AbstractCamera):
         self.auto_wb_mode = None
         self.auto_wb_profile = None
         self.device_info_dict = None
-        self.is_color = None
         self.gamma_lut = None
         self.contrast_lut = None
         self.color_correction_param = None
@@ -1184,7 +1185,7 @@ class FLIRCamera(AbstractCamera):
             # Default to continuous if not set
             return CameraAcquisitionMode.CONTINUOUS
 
-    def send_trigger(self, illumination_time: Optional[float] = None):
+    def _send_trigger_imp(self, illumination_time: Optional[float] = None):
         """Send a trigger to the camera."""
         if not self.get_is_streaming():
             raise CameraError("Camera is not streaming, cannot send trigger")
@@ -1208,7 +1209,7 @@ class FLIRCamera(AbstractCamera):
         self._last_trigger_timestamp = time.time()
         self._trigger_sent.set()
 
-    def get_ready_for_trigger(self) -> bool:
+    def _get_ready_for_trigger_imp(self) -> bool:
         """Returns true if the camera is ready for another trigger."""
         if time.time() - self._last_trigger_timestamp > 1.5 * ((self.get_total_frame_time() + 4) / 1000.0):
             self._trigger_sent.clear()

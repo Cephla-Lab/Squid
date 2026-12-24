@@ -1,13 +1,15 @@
 import collections
 import enum
+import errno
 import inspect
 import pathlib
+import re
 import sys
 import shutil
 import statistics
 import time
 import threading
-from dataclasses import dataclass
+import uuid
 
 import cv2
 import git
@@ -15,6 +17,7 @@ from numpy import square, mean
 import numpy as np
 from scipy.ndimage import label, gaussian_filter
 from scipy import signal
+from skimage.registration import phase_cross_correlation
 import os
 from typing import Optional, Tuple, List, Callable
 
@@ -28,9 +31,38 @@ from control._def import (
     SpotDetectionMode,
     FocusMeasureOperator,
 )
+import control._def
 import squid.logging
 
 _log = squid.logging.get_logger("control.utils")
+
+
+def to_grayscale(image: np.ndarray) -> np.ndarray:
+    return cv2.cvtColor(image, cv2.COLOR_RGB2GRAY) if image.ndim == 3 else image
+
+
+def measure_translation_px(reference: np.ndarray, live: np.ndarray) -> Tuple[float, float]:
+    """Displacement (dx, dy), in pixels of ``live``, of its content relative to ``reference``.
+
+    ``reference`` is resampled to ``live``'s shape, so a reference acquired at a different binning works too.
+    """
+    reference = to_grayscale(reference)
+    live = to_grayscale(live)
+    if reference.shape != live.shape:
+        height, width = live.shape
+        reference = cv2.resize(reference, (width, height), interpolation=cv2.INTER_AREA)
+    # skimage returns the (row, col) shift that registers ``live`` onto ``reference``
+    shift_rows, shift_cols = phase_cross_correlation(reference, live)[0]
+    return (-float(shift_cols), -float(shift_rows))
+
+
+def image_delta_to_stage_delta_mm(delta_x_px: float, delta_y_px: float, pixel_size_um: float) -> Tuple[float, float]:
+    """Stage move that shifts the displayed image content by (-delta_x_px, -delta_y_px).
+
+    Used both to center a clicked point and to undo a measured displacement.
+    """
+    pixel_sign_y = 1 if control._def.INVERTED_OBJECTIVE else -1
+    return (pixel_size_um * delta_x_px / 1000.0, pixel_sign_y * pixel_size_um * delta_y_px / 1000.0)
 
 
 def crop_image(image, crop_width, crop_height):
@@ -49,14 +81,11 @@ def crop_image(image, crop_width, crop_height):
 
 
 def calculate_focus_measure(image, method=FocusMeasureOperator.LAPE):
-    if len(image.shape) == 3:
-        image = cv2.cvtColor(image, cv2.COLOR_RGB2GRAY)  # optional
+    image = to_grayscale(image)
     if method == FocusMeasureOperator.LAPE:
-        if image.dtype == np.uint16:
-            lap = cv2.Laplacian(image, cv2.CV_32F)
-        else:
-            lap = cv2.Laplacian(image, cv2.CV_16S)
-        focus_measure = mean(square(lap))
+        # float, not CV_16S: squaring an int16 Laplacian wraps around, which makes sharp 8-bit images score low
+        lap = cv2.Laplacian(image, cv2.CV_32F)
+        focus_measure = mean(square(lap, dtype=np.float64))
     elif method == FocusMeasureOperator.GLVA:
         focus_measure = np.std(image, axis=None)  # GLVA
     elif method == FocusMeasureOperator.TENENGRAD:
@@ -84,7 +113,12 @@ class FlipVariant(enum.Enum):
 
 
 def rotate_and_flip_image(image, rotate_image_angle: float, flip_image: Optional[FlipVariant]):
-    ret_image = image.copy()
+    """Returns a new C-contiguous array, never a view of `image` (callers may pass a view of driver memory).
+
+    Flips are taken as views and materialized by a single copy at the end, so a flip costs one pass over the
+    frame instead of a copy plus a flip (about 5 ms instead of 14 ms for a 3200x3200 16-bit frame).
+    """
+    ret_image = image
     if rotate_image_angle and rotate_image_angle != 0:
         """
         # ROTATE_90_CLOCKWISE
@@ -101,12 +135,14 @@ def rotate_and_flip_image(image, rotate_image_angle: float, flip_image: Optional
 
     if flip_image is not None:
         if flip_image == FlipVariant.VERTICAL:
-            ret_image = cv2.flip(ret_image, 0)
+            ret_image = ret_image[::-1]
         elif flip_image == FlipVariant.HORIZONTAL:
-            ret_image = cv2.flip(ret_image, 1)
+            ret_image = ret_image[:, ::-1]
         elif flip_image == FlipVariant.BOTH:
-            ret_image = cv2.flip(ret_image, -1)
+            ret_image = ret_image[::-1, ::-1]
 
+    if np.may_share_memory(ret_image, image) or not ret_image.flags.c_contiguous:
+        ret_image = ret_image.copy(order="C")
     return ret_image
 
 
@@ -201,6 +237,141 @@ def ensure_directory_exists(raw_string_path: str):
     path.mkdir(parents=True, exist_ok=True)
 
 
+def update_ini_text(text: str, updates: dict, comment: str):
+    """Set `updates` (key -> value) in the [GENERAL] section of an ini file's text, keeping every other line,
+    comment and the file's line endings. An existing key is replaced in place; missing keys are appended to
+    the end of [GENERAL] under `comment`. Returns (new_text, {key: (old_or_None, new)}).
+
+    Sections and keys are found the way ConfigParser finds them (which is how Squid reads the file back): the
+    section name is case-sensitive and may be followed by text (``[GENERAL] # note``), and a key may use ``=`` or
+    ``:``. Matching more loosely would edit a line Squid then ignores, or add a duplicate key it refuses to load."""
+    from configparser import ConfigParser
+
+    nl = "\r\n" if "\r\n" in text else "\n"
+    lines = text.replace("\r\n", "\n").split("\n")
+
+    def section_of(line):
+        mo = ConfigParser.SECTCRE.match(line.strip())
+        return mo.group("header") if mo else None
+
+    start = next((i for i, l in enumerate(lines) if section_of(l) == "GENERAL"), None)
+    if start is None:
+        raise ValueError("no [GENERAL] section in the ini")
+    end = next((i for i in range(start + 1, len(lines)) if section_of(lines[i]) is not None), len(lines))
+    options = {}  # lower-cased key -> (line index, old value), first occurrence wins
+    for i in range(start + 1, end):
+        if lines[i].lstrip().startswith(("#", ";")):
+            continue
+        mo = re.match(r"\s*(?P<key>.*?)\s*[=:]\s*(?P<value>.*)$", lines[i])
+        if mo:
+            options.setdefault(mo.group("key").lower(), (i, mo.group("value").strip()))
+    changes, missing = {}, []
+    for key, value in updates.items():
+        if key.lower() in options:
+            hit, old = options[key.lower()]
+            indent = lines[hit][
+                : len(lines[hit]) - len(lines[hit].lstrip())
+            ]  # an indent change can make it a continuation
+            lines[hit] = f"{indent}{key} = {value}"
+            changes[key] = (old, str(value))
+        else:
+            missing.append(key)
+            changes[key] = (None, str(value))
+    if missing:
+        insert_at = end
+        while insert_at > start + 1 and lines[insert_at - 1].strip() == "":
+            insert_at -= 1
+        block = [f"# {comment}"] + [f"{k} = {updates[k]}" for k in missing]
+        lines[insert_at:insert_at] = block
+    return nl.join(lines), changes
+
+
+def write_ini_atomically(config, path: str):
+    """Write a ConfigParser (or ready-made ini text) to path so that a failed write (a full disk, say) leaves the file as it was, rather than
+    emptied or cut off: the text goes to a temp file next to it, which then replaces it. Squid reads the machine ini
+    at start-up, so a half-written one stops it starting. A read-only file still raises PermissionError, as writing
+    it in place did (replacing it would succeed on Linux)."""
+    path = os.path.realpath(path)  # an ini reached through a symlink keeps the link
+    if os.path.exists(path) and not os.access(path, os.W_OK):
+        raise PermissionError(errno.EACCES, "Permission denied", path)
+    # A temp file of this save's own: a shared ini may be saved from another user or host at the same time. "x"
+    # creates it or fails, so this save never writes to, publishes or deletes another one's. (tempfile.mkstemp would
+    # make a new ini readable by its owner only; this gets the usual permissions.)
+    tmp_path = f"{path}.{uuid.uuid4().hex}.tmp"
+    f = open(tmp_path, "x")
+    try:
+        with f:
+            if os.path.exists(path):  # before the fsync below, so it covers these too
+                _give_the_access_of(path, tmp_path)
+            if isinstance(config, str):
+                f.write(config)
+            else:
+                config.write(f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+    # The new name itself only survives a power cut once its directory is synced (POSIX). The ini is replaced by now,
+    # so a failure here isn't reported as a failed save.
+    if hasattr(os, "O_DIRECTORY"):
+        try:
+            dir_fd = os.open(os.path.dirname(path), os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError:
+            pass
+
+
+def save_general_ini_values(ini_path: Optional[str], updates: dict, comment: str) -> bool:
+    """Set `updates` (key -> value) in [GENERAL] of the ini at ini_path, keeping every other line and comment, and
+    write it with write_ini_atomically (the ini is either untouched or fully replaced; a read-only ini is refused).
+    A missing [GENERAL] is added. False, with the ini untouched, if there is no ini, it cannot be read or written, or the
+    edited text would not read back as the old settings plus `updates` (values continued on indented lines can do that).
+    """
+    if not ini_path:
+        return False
+    from configparser import ConfigParser, Error as ConfigParserError
+
+    try:
+        if not pathlib.Path(ini_path).is_file():
+            return False
+        text = pathlib.Path(ini_path).read_text(encoding="utf-8")
+        parser = ConfigParser()
+        parser.read_string(text)  # refuse an ini Squid could not read back
+        if not parser.has_section("GENERAL"):
+            text = text + ("" if text.endswith("\n") or not text else "\n") + "\n[GENERAL]\n"
+        new_text, _ = update_ini_text(text, updates, comment)
+        new_parser = ConfigParser()
+        new_parser.read_string(new_text)
+        expected = {section: dict(parser.items(section, raw=True)) for section in parser.sections()}
+        expected.setdefault("GENERAL", dict(parser.defaults())).update({k.lower(): str(v) for k, v in updates.items()})
+        if {section: dict(new_parser.items(section, raw=True)) for section in new_parser.sections()} != expected:
+            return False
+        write_ini_atomically(new_text, ini_path)
+        return True
+    except (OSError, UnicodeDecodeError, ConfigParserError, ValueError):
+        return False
+
+
+def _give_the_access_of(path: str, new_path: str):
+    """Give new_path the group and permission bits of path, so a shared ini stays as usable to its other users as
+    writing it in place left it. The group goes only where this user may set it (a member of that group); otherwise
+    the file keeps this user's group, as any new file would."""
+    if hasattr(os, "chown"):  # POSIX
+        try:
+            os.chown(new_path, -1, os.stat(path).st_gid)
+        except OSError:
+            pass
+    shutil.copymode(path, new_path)  # after chown, which may clear setuid/setgid bits
+
+
 def serialize_for_yaml(obj):
     """Recursively convert objects into YAML/JSON-safe Python primitives.
 
@@ -250,9 +421,9 @@ def find_spot_location(
             Supported parameters:
             - y_window (int): Half-height of y-axis crop (default: 96)
             - x_window (int): Half-width of centroid window (default: 20)
-            - peak_width (int): Minimum width of peaks (default: 10)
-            - peak_distance (int): Minimum distance between peaks (default: 10)
-            - peak_prominence (float): Minimum peak prominence (default: 100)
+            - min_peak_width (int): Minimum width of peaks (default: 10)
+            - min_peak_distance (int): Minimum distance between peaks (default: 10)
+            - min_peak_prominence (float): Minimum peak prominence, on the normalized 0-1 profile (default: 0.2)
             - intensity_threshold (float): Threshold for intensity filtering (default: 0.1)
             - spot_spacing (int): Expected spacing between spots for multi-spot modes (default: 100)
 
@@ -260,7 +431,7 @@ def find_spot_location(
         Optional[Tuple[float, float]]: (x,y) coordinates of selected spot, or None if detection fails
 
     Raises:
-        ValueError: If image is invalid or mode is incompatible with detected spots
+        ValueError: If image is invalid, params has an unsupported key, or mode is incompatible with detected spots
     """
     # Input validation
     if image is None or not isinstance(image, np.ndarray):
@@ -278,6 +449,10 @@ def find_spot_location(
     }
 
     if params is not None:
+        # A misspelled key would otherwise be ignored and its default used instead.
+        unknown_keys = set(params) - set(default_params)
+        if unknown_keys:
+            raise ValueError(f"Unknown spot detection parameters: {sorted(unknown_keys)}")
         default_params.update(params)
     p = default_params
 
@@ -326,19 +501,14 @@ def find_spot_location(
             if len(peak_locations) > 1:
                 raise ValueError(f"Found {len(peak_locations)} peaks but expected single peak")
             peak_x = peak_locations[0]
-        elif mode == SpotDetectionMode.DUAL_RIGHT:
-            peak_x = peak_locations[-1]
-        elif mode == SpotDetectionMode.DUAL_LEFT:
+        elif mode == SpotDetectionMode.MULTI_LEFT:
             peak_x = peak_locations[0]
         elif mode == SpotDetectionMode.MULTI_RIGHT:
             peak_x = peak_locations[-1]
         elif mode == SpotDetectionMode.MULTI_SECOND_RIGHT:
-            raise NotImplementedError("MULTI_SECOND_RIGHT is not supported")
-            # if len(peak_locations) < 2:
-            #     raise ValueError("Not enough peaks for MULTI_SECOND_RIGHT mode")
-            # peak_x = peak_locations[-2]
-            # (peak_x, _) = _calculate_spot_centroid(cropped_image, peak_x, peak_y, p)
-            # peak_x = peak_x - p["spot_spacing"]
+            if len(peak_locations) < 2:
+                raise ValueError(f"Found {len(peak_locations)} peak but expected at least two")
+            peak_x = peak_locations[-2]
         else:
             raise ValueError(f"Unknown spot detection mode: {mode}")
 
@@ -529,19 +699,20 @@ def get_directory_disk_usage(directory: pathlib.Path) -> int:
 
 
 class TimingManager:
-    @dataclass
-    class TimingPair:
-        start: float
-        stop: float
-
-        def elapsed(self):
-            return self.stop - self.start
-
     class Timer:
+        # How many of its most recent intervals a Timer keeps, for the median in its report. The report's count,
+        # total, mean, min and max come from running totals, so what a Timer holds does not grow with the length of
+        # a run. It must not: a full garbage collection walks everything that is kept, with every thread stopped.
+        MAX_KEPT_INTERVALS = 1000
+
         def __init__(self, name):
             self._log = squid.logging.get_logger(self.__class__.__name__)
             self._name = name
-            self._timing_pairs: List[TimingManager.TimingPair] = []
+            self._recent_intervals = collections.deque(maxlen=self.MAX_KEPT_INTERVALS)
+            self._count = 0
+            self._total = 0.0
+            self._min = float("inf")
+            self._max = float("-inf")
             self._last_start: Optional[float] = None
 
         def __enter__(self):
@@ -560,38 +731,32 @@ class TimingManager:
             if not self._last_start:
                 self._log.error(f"Timer={self._name} got stop() without start() first.")
                 return
-            this_pair = TimingManager.TimingPair(self._last_start, time.perf_counter())
-            self._timing_pairs.append(this_pair)
-            self._log.debug(f"Stopping name={self._name} with elapsed={this_pair.elapsed()} [s]")
+            elapsed = time.perf_counter() - self._last_start
+            self._count += 1
+            self._total += elapsed
+            self._min = min(self._min, elapsed)
+            self._max = max(self._max, elapsed)
+            self._recent_intervals.append(elapsed)
+            self._log.debug(f"Stopping name={self._name} with elapsed={elapsed} [s]")
             self._last_start = None
 
-        def get_intervals(self):
-            return [tp.elapsed() for tp in self._timing_pairs]
+        def get_intervals(self) -> List[float]:
+            """The most recent intervals, oldest first: at most MAX_KEPT_INTERVALS of them."""
+            return list(self._recent_intervals)
 
         def get_report(self):
-            intervals = self.get_intervals()
+            if not self._count:
+                return f"{self._name:>30}: (N=0, total=N/A [s]): mean=N/A [s], median=N/A [s], min/max=N/A [s]"
 
-            def mean(i):
-                if not len(i):
-                    return "N/A"
-                return f"{statistics.mean(i):.4f}"
-
-            def median(i):
-                if not len(i):
-                    return "N/A"
-                return f"{statistics.median(i):.4f}"
-
-            def min_max(i):
-                if not len(i):
-                    return "N/A"
-                return f"{min(i):.4f}/{max(i):.4f}"
-
-            def total_time(i):
-                if not len(i):
-                    return "N/A"
-                return f"{sum(intervals):.4f}"
-
-            return f"{self._name:>30}: (N={len(intervals)}, total={total_time(intervals)} [s]): mean={mean(intervals)} [s], median={median(intervals)} [s], min/max={min_max(intervals)} [s]"
+            # The median is the one figure that needs the intervals themselves, so it is of those still kept.
+            recent = self.get_intervals()
+            median_label = "median" if len(recent) == self._count else f"median (last {len(recent)})"
+            return (
+                f"{self._name:>30}: (N={self._count}, total={self._total:.4f} [s]): "
+                f"mean={self._total / self._count:.4f} [s], "
+                f"{median_label}={statistics.median(recent):.4f} [s], "
+                f"min/max={self._min:.4f}/{self._max:.4f} [s]"
+            )
 
     def __init__(self, name):
         self._name = name
@@ -650,6 +815,34 @@ def parse_well_id(well_id: str) -> Tuple[str, str]:
         else:
             number_part += char
     return (letter_part, number_part)
+
+
+def within_travel(x_mm: float, y_mm: float) -> bool:
+    """Is this XY inside the software travel limits? Read live: the limits
+    class is mutated at runtime (Preferences), and nothing below this layer
+    clamps an XY move - the firmware truncates silently."""
+    limits = control._def.SOFTWARE_POS_LIMIT
+    return limits.X_NEGATIVE <= x_mm <= limits.X_POSITIVE and limits.Y_NEGATIVE <= y_mm <= limits.Y_POSITIVE
+
+
+def row_to_index(row: str) -> int:
+    """Convert a well row label to a 0-based row index.
+
+    Row labels are bijective base-26 (A=0, ..., Z=25, AA=26, ..., AF=31 on a
+    1536-well plate), so a leading "A" is worth 26 and must not be treated as a
+    plain base-26 zero digit. Sorting rows by this index is NOT the same as
+    sorting the labels as strings ("AA" < "B" lexicographically).
+
+    Args:
+        row: Row letters, e.g. "A", "Z", "AA" (case-insensitive)
+
+    Returns:
+        0-based row index
+    """
+    index = 0
+    for char in row.upper():
+        index = index * 26 + (ord(char) - ord("A") + 1)
+    return index - 1
 
 
 # -----------------------------------------------------------------------------
