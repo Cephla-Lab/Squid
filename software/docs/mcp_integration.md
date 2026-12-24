@@ -145,8 +145,8 @@ stage until the stage reports it stopped.
 |---------|------------|-------------|
 | `get_channels` | - | List available channels for current objective |
 | `set_channel` | `channel_name` | Set active imaging channel |
-| `set_exposure` | `exposure_ms`, `channel` | Set camera exposure |
-| `set_illumination_intensity` | `channel`, `intensity` | Set illumination (0-100%) |
+| `set_exposure` | `exposure_ms`, `channel` | Set camera exposure. With `channel`: that channel's exposure, saved to the profile (the next acquisition uses it). Without: the camera only, until a channel is selected |
+| `set_illumination_intensity` | `channel`, `intensity` | Set a channel's illumination (0-100%), saved to the profile (the next acquisition uses it) |
 | `turn_on_illumination` | - | Turn on current channel illumination |
 | `turn_off_illumination` | - | Turn off all illumination |
 

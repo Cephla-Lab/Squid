@@ -611,7 +611,10 @@ class MicroscopeControlServer:
             None, description="Channel to set exposure for (applies to current if not specified)"
         ),
     ) -> Dict[str, Any]:
-        """Set camera exposure time in milliseconds."""
+        """Set camera exposure time in milliseconds. With a channel: the exposure of that channel, saved to the
+        profile as a change in Squid's window is, so the next acquisition images the channel with it; the
+        microscope is put in that channel. With no channel: the camera's exposure only, until a channel is
+        selected."""
         if channel:
             objective = self.microscope.objective_store.current_objective
             self.microscope.set_exposure_time(channel, exposure_ms, objective)
@@ -625,7 +628,9 @@ class MicroscopeControlServer:
         channel: str = Field(..., description="Channel name (e.g., 'Fluorescence 488 nm Ex')"),
         intensity: float = Field(..., description="Intensity value (0-100%)", ge=0, le=100),
     ) -> Dict[str, Any]:
-        """Set illumination/laser intensity for a specific channel (0-100%)."""
+        """Set illumination/laser intensity for a specific channel (0-100%). It is saved to the profile as a
+        change in Squid's window is, so the next acquisition images the channel with it; the microscope is put in
+        that channel."""
         self.microscope.set_illumination_intensity(channel, intensity)
         return {"channel": channel, "intensity": intensity}
 
