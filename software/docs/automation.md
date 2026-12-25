@@ -115,6 +115,14 @@ the bearer token from the `SQUID_API_TOKEN` environment variable and sends it on
 SQUID_API_TOKEN=your-token python scripts/run_acquisition.py --yaml acquisition.yaml --host 192.168.1.100 --port 8060
 ```
 
+The service speaks plain HTTP: sent this way, the token can be read by anyone on the network in between, and the
+script prints a warning. For another computer put an HTTPS proxy in front of the service (or use an encrypted
+tunnel) and give the script the whole address:
+
+```bash
+SQUID_API_TOKEN=your-token python scripts/run_acquisition.py --yaml acquisition.yaml --url https://squid.lab.example
+```
+
 ## Command Line Options
 
 | Option | Description |
@@ -131,6 +139,7 @@ SQUID_API_TOKEN=your-token python scripts/run_acquisition.py --yaml acquisition.
 | `--verbose`, `-v` | Show detailed output |
 | `--host` | REST API host (default: 127.0.0.1) |
 | `--port` | REST API port (default: 8060) |
+| `--url` | Whole address of the REST API, in place of `--host` and `--port`: for a service behind an HTTPS proxy (`https://squid.lab.example`) |
 
 ## Exit Codes
 
