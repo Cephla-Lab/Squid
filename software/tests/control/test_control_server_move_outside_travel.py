@@ -167,6 +167,36 @@ def test_a_target_within_the_tolerance_is_sent_to_the_stage_as_the_limit(scope, 
     assert sent == {axis: limit()}
 
 
+def test_the_position_that_squid_reports_can_be_sent_back_from_outside_the_limits(scope, monkeypatch):
+    """The simulated microscope stands at y = 0 and z = 0 when it is built, outside both limits; a stage without a Z
+    of its own reports z = 0 for ever. A client that sends back the position it was given, with one axis changed,
+    must get that axis moved."""
+    _the_stage_never_reports_stopped(scope, monkeypatch)
+    stands = _position(scope)
+    assert stands["y_mm"] < LIMITS.Y_NEGATIVE and stands["z_mm"] < LIMITS.Z_NEGATIVE
+    x_mm = (LIMITS.X_NEGATIVE + LIMITS.X_POSITIVE) / 2
+
+    answer = _server(scope)._execute("move_to", {**stands, "x_mm": x_mm})
+
+    assert answer["success"], answer
+    assert _position(scope) == _at({**stands, "x_mm": x_mm})
+    assert scope.stage_motion.holder is None
+
+
+def test_a_target_beside_where_the_stage_stands_outside_the_limits_is_refused(scope, monkeypatch):
+    """Only the reported position itself is no move. Half a micrometer from it, outside the limits, is a move there."""
+    _the_stage_never_reports_stopped(scope, monkeypatch)
+    stands = _position(scope)
+    assert stands["y_mm"] < LIMITS.Y_NEGATIVE
+
+    answer = _server(scope)._execute("move_to", {"y_mm": stands["y_mm"] + 0.0005})
+
+    assert not answer["success"]
+    assert "outside the stage's travel limits" in answer["error"]
+    assert _position(scope) == stands
+    assert scope.stage_motion.holder is None
+
+
 def test_a_target_two_micrometers_outside_a_limit_is_still_refused(scope):
     _inside(scope)
 

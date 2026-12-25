@@ -134,6 +134,9 @@ as the limit itself.
 Only the axes that a command moves are checked. With one axis outside the limits (they were made narrower in
 Preferences, for instance) the other axes can still be moved, and the axis outside is moved by a command whose
 target is inside the limits. A step that would still end outside is refused, also when it goes towards them.
+For `move_to`, an axis that stands outside the limits is left where it is, and not refused, when its target is
+exactly the position that `get_position` reports for it: the whole reported position can be sent back with
+another axis changed, also when the stage has no Z of its own and reports 0 for it.
 
 One thing drives the stage at a time. These commands, and the acquisition commands below, are refused while an
 acquisition is running, while a move to or from the loading position is running, while the stage is at the loading

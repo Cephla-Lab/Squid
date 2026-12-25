@@ -481,9 +481,11 @@ class MicroscopeControlServer:
     ) -> Dict[str, Any]:
         """Move stage to absolute XYZ position in millimeters. Refused for a position outside the travel limits.
 
-        The travel limits are those of get_stage_limits; with one axis outside them, no axis moves. Also refused
-        while anything else drives the stage: an acquisition, a move to or from the loading position or the stay
-        there, a home."""
+        The travel limits are those of get_stage_limits; with one axis outside them, no axis moves. An axis that
+        stands outside them is left where it is, and not refused, when its target is exactly where the stage
+        reports it: the reported position can be sent back with another axis changed. Also refused while
+        anything else drives the stage: an acquisition, a move to or from the loading position or the stay there,
+        a home."""
         with self._holding_stage(blocking, lambda: {"x_mm": x_mm, "y_mm": y_mm, "z_mm": z_mm}) as to_mm:
             if to_mm["x_mm"] is not None:
                 self.microscope.move_x_to(to_mm["x_mm"], blocking=blocking)
@@ -556,14 +558,22 @@ class MicroscopeControlServer:
         """The targets as a move may send them; ValueError for one outside the stage's travel limits (those of
         get_stage_limits).
 
-        Nothing below this refuses one. The simulated stage goes all the way. The controller stops the motor at
-        its own limit without a word: a relative move then ends there and answers with success; an absolute one,
-        by the firmware's code, never reports its end, and the command fails after its timeout.
+        Nothing below this refuses one. In X and Y the simulated stage goes all the way, and the controller stops
+        the motor at its own limit without a word: a relative move then ends there and answers with success; an
+        absolute one, by the firmware's code, never reports its end, and the command fails after its timeout. An
+        absolute Z target is cut to the limit by the stage's own code (CephlaStage.move_z_to), with success.
 
         A target within TRAVEL_LIMIT_TOLERANCE_MM of a limit counts as at it, and is returned as the limit
         itself: sent as it is, an absolute target past the controller's limit would be the move that never
-        reports its end."""
+        reports its end.
+
+        An axis that stands outside the limits, with exactly the position the stage reports for it as its
+        target, is left alone (None) and not refused: nothing is to move there. A client may send back the whole
+        position it was given, with an axis that stands outside the limits or that the stage does not have (a
+        stage without a Z reports 0 for it). Sent to the stage, such a target would not be a move of nothing:
+        CephlaStage.move_z_to cuts a Z below its limit to the limit and moves there."""
         limits = self._cmd_get_stage_limits()
+        position = self.microscope.stage.get_pos()
         within: Dict[str, Optional[float]] = {}
         for axis, target in targets_mm.items():
             if target is None:
@@ -572,6 +582,9 @@ class MicroscopeControlServer:
             low, high = limits[axis]["min"], limits[axis]["max"]
             # written so that a target that is not a number (NaN) is refused too
             if not low - TRAVEL_LIMIT_TOLERANCE_MM <= target <= high + TRAVEL_LIMIT_TOLERANCE_MM:
+                if target == getattr(position, axis):
+                    within[axis] = None
+                    continue
                 raise ValueError(
                     f"Refused: {axis} = {target:g} is outside the stage's travel limits ({low:g} to {high:g} mm)"
                 )
