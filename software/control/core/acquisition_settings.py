@@ -196,7 +196,9 @@ def apply_acquisition_settings(
     controller.set_widget_type(data.widget_type)
     controller.set_scan_size(float(data.scan_size_mm or 0.0))
     controller.set_overlap_percent(float(data.overlap_percent))
-    controller.set_xy_mode(data.xy_mode)
+    # The flexible tab's run is "Flexible" whatever its file recorded: the tab used to hand no scan mode on, so its
+    # acquisition.yaml holds what the wellplate tab was at, very often Select Wells.
+    controller.set_xy_mode(data.xy_mode if data.widget_type == "wellplate" else "Flexible")
     controller.set_selected_configurations(data.channel_names)
     selected = [c.name for c in controller.selected_configurations]
     if len(selected) != len(data.channel_names):
