@@ -1347,8 +1347,7 @@ class MultiPointController:
         self._log.info(f"total time for acquisition + processing + reset: {time.time() - self.recording_start_time}")
         # In the run's own folder. The controller's experiment can be another one by now: Snap Images begins an
         # experiment before its start is refused under this run, and the file then went to the snap's folder.
-        if experiment_path:  # as the worker: a run that was given no folder has none
-            utils.create_done_file(experiment_path)
+        utils.create_done_file(experiment_path)
 
         if self.run_acquisition_current_fov:
             self.run_acquisition_current_fov = False
