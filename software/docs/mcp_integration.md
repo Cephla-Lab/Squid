@@ -113,7 +113,7 @@ Two other start-up dialogs still wait for an operator, before the server starts:
 | Command | Description |
 |---------|-------------|
 | `ping` | Check if server is running |
-| `get_status` | Get comprehensive microscope status: position, objective, the selected channel (`channel`, null before one is selected), the camera's exposure, whether live is on |
+| `get_status` | Get comprehensive microscope status: position, objective, the selected channel (`channel`, null before one is selected), the camera's exposure, whether live is on, and whether Squid holds the selected channel's light on (`illumination.on`: Squid's own record of what it last told the light, not a reading from the hardware. With live off, selecting another channel turns the light off: it is not turned on for the new channel. After a turn-on that failed, Squid asks for the light off again and says off; when that fails as well, the light's true state is not known. Not counted: a light that the controller pulses for each frame, the autofocus laser, and the lights of an illumination power calibration) |
 | `get_position` | Get current XYZ stage position (mm) |
 
 ### Stage Movement
@@ -140,6 +140,8 @@ stage until the stage reports it stopped.
 | `acquire_laser_af_image` | `save_path`, `use_last_frame` | Get laser autofocus camera image |
 
 ### Channel & Illumination
+
+With live imaging off, selecting another channel turns off a light that `turn_on_illumination` left on, and no light is turned on for the new channel: send `turn_on_illumination` again. That is `set_channel`, and also `set_exposure` or `set_illumination_intensity` for a channel other than the selected one, because they select it. A new value for the selected channel leaves its light on.
 
 | Command | Parameters | Description |
 |---------|------------|-------------|

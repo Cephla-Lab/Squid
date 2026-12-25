@@ -361,15 +361,27 @@ class LiveController(QObject):
     # ─────────────────────────────────────────────────────────────────────────────
 
     def turn_on_illumination(self):
-        if not self._is_led_matrix():
-            wavelength = self._get_illumination_wavelength()
-            if wavelength:
-                self.microscope.illumination_controller.turn_on_illumination(wavelength)
-        elif self.microscope.addons.sci_microscopy_led_array and self._is_led_matrix():
-            self.microscope.addons.sci_microscopy_led_array.turn_on_illumination()
-        # LED matrix without SciMicroscopy array
-        else:
-            self.microscope.low_level_drivers.microcontroller.turn_on_illumination()
+        try:
+            if not self._is_led_matrix():
+                wavelength = self._get_illumination_wavelength()
+                if wavelength:
+                    self.microscope.illumination_controller.turn_on_illumination(wavelength)
+            elif self.microscope.addons.sci_microscopy_led_array and self._is_led_matrix():
+                self.microscope.addons.sci_microscopy_led_array.turn_on_illumination()
+            # LED matrix without SciMicroscopy array
+            else:
+                self.microscope.low_level_drivers.microcontroller.turn_on_illumination()
+        except Exception as turn_on_error:
+            # The command may have reached the light before the failure (an acknowledgement that was lost). Ask
+            # for it off again, so that the record is true whenever the light still answers. The record says off
+            # after every failed turn-on, also when the turn-off fails too and the light's state is not known:
+            # live and Snap turn the light on only when it says off, and every later turn-on must be sent.
+            try:
+                self.turn_off_illumination()
+            except Exception as turn_off_error:
+                self._log.error(f"Turning the light off after a failed turn-on failed too: {turn_off_error}")
+                self.illumination_on = False
+            raise turn_on_error
         self.illumination_on = True
 
     def turn_off_illumination(self):
@@ -787,15 +799,31 @@ class LiveController(QObject):
             return
         self._log.info("setting microscope mode to " + configuration.name)
 
+        # With live off, a light that is on (the control server's turn_on_illumination) is turned off before another
+        # channel is selected. Left on, nothing would turn it off again: turn_off_illumination() turns off the light
+        # of the channel that is selected then, and the controller lights the new channel's source as well when its
+        # intensity is set while the light counts as on. It is not turned on for the new channel: nothing here can
+        # tell a light that is to stay on from one that is on for a picture, whose owner turns it off. The selected
+        # channel selected again (a new exposure or intensity for it) keeps its light. That is the same name on the
+        # same light source: a channel that was given another source since is another light, and so is whatever
+        # was turned on before any channel was selected.
+        selected = self.currentConfiguration
+        selected_again = (
+            selected is not None
+            and configuration.name == selected.name
+            and configuration.primary_illumination_channel == selected.primary_illumination_channel
+        )
+        light_of_the_old_channel = not self.is_live and self.illumination_on and not selected_again
+
         # temporarily stop live while changing mode
         if self.is_live is True:
             self._stop_existing_timer()
-            if self.control_illumination:
-                # Turn off illumination BEFORE switching self.currentConfiguration.
-                # turn_off_illumination() reads self.currentConfiguration to determine which
-                # laser wavelength to turn off. If we switch first, we'd turn off the NEW
-                # channel's laser instead of the OLD channel's laser (which is still on).
-                self.turn_off_illumination()
+        if self.control_illumination and (self.is_live is True or light_of_the_old_channel):
+            # Turn off illumination BEFORE switching self.currentConfiguration.
+            # turn_off_illumination() reads self.currentConfiguration to determine which
+            # laser wavelength to turn off. If we switch first, we'd turn off the NEW
+            # channel's laser instead of the OLD channel's laser (which is still on).
+            self.turn_off_illumination()
 
         with self._laser_level_lock:
             self.currentConfiguration = configuration
