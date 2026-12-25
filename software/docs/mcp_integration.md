@@ -115,6 +115,7 @@ Two other start-up dialogs still wait for an operator, before the server starts:
 | `ping` | Check if server is running |
 | `get_status` | Get comprehensive microscope status |
 | `get_position` | Get current XYZ stage position (mm) |
+| `get_stage_limits` | Get the stage's travel limits (mm): `x_mm`, `y_mm` and `z_mm`, each with `min` and `max`. They are the software position limits of Preferences, read when asked, and never wider than the limits the stage controller was given when Squid started: a limit made wider in Preferences is reported after a restart |
 
 ### Stage Movement
 
