@@ -1,6 +1,7 @@
 """FastAPI app factory for the Squid Core Service."""
 
 import secrets
+from typing import Optional
 
 from fastapi import FastAPI, Request
 from fastapi.encoders import jsonable_encoder
@@ -11,13 +12,40 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 import squid.logging
 from squid_service import faults as F
-from squid_service.config import ServiceConfig
+from squid_service.config import ServiceConfig, is_loopback
 from squid_service.rest.routers import build_routers
 from squid_service.rest.sse import build_sse_router
 
 OPEN_PATHS = {"/v1/healthz", "/v1/system/auth_status", "/openapi.json", "/docs", "/redoc"}
 
 _log = squid.logging.get_logger("squid_service.rest.app")
+
+
+def _host_name(host_header: str) -> str:
+    """The name in a Host header, without the port: "localhost:8060" -> "localhost", "[::1]:8060" -> "::1"."""
+    if host_header.startswith("["):
+        return host_header[1:].split("]", 1)[0]
+    return host_header.rsplit(":", 1)[0] if ":" in host_header else host_header
+
+
+def web_page_refusal(request: Request, config: ServiceConfig) -> Optional[str]:
+    """Why a request is refused as one a web page sent, or None.
+
+    The server's clients are programs: the MCP bridge, a scheduler, a script. A page open in a browser on the same
+    computer can send it requests too, and without a token nothing else tells the two apart:
+
+    - A browser names the site a request comes from (Origin). Any site but the server's own pages is refused.
+    - A page whose own name is pointed at this computer reaches the server as that name (Host). Where no token is
+      required (the server then listens on this computer only), a name that is not this computer's is refused. Where
+      a token is required, the server is addressed by names it cannot know, and such a page does not have the token.
+    """
+    host = request.headers.get("host", "")
+    origin = request.headers.get("origin")
+    if origin is not None and origin != f"{request.url.scheme}://{host}":
+        return f"the request comes from another site ({origin})"
+    if not config.auth_enabled and not is_loopback(_host_name(host)):
+        return f"the server was addressed as {_host_name(host)}, which is not this computer"
+    return None
 
 
 def create_app(service, config: ServiceConfig) -> FastAPI:
@@ -81,6 +109,15 @@ def create_app(service, config: ServiceConfig) -> FastAPI:
             if not (token and secrets.compare_digest(token, config.auth_token)):
                 fault = F.make_fault(F.FaultCategory.PROTOCOL, F.PROTOCOL_AUTH, "Missing or invalid bearer token")
                 return JSONResponse(status_code=401, content={"error": fault.model_dump()})
+        return await call_next(request)
+
+    # Added last, so it is asked first: also for the paths that need no token.
+    @app.middleware("http")
+    async def programs_only(request: Request, call_next):
+        refusal = web_page_refusal(request, config)
+        if refusal is not None:
+            fault = F.make_fault(F.FaultCategory.PROTOCOL, F.PROTOCOL_FORBIDDEN, f"Refused: {refusal}")
+            return JSONResponse(status_code=403, content={"error": fault.model_dump()})
         return await call_next(request)
 
     for router in build_routers():

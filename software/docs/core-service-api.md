@@ -365,6 +365,22 @@ before making authenticated calls.
 The MCP bridge reads `SQUID_API_URL` (base URL) and `SQUID_API_TOKEN` (bearer token, optional) from the
 environment — see [MCP Integration](mcp_integration.md#environment-variables).
 
+### Programs only, not web pages
+
+The service's clients are programs: the MCP bridge, a scheduler, a script. A web page open in a browser on the
+microscope's computer can reach `127.0.0.1` as well, so two more checks apply to every request, the open paths
+included. Either refusal is `403` with a `PROTOCOL_FORBIDDEN` (1005) fault, and nothing is done.
+
+- **A request that names another site is refused.** A browser sends the site a request comes from in the
+  `Origin` header. Only the service's own origin (its `/docs` page) is served. Programs send no `Origin`.
+- **Without a token, the service answers only to a name of this computer.** The `Host` header must be
+  `127.0.0.1`, `localhost` or another loopback address, with any port (a tunnel or a forwarded port works). A page
+  whose own host name is pointed at this computer is refused by this. With a token required, the service may be
+  addressed by any name.
+
+A browser application on another origin cannot use the API directly: it needs a program on its own server that
+calls the service.
+
 ## Deferred endpoints (501)
 
 The following routes exist (for OpenAPI-schema completeness and forward compatibility) but currently return
