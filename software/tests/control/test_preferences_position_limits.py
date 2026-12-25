@@ -191,26 +191,17 @@ def test_one_step_of_its_box_past_the_stages_limit_is_a_wider_limit(preferences_
     assert _change(preferences_dialog, row)[3] is True
 
 
-# A limit of the stage that its box cannot hold (X and Y: 0 to 500 mm, Z: 0 to 50 mm). The box holds its own
-# nearest end for it, and no value of the box is wider than that limit.
-OUTSIDE_ITS_BOX = [
-    ("X Positive Limit", 600.0),
-    ("Y Positive Limit", 500.01),
-    ("Z Positive Limit", 75.0),
-    ("X Negative Limit", -0.05),
-    ("Z Negative Limit", -0.05),
-]
-
-
+# A limit of the stage that its box cannot hold, by a little and by a lot. The box holds its own nearest end for it,
+# and no value of the box is wider than that limit.
 @pytest.mark.parametrize("inwards_mm", [0.0, 1.0])
-@pytest.mark.parametrize("row, limit_mm", OUTSIDE_ITS_BOX)
+@pytest.mark.parametrize("beyond_the_box_mm", [0.01, 100.0])
+@pytest.mark.parametrize("row", list(ENDS))
 def test_no_value_of_its_box_is_wider_than_a_stage_limit_that_the_box_cannot_hold(
-    preferences_dialog, limits, monkeypatch, row, limit_mm, inwards_mm
+    preferences_dialog, limits, monkeypatch, row, beyond_the_box_mm, inwards_mm
 ):
-    _stage_given(monkeypatch, row, limit_mm)
     box, outwards = getattr(preferences_dialog, ENDS[row][0]), ENDS[row][3]
     end_of_the_box = box.maximum() if outwards > 0 else box.minimum()
-    assert outwards * (limit_mm - end_of_the_box) > 0
+    _stage_given(monkeypatch, row, end_of_the_box + outwards * beyond_the_box_mm)
 
     box.setValue(end_of_the_box - outwards * inwards_mm)
 
