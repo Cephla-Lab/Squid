@@ -1,5 +1,19 @@
 from typing import Optional
+
+import control._def
 from control.microcontroller import Microcontroller
+
+
+def settle_time_s(*, light_on_delay_ms: float) -> float:
+    """How long to wait after a piezo move before the light may come on, in seconds.
+
+    The piezo owes MULTIPOINT_PIEZO_DELAY_MS to the sample after every move, in every trigger mode. The
+    trigger path may already provide part of it: when the controller strobes a hardware-triggered exposure the
+    light comes on strobe-delay after the trigger edge (a rolling shutter's readout; nothing, or only the camera's
+    trigger latency, under global reset); every other next light comes on at once (nothing). Only the remainder
+    is waited here, so a long-readout rolling camera waits nothing and global reset waits the whole delay.
+    """
+    return max(0.0, control._def.MULTIPOINT_PIEZO_DELAY_MS - light_on_delay_ms) / 1000.0
 
 
 class PiezoStage:
@@ -23,6 +37,10 @@ class PiezoStage:
         """Move piezo by relative amount in micrometers"""
         new_pos = self._current_position_um + delta_um
         self.move_to(new_pos)
+
+    def adopt_position(self, position_um: float) -> None:
+        """The piezo is already at position_um (the controller reported it at a warm start): track it, moving nothing."""
+        self._current_position_um = position_um
 
     def home(self) -> None:
         """Move piezo to home position"""

@@ -23,9 +23,15 @@ from control._def import (
     AXIS,
     HOME_OR_ZERO,
     LIMIT_CODE,
-    LIMIT_SWITCH_POLARITY,
+    LIMIT_SWITCH_BITS,
+    BIT_POS_Z_LIMIT_LEFT,
+    BIT_POS_Z_LIMIT_RIGHT,
     CMD_EXECUTION_STATUS,
     ILLUMINATION_CODE,
+    OBJECTIVE_PIEZO_DAC_CHANNEL,
+    STARTUP_REPLY_FLAG_PIEZO_DAC_WRITTEN,
+    STARTUP_VERDICT_STATUS_BASE,
+    StartupVerdict,
 )
 
 
@@ -119,7 +125,7 @@ class TestProtocolConsistency:
             "ANALOG_WRITE_ONBOARD_DAC": CMD_SET.ANALOG_WRITE_ONBOARD_DAC,
             "SET_DAC80508_REFDIV_GAIN": CMD_SET.SET_DAC80508_REFDIV_GAIN,
             "SET_ILLUMINATION_INTENSITY_FACTOR": CMD_SET.SET_ILLUMINATION_INTENSITY_FACTOR,
-            "SET_LIM_SWITCH_POLARITY": CMD_SET.SET_LIM_SWITCH_POLARITY,
+            "SET_LIMIT_SWITCH_CONFIG": CMD_SET.SET_LIMIT_SWITCH_CONFIG,
             "CONFIGURE_STEPPER_DRIVER": CMD_SET.CONFIGURE_STEPPER_DRIVER,
             "SET_MAX_VELOCITY_ACCELERATION": CMD_SET.SET_MAX_VELOCITY_ACCELERATION,
             "SET_LEAD_SCREW_PITCH": CMD_SET.SET_LEAD_SCREW_PITCH,
@@ -134,6 +140,11 @@ class TestProtocolConsistency:
             "SET_AXIS_DISABLE_ENABLE": CMD_SET.SET_AXIS_DISABLE_ENABLE,
             "SET_PIN_LEVEL": CMD_SET.SET_PIN_LEVEL,
             "INITFILTERWHEEL": CMD_SET.INITFILTERWHEEL,
+            "SET_ENCODER_REPORTING": CMD_SET.SET_ENCODER_REPORTING,
+            "SET_RAMP_PROFILE": CMD_SET.SET_RAMP_PROFILE,
+            "SET_COMPLETION_WINDOW": CMD_SET.SET_COMPLETION_WINDOW,
+            "STORE_CONFIG_SIGNATURE": CMD_SET.STORE_CONFIG_SIGNATURE,
+            "QUERY_STARTUP_STATE": CMD_SET.QUERY_STARTUP_STATE,
             "INITIALIZE": CMD_SET.INITIALIZE,
             "RESET": CMD_SET.RESET,
         }
@@ -203,6 +214,22 @@ class TestProtocolConsistency:
 
         assert len(mismatches) == 0, f"Execution status mismatches:\n" + "\n".join(mismatches)
 
+    def test_startup_verdict_values_match(self, firmware_constants):
+        """Verify the startup verdict reply (firmware 1.9: status byte = base + verdict) matches."""
+        assert firmware_constants.get("STARTUP_VERDICT_STATUS_BASE") == STARTUP_VERDICT_STATUS_BASE
+        assert firmware_constants.get("OBJECTIVE_PIEZO_DAC_CHANNEL") == OBJECTIVE_PIEZO_DAC_CHANNEL
+        assert firmware_constants.get("STARTUP_REPLY_FLAG_PIEZO_DAC_WRITTEN") == STARTUP_REPLY_FLAG_PIEZO_DAC_WRITTEN
+        firmware_verdicts = {
+            name[len("STARTUP_VERDICT_") :]: value
+            for name, value in firmware_constants.items()
+            if name.startswith("STARTUP_VERDICT_") and name != "STARTUP_VERDICT_STATUS_BASE"
+        }
+        assert firmware_verdicts == {verdict.name: verdict.value for verdict in StartupVerdict}
+        # The verdict statuses collide with no execution status
+        assert not {STARTUP_VERDICT_STATUS_BASE + v for v in StartupVerdict} & {
+            value for name, value in vars(CMD_EXECUTION_STATUS).items() if name.isupper()
+        }
+
     def test_limit_codes_match(self, firmware_constants):
         """Verify limit switch codes match."""
         limit_mapping = {
@@ -225,12 +252,15 @@ class TestProtocolConsistency:
 
         assert len(mismatches) == 0, f"Limit code mismatches:\n" + "\n".join(mismatches)
 
-    def test_limit_switch_polarity_values_match(self, firmware_constants):
-        """Verify limit switch polarity values match."""
+    def test_limit_switch_config_values_match(self, firmware_constants):
+        """Verify limit switch config nibble and byte-18 bit positions match."""
         polarity_mapping = {
-            "ACTIVE_LOW": LIMIT_SWITCH_POLARITY.ACTIVE_LOW,
-            "ACTIVE_HIGH": LIMIT_SWITCH_POLARITY.ACTIVE_HIGH,
-            "DISABLED": LIMIT_SWITCH_POLARITY.DISABLED,
+            "LIMIT_SWITCH_LEFT_ENABLED": LIMIT_SWITCH_BITS.LEFT_ENABLED,
+            "LIMIT_SWITCH_RIGHT_ENABLED": LIMIT_SWITCH_BITS.RIGHT_ENABLED,
+            "LIMIT_SWITCH_LEFT_ACTIVE_HIGH": LIMIT_SWITCH_BITS.LEFT_ACTIVE_HIGH,
+            "LIMIT_SWITCH_RIGHT_ACTIVE_HIGH": LIMIT_SWITCH_BITS.RIGHT_ACTIVE_HIGH,
+            "BIT_POS_Z_LIMIT_LEFT": BIT_POS_Z_LIMIT_LEFT,
+            "BIT_POS_Z_LIMIT_RIGHT": BIT_POS_Z_LIMIT_RIGHT,
         }
 
         mismatches = []
@@ -242,7 +272,7 @@ class TestProtocolConsistency:
             else:
                 mismatches.append(f"{fw_name}: not found in firmware")
 
-        assert len(mismatches) == 0, f"Limit switch polarity mismatches:\n" + "\n".join(mismatches)
+        assert len(mismatches) == 0, f"Limit switch config mismatches:\n" + "\n".join(mismatches)
 
     def test_illumination_source_codes_match(self, firmware_constants):
         """Verify illumination source codes match."""

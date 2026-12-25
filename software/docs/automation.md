@@ -13,7 +13,7 @@ The automation workflow:
 2. Run the acquisition programmatically using the saved YAML (or method name) via the REST API
 3. Optionally override parameters like wells or save location
 
-**Note:** Only wellplate mode acquisitions are supported via scripting/the REST API. FlexibleMultiPoint acquisitions must be run from the GUI.
+**Note:** The REST API, and with it `run_acquisition.py` and the MCP bridge, accepts only wellplate mode acquisitions. FlexibleMultiPoint acquisitions must be run from the GUI, or through the legacy TCP control server (port 5050): there, wellplate and flexible acquisition YAMLs are both accepted; the regions/positions and every controller setting come from the file (the tab's controls are refreshed asynchronously).
 
 ## Prerequisites
 
@@ -192,7 +192,7 @@ jobs:
 
 ### "Only wellplate-mode YAMLs are supported by the API"
 - The YAML was saved from FlexibleMultiPoint mode
-- FlexibleMultiPoint acquisitions must be run from the GUI, not via the script/REST API
+- FlexibleMultiPoint acquisitions must be run from the GUI, not via the script/REST API (the legacy TCP control server accepts them)
 
 ### "Hardware configuration mismatch"
 - The current objective or camera binning differs from when YAML was saved

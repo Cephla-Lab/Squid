@@ -1,3 +1,5 @@
+import time
+
 import pytest
 
 import control.microscope
@@ -258,3 +260,136 @@ def test_acquire_camera_failure_is_recoverable_transient_fault(service, sim_scop
     assert fault.recoverable is True
     assert fault.scheduler_action.value == "RETRY"
     assert fault.component == "camera"
+
+
+# --- one owner of the stage at a time (Microscope.stage_motion) ---
+
+LOADING = "the stage is at the loading position (return from it first)"
+
+
+def test_move_is_refused_while_something_else_holds_the_stage(service, sim_scope):
+    before = service.get_position()
+    hold = sim_scope.stage_motion.take(LOADING)
+    try:
+        with pytest.raises(FaultError) as exc:
+            service.move(MoveRequest(mode="relative", x=0.1))
+    finally:
+        hold.release()
+    fault = exc.value.fault
+    assert (fault.category, fault.code) == (FaultCategory.PROTOCOL, 1002)  # PROTOCOL_WRONG_STATE
+    assert fault.message == f"Refused: {LOADING}"
+    assert fault.detail["stage_held_by"] == LOADING
+    assert service.get_position() == before
+    assert service.state == InstrumentState.INITIALIZED
+
+    # Given back by its owner: the same move goes through, and gives the stage back itself.
+    service.move(MoveRequest(mode="relative", x=0.1))
+    assert service.get_position()["x_mm"] == pytest.approx(before["x_mm"] + 0.1, abs=0.01)
+    assert sim_scope.stage_motion.holder is None
+
+
+def test_a_move_holds_the_stage_while_it_runs(service, sim_scope, monkeypatch):
+    held_as = []
+    move_x_to = sim_scope.stage.move_x_to
+
+    def recording_move(*args, **kwargs):
+        held_as.append(sim_scope.stage_motion.holder)
+        return move_x_to(*args, **kwargs)
+
+    monkeypatch.setattr(sim_scope.stage, "move_x_to", recording_move)
+    service.move(MoveRequest(mode="relative", x=0.1))
+
+    assert held_as == ["a stage move from the core service is running"]
+    assert sim_scope.stage_motion.holder is None
+
+
+def test_a_move_that_raises_keeps_the_stage_until_it_reports_stopped(service, sim_scope, monkeypatch):
+    # A timeout leaves the controller moving: the next command must not drive the stage under it.
+    x = sim_scope.stage.get_config().X_AXIS.MAX_POSITION / 2
+    stopped = []
+
+    def timing_out(*args, **kwargs):
+        raise TimeoutError("the stage did not answer")
+
+    monkeypatch.setattr(sim_scope.stage, "move_x_to", timing_out)
+    monkeypatch.setattr(sim_scope.stage, "reports_stopped", lambda: bool(stopped))
+    try:
+        with pytest.raises(TimeoutError):
+            service.move(MoveRequest(mode="absolute", x=x))
+
+        with pytest.raises(FaultError) as exc:
+            service.move(MoveRequest(mode="absolute", x=x))
+        assert exc.value.fault.code == 1002
+        assert exc.value.fault.detail["stage_held_by"] == control.microscope.STAGE_UNSETTLED
+    finally:
+        stopped.append(True)  # the stage reports it stopped: the watcher gives the stage back
+        deadline = time.monotonic() + 10
+        while sim_scope.stage_motion.holder is not None and time.monotonic() < deadline:
+            time.sleep(0.05)
+    assert sim_scope.stage_motion.holder is None
+
+
+def test_home_is_refused_while_something_else_holds_the_stage(service, sim_scope):
+    hold = sim_scope.stage_motion.take(LOADING)
+    try:
+        with pytest.raises(FaultError) as exc:
+            service.home()
+        fault = exc.value.fault
+        assert (fault.category, fault.code) == (FaultCategory.PROTOCOL, 1002)
+        assert fault.message == f"Home XYZ refused: {LOADING}"
+
+        # The same refusal through initialize: nothing failed, so the instrument does not go to ERROR.
+        with pytest.raises(FaultError) as exc:
+            service.initialize(home=True)
+        assert exc.value.fault.code == 1002
+        assert service.state == InstrumentState.INITIALIZED
+    finally:
+        hold.release()
+
+    assert service.initialize(home=True)["home_performed"] is True
+    assert sim_scope.stage_motion.holder is None
+
+
+def test_set_objective_is_refused_while_the_stage_is_homing(service, sim_scope):
+    # Microscope.set_objective refuses then: the client gets the refusal, not an internal error.
+    before = service.get_objectives()
+    other = next(name for name in before["objectives"] if name != before["current"])
+    claim = sim_scope.claim_stage_homing("Home XYZ")
+    try:
+        with pytest.raises(FaultError) as exc:
+            service.set_objective(other)
+    finally:
+        claim.release_when_stopped()
+    fault = exc.value.fault
+    assert (fault.category, fault.code) == (FaultCategory.PROTOCOL, 1002)
+    assert fault.message == "stage homing in progress"
+    assert service.get_objectives()["current"] == before["current"]
+    assert sim_scope.stage_motion.holder is None
+
+
+def test_illumination_holds_the_channel_from_on_to_off(service, sim_scope, monkeypatch):
+    # As the control server's illumination commands: the hold wakes the channel's line (and opens a shutter).
+    calls = []
+    live = sim_scope.live_controller
+
+    def record(name):
+        real = getattr(live, name)
+
+        def recorded(*args):
+            calls.append((name, *args))
+            return real(*args)
+
+        monkeypatch.setattr(live, name, recorded)
+
+    for name in ("hold_current_channel", "turn_on_illumination", "turn_off_illumination", "release_current_channel"):
+        record(name)
+
+    service.illumination(True)
+    service.illumination(False)
+
+    assert calls == [
+        ("hold_current_channel", "core_service"),
+        ("turn_on_illumination",),
+        ("turn_off_illumination",),
+        ("release_current_channel", "core_service"),
+    ]

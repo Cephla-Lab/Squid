@@ -275,7 +275,9 @@ def write_plate_metadata(
 ) -> None:
     """Write OME-NGFF HCS plate metadata.
 
-    Creates the plate-level zarr.json with well references in attributes.
+    Creates the plate-level zarr.json with well references in attributes, and a
+    group zarr.json for each row (Zarr v3 has no implicit groups, so readers that
+    walk plate -> row -> well find nothing under a row without one).
 
     Args:
         plate_path: Path to plate.ome.zarr directory
@@ -305,6 +307,8 @@ def write_plate_metadata(
     }
 
     _write_group_metadata(plate_path, plate_metadata, "plate")
+    for row in rows:
+        _write_group_metadata(os.path.join(plate_path, row), {}, f"row {row}")
 
 
 def write_well_metadata(
@@ -354,6 +358,8 @@ class ZarrWriter:
         self._config = config
         self._dataset = None
         self._pending_futures: List[Any] = []
+        # One flag per planned plane, set when its write has finished: [fov, t, c, z], fov 0 for a 5D dataset.
+        self._written = np.zeros((config.fov_size, config.t_size, config.c_size, config.z_size), dtype=bool)
         self._initialized = False
         self._finalized = False
         self._loop: Optional[asyncio.AbstractEventLoop] = None
@@ -392,9 +398,12 @@ class ZarrWriter:
             compression_codec = _get_compression_codec(config.compression)
 
             # Dimension names and transpose order depend on 5D vs 6D
+            # (OME-NGFF 0.5 requires dimension_names to match the axes in the group metadata)
             if config.ndim == 5:
+                dimension_names = ["t", "c", "z", "y", "x"]
                 transpose_order = [4, 3, 2, 1, 0]  # Reverse order for C-contiguous layout
             else:
+                dimension_names = ["fov", "t", "c", "z", "y", "x"]
                 transpose_order = [5, 4, 3, 2, 1, 0]  # Reverse order for C-contiguous layout
 
             # Determine if we need sharding (when chunk != shard)
@@ -437,6 +446,7 @@ class ZarrWriter:
                     "data_type": _dtype_to_zarr(config.dtype),
                     "codecs": codecs,
                     "fill_value": 0,
+                    "dimension_names": dimension_names,
                 },
             }
 
@@ -594,7 +604,6 @@ class ZarrWriter:
                                 "coordinateTransformations": coordinate_transforms,
                             }
                         ],
-                        "coordinateTransformations": [{"type": "identity"}],
                     }
                 ],
                 "omero": {
@@ -707,6 +716,7 @@ class ZarrWriter:
         # Wait for write to complete (blocking)
         # TensorStore futures have a .result() method that blocks until complete
         future.result()
+        self._written[fov if config.ndim == 6 else 0, t, c, z] = True
         if config.ndim == 5:
             log.debug(f"Write complete for frame t={t}, c={c}, z={z}")
         else:
@@ -744,6 +754,16 @@ class ZarrWriter:
         """Number of writes currently pending."""
         return len(self._pending_futures)
 
+    @property
+    def planes_written(self) -> int:
+        """Number of different planes written so far (a plane written twice counts once)."""
+        return int(np.count_nonzero(self._written))
+
+    @property
+    def planes_expected(self) -> int:
+        """Number of planes in the whole dataset: every time point, channel and z, of every FOV for 6D."""
+        return self._written.size
+
     def finalize(self) -> None:
         """Finalize the dataset (blocking)."""
         if self._finalized:
@@ -755,6 +775,10 @@ class ZarrWriter:
         # Wait for all pending writes
         self.wait_for_pending()
 
+        # Complete means every planned plane is there. After an abort, a failed save or a skipped time point some
+        # are not, and a reader must be able to tell.
+        complete = self.planes_written == self.planes_expected
+
         # Update metadata with completion status (in zarr.json attributes)
         zarr_json_path = self._get_metadata_zarr_json_path()
         try:
@@ -763,7 +787,7 @@ class ZarrWriter:
                     zarr_json = json.load(f)
                 attrs = zarr_json.get("attributes", {})
                 if "_squid" in attrs:
-                    attrs["_squid"]["acquisition_complete"] = True
+                    attrs["_squid"]["acquisition_complete"] = complete
                     zarr_json["attributes"] = attrs
                 with open(zarr_json_path, "w") as f:
                     json.dump(zarr_json, f, indent=2)
@@ -773,7 +797,9 @@ class ZarrWriter:
 
         self._finalized = True
         self._cleanup_event_loop()
-        log.info(f"Zarr v3 dataset finalized: {self._config.output_path}")
+        # One line per dataset, complete or not: an aborted plate run has hundreds of incomplete ones.
+        planes = "complete" if complete else f"incomplete, {self.planes_written} of {self.planes_expected} planes"
+        log.info(f"Zarr v3 dataset finalized ({planes}): {self._config.output_path}")
 
     def abort(self) -> None:
         """Abort and clean up (blocking).

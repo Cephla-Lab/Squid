@@ -205,6 +205,22 @@ it with `since=<last sequence you've seen>` to get only new faults.
 | `RECOVERING` | Recovering from an error |
 | `SHUTTING_DOWN` | Instrument shutting down |
 
+### One thing drives the stage at a time
+
+The stage has one owner at a time, shared with the GUI and the legacy TCP control server: an acquisition, a
+homing, a move from another client, the loading position, an objective swap. While something else holds the
+stage, `POST /v1/motion/move`, `POST /v1/motion/home`, `POST /v1/system/initialize` with `"home": true`,
+`POST /v1/autofocus/run`, `POST /v1/autofocus/correct`, `POST /v1/imaging/objective` (on a system with an
+objective changer) and `POST /v1/acquisitions` answer 409 with a `PROTOCOL_WRONG_STATE` (1002) fault whose
+message says what holds it (`Refused: an acquisition is running`, `Home XYZ refused: ...`); nothing has moved.
+While the stage is homing, `POST /v1/imaging/objective` is refused in the same way on every system.
+The instrument `state` is not changed by such a refusal: it stays `INITIALIZED`. A move that fails part-way
+(a timeout) keeps the stage until the controller reports it stopped; moves are refused until then.
+
+On a piezo-only system (no Z stepper) a home of X and Y needs an operator's confirmation that the objective was
+lowered. This API has no parameter for it, so `POST /v1/motion/home` and `initialize` with `"home": true`
+answer with a `CONFIG_CAPABILITY_MISSING` fault there, and nothing moves.
+
 ## Jobs lifecycle
 
 Acquisitions are asynchronous jobs:
@@ -232,13 +248,26 @@ Job `state` is one of `ACCEPTED`, `RUNNING`, `COMPLETED`. Once `COMPLETED`, `out
 `FAILURE`, `ABORTED`, `PARTIAL`. Only one acquisition may run at a time; starting a second while one is
 active fails with a `PROTOCOL_WRONG_STATE` (1002) fault.
 
+A start that passes the checks above and is then turned down by the acquisition controller (its own validation,
+or the stage taken by something else in that instant) is still answered 202: the job goes straight to
+`COMPLETED` with `outcome` `FAILURE` and an `ACQUISITION_START_FAILED` (6001) fault, whose message is
+`Refused: <what holds the stage>` when the start was refused. The instrument is `INITIALIZED` again.
+
+Once a job reads `COMPLETED`, the next acquisition may be started at once. The run that just ended may still be
+closing its own log for a moment: the new start waits for that (up to 30 s) and then goes ahead.
+
 ### Starting an acquisition
 
 `AcquisitionRequest` requires exactly one of:
 
-- `yaml_path` — absolute path to a GUI-saved `acquisition.yaml` (wellplate mode only)
+- `yaml_path` — absolute path to a GUI-saved `acquisition.yaml` (wellplate mode only). Every acquisition setting
+  comes from the file, as when the legacy TCP control server runs it: a region's saved FOV positions (`fovs`,
+  or the `coordinates.csv` next to a file that has none) are imaged at their saved X and Y, and a region without
+  them is laid out again from its centre, scan size and overlap. Z never comes from the file: see `z_reference`.
 - `method` — name of a method registered under [Method registry](#method-registry)
-- `grid` — inline grid-scan spec: `{"wells": "A1:B3", "channels": [...], "nx", "ny", "overlap_percent", "wellplate_format"}`
+- `grid` — inline grid-scan spec: `{"wells": "A1:B3", "channels": [...], "nx", "ny", "overlap_percent", "wellplate_format"}`.
+  A single plane with no autofocus, of wells picked by name. Its images are always saved: nothing the request
+  does not name is kept from the run before (a "skip saving" from a YAML run or from the GUI's box, for one).
 
 Optional fields: `experiment_id`, `operator`, `scheduler_job_id` (audit trail, written to
 `<output_dir>/api_request.json`), `autofocus: {"reflection": bool?, "contrast": bool?}` (override the
@@ -258,7 +287,7 @@ z-stack from). It is one of:
 
 `z_reference` applies to `method`, `yaml_path`, and `grid` runs identically. It replaces any Z
 that would otherwise come from the stage; for wells-by-name methods (which store no Z) it is the
-only Z source. `z_stacking_config` ("FROM BOTTOM"/"FROM CENTER"/"FROM TOP") in the method still
+only Z source. A Z saved in the file (a Z-range, a Z per FOV position) does not move the stage. `z_stacking_config` ("FROM BOTTOM"/"FROM CENTER"/"FROM TOP") in the method still
 governs how the stack is placed relative to that baseline.
 
 ## Method registry
@@ -270,8 +299,8 @@ named `<name>.yaml`.
 
 **Selecting wells by name.** A wellplate method may name its wells with `wellplate_scan.wells` — a range
 `"A1:B3"` or comma list `"A1,A2,B1"` (a YAML list of names is also accepted and normalized to the comma
-form). X/Y are derived from the plate definition (same machinery as the `overrides.wells` path), so no
-coordinates are stored and no Z is stored. A method specifies **either** `wells` **or** `regions` (explicit
+form). X/Y are derived from the plate definition and the plate's calibration, as the GUI's well selection
+(same machinery as the `overrides.wells` path), so no coordinates are stored and no Z is stored. A method specifies **either** `wells` **or** `regions` (explicit
 `center_mm` per region, needed for irregular/manual layouts) — providing both is rejected when the method is
 parsed. `GET /v1/methods` includes the method's `wells` in its summary.
 
@@ -305,11 +334,21 @@ are surfaced in the `GET /v1/methods` summary.
 
 Every type except `coverage` is a per-well pattern and requires `wellplate_scan.wells`.
 
+The FOVs of a pattern are X and Y positions: the run's Z is the request's (`z_reference`), as for a coverage
+scan. A `centered_grid` leaves out the FOVs the stage cannot reach, as a coverage scan does. A `grid_subset`
+whose grid reaches outside the stage's travel is refused (a tile's place in the grid would name another FOV),
+and so is a `random` FOV outside it (`INVALID_PARAM`).
+
+Only this API runs these three patterns. The window's wellplate tab has no controls for them: it shows a
+`coverage` pattern, refuses to load a file with another one, and during an API run of such a method it keeps
+what it showed before. The TCP control server's `run_acquisition_from_yaml` refuses such a file.
+
 **`well_z_offsets_um`** — per-well laser-AF **target** offsets, a mapping of well name → µm from the AF
 reference plane (an optional `default` key applies to unlisted wells). Requires `laser_af`; each entry is
 range-checked against the laser-AF search range at preflight (`INVALID_PARAM`, component `well_z_offsets_um`,
-if `|offset| >` the range). Consumed via the per-region AF offset hook (`set_region_laser_af_offsets`),
-consumed-and-cleared at run start (one-shot; re-provide per run — never leaks to a later acquisition). This is
+if `|offset| >` the range). The offsets are handed to the one run the request starts
+(`set_region_laser_af_offsets`, the acquisition controller's own per-region offsets): a later acquisition, from
+this API or from the window, has none unless it names its own. This is
 a **TYPE-1** correction — it shifts *where autofocus focuses*, not the coarse stage Z.
 
 **`z_plan`** — pre-AF stage positioning for tilted plates: `{"type": "focus_map", ...}` with **exactly one**
@@ -317,6 +356,21 @@ of `generate: true` (measure a 3-corner focus-map plane at run start) or `points
 `[x_mm, y_mm, z_mm]` entries defining a plane, which is baked into every FOV's coarse Z). This is a **TYPE-2**
 correction — it sets the coarse stage Z *before* autofocus runs, distinct from the `well_z_offsets_um` AF
 target offsets, and the two may be combined.
+
+Neither form moves the stage before the run: the three corners are measured, and each FOV's Z is read from the
+plane, once the run holds the stage. `points` is the one Z a method gives the stage, so a FOV whose Z on the
+plane is outside the stage's Z limits refuses the start (`INVALID_PARAM`, component `z_plan`). `generate` is
+asked of the one run the request starts, with laser autofocus as well; the window's "generate focus map"
+setting is not changed by it. The plane of `points` is that one run's too: no later acquisition, from this API,
+the window or the control server, starts on it.
+
+### What a run's `acquisition.yaml` records
+
+A run whose wells were filled from a `fov_pattern` (a method that names one, or a `grid` request, recorded as a
+`centered_grid`) is recorded as `wells` + `fov_pattern`: run again through this API, X and Y are derived from
+the plate again. Every other run (a method of wells without a pattern, a method of regions, a run started from
+the window) is recorded with `regions`, each with its centre and the X and Y of every FOV. `well_z_offsets_um`
+and `z_plan` are not written to the record.
 
 ## Polling guidance (URS API-POLL-005)
 
@@ -367,6 +421,22 @@ before making authenticated calls.
 The MCP bridge reads `SQUID_API_URL` (base URL) and `SQUID_API_TOKEN` (bearer token, optional) from the
 environment — see [MCP Integration](mcp_integration.md#environment-variables).
 
+### Programs only, not web pages
+
+The service's clients are programs: the MCP bridge, a scheduler, a script. A web page open in a browser on the
+microscope's computer can reach `127.0.0.1` as well, so two more checks apply to every request, the open paths
+included. Either refusal is `403` with a `PROTOCOL_FORBIDDEN` (1005) fault, and nothing is done.
+
+- **A request that names another site is refused.** A browser sends the site a request comes from in the
+  `Origin` header. Only the service's own origin (its `/docs` page) is served. Programs send no `Origin`.
+- **Without a token, the service answers only to a name of this computer.** The `Host` header must be
+  `127.0.0.1`, `localhost` or another loopback address, with any port (a tunnel or a forwarded port works). A page
+  whose own host name is pointed at this computer is refused by this. With a token required, the service may be
+  addressed by any name.
+
+A browser application on another origin cannot use the API directly: it needs a program on its own server that
+calls the service.
+
 ## Deferred endpoints (501)
 
 The following routes exist (for OpenAPI-schema completeness and forward compatibility) but currently return
@@ -386,11 +456,15 @@ remains GUI-only.
 
 ## Known limitations
 
-- **GUI/API acquisition race**: the API's 409 "already in progress" guard reads the controller state, but
-  acquisitions started from the **GUI** bypass the service's command lock. If a GUI-initiated and an
-  API-initiated start land in the same instant, they can race on the shared `MultiPointController`. Do not
-  operate the GUI while a scheduler is driving the instrument through the API. A follow-up will route GUI
-  starts through the service so a single lock serializes both paths.
+- **GUI and API starts in the same instant**: only one of the two runs (the stage has one owner, see
+  [One thing drives the stage at a time](#one-thing-drives-the-stage-at-a-time)), but an API start replaces the
+  shared regions and acquisition settings before it asks for the stage. If a GUI start takes the stage in that
+  instant, the API job ends as `FAILURE` (`Refused: an acquisition is running`) and the GUI's run may use regions
+  or settings of the API request. Do not start runs from the GUI while a scheduler is driving the instrument
+  through the API.
+- **Imaging commands while the GUI starts a run**: `acquire`, `live`, channel, exposure, intensity and
+  illumination commands are refused by the instrument `state`, which becomes `ACQUIRING` when a GUI-started
+  run's worker begins, not at the click on Start.
 
 ## Configuration
 

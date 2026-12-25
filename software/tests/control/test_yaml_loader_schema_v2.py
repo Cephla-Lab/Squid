@@ -133,3 +133,22 @@ def test_z_plan_non_colinear_plane_parses(tmp_path):
         )
     )
     assert data.z_plan["points"] == [[0.0, 0.0, 1.0], [10.0, 0.0, 1.1], [0.0, 10.0, 1.2]]
+
+
+@pytest.mark.parametrize(
+    "wellplate_scan, expected",
+    [
+        ({"scan_size_mm": 0.5}, None),
+        ({"fov_pattern": {"type": "coverage", "scan_size_mm": 0.5}}, None),
+        ({"fov_pattern": {"type": "centered_grid", "nx": 2, "ny": 2}}, "centered_grid"),
+        ({"fov_pattern": {"type": "grid_subset", "nx": 2, "ny": 2, "tiles": [[0, 0]]}}, "grid_subset"),
+        ({"fov_pattern": {"type": "random", "n_fovs": 3}}, "random"),
+    ],
+)
+def test_which_fov_patterns_the_tabs_have_no_controls_for(tmp_path, wellplate_scan, expected):
+    """A coverage scan is what the wellplate tab shows; the three other patterns are run by the core service."""
+    from control.acquisition_yaml_loader import fov_pattern_without_gui_controls
+
+    data = parse_acquisition_yaml(_write(tmp_path, wellplate_scan))
+
+    assert fov_pattern_without_gui_controls(data) == expected

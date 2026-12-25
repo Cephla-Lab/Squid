@@ -83,19 +83,13 @@ def test_offsets_explicit_zero_omitted(service):
     assert service._resolve_well_z_offsets({"A1": 3.0, "default": 0}, ["A1", "A2"]) == {"A1": 3.0}
 
 
-def _laser_af_range(service):
-    """The sim laser-AF search range read the same way check_well_z_offsets reads it."""
-    controller = getattr(service._mpc, "laserAutoFocusController", None)
-    return getattr(getattr(controller, "laser_af_properties", None), "laser_af_range", None)
-
-
 @pytest.mark.parametrize("key", ["A1", "default"])
 def test_offsets_out_of_range_fails(service, sim_scope, tmp_path, key):
     # Pin that an offset larger than the laser-AF range is a preflight fault, for both a
     # per-well key and the authorized-deviation "default" key (both are range-checked).
-    af_range = _laser_af_range(service)
-    if not af_range:
-        pytest.skip("sim laser AF controller exposes no laser_af_range")
+    # The range is that of the laser autofocus the run will use: the controller's own.
+    af_range = service._mpc.laserAutoFocusController.laser_af_properties.laser_af_range
+    assert af_range > 0
     req = AcquisitionRequest(
         yaml_path=_write_yaml(tmp_path, sim_scope, {key: af_range * 2}, laser_af=True),
         overrides={"output_path": str(tmp_path)},
@@ -108,3 +102,35 @@ def test_offsets_out_of_range_fails(service, sim_scope, tmp_path, key):
         for c in result["checks"]
         if not c["ok"]
     )
+
+
+def test_offsets_need_a_laser_autofocus(service, sim_scope, tmp_path, monkeypatch):
+    """On a microscope without the laser autofocus the offsets have nothing to act on: preflight says so."""
+    monkeypatch.setattr(service._mpc, "laserAutoFocusController", None)
+    req = AcquisitionRequest(
+        yaml_path=_write_yaml(tmp_path, sim_scope, {"A1": 3.0}, laser_af=True),
+        overrides={"output_path": str(tmp_path)},
+    )
+
+    result = service.preflight(req)
+
+    failed = {c["name"]: c["message"] for c in result["checks"] if not c["ok"]}
+    assert "laser autofocus" in failed["well_z_offsets"]
+
+
+def test_the_run_is_handed_its_offsets_and_a_run_without_them_is_handed_none(service, sim_scope, tmp_path, monkeypatch):
+    """Each region's offset reaches the controller for the run the service starts ("default" for a well the file
+    does not list), and only for that run: the next start, of a file without offsets, hands over none."""
+    handed = []
+
+    def start_refused():
+        handed.append(dict(service._mpc.region_laser_af_offsets))
+        return False
+
+    monkeypatch.setattr(service._mpc, "run_acquisition", start_refused)
+
+    for offsets, laser_af in (({"A1": 3.0, "default": -1.5}, True), (None, False)):
+        path = _write_yaml(tmp_path, sim_scope, offsets, laser_af=laser_af)
+        service.start_acquisition(AcquisitionRequest(yaml_path=path, overrides={"output_path": str(tmp_path)}))
+
+    assert handed == [{"A1": 3.0, "A2": -1.5}, {}]

@@ -235,39 +235,47 @@ def create_zarr_for_single_fov(
     )
 
 
-if __name__ == "__main__":
-    if len(sys.argv) != 5 and len(sys.argv) != 3 and len(sys.argv) != 7 and len(sys.argv) != 8 and len(sys.argv) != 9:
+def parse_arguments(argv):
+    """Read the command line (argv[0] is the program name): the folder, the zarr path, then the optional parts."""
+    if len(argv) != 5 and len(argv) != 3 and len(argv) != 7 and len(argv) != 8 and len(argv) != 9:
         raise RuntimeError(
             "2 positional arguments required: path to slide data folder, and path to zarr to write. The following 2 positional arguments, if they exist, must be the x-index and the y-index of the FOV to convert (default 0). The last two positional arguments should be the pixel_size_um parameter of the sensor, and the magnification of the objective used. The last two positional arguments are an override on the number of z steps to use and an override on the number of t steps to use."
         )
-    folderpath = sys.argv[1]
-    saving_path = sys.argv[2]
+    folderpath = argv[1]
+    saving_path = argv[2]
     try:
-        x = int(sys.argv[3])
-        y = int(sys.argv[4])
+        x = int(argv[3])
+        y = int(argv[4])
     except IndexError:
         x = 0
         y = 0
 
     try:
-        sensor_pixel_size = float(sys.argv[5])
-        objective_magnification = float(sys.argv[6])
+        sensor_pixel_size = float(argv[5])
+        objective_magnification = float(argv[6])
     except IndexError:
         sensor_pixel_size = 1.85
         objective_magnification = 20.0
 
     try:
-        Nz_override = int(sys.argv[7])
+        Nz_override = int(argv[7])
         z_to_use = list(range(Nz_override))
     except IndexError:
         z_to_use = None
 
     try:
-        Nt_override = int(sys.argv[8])
-        t_to_use = list(range(Nt_overide))
+        Nt_override = int(argv[8])
+        t_to_use = list(range(Nt_override))
     except IndexError:
         t_to_use = None
 
+    return folderpath, saving_path, x, y, sensor_pixel_size, objective_magnification, z_to_use, t_to_use
+
+
+if __name__ == "__main__":
+    folderpath, saving_path, x, y, sensor_pixel_size, objective_magnification, z_to_use, t_to_use = parse_arguments(
+        sys.argv
+    )
     create_zarr_for_single_fov(
         folderpath, saving_path, x, y, sensor_pixel_size, objective_magnification, z_to_use, t_to_use
     )

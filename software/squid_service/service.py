@@ -14,6 +14,9 @@ from typing import Optional
 import yaml as _yaml
 
 import squid.logging
+from control.acquisition_yaml_loader import fov_pattern_without_gui_controls
+from control.startup_homing import ObjectiveNotLoweredError, StageHomingInProgressError, StageHomingRefused
+from squid.stage.reservation import StageMotionRefused
 from squid_service import faults as F
 from squid_service.events import EventBus
 from squid_service.gui_bridge import GuiBridge
@@ -36,6 +39,27 @@ from squid_service.timeutil import utc_now_iso
 from squid_service.wells import parse_well_names, well_center_mm
 
 API_VERSION = "v1"
+
+# What the service holds the stage as while one of its commands moves it (Microscope.stage_motion): the words another
+# owner's refusal reads, as "a stage move from the control server is running" is for the TCP server.
+CORE_SERVICE_STAGE_MOVE = "a stage move from the core service is running"
+# Who keeps the selected channel's light path awake between illumination on and off (LiveController).
+CORE_SERVICE_CHANNEL_HOLDER = "core_service"
+# How long a start waits for the thread of a run that has reported its end (see _let_the_ended_run_leave).
+RUN_THREAD_LEAVE_TIMEOUT_S = 30.0
+
+
+class _FocusPlane:
+    """The plane through three [x_mm, y_mm, z_mm] points, in the form the acquisition controller reads a focus
+    surface in: when a run starts it asks interpolate() for the Z of every FOV."""
+
+    def __init__(self, points):
+        self._points = [tuple(float(v) for v in point) for point in points]
+
+    def interpolate(self, x, y, region_id=None) -> float:
+        from control.utils import interpolate_plane
+
+        return interpolate_plane(*self._points, (x, y))
 
 
 class SquidCoreService:
@@ -123,6 +147,61 @@ class SquidCoreService:
             yield
         finally:
             self._command_lock.release()
+
+    def _stage_refused(self, refusal: StageMotionRefused, component: str) -> F.Fault:
+        """Something else drives the stage (an acquisition, a move to or from the loading position or the stay
+        there, a home, a control-server move): the command is refused with what holds it, nothing moved."""
+        return F.make_fault(
+            F.FaultCategory.PROTOCOL,
+            F.PROTOCOL_WRONG_STATE,
+            str(refusal),
+            component=component,
+            detail={"current_state": self.state.value, "stage_held_by": refusal.reason},
+        )
+
+    @contextmanager
+    def _holding_stage(self, component: str, blocking: bool = True):
+        """Hold the stage for one command that moves it, as the control server does (_holding_stage there): refused
+        while anything else holds it; given back when the command returns, or once the stage reports it stopped for
+        a move not waited for (blocking False) or one that raised with its command sent (a timeout leaves the
+        controller moving). What can be checked without moving anything is checked before the stage is taken."""
+        try:
+            hold = self._microscope.stage_motion.take(CORE_SERVICE_STAGE_MOVE)
+        except StageMotionRefused as refusal:
+            self._fail(self._stage_refused(refusal, component))
+        try:
+            yield
+        except BaseException:
+            self._microscope.release_stage_motion_when_stopped(hold, after_failed_move=True)
+            raise
+        if blocking:
+            hold.release()
+        else:
+            self._microscope.release_stage_motion_when_stopped(hold)
+
+    def _homing_refused(self, refusal: Exception) -> F.Fault:
+        """A home that was refused, or a command the Microscope refuses while the stage is homing."""
+        return F.make_fault(
+            F.FaultCategory.PROTOCOL,
+            F.PROTOCOL_WRONG_STATE,
+            str(refusal),
+            component="stage",
+            detail={"current_state": self.state.value},
+        )
+
+    def _home_xyz(self) -> None:
+        """Home X, Y and Z. The Microscope takes the stage for it (its homing claim) and refuses, with nothing moved,
+        while anything else drives the stage; on a piezo-only system it refuses every home that does not confirm
+        the objective was lowered, which this API has no parameter for. A refusal is a fault that says why, not a
+        hardware failure."""
+        try:
+            self._microscope.home_xyz()
+        except (StageHomingRefused, StageHomingInProgressError) as refusal:
+            raise F.FaultError(self._homing_refused(refusal))
+        except ObjectiveNotLoweredError as refusal:
+            raise F.FaultError(
+                F.make_fault(F.FaultCategory.CONFIG, F.CONFIG_CAPABILITY_MISSING, str(refusal), component="stage")
+            )
 
     # ---- system ----------------------------------------------------------
 
@@ -265,6 +344,7 @@ class SquidCoreService:
                         detail={"current_state": self.state.value},
                     )
                 )
+            state_before = self.state
             self._state.transition(InstrumentState.INITIALIZING)
 
             verified_components = []
@@ -292,7 +372,11 @@ class SquidCoreService:
             home_performed = False
             if home:
                 try:
-                    self._microscope.home_xyz()
+                    self._home_xyz()
+                except F.FaultError as refused:
+                    # Refused with nothing moved: not a failure of the hardware. The instrument is where it was.
+                    self._state.transition(state_before)
+                    raise F.FaultError(self._record_fault(refused.fault))
                 except Exception as e:
                     self._state.transition(InstrumentState.ERROR)
                     self._fail(
@@ -374,17 +458,21 @@ class SquidCoreService:
                 if target is not None:
                     self._check_limits(axis, target)
             blocking = req.block_until_complete
-            if targets["x"] is not None:
-                self._microscope.move_x_to(targets["x"], blocking=blocking)
-            if targets["y"] is not None:
-                self._microscope.move_y_to(targets["y"], blocking=blocking)
-            if targets["z"] is not None:
-                self._microscope.move_z_to(targets["z"], blocking=blocking)
+            with self._holding_stage("stage", blocking):
+                if targets["x"] is not None:
+                    self._microscope.move_x_to(targets["x"], blocking=blocking)
+                if targets["y"] is not None:
+                    self._microscope.move_y_to(targets["y"], blocking=blocking)
+                if targets["z"] is not None:
+                    self._microscope.move_z_to(targets["z"], blocking=blocking)
             return {"position": self.get_position()}
 
     def home(self) -> dict:
         with self._exclusive("stage"):
-            self._microscope.home_xyz()
+            try:
+                self._home_xyz()
+            except F.FaultError as refused:
+                raise F.FaultError(self._record_fault(refused.fault))
             return {"homed": True, "position": self.get_position()}
 
     # ---- imaging ----------------------------------------------------------
@@ -441,10 +529,14 @@ class SquidCoreService:
 
     def illumination(self, on: bool) -> dict:
         with self._exclusive("imaging"):
+            live_controller = self._microscope.live_controller
             if on:
-                self._microscope.live_controller.turn_on_illumination()
+                # As the control server does: wakes the line and opens a mechanical shutter, kept until off
+                live_controller.hold_current_channel(CORE_SERVICE_CHANNEL_HOLDER)
+                live_controller.turn_on_illumination()
             else:
-                self._microscope.live_controller.turn_off_illumination()
+                live_controller.turn_off_illumination()
+                live_controller.release_current_channel(CORE_SERVICE_CHANNEL_HOLDER)
             return {"illumination": "on" if on else "off"}
 
     def get_objectives(self) -> dict:
@@ -462,10 +554,17 @@ class SquidCoreService:
                         detail={"objective": name},
                     )
                 )
-            self._microscope.set_objective(name)
             changer = self._microscope.addons.objective_changer
-            if changer is not None:
-                changer.move_to_objective(name)
+            try:
+                if changer is None:
+                    self._microscope.set_objective(name)
+                else:
+                    # The changer retracts Z, turns and brings Z back: it drives the stage, so it holds it
+                    with self._holding_stage("imaging"):
+                        self._microscope.set_objective(name)
+                        changer.move_to_objective(name)
+            except StageHomingInProgressError as refusal:  # Microscope.set_objective, while the stage is homing
+                self._fail(self._homing_refused(refusal))
             return {"objective": name}
 
     def acquire(self, req: AcquireRequest) -> dict:
@@ -574,8 +673,12 @@ class SquidCoreService:
     def autofocus_run(self, req: AutofocusRunRequest) -> dict:
         with self._exclusive("autofocus"):
             self._require_af_hardware()
+            if self._microscope.laser_autofocus_controller is not None:
+                # Built already (perform_laser_af builds it otherwise): not ready is known before the stage is taken
+                self._af_controller_or_fail()
             try:
-                ok = self._microscope.perform_laser_af(req.target_um)
+                with self._holding_stage("autofocus"):  # the autofocus moves Z
+                    ok = self._microscope.perform_laser_af(req.target_um)
             except RuntimeError as e:
                 self._fail(
                     F.make_fault(
@@ -631,7 +734,8 @@ class SquidCoreService:
             # move_to_target refuses (returns False) when the correction would exceed
             # the laser-AF operating range; don't set a new reference off an unmoved
             # stage and don't report success.
-            moved = controller.move_to_target(0.0)
+            with self._holding_stage("autofocus"):
+                moved = controller.move_to_target(0.0)
             if not moved:
                 return {
                     "corrected": False,
@@ -849,8 +953,9 @@ class SquidCoreService:
         yaml_data = getattr(self, "_api_yaml_data", None)
         self._api_yaml_data = None
 
-        # A run_acquisition() validation failure fires finished WITHOUT start,
-        # so the job never reached RUNNING (started_at is None).
+        # A start that went nowhere (the controller's validation failed, the start was refused because something
+        # else holds the stage, or it failed before the worker ran) fires finished WITHOUT start, so the job never
+        # reached RUNNING (started_at is None).
         validation_failure = job is not None and job.started_at is None
         # See _derive_end_reason: without a Slack notifier, `stats` stays None
         # even for real runs, so fall back to asking the worker directly. Skip
@@ -881,11 +986,18 @@ class SquidCoreService:
             return
 
         if validation_failure:
+            # The controller says why only when it refused the start (what holds the stage, or its start blocker)
+            refusal = self._mpc.last_start_refusal
             fault = self._record_fault(
                 F.make_fault(
                     F.FaultCategory.ACQUISITION,
                     F.ACQUISITION_START_FAILED,
-                    "Acquisition failed controller validation before starting",
+                    (
+                        f"Refused: {refusal}"
+                        if refusal
+                        else "The acquisition did not start: the controller's validation failed, or the start itself "
+                        "did (see the log)"
+                    ),
                     terminal=True,
                     component="acquisition",
                 )
@@ -1052,8 +1164,12 @@ class SquidCoreService:
                 binning = tuple(self._microscope.camera.get_binning())
             except Exception:
                 binning = (1, 1)
+            piezo = self._microscope.addons.piezo_stage
             validation = validate_hardware(
-                ctx["yaml_data"], self._microscope.objective_store.current_objective, binning
+                ctx["yaml_data"],
+                self._microscope.objective_store.current_objective,
+                binning,
+                piezo_travel_um=piezo.range_um if piezo is not None else None,
             )
             if not validation.is_valid:
                 raise F.FaultError(
@@ -1097,9 +1213,8 @@ class SquidCoreService:
                     "wellplate_format", "96 well plate"
                 )
                 try:
-                    settings = control._def.get_wellplate_settings(fmt)
                     for name in parse_well_names(effective_wells):
-                        well_center_mm(name, settings)
+                        well_center_mm(name, fmt)
                 except ValueError as e:
                     raise F.FaultError(F.make_fault(F.FaultCategory.INVALID_PARAM, F.INVALID_PARAM_BAD_VALUE, str(e)))
             elif not ctx["yaml_data"].wellplate_regions:
@@ -1129,23 +1244,29 @@ class SquidCoreService:
                         component="well_z_offsets_um",
                     )
                 )
-            # Range-check every entry (including "default") against the laser-AF search range,
-            # when a laser-AF controller with properties is attached (may be absent in sim).
-            controller = getattr(self._mpc, "laserAutoFocusController", None)
-            af_range = getattr(getattr(controller, "laser_af_properties", None), "laser_af_range", None)
-            if af_range:
-                for well, um in offsets.items():
-                    if abs(um) > af_range:
-                        raise F.FaultError(
-                            F.make_fault(
-                                F.FaultCategory.INVALID_PARAM,
-                                F.INVALID_PARAM_OUT_OF_RANGE,
-                                f"well_z_offsets_um[{well!r}] = {um:+.1f} um exceeds "
-                                f"laser AF range +/-{af_range} um",
-                                component="well_z_offsets_um",
-                                detail={"well": well, "offset_um": um, "laser_af_range_um": af_range},
-                            )
+            # Every entry ("default" too) against the range of the laser autofocus the run will use.
+            controller = self._mpc.laserAutoFocusController
+            if controller is None:
+                raise F.FaultError(
+                    F.make_fault(
+                        F.FaultCategory.AUTOFOCUS,
+                        F.AUTOFOCUS_NOT_READY,
+                        "well_z_offsets_um requires the laser autofocus, which this microscope does not have",
+                        component="well_z_offsets_um",
+                    )
+                )
+            af_range = controller.laser_af_properties.laser_af_range
+            for well, um in offsets.items():
+                if abs(um) > af_range:
+                    raise F.FaultError(
+                        F.make_fault(
+                            F.FaultCategory.INVALID_PARAM,
+                            F.INVALID_PARAM_OUT_OF_RANGE,
+                            f"well_z_offsets_um[{well!r}] = {um:+.1f} um exceeds laser AF range +/-{af_range} um",
+                            component="well_z_offsets_um",
+                            detail={"well": well, "offset_um": um, "laser_af_range_um": af_range},
                         )
+                    )
 
         checks = [
             ("yaml", check_yaml),
@@ -1187,15 +1308,14 @@ class SquidCoreService:
 
         def check_wellplate_format():
             try:
-                ctx["settings"] = control._def.get_wellplate_settings(grid.wellplate_format)
+                control._def.get_wellplate_settings(grid.wellplate_format)
             except ValueError as e:
                 raise F.FaultError(F.make_fault(F.FaultCategory.INVALID_PARAM, F.INVALID_PARAM_BAD_VALUE, str(e)))
 
         def check_regions():
-            settings = ctx.get("settings") or control._def.get_wellplate_settings(grid.wellplate_format)
             try:
                 for name in parse_well_names(grid.wells):
-                    well_center_mm(name, settings)
+                    well_center_mm(name, grid.wellplate_format)
             except ValueError as e:
                 raise F.FaultError(F.make_fault(F.FaultCategory.INVALID_PARAM, F.INVALID_PARAM_BAD_VALUE, str(e)))
 
@@ -1346,154 +1466,197 @@ class SquidCoreService:
 
     # -- controller configuration --
 
-    def _configure_regions(self, yaml_data, raw: dict, wells_override, sample_format_override, z0: float) -> None:
-        import control._def
+    def _apply_yaml_settings(self, yaml_data, wells_override, sample_format_override, z0: float) -> None:
+        """Regions and every controller field from the parsed YAML, then the API's own rules on top.
 
-        sc = self._scan_coordinates
-        sc.clear_regions()
-        scan_size = yaml_data.scan_size_mm or 2.0
-        shape = yaml_data.scan_shape or "Square"
-        # Region precedence: overrides.wells -> yaml wells -> explicit yaml regions.
-        effective_wells = wells_override or yaml_data.wells
-        if effective_wells:
-            fmt = sample_format_override or raw.get("sample", {}).get("wellplate_format", "96 well plate")
-            settings = control._def.get_wellplate_settings(fmt)
-            self._current_wellplate_settings = settings  # consumed by _add_random_region
-            pattern = yaml_data.fov_pattern
-            for name in parse_well_names(effective_wells):
-                x, y = well_center_mm(name, settings)
-                self._add_pattern_region(sc, pattern, name, x, y, z0, yaml_data)
-        else:
-            for region in yaml_data.wellplate_regions:
-                name = region.get("name", "region")
-                center = region.get("center_mm", [0, 0, 0])
-                sc.add_region(
-                    well_id=name,
-                    center_x=center[0],
-                    center_y=center[1],
-                    scan_size_mm=scan_size,
-                    overlap_percent=yaml_data.overlap_percent,
-                    shape=region.get("shape", shape),
-                )
-                if name in sc.region_centers:
-                    sc.region_centers[name][2] = center[2] if len(center) > 2 else z0
-        sc.sort_coordinates()
+        The regions and the controller are set by control.core.acquisition_settings, the one function the control
+        server and the fluidics protocol runner use too: a region's saved FOV list wins over its centre, and every
+        field a previous run may have left behind is set (z-stack order, piezo range, skip saving, scan mode ...).
 
-    def _add_pattern_region(self, sc, pattern, name, x, y, z0, yaml_data):
-        """Add one well's FOVs per the fov_pattern (None/coverage -> legacy add_region)."""
-        if pattern is None or pattern["type"] == "coverage":
-            scan_size = (pattern or {}).get("scan_size_mm") or yaml_data.scan_size_mm or 2.0
-            shape = (pattern or {}).get("shape") or yaml_data.scan_shape or "Square"
-            overlap = (pattern or {}).get("overlap_percent", yaml_data.overlap_percent)
-            sc.add_region(
-                well_id=name,
-                center_x=x,
-                center_y=y,
-                scan_size_mm=scan_size,
-                overlap_percent=overlap,
-                shape=shape,
-            )
-        elif pattern["type"] == "centered_grid":
-            sc.add_flexible_region(
-                region_id=name,
-                center_x=x,
-                center_y=y,
-                center_z=z0,
-                Nx=pattern["nx"],
-                Ny=pattern["ny"],
-                overlap_percent=pattern["overlap_percent"],
-            )
-        elif pattern["type"] == "grid_subset":
-            self._add_grid_subset_region(sc, pattern, name, x, y, z0)  # Task 3
-        elif pattern["type"] == "random":
-            self._add_random_region(sc, pattern, name, x, y, z0, yaml_data)  # Task 4
-        if name in sc.region_centers:
-            sc.region_centers[name][2] = z0
-
-    def _add_grid_subset_region(self, sc, pattern, name, x, y, z0):
-        """Generate the full nx x ny centered grid row-major, then keep only `tiles`.
-
-        Flat index convention i = row*nx + col matches the plate-view mosaic
-        (widgets_mosaic.py) and requires Unidirectional generation: S-Pattern
-        reverses odd rows, so force it and restore afterwards.
+        The API's own rules:
+        - regions: overrides.wells -> the YAML's wells by name -> the YAML's regions. Wells are placed on
+          overrides.sample_format when given, else on the YAML's plate format.
+        - the FOVs of a well: the YAML's fov_pattern. "coverage" (and no pattern) is the shared function's own scan
+          of a well, with the pattern's scan size, overlap and shape. For the other patterns each well's FOVs are
+          made here (_pattern_fovs) and handed on as that region's FOV list, the form a saved FOV list has.
+        - Z is the request's (z_reference), never the file's: the run starts from the baseline z0 whatever Z-range
+          the YAML was saved with, a FOV list keeps its X and Y only (with a Z of its own the worker would move
+          each FOV to that Z), and a region with no Z of its own is recorded at z0.
+        - z_plan "points" is the one Z a file does give: see _z_plan_plane.
         """
-        saved_pattern = sc.fov_pattern
-        sc.fov_pattern = "Unidirectional"
+        from control.core.acquisition_settings import apply_acquisition_settings
+
+        effective_wells = wells_override or yaml_data.wells
+        regions = yaml_data.wellplate_regions or []
+        data = dataclasses.replace(
+            yaml_data,
+            wellplate_regions=[
+                {**region, "fovs": [list(fov[:2]) for fov in region["fovs"]]} if region.get("fovs") else region
+                for region in regions
+            ],
+        )
+        if sample_format_override:
+            data = dataclasses.replace(data, wellplate_format=sample_format_override)
+        pattern = yaml_data.fov_pattern if effective_wells else None
+        pattern_well_centers = {}
         try:
-            sc.add_flexible_region(
-                region_id=name,
-                center_x=x,
-                center_y=y,
-                center_z=z0,
-                Nx=pattern["nx"],
-                Ny=pattern["ny"],
-                overlap_percent=pattern["overlap_percent"],
-            )
-        finally:
-            sc.fov_pattern = saved_pattern
-        coords = sc.region_fov_coordinates.get(name, [])
+            # The wells as single names, in the form this API reads them ("A01" is A1): the regions are named so.
+            wells = ",".join(parse_well_names(effective_wells)) if effective_wells else None
+            if pattern is not None and pattern["type"] == "coverage":
+                data = dataclasses.replace(
+                    data,
+                    scan_size_mm=pattern["scan_size_mm"] or data.scan_size_mm,
+                    overlap_percent=pattern["overlap_percent"],
+                    scan_shape=pattern["shape"] or data.scan_shape,
+                )
+            elif pattern is not None:
+                plate_format = data.wellplate_format or "96 well plate"
+                pattern_well_centers = {name: well_center_mm(name, plate_format) for name in wells.split(",")}
+                data = dataclasses.replace(
+                    data,
+                    wellplate_regions=[
+                        {
+                            "name": name,
+                            "fovs": self._pattern_fovs(pattern, name, center, plate_format),
+                            "shape": "Square",
+                        }
+                        for name, center in pattern_well_centers.items()
+                    ],
+                    overlap_percent=pattern.get("overlap_percent", data.overlap_percent),
+                )
+                wells = None  # each well is now a region with its FOV list
+            apply_acquisition_settings(self._mpc, self._scan_coordinates, self._microscope, data, wells=wells)
+        except ValueError as e:
+            self._fail(F.make_fault(F.FaultCategory.INVALID_PARAM, F.INVALID_PARAM_BAD_VALUE, str(e)))
+
+        centers = self._scan_coordinates.region_centers
+        if pattern_well_centers:
+            # A region made from a FOV list is centred on its FOVs: a well is recorded at its own centre
+            for name, (x, y) in pattern_well_centers.items():
+                centers[name] = [x, y, z0]
+        elif effective_wells:
+            for center in centers.values():
+                center[2] = z0
+        else:
+            for region in regions:
+                center = region.get("center_mm")
+                if not region.get("fovs") and (center is None or len(center) < 3):
+                    centers[region.get("name", "region")][2] = z0
+        self._reset_z_range_and_focus_map(z0, yaml_data.nz, yaml_data.delta_z_um)
+
+    def _pattern_fovs(self, pattern, well: str, center, plate_format: str) -> list:
+        """The [x, y] of each FOV of one well for a centered_grid, grid_subset or random fov_pattern.
+
+        X and Y only: the FOVs of a pattern start at the run's Z as the FOVs of a coverage scan do.
+        """
+        if pattern["type"] == "random":
+            return self._random_fovs(pattern, well, center, plate_format)
+        # The grid is ScanCoordinates' own (the FOV size, the step from the overlap, the rows' order), made on one
+        # that holds nothing else: the run's regions are built only by the shared function.
+        from control.core.scan_coordinates import ScanCoordinates
+
+        shared = self._scan_coordinates
+        grid = ScanCoordinates(shared.objectiveStore, shared.stage, shared.camera)
+        # A grid_subset names its tiles [row, col] in a grid whose rows all run the same way (the plate view's
+        # order); a centered_grid is imaged in the order the scan is set to.
+        grid.fov_pattern = "Unidirectional" if pattern["type"] == "grid_subset" else shared.fov_pattern
+        grid.add_flexible_region(
+            region_id=well,
+            center_x=center[0],
+            center_y=center[1],
+            center_z=0.0,
+            Nx=pattern["nx"],
+            Ny=pattern["ny"],
+            overlap_percent=pattern["overlap_percent"],
+        )
+        fovs = [[x, y] for x, y, _ in grid.region_fov_coordinates[well]]
+        if pattern["type"] == "centered_grid":
+            return fovs  # without the FOVs the stage cannot reach, as a coverage scan is
         expected = pattern["nx"] * pattern["ny"]
-        if len(coords) != expected:
-            # stage-limit clipping dropped tiles; flat indices would be wrong
-            raise F.FaultError(
+        if len(fovs) != expected:
+            # FOVs outside the stage's travel were left out: the tiles' places in the list would be wrong
+            self._fail(
                 F.make_fault(
                     F.FaultCategory.INVALID_PARAM,
                     F.INVALID_PARAM_OUT_OF_RANGE,
-                    f"grid_subset for well {name}: grid clipped by stage limits "
-                    f"({len(coords)}/{expected} FOVs reachable); move the region or shrink the grid",
-                    detail={"well": name},
+                    f"grid_subset for well {well}: grid clipped by stage limits "
+                    f"({len(fovs)}/{expected} FOVs reachable); move the region or shrink the grid",
+                    detail={"well": well},
                 )
             )
-        keep = [row * pattern["nx"] + col for row, col in pattern["tiles"]]
-        sc.region_fov_coordinates[name] = [coords[i] for i in sorted(keep)]
+        return [fovs[i] for i in sorted(row * pattern["nx"] + col for row, col in pattern["tiles"])]
 
-    def _add_random_region(self, sc, pattern, name, x, y, z0, yaml_data):
-        """Sample n_fovs points uniformly inside the well's usable circle.
+    def _random_fovs(self, pattern, well: str, center, plate_format: str) -> list:
+        """n_fovs points drawn evenly from the circle of the well a whole FOV fits in.
 
-        Per-well RNG: sha256(f"{seed}:{well}") so runs are reproducible for a given
-        seed but differ well-to-well (hash() is process-salted; never use it).
-        seed None -> os.urandom-backed nondeterministic sampling.
+        With a seed the points of a well are the same at every run and differ from well to well: the generator is
+        seeded with sha256(f"{seed}:{well}") (hash() differs from process to process). Without one they differ at
+        every run.
         """
         import hashlib
-        import random as _random
+        import random
 
-        fov_mm = sc.objectiveStore.get_pixel_size_factor() * sc.camera.get_fov_size_mm()
-        fmt_settings = self._current_wellplate_settings  # set by _configure_regions, see below
-        usable_radius = fmt_settings["well_size_mm"] / 2.0 - fov_mm / 2.0
+        import control._def
+
+        shared = self._scan_coordinates
+        fov_mm = shared.objectiveStore.get_pixel_size_factor() * shared.camera.get_fov_size_mm()
+        well_size_mm = control._def.get_wellplate_settings(plate_format)["well_size_mm"]
+        usable_radius = well_size_mm / 2.0 - fov_mm / 2.0
         if usable_radius <= 0:
-            raise F.FaultError(
+            self._fail(
                 F.make_fault(
                     F.FaultCategory.INVALID_PARAM,
                     F.INVALID_PARAM_OUT_OF_RANGE,
-                    f"random fov_pattern: FOV ({fov_mm:.3f} mm) does not fit in a "
-                    f"{fmt_settings['well_size_mm']} mm well",
-                    detail={"well": name},
+                    f"random fov_pattern: FOV ({fov_mm:.3f} mm) does not fit in a {well_size_mm} mm well",
+                    detail={"well": well},
                 )
             )
         seed = pattern["seed"]
         if seed is None:
-            rng = _random.Random()
+            rng = random.Random()
         else:
-            digest = hashlib.sha256(f"{seed}:{name}".encode()).digest()
-            rng = _random.Random(int.from_bytes(digest[:8], "big"))
-        coords = []
-        while len(coords) < pattern["n_fovs"]:
-            px = rng.uniform(-usable_radius, usable_radius)
-            py = rng.uniform(-usable_radius, usable_radius)
-            if px * px + py * py <= usable_radius * usable_radius:
-                coords.append((x + px, y + py, z0))
-        sc.region_centers[name] = [x, y, z0]
-        sc.region_shapes[name] = "Square"  # keep region dicts key-consistent (sort/clear paths)
-        sc.region_fov_coordinates[name] = coords
+            digest = hashlib.sha256(f"{seed}:{well}".encode()).digest()
+            rng = random.Random(int.from_bytes(digest[:8], "big"))
+        fovs = []
+        while len(fovs) < pattern["n_fovs"]:
+            dx = rng.uniform(-usable_radius, usable_radius)
+            dy = rng.uniform(-usable_radius, usable_radius)
+            if dx * dx + dy * dy <= usable_radius * usable_radius:
+                fovs.append([center[0] + dx, center[1] + dy])
+        return fovs
+
+    def _z_plan_plane(self, points) -> _FocusPlane:
+        """z_plan "points": every FOV starts at its Z on the plane through the three points, so that on a tilted
+        plate each FOV is within the autofocus' range before it runs.
+
+        The one Z a file gives the stage, so the Z of every FOV of the regions just built is checked here against
+        the stage's Z limits. The plane is the run's: start_acquisition hands it to the controller as its focus
+        surface for that one start. The run reads each FOV's Z from it once it holds the stage, into its own copy
+        of the coordinates, and the worker moves there. Nothing moves before the run.
+        """
+        plane = _FocusPlane(points)
+        z_axis = self._microscope.stage.get_config().Z_AXIS
+        for name, fovs in self._scan_coordinates.region_fov_coordinates.items():
+            for fov in fovs:
+                z = plane.interpolate(fov[0], fov[1])
+                if not (z_axis.MIN_POSITION <= z <= z_axis.MAX_POSITION):
+                    self._fail(
+                        F.make_fault(
+                            F.FaultCategory.INVALID_PARAM,
+                            F.INVALID_PARAM_OUT_OF_RANGE,
+                            f"z_plan puts the FOV at ({fov[0]:.3f}, {fov[1]:.3f}) mm of {name} at z = {z:.3f} mm, "
+                            f"outside [{z_axis.MIN_POSITION}, {z_axis.MAX_POSITION}]",
+                            component="z_plan",
+                            detail={"region": name, "z_mm": z},
+                        )
+                    )
+        return plane
 
     def _configure_grid_regions(self, grid, z0: float) -> None:
-        import control._def
-
         sc = self._scan_coordinates
         sc.clear_regions()
-        settings = control._def.get_wellplate_settings(grid.wellplate_format)
         for name in parse_well_names(grid.wells):
-            x, y = well_center_mm(name, settings)
+            x, y = well_center_mm(name, grid.wellplate_format)
             sc.add_flexible_region(
                 region_id=name,
                 center_x=x,
@@ -1505,9 +1668,7 @@ class SquidCoreService:
             )
         sc.sort_coordinates()
 
-    def _reset_z_range_and_focus_map(
-        self, z0: float, nz: int, delta_z_um: float, keep_gen_focus_map: bool = False
-    ) -> None:
+    def _reset_z_range_and_focus_map(self, z0: float, nz: int, delta_z_um: float) -> None:
         """Set z_range from the resolved baseline z0 and clear focus-map state.
 
         Mirrors the GUI's pre-run path (widgets.py toggle_acquisition ~6472-6487): the
@@ -1525,55 +1686,11 @@ class SquidCoreService:
         set_focus_map(None) before starting; the API exposes no focus-map option, so
         we clear focus_map/gen_focus_map/use_manual_focus_map outright to prevent a
         stale focus map from a GUI session from bleeding into an API acquisition.
-
-        keep_gen_focus_map preserves an already-set gen_focus_map flag (set by the
-        z_plan `generate: true` path just before controller configuration); every
-        other caller keeps today's clear-everything behavior.
         """
         self._mpc.set_z_range(z0, z0 + delta_z_um / 1000.0 * (nz - 1))
         self._mpc.set_focus_map(None)
-        if not keep_gen_focus_map:
-            self._mpc.gen_focus_map = False
+        self._mpc.gen_focus_map = False
         self._mpc.use_manual_focus_map = False
-
-    def _apply_z_plan_points(self, points):
-        """Bake plane z into every configured FOV (pre-AF positioning for tilted plates).
-
-        Mirrors the controller's focus_map coordinate-baking loop
-        (multi_point_controller.py:770-780): the worker then physically moves to each
-        FOV's z before autofocus runs, so laser AF starts within capture range.
-        """
-        from control.utils import interpolate_plane
-
-        p1, p2, p3 = (tuple(p) for p in points)
-        sc = self._scan_coordinates
-        for region_id, coords in sc.region_fov_coordinates.items():
-            for i, c in enumerate(coords):
-                x, y = c[0], c[1]
-                z = interpolate_plane(p1, p2, p3, (x, y))
-                coords[i] = (x, y, z)
-            if region_id in sc.region_centers:
-                cx, cy = sc.region_centers[region_id][0], sc.region_centers[region_id][1]
-                sc.region_centers[region_id][2] = interpolate_plane(p1, p2, p3, (cx, cy))
-
-    def _configure_controller(self, yaml_data, z0: float) -> None:
-        self._mpc.set_NX(1)
-        self._mpc.set_NY(1)
-        self._mpc.set_NZ(yaml_data.nz)
-        self._mpc.set_deltaZ(yaml_data.delta_z_um)
-        self._mpc.set_Nt(yaml_data.nt)
-        self._mpc.set_deltat(yaml_data.delta_t_s)
-        self._mpc.do_autofocus = yaml_data.contrast_af
-        self._mpc.do_reflection_af = yaml_data.laser_af
-        self._mpc.use_piezo = yaml_data.use_piezo
-        # Honor the method's z_stacking_config so the worker applies FROM CENTER / FROM
-        # TOP shifts (the API path previously left this at the controller default).
-        self._mpc.z_stacking_config = yaml_data.z_stacking_config
-        self._mpc.set_selected_configurations(yaml_data.channel_names)
-        # Preserve a gen_focus_map flag set by the z_plan `generate: true` path (wired
-        # in start_acquisition just before this call); all other paths clear it.
-        keep_gen_focus_map = bool(yaml_data.z_plan and yaml_data.z_plan["generate"])
-        self._reset_z_range_and_focus_map(z0, yaml_data.nz, yaml_data.delta_z_um, keep_gen_focus_map=keep_gen_focus_map)
 
     def _configure_grid_controller(self, grid, z0: float) -> None:
         import control._def
@@ -1584,10 +1701,23 @@ class SquidCoreService:
         self._mpc.set_deltaZ(1.0)
         self._mpc.set_Nt(1)
         self._mpc.set_deltat(0.0)
-        self._mpc.do_autofocus = False
-        self._mpc.do_reflection_af = False
-        self._mpc.use_piezo = False
-        self._mpc.z_stacking_config = control._def.Z_STACKING_CONFIG  # single plane; reset any stale value
+        # A single plane with no autofocus: reset what a previous run may have left behind
+        self._mpc.set_af_flag(False)
+        self._mpc.set_reflection_af_flag(False)
+        self._mpc.set_laser_af_per_stack(False)
+        self._mpc.set_use_piezo(False)
+        self._mpc.set_piezo_z_range_um(None)
+        self._mpc.set_z_stacking_config(control._def.Z_STACKING_CONFIG)
+        self._mpc.set_z_stack_order(control._def.Z_STACK_ORDER)
+        self._mpc.set_region_laser_af_offsets({})
+        # What a grid request does not name is not kept from the run before either: a grid run saves its images
+        # (with "skip saving" kept it reports them written with none on the disk), and it is a run of wells picked
+        # by name, as the wellplate tab's Select Wells is.
+        self._mpc.set_skip_saving(False)
+        self._mpc.set_widget_type("wellplate")
+        self._mpc.set_xy_mode("Select Wells")
+        self._mpc.set_scan_size(0.0)
+        self._mpc.set_overlap_percent(float(grid.overlap_percent))
         self._mpc.set_selected_configurations(grid.channels)
         self._reset_z_range_and_focus_map(z0, 1, 0.0)  # grid mode: single z plane -> (z0, z0)
 
@@ -1595,9 +1725,9 @@ class SquidCoreService:
         """URS API-ACQ-003: request overrides beat both YAML and grid defaults."""
         if req.autofocus:
             if req.autofocus.reflection is not None:
-                self._mpc.do_reflection_af = req.autofocus.reflection
+                self._mpc.set_reflection_af_flag(req.autofocus.reflection)
             if req.autofocus.contrast is not None:
-                self._mpc.do_autofocus = req.autofocus.contrast
+                self._mpc.set_af_flag(req.autofocus.contrast)
 
     def _write_api_request_json(self, req: AcquisitionRequest, output_dir: str, source: str) -> None:
         """URS ERR-OBS-003/005: persist the originating request alongside the data.
@@ -1631,6 +1761,7 @@ class SquidCoreService:
                 )
             )
         with self._exclusive("acquisition"):
+            self._let_the_ended_run_leave()
             if self._mpc.acquisition_in_progress():
                 self._fail(
                     F.make_fault(
@@ -1640,6 +1771,11 @@ class SquidCoreService:
                         detail={"current_state": self.state.value},
                     )
                 )
+            # The early answer, before the regions, the controller's settings and the experiment are replaced:
+            # refused while anything holds the stage. run_acquisition() takes the stage itself, in one step.
+            holder = self._microscope.stage_motion.holder
+            if holder:
+                self._fail(self._stage_refused(StageMotionRefused(holder), "acquisition"))
             checks, ctx = self._acquisition_checks(req)
             try:
                 for _, fn in checks:
@@ -1655,51 +1791,41 @@ class SquidCoreService:
                 grid = req.grid
                 self._configure_grid_regions(grid, z0)
                 self._configure_grid_controller(grid, z0)
-                # A grid request is a wells-driven centered grid — round-trip it as v2 so the
-                # saved record faithfully carries the wells + pattern.
-                self._mpc.set_xy_mode("Select Wells")
-                self._mpc.set_fov_pattern(
-                    {"type": "centered_grid", "nx": grid.nx, "ny": grid.ny, "overlap_percent": grid.overlap_percent}
-                )
                 channel_count = len(grid.channels)
                 nz, nt = 1, 1
                 source = "grid"
                 yaml_data = None
+                # A grid request is wells with a centred grid in each: its acquisition.yaml says so (schema v2)
+                run_fov_pattern = {
+                    "type": "centered_grid",
+                    "nx": grid.nx,
+                    "ny": grid.ny,
+                    "overlap_percent": grid.overlap_percent,
+                }
+                run_laser_af_offsets = {}
+                run_focus_plane = None
+                run_finds_focus_plane = False
             else:
-                yaml_data, raw = ctx["yaml_data"], ctx["raw"]
-                self._configure_regions(yaml_data, raw, req.overrides.wells, req.overrides.sample_format, z0)
-                # Set xy_mode deterministically so the writer's v2-vs-legacy discriminator is
-                # correct on every entry point (never inherited stale). A wells-driven run
-                # (override or yaml) round-trips as v2 with the real fov_pattern; a legacy
-                # regions[].center_mm run keeps the coordinate-based regions form.
-                effective_wells = req.overrides.wells or yaml_data.wells
-                if effective_wells:
-                    self._mpc.set_xy_mode("Select Wells")
-                    self._mpc.set_fov_pattern(yaml_data.fov_pattern)
-                else:
-                    self._mpc.set_xy_mode("Manual")  # legacy regions -> writer keeps regions form
-                    self._mpc.set_fov_pattern(None)
-                # Resolve per-well laser-AF offsets against the regions just configured and push
-                # them into the controller (consumed-and-cleared by run_acquisition, so no leak
-                # to later runs). Empty dict => every FOV targets the reference plane.
-                self._mpc.set_region_laser_af_offsets(
-                    self._resolve_well_z_offsets(
-                        yaml_data.well_z_offsets_um, list(self._scan_coordinates.region_centers.keys())
-                    )
-                )
-                # z_plan tilted-plate pre-AF positioning: `points` bakes the plane z into
-                # every FOV now (works with any AF mode); `generate` defers to the
-                # controller's 3-corner contrast-AF plane generation (flag survives the
-                # focus-map reset inside _configure_controller via keep_gen_focus_map).
-                if yaml_data.z_plan:
-                    if yaml_data.z_plan["points"]:
-                        self._apply_z_plan_points(yaml_data.z_plan["points"])
-                    else:  # generate: true
-                        self._mpc.set_gen_focus_map_flag(True)
-                self._configure_controller(yaml_data, z0)
+                yaml_data = ctx["yaml_data"]
+                # The tab's controls first, and waited for: loading the file there rebuilds the shared regions from
+                # the controls, so it must have ended before the regions are built from the file here. Not for a
+                # FOV pattern the tab has no controls for: it would answer with a message box, and this start
+                # would wait until someone closed it. The tab then keeps what it showed.
+                if fov_pattern_without_gui_controls(yaml_data) is None:
+                    self._gui_bridge.sync_yaml_to_widgets(yaml_data, ctx["yaml_path"])
+                self._apply_yaml_settings(yaml_data, req.overrides.wells, req.overrides.sample_format, z0)
                 channel_count = len(yaml_data.channel_names)
                 nz, nt = yaml_data.nz, yaml_data.nt
                 source = req.method if req.method is not None else req.yaml_path
+                # The schema v2 fields that are the run's own: the pattern its wells were filled with, each
+                # region's offset of the laser autofocus target, and the z_plan (its plane, or "generate")
+                run_fov_pattern = yaml_data.fov_pattern if (req.overrides.wells or yaml_data.wells) else None
+                run_laser_af_offsets = self._resolve_well_z_offsets(
+                    yaml_data.well_z_offsets_um, list(self._scan_coordinates.region_centers)
+                )
+                z_plan = yaml_data.z_plan or {"points": None, "generate": False}
+                run_focus_plane = self._z_plan_plane(z_plan["points"]) if z_plan["points"] else None
+                run_finds_focus_plane = z_plan["generate"]
 
             self._apply_autofocus_override(req)
             self._mpc.set_base_path(base_path)
@@ -1720,14 +1846,20 @@ class SquidCoreService:
             )
             self._api_yaml_data = yaml_data
             if yaml_data is not None:
-                self._gui_bridge.sync_yaml_to_widgets(yaml_data, ctx.get("yaml_path"))
                 self._gui_bridge.set_acquisition_state(yaml_data, running=True)
             self._state.transition(InstrumentState.ACQUIRING)
+            # Handed over last, as the window does with its offsets: the controller gives each of these to the run
+            # it starts next and forgets it, so a start that failed above has left none behind for a later run.
+            self._mpc.set_fov_pattern(run_fov_pattern)
+            self._mpc.set_region_laser_af_offsets(run_laser_af_offsets)
+            self._mpc.set_focus_plane_for_next_run(run_finds_focus_plane)
+            # The controller keeps a focus surface until it is given another, so the z_plan's plane is taken back
+            # below: run_acquisition() has read every FOV's Z from it before it returns.
+            self._mpc.set_focus_map(run_focus_plane)
             try:
-                self._mpc.run_acquisition()
+                started = self._mpc.run_acquisition()
             except Exception as e:
-                if self.state == InstrumentState.ACQUIRING:
-                    self._state.transition(InstrumentState.INITIALIZED)
+                self._close_unstarted_job(job.job_id)
                 fault = self._record_fault(
                     F.make_fault(
                         F.FaultCategory.ACQUISITION,
@@ -1739,6 +1871,12 @@ class SquidCoreService:
                 )
                 self.jobs.complete(job.job_id, JobOutcome.FAILURE, JobResult(end_reason="error"), fault=fault)
                 raise F.FaultError(fault)
+            finally:
+                self._mpc.set_focus_map(None)
+            if not started:
+                # Refused, or not valid for the controller: the job is accepted and ends as FAILURE with the
+                # fault that says why, as a start that failed the controller's validation always has here.
+                self._close_unstarted_job(job.job_id)
             return {
                 "job_id": job.job_id,
                 "kind": "acquisition",
@@ -1748,6 +1886,27 @@ class SquidCoreService:
                 "output_dir": output_dir,
                 "accepted_at": job.accepted_at,
             }
+
+    def _let_the_ended_run_leave(self) -> None:
+        """Wait for the thread of a run that has reported its end.
+
+        A run gives the stage back and reports its end (its job reads COMPLETED, the state INITIALIZED) a moment
+        before its thread has told the GUI and closed the run's own log. A client that starts the next run in that
+        moment is not answered "Acquisition already in progress": the start waits for the thread, which must be gone
+        before the next run opens its log. A run that has not reported its end holds the stage: it is not waited
+        for, and the start is refused as before.
+        """
+        thread = self._mpc.thread
+        if thread is not None and self._microscope.stage_motion.holder is None:
+            thread.join(timeout=RUN_THREAD_LEAVE_TIMEOUT_S)
+
+    def _close_unstarted_job(self, job_id: str) -> None:
+        """After a start that went nowhere. The controller reports the end of such a start itself
+        (_on_acq_finished: the job closed as failed, the state and the GUI put back), but not while another
+        acquisition holds the stage (that one reports its own end) and not when the start raised before it prepared
+        anything. Then nothing has closed the job, and it is closed here in the same way."""
+        if self.jobs.get(job_id).state != JobState.COMPLETED:
+            self._on_acq_finished()
 
     def get_job(self, job_id: str) -> dict:
         job = self.jobs.get(job_id)

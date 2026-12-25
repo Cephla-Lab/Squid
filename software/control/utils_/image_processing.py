@@ -110,42 +110,6 @@ def find_centroid_enhanced(image, last_centroid):
     return isCentroidFound, centroid
 
 
-def find_centroid_enhanced_Rect(image, last_centroid):
-    # find contour takes image with 8 bit int and only one channel
-    # find contour looks for white object on a black back ground
-    # This looks for all contours in the thresholded image and then finds the centroid that maximizes a tracking metric
-    # Tracking metric : current centroid area/(1 + dist_to_prev_centroid**2)
-    contours = cv2.findContours(image, cv2.RETR_TREE, cv2.CHAIN_APPROX_SIMPLE)[-2]
-    centroid = False
-    isCentroidFound = False
-    rect = False
-    if len(contours) > 0:
-        all_centroid = []
-        dist = []
-        for cnt in contours:
-            M = cv2.moments(cnt)
-            if M["m00"] != 0:
-                cx = int(M["m10"] / M["m00"])
-                cy = int(M["m01"] / M["m00"])
-                centroid = np.array([cx, cy])
-                isCentroidFound = True
-                all_centroid.append(centroid)
-                dist.append([cv2.contourArea(cnt) / (1 + (centroid - last_centroid) ** 2)])
-
-    if isCentroidFound:
-        ind = dist.index(max(dist))
-        centroid = all_centroid[ind]
-        cnt = contours[ind]
-        xmin, ymin, width, height = cv2.boundingRect(cnt)
-        xmin = max(0, xmin)
-        ymin = max(0, ymin)
-        width = min(width, imW - int(cx))
-        height = min(height, imH - int(cy))
-        rect = (xmin, ymin, width, height)
-
-    return isCentroidFound, centroid, rect
-
-
 def find_centroid_basic(image):
     # find contour takes image with 8 bit int and only one channel
     # find contour looks for white object on a black back ground
@@ -225,12 +189,6 @@ def get_image_height_width(image):
     ImShape = image.shape
     ImH, ImW = ImShape[0], ImShape[1]
     return ImH, ImW
-
-
-def get_image_top_center_width(image):
-    ImShape = image.shape
-    ImH, ImWs = ImShape[0], ImShape[1]
-    return np.array([ImW * 0.5, 0.25 * ImH]), ImW
 
 
 def YTracking_Objective_Function(image, color):
