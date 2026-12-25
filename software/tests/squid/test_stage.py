@@ -403,13 +403,14 @@ def test_pi_focus_retracts_z_before_xy_homing(monkeypatch):
     monkeypatch.setattr(control._def, "HOMING_ENABLED_Z", False, raising=False)
     monkeypatch.setattr(control._def, "HOMING_ENABLED_X", False, raising=False)  # isolate the Z retract
     monkeypatch.setattr(control._def, "HOMING_ENABLED_Y", False, raising=False)
-    monkeypatch.setattr(control._def, "OBJECTIVE_RETRACTED_POS_MM", 0.0, raising=False)
+    # inside the travel limits: the stage is given them at a restart (skip_init) too, and stops a move at them
+    monkeypatch.setattr(control._def, "OBJECTIVE_RETRACTED_POS_MM", 0.1, raising=False)
 
     scope = control.microscope.Microscope.build_from_global_config(simulated=True, skip_init=True)
     scope.stage.home(x=False, y=False, z=True, theta=False)  # skip_init left it unreferenced; reference it
     scope.stage.move_z_to(2.0)
     scope.home_xyz()
-    assert abs(scope.stage.get_pos().z_mm - 0.0) < 1e-6  # retracted to the objective-clear end
+    assert abs(scope.stage.get_pos().z_mm - 0.1) < 1e-6  # retracted to the objective-clear end
     scope.close()
 
 
@@ -422,13 +423,13 @@ def test_pi_focus_homing_references_and_retracts_z(monkeypatch):
     monkeypatch.setattr(control._def, "HOMING_ENABLED_Z", False, raising=False)
     monkeypatch.setattr(control._def, "HOMING_ENABLED_X", False, raising=False)
     monkeypatch.setattr(control._def, "HOMING_ENABLED_Y", False, raising=False)
-    monkeypatch.setattr(control._def, "OBJECTIVE_RETRACTED_POS_MM", 0.0, raising=False)
+    monkeypatch.setattr(control._def, "OBJECTIVE_RETRACTED_POS_MM", 0.1, raising=False)  # inside the travel limits
 
     scope = control.microscope.Microscope.build_from_global_config(simulated=True, skip_init=True)
     assert scope.stage.is_referenced() is False  # skip_init -> not referenced
     scope.home_xyz()  # must reference Z and retract it before XY, even starting unreferenced
     assert scope.stage.is_referenced() is True
-    assert abs(scope.stage.get_pos().z_mm - 0.0) < 1e-6
+    assert abs(scope.stage.get_pos().z_mm - 0.1) < 1e-6
     scope.close()
 
 
