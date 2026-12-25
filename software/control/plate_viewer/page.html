@@ -1,0 +1,922 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Plate viewer</title>
+<style>
+:root { --bg:#10161a; --panel:#182024; --line:#2c383e; --text:#e6ecee; --muted:#a7b4ba; --accent:#6fb3ff;
+  --raised:#1f272b; --amber:#e3b35c; --amber-bg:#2c2414; --green:#7cc79a; --green-bg:#18291f; }
+* { box-sizing: border-box; }
+html, body { height: 100%; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 13.5px/1.45 system-ui, "Segoe UI", sans-serif;
+  padding: 12px 16px 16px; display: flex; flex-direction: column; gap: 12px; overflow: hidden; }
+button { font: 600 12.5px system-ui, "Segoe UI", sans-serif; cursor: pointer; color: var(--text);
+  background: var(--raised); border: 1px solid var(--line); border-radius: 4px; }
+button:hover { border-color: #46565e; }
+button:focus-visible, canvas:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+h1, h2 { margin: 0; }
+h2 { font-size: 14px; }
+.muted { color: var(--muted); }
+.small { font-size: 12.5px; }
+.tiny { font-size: 12px; }
+input[type=range] { accent-color: var(--accent); width: 100%; min-width: 100px; }
+
+header { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 18px; }
+header h1 { font-size: 17px; font-weight: 650; }
+.pill { display: inline-flex; align-items: center; gap: 6px; padding: 3px 9px; border-radius: 999px; font-weight: 600;
+  background: var(--raised); color: var(--muted); }
+.pill i { width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
+.pill.acquiring { background: var(--amber-bg); color: var(--amber); }
+.pill.ended { background: var(--green-bg); color: var(--green); }
+#bar { flex: 1 1 120px; height: 6px; min-width: 120px; background: var(--raised); border-radius: 3px; overflow: hidden; }
+#bar span { display: block; height: 100%; width: 0; background: var(--accent); }
+#follow { min-height: 34px; padding: 6px 12px; }
+#follow[aria-pressed=true] { background: var(--accent); border-color: var(--accent); color: #0b1a2a; }
+
+main { flex: 1 1 0; min-height: 0; display: flex; gap: 12px; align-items: stretch; }
+aside { flex: 0 0 calc(33.333vw - 16px); min-width: 320px; background: var(--panel); border: 1px solid var(--line);
+  border-radius: 6px; padding: 12px; display: flex; flex-direction: column; gap: 16px; overflow-y: auto; }
+aside section { display: flex; flex-direction: column; gap: 8px; }
+.row { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+#plate { display: block; width: 100%; cursor: pointer; border-radius: 3px; }
+#plate:focus-visible { outline: 1px solid #46565e; outline-offset: 3px; }
+.legend { display: flex; flex-wrap: wrap; gap: 4px 12px; }
+.legend span { display: inline-flex; align-items: center; gap: 5px; }
+.legend i { width: 12px; height: 12px; border-radius: 3px; border: 2px solid; }
+
+#fovSection { flex-direction: row; align-items: flex-start; gap: 14px; }
+#fovTiles { flex: 0 0 auto; display: grid; gap: 4px; }
+#fovTiles button { position: relative; aspect-ratio: 1 / 1; padding: 0; border-radius: 3px; border: 2px solid #6b7d85;
+  background: transparent; overflow: hidden; }
+#fovTiles button.imaged { border-color: #3d4b52; }
+#fovTiles button.now { border-color: var(--amber); background: var(--amber-bg); }
+#fovTiles button.sel { outline: 2px solid var(--accent); outline-offset: 1px; }
+#fovTiles canvas { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; image-rendering: auto; }
+#fovTiles b { position: absolute; left: 3px; top: 3px; min-width: 18px; padding: 0 4px; border-radius: 3px;
+  background: var(--bg); font-size: 11.5px; font-weight: 600; }
+#fovText { min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+
+.ch { display: flex; flex-direction: column; gap: 4px; }
+.ch .top { display: flex; align-items: center; gap: 8px; }
+.ch label { display: inline-flex; align-items: center; gap: 8px; min-height: 26px; flex: 1 1 0; min-width: 0; }
+.ch label span.name { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ch input[type=checkbox] { width: 16px; height: 16px; flex: none; }
+.ch .dot { width: 10px; height: 10px; border-radius: 50%; flex: none; }
+.ch input[type=number] { width: 62px; padding: 2px 4px; background: var(--bg); color: var(--text);
+  border: 1px solid var(--line); border-radius: 3px; font: inherit; font-size: 12.5px; text-align: right; }
+.ch button { min-height: 26px; padding: 2px 9px; }
+.ch canvas { display: block; width: 100%; height: 34px; background: var(--bg); border-radius: 3px; cursor: ew-resize;
+  touch-action: none; }
+.ch.off canvas { opacity: 0.35; }
+
+#imagePanel { flex: 1 1 480px; min-width: 0; background: var(--panel); border: 1px solid var(--line); border-radius: 6px;
+  display: flex; flex-direction: column; }
+#titleBar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 10px 12px; }
+#titleBar h2 { font-size: 16px; }
+#badge { padding: 2px 8px; border-radius: 4px; font-weight: 600; font-size: 12.5px; background: var(--raised);
+  color: var(--muted); }
+#badge.now { background: var(--amber-bg); color: var(--amber); }
+#badge.imaged { background: var(--green-bg); color: var(--green); }
+#titleBar .grow { flex: 1 1 0; }
+#titleBar button { min-height: 30px; padding: 4px 10px; }
+#titleBar button.sq { width: 34px; padding: 4px 0; }
+#readout { font-variant-numeric: tabular-nums; white-space: nowrap; }
+#stage { flex: 1 1 0; min-height: 160px; position: relative; background: #000; overflow: hidden; }
+#gl { position: absolute; inset: 0; width: 100%; height: 100%; display: block; cursor: grab; touch-action: none; }
+#gl.drag { cursor: grabbing; }
+#empty { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; padding: 24px;
+  text-align: center; color: var(--muted); pointer-events: none; }
+#sliders { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; font-size: 12.5px; }
+#sliders .srow { display: flex; align-items: center; gap: 10px; min-height: 28px; }
+#sliders[hidden], #sliders .srow[hidden] { display: none; }
+#sliders .srow > label { flex: 0 0 34px; font-weight: 700; }
+#sliders .srow > input { flex: 1 1 0; min-width: 60px; }
+#sliders .srow > .note { flex: 0 1 170px; min-width: 0; overflow: hidden; text-overflow: ellipsis; text-align: right; color: var(--muted); white-space: nowrap; }
+#sliders .srow > .side { flex: 0 0 32px; height: 26px; }
+#sliders .srow > .rate { flex: 0 0 64px; height: 26px; }
+select { font: inherit; font-size: 12.5px; color: var(--text); background: var(--raised); border: 1px solid var(--line);
+  border-radius: 4px; padding: 0 4px; cursor: pointer; }
+select:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+#play { padding: 0; display: inline-flex; align-items: center; justify-content: center; }
+#play svg { width: 12px; height: 12px; fill: currentColor; }
+#play[aria-pressed=true] { background: var(--accent); border-color: var(--accent); color: #0b1a2a; }
+#play:disabled { opacity: 0.4; cursor: default; }
+#message { position: fixed; inset: 0; display: none; align-items: center; justify-content: center; padding: 40px;
+  background: var(--bg); color: var(--muted); text-align: center; font-size: 15px; z-index: 5; white-space: pre-line; }
+kbd { font: 12px ui-monospace, Consolas, monospace; background: var(--raised); border: 1px solid var(--line);
+  border-radius: 3px; padding: 0 4px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Plate viewer</h1>
+  <span class="muted" id="runName"></span>
+  <span class="pill" id="state"><i aria-hidden="true"></i><span id="stateText">Connecting</span></span>
+  <span class="muted" id="where"></span>
+  <span id="bar" aria-hidden="true"><span></span></span>
+  <button id="follow" aria-pressed="false" title="Show each new image as it is saved (key: f)">Follow the run</button>
+</header>
+
+<main>
+  <aside>
+    <section aria-label="Wells">
+      <div class="row"><h2>Wells</h2><span class="muted small" id="plateNote"></span></div>
+      <canvas id="plate" tabindex="0" role="application" aria-label="Plate map. Click a well, or use the arrow keys."></canvas>
+      <div class="legend muted tiny">
+        <span><i style="border-color:#3d4b52;background:#0b1114"></i>imaged</span>
+        <span><i style="border-color:#e3b35c;background:#2c2414"></i>imaging now</span>
+        <span><i style="border-color:#6b7d85"></i>planned</span>
+        <span><i style="border-color:#232d32"></i>not in run</span>
+      </div>
+    </section>
+
+    <section id="fovSection" aria-label="FOVs of the selected well">
+      <div id="fovTiles"></div>
+      <div id="fovText">
+        <h2 id="wellName"></h2>
+        <span class="muted small" id="fovNote"></span>
+        <span class="muted tiny">The well's FOVs, laid out as on the plate. Click one to open it.</span>
+      </div>
+    </section>
+
+    <section aria-label="Channels">
+      <div class="row"><h2>Channels</h2><span class="muted small" id="soloNote"></span></div>
+      <div id="channels" style="display:flex;flex-direction:column;gap:10px"></div>
+      <p class="muted tiny" style="margin:0">Camera counts; the height is on a log scale. Drag the lines, or type a value.
+        Keys: <kbd>[</kbd> <kbd>]</kbd> z, <kbd>,</kbd> <kbd>.</kbd> FOV, <kbd>;</kbd> <kbd>'</kbd> time,
+        <kbd>1</kbd>–<kbd>9</kbd> one channel in grey, <kbd>0</kbd> all, <kbd>f</kbd> follow, <kbd>p</kbd> play.</p>
+    </section>
+  </aside>
+
+  <section id="imagePanel" aria-label="Image">
+    <div id="titleBar">
+      <h2 id="title">&nbsp;</h2>
+      <span id="badge"></span>
+      <span class="muted small" id="frameNote"></span>
+      <span class="muted small" id="readout"></span>
+      <span class="grow"></span>
+      <button id="fit" title="Fit the image to the window (double click)">Fit</button>
+      <button id="zoomOut" class="sq" aria-label="Zoom out">−</button>
+      <button id="zoomIn" class="sq" aria-label="Zoom in">+</button>
+    </div>
+    <div id="stage">
+      <canvas id="gl" role="img" aria-label="Image of the selected FOV"></canvas>
+      <div id="empty"></div>
+    </div>
+    <div id="sliders">
+      <div class="srow" id="zRow"><label for="zSlider">z</label><span class="side"></span>
+        <input id="zSlider" type="range" min="1" max="1" value="1"><span class="note" id="zText"></span><span class="rate"></span></div>
+      <div class="srow" id="tRow"><label for="tSlider">Time</label><button id="play" class="side" aria-pressed="false"></button>
+        <input id="tSlider" type="range" min="1" max="1" value="1"><span class="note" id="tText"></span>
+        <select id="rate" class="rate" title="Time points per second while playing" aria-label="Time points per second while playing">
+          <option value="1">1 /s</option><option value="2">2 /s</option><option value="5" selected>5 /s</option>
+          <option value="10">10 /s</option><option value="20">20 /s</option></select></div>
+    </div>
+  </section>
+</main>
+<div id="message"></div>
+
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const POLL_MS = 500, CACHE_BYTES = 450e6, THUMB_MIN_GAP_MS = 1000, STEPS = [8, 4, 2, 1];
+
+const S = {
+  runId: null, plan: null, rev: 0, prog: null, counts: null,
+  sel: { t: 0, well: 0, fov: 0, z: 0 }, follow: false, zPinned: false, solo: -1, playing: false,
+  ch: [],                                   // {on, lo, hi, set, color:[r,g,b], top, hist, bin, cv, loIn, hiIn, box, row}
+  view: { scale: 1, cx: 0, cy: 0, fit: true },
+  frame: null,                              // {height, width, dtype}
+  shown: [],                                // the planes on screen: [{c, e}] (e = a cache entry)
+  shownSel: null,
+  stopped: false,                           // the viewer no longer answers: nothing more can be loaded
+};
+const visitOf = (t, flat) => t * S.plan.nFovs + flat;
+const flatOf = (well, fov) => S.plan.flatStart[well] + fov;
+const ppv = () => S.plan.channels.length * S.plan.nz;
+
+// ---------------------------------------------------------------- server
+async function getJson(path) {
+  const r = await fetch(path, { cache: 'no-store' });
+  return r.json();
+}
+async function getFramed(path, signal) {
+  const r = await fetch(path, { cache: 'no-store', signal });
+  if (r.status === 404) return null;
+  if (!r.ok) throw new Error(path + ': ' + r.status);
+  const buf = await r.arrayBuffer(), n = new DataView(buf).getUint32(0, true);
+  const head = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, 4, n)));
+  return { head, data: new Uint16Array(buf, 4 + n) };
+}
+function message(text) {
+  $('message').style.display = text ? 'flex' : 'none';
+  $('message').textContent = text || '';
+}
+
+// ---------------------------------------------------------------- start
+async function start() {
+  let plan;
+  try { plan = await getJson('/api/plan'); }
+  catch (e) { message('The plate viewer is not running.\nStart a run in Squid, or start the viewer again.'); return setTimeout(start, 2000); }
+  if (!plan.ready) {
+    message((plan.message || 'Waiting for a run.') + (plan.folder ? '\n' + plan.folder : ''));
+    S.runId = plan.run_id;
+    return setTimeout(start, 1000);
+  }
+  message('');
+  S.runId = plan.run_id; S.server = plan.server;
+  plan.nFovs = 0; plan.flatStart = []; plan.flat = [];
+  plan.wells.forEach((w, wi) => { plan.flatStart.push(plan.nFovs); w.fovs.forEach((_, fi) => plan.flat.push([wi, fi])); plan.nFovs += w.fovs.length; });
+  plan.wellAt = new Map(plan.wells.map((w, i) => [w.row + ',' + w.col, i]));
+  S.plan = plan;
+  S.counts = new Int32Array(plan.nt * plan.nFovs);
+  S.sel = { t: 0, well: 0, fov: 0, z: Math.floor(plan.nz / 2) };
+  document.title = plan.name + ' · Plate viewer';
+  $('runName').textContent = plan.name;
+  buildChannels();
+  $('zSlider').max = plan.nz; $('tSlider').max = plan.nt;
+  $('zSlider').disabled = plan.nz < 2; $('tSlider').disabled = plan.nt < 2;
+  $('play').disabled = plan.nt < 2; setPlaying(false);
+  $('zRow').hidden = plan.nz < 2; $('tRow').hidden = plan.nt < 2;   // a slider with one position is left out
+  $('sliders').hidden = plan.nz < 2 && plan.nt < 2;
+  layoutPlate();
+  buildTiles();
+  renderAll();
+  poll();
+}
+
+let pollTimer = 0, firstPoll = true;
+async function poll() {
+  clearTimeout(pollTimer);
+  let p;
+  try { p = await getJson('/api/progress?since=' + S.rev); }
+  catch (e) {                                   // the viewer has stopped; asked again, as one started again reloads the page
+    S.stopped = true; setState('', 'Viewer stopped'); settle();
+    pollTimer = setTimeout(poll, 2000); return;
+  }
+  if (p.server !== S.server || p.run_id !== S.runId || !p.ready) { location.reload(); return; }   // another run, or the viewer was started again
+  S.stopped = false;
+  for (const [v, n] of p.changes) S.counts[v] = n;
+  S.rev = p.rev;
+  const wasEnded = S.prog && S.prog.state === 'ended';
+  S.prog = p;
+  if (p.frame && !S.frame) { S.frame = p.frame; S.view.fit = true; fitView(); }
+  if (firstPoll) {
+    firstPoll = false;
+    S.follow = p.state !== 'ended';
+    if (p.state === 'ended') selectFirstImaged();
+  }
+  if (p.state === 'ended' && !wasEnded) S.follow = false;
+  if (S.follow && p.newest) {
+    const n = p.newest;
+    S.sel = { t: n.t, well: n.well, fov: n.fov, z: S.zPinned ? S.sel.z : n.z };
+  }
+  renderAll();
+  pollTimer = setTimeout(poll, POLL_MS);
+}
+function selectFirstImaged() {
+  for (let v = 0; v < S.counts.length; v++) if (S.counts[v]) {
+    const [well, fov] = S.plan.flat[v % S.plan.nFovs];
+    S.sel = { t: Math.floor(v / S.plan.nFovs), well, fov, z: Math.floor(S.plan.nz / 2) };
+    return;
+  }
+}
+
+// ---------------------------------------------------------------- header and texts
+function setState(cls, text) { $('state').className = 'pill ' + cls; $('stateText').textContent = text; }
+const nf = n => n.toLocaleString('en-US');
+function renderHeader() {
+  const p = S.prog, plan = S.plan;
+  if (!p) return;
+  const quiet = p.seconds_since_new_plane;
+  if (S.stopped) setState('', 'Viewer stopped');
+  else if (p.state === 'ended') setState('ended', 'Ended');
+  else if (!p.live) setState('', 'Running: shown when it ends');
+  else if (p.state === 'waiting') setState('', 'Waiting for the first image');
+  else if (quiet != null && quiet > 10) setState('', 'No new image for ' + Math.round(quiet) + ' s');
+  else setState('acquiring', 'Acquiring');
+  let where = '';
+  if (p.newest && p.state !== 'ended') {
+    const n = p.newest, w = plan.wells[n.well];
+    where = `Time point ${n.t + 1} of ${plan.nt} · well ${w.name} · FOV ${n.fov + 1} of ${w.fovs.length} · `;
+  }
+  $('where').textContent = where + `${nf(p.planes_found)} of ${nf(p.planes_planned)} planes`;
+  $('bar').firstElementChild.style.width = (100 * p.planes_found / Math.max(1, p.planes_planned)).toFixed(1) + '%';
+  const f = $('follow');
+  f.hidden = p.state === 'ended';
+  f.setAttribute('aria-pressed', S.follow ? 'true' : 'false');
+  f.textContent = S.follow ? 'Following the run' : 'Follow the run';
+}
+function visitState(t, well, fov) {            // 'now' | 'imaged' | 'part' | 'planned'
+  const n = S.counts[visitOf(t, flatOf(well, fov))], p = S.prog;
+  if (p && p.state !== 'ended' && p.newest && p.newest.t === t && p.newest.well === well && p.newest.fov === fov) return 'now';
+  return n >= ppv() ? 'imaged' : n ? 'part' : 'planned';
+}
+function wellSummary(t, well) {
+  const w = S.plan.wells[well]; let done = 0, any = 0, now = false;
+  for (let f = 0; f < w.fovs.length; f++) {
+    const n = S.counts[visitOf(t, flatOf(well, f))];
+    if (n >= ppv()) done++;
+    if (n) any++;
+    if (visitState(t, well, f) === 'now') now = true;
+  }
+  return { done, any, now, total: w.fovs.length };
+}
+function renderTexts() {
+  const plan = S.plan, s = S.sel, w = plan.wells[s.well], st = visitState(s.t, s.well, s.fov);
+  $('title').textContent = `${w.name} · FOV ${s.fov + 1} of ${w.fovs.length}`;
+  const b = $('badge'), n = S.counts[visitOf(s.t, flatOf(s.well, s.fov))];
+  b.className = st === 'now' ? 'now' : st === 'imaged' ? 'imaged' : '';
+  // 'now' is the FOV being imaged; its newest plane is one z of it, and another z may be on screen
+  b.textContent = st === 'now' ? (S.prog.newest.z === s.z ? 'Newest image' : 'Imaging now')
+    : st === 'imaged' ? 'Imaged' : st === 'part' ? `${n} of ${ppv()} planes` : 'Planned';
+  $('frameNote').textContent = S.frame ? `${S.frame.width} × ${S.frame.height} px` + (plan.pixel_size_um ? ` · ${+plan.pixel_size_um.toFixed(3)} µm per px` : '') : '';
+  $('zSlider').value = s.z + 1; $('tSlider').value = s.t + 1;
+  $('zText').textContent = `${s.z + 1}/${plan.nz}` + (plan.nz > 1 && plan.dz_um ? ` · ${+plan.dz_um.toFixed(2)} µm steps` : '');
+  let found = 0; for (let f = 0; f < plan.nFovs; f++) found += S.counts[visitOf(s.t, f)];
+  const cur = S.prog && S.prog.state !== 'ended' && S.prog.current_t === s.t;
+  const tNote = found >= plan.nFovs * ppv() ? 'done' : cur ? 'in progress' : found ? 'partly imaged' : 'not started';
+  $('tText').textContent = `${s.t + 1}/${plan.nt} · ${tNote}`;
+  let wellsDone = 0;
+  plan.wells.forEach((_, i) => { const q = wellSummary(s.t, i); if (q.done === q.total) wellsDone++; });
+  const atT = plan.nt > 1 ? ` at time point ${s.t + 1}` : '';  // both counts are for the time point shown
+  $('plateNote').textContent = `${wellsDone} of ${plan.wells.length} wells imaged${atT}`;
+  const q = wellSummary(s.t, s.well);
+  $('wellName').textContent = w.name;
+  $('fovNote').textContent = `${q.done} of ${q.total} FOVs imaged${atT}`;
+  $('soloNote').textContent = S.solo >= 0 ? `${plan.channels[S.solo].name} alone, in grey (0: all)` : '';
+}
+
+// ---------------------------------------------------------------- channels and contrast
+const hexRgb = h => [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16) / 255);
+function buildChannels() {
+  const box = $('channels'); box.textContent = '';
+  S.ch = S.plan.channels.map((c, i) => {
+    const row = document.createElement('div'); row.className = 'ch';
+    row.innerHTML = `<div class="top"><label><input type="checkbox" checked><span class="dot"></span><span class="name"></span></label>
+      <input type="number" min="0" step="1" aria-label="Minimum"><span class="muted small">to</span>
+      <input type="number" min="0" step="1" aria-label="Maximum"><button title="Set the range from this image">Auto</button></div>
+      <canvas height="34"></canvas>`;
+    const [cb, loIn, hiIn] = row.querySelectorAll('input'), cv = row.querySelector('canvas');
+    row.querySelector('.name').textContent = c.name; row.querySelector('.name').title = c.name;
+    row.querySelector('.dot').style.background = c.color; cb.style.accentColor = c.color;
+    const ch = { on: true, lo: 0, hi: 65535, set: false, color: hexRgb(c.color), css: c.color, top: 4095, hist: null, bin: 16, cv, loIn, hiIn, row };
+    cb.onchange = () => { ch.on = cb.checked; row.classList.toggle('off', !ch.on); if (S.solo >= 0) S.solo = -1; selectionChanged(); contrastChanged(); };
+    const typed = () => { setWindow(ch, +loIn.value, +hiIn.value); };
+    loIn.onchange = hiIn.onchange = typed;
+    row.querySelector('button').onclick = () => { if (ch.hist) { autoWindow(ch); contrastChanged(); } };
+    histPointer(ch);
+    box.appendChild(row);
+    return ch;
+  });
+}
+function percentile(hist, bin, q) {
+  let total = 0; for (const n of hist) total += n;
+  let acc = 0; const want = total * q;
+  for (let i = 0; i < hist.length; i++) { acc += hist[i]; if (acc >= want) return i * bin; }
+  return (hist.length - 1) * bin;
+}
+function fitTop(ch) {                           // the right end of the histogram's axis
+  const most = ch.bin === 1 ? 255 : 65535;
+  const need = Math.max(ch.hi, ch.hist ? percentile(ch.hist, ch.bin, 0.9999) * 1.15 : 0);
+  let top = ch.bin === 1 ? 255 : 1023;
+  while (top < need && top < most) top = top * 2 + 1;
+  ch.top = Math.max(ch.top > most ? most : ch.top, Math.min(top, most));
+}
+function autoRange(ch) {
+  const most = ch.bin === 1 ? 255 : 65535;
+  const lo = Math.min(most - 1, percentile(ch.hist, ch.bin, 0.01));
+  return [lo, Math.min(most, Math.max(percentile(ch.hist, ch.bin, 0.9999) + ch.bin, lo + ch.bin))];
+}
+function autoWindow(ch) {                       // the Auto button: this image's range, kept from then on
+  [ch.lo, ch.hi] = autoRange(ch); ch.top = 0; ch.set = true; ch.mine = true; fitTop(ch);
+}
+function autoFollow(ch) {                       // until the person sets a range: the first image's, widened by brighter ones
+  if (ch.mine) { fitTop(ch); return false; }
+  const [lo, hi] = autoRange(ch), was = ch.lo + ',' + ch.hi;
+  if (!ch.set) { ch.lo = lo; ch.hi = hi; ch.top = 0; ch.set = true; }
+  else { ch.lo = Math.min(ch.lo, lo); ch.hi = Math.max(ch.hi, hi); }
+  fitTop(ch);
+  return was !== ch.lo + ',' + ch.hi;
+}
+function setWindow(ch, lo, hi) {
+  const most = ch.bin === 1 ? 255 : 65535;
+  lo = Math.max(0, Math.min(most - 1, Math.round(lo || 0))); hi = Math.max(lo + 1, Math.min(most, Math.round(hi || 0)));
+  ch.lo = lo; ch.hi = hi; ch.set = true; ch.mine = true; fitTop(ch); contrastChanged();
+}
+function drawHist(ch) {
+  const cv = ch.cv, dpr = devicePixelRatio || 1, W = Math.max(50, Math.round(cv.clientWidth * dpr)), H = Math.round(34 * dpr);
+  if (cv.width !== W || cv.height !== H) { cv.width = W; cv.height = H; }
+  const g = cv.getContext('2d'); g.clearRect(0, 0, W, H);
+  ch.loIn.value = ch.lo; ch.hiIn.value = ch.hi;
+  if (ch.hist) {
+    const N = Math.max(1, Math.min(256, Math.round((ch.top + 1) / ch.bin))), bars = new Float64Array(N), per = (ch.top + 1) / N; let most = 0;
+    for (let i = 0; i < ch.hist.length; i++) { const n = ch.hist[i]; if (!n) continue; const j = Math.floor(i * ch.bin / per); if (j < N) bars[j] += n; }
+    for (let j = 0; j < N; j++) { bars[j] = Math.log1p(bars[j]); if (bars[j] > most) most = bars[j]; }
+    const shape = () => { g.beginPath(); g.moveTo(0, H);
+      for (let j = 0; j < N; j++) { const y = H - (most ? bars[j] / most : 0) * (H - 2); g.lineTo(j * W / N, y); g.lineTo((j + 1) * W / N, y); }
+      g.lineTo(W, H); g.closePath(); };
+    g.fillStyle = '#56646b'; shape(); g.fill();
+    const x0 = ch.lo / (ch.top + 1) * W, x1 = ch.hi / (ch.top + 1) * W;
+    g.save(); g.beginPath(); g.rect(x0, 0, Math.max(1, x1 - x0), H); g.clip(); g.fillStyle = ch.css; shape(); g.fill(); g.restore();
+  }
+  g.fillStyle = '#e6ecee';
+  for (const v of [ch.lo, ch.hi]) g.fillRect(Math.min(W - 2 * dpr, Math.max(0, v / (ch.top + 1) * W - dpr)), 0, 2 * dpr, H);
+}
+function histPointer(ch) {
+  const cv = ch.cv; let which = null;
+  const value = e => { const r = cv.getBoundingClientRect(); return Math.max(0, Math.min(1, (e.clientX - r.left) / r.width)) * (ch.top + 1); };
+  cv.onpointerdown = e => { const v = value(e); which = Math.abs(v - ch.lo) <= Math.abs(v - ch.hi) ? 'lo' : 'hi'; cv.setPointerCapture(e.pointerId); cv.onpointermove(e); };
+  cv.onpointermove = e => { if (!which) return; const v = value(e);
+    if (which === 'lo') setWindow(ch, Math.min(v, ch.hi - 1), ch.hi); else setWindow(ch, ch.lo, Math.max(v, ch.lo + 1)); };
+  cv.onpointerup = cv.onpointercancel = () => { which = null; };
+}
+let contrastTimer = 0;
+function contrastChanged() {
+  S.ch.forEach(drawHist); draw(); picturesChanged();
+}
+function picturesChanged() {                    // the small pictures follow the contrast, a moment later
+  clearTimeout(contrastTimer);
+  contrastTimer = setTimeout(() => { wellPics.clear(); lastPics.clear(); drawPlate(); drawTiles(); }, 120);
+}
+
+// ---------------------------------------------------------------- planes: fetch and keep
+const cache = new Map();                        // key -> {key, status, data, w, h, step, fullW, fullH, hist, bin, tex, bytes, seenCount, ctl}
+let cacheBytes = 0;
+const keyOf = (s, c, step) => `${s.t}|${s.well}|${s.fov}|${c}|${s.z}|${step}`;
+function touch(e) { cache.delete(e.key); cache.set(e.key, e); }
+function evict() {
+  // Never a plane the selection waits for: it could not come on screen without it. (Its planes alone may be over
+  // the limit: they are kept all the same.)
+  const s = S.sel, step = wantedStep(), wanted = new Set(visibleChannels().map(c => keyOf(s, c, step)));
+  const drop = keep => {
+    for (const e of cache.values()) {
+      if (cacheBytes <= CACHE_BYTES) return;
+      if (e.status === 'loading' || wanted.has(e.key) || keep(e)) continue;
+      if (e.tex) gl.deleteTexture(e.tex);
+      cacheBytes -= e.bytes || 0; cache.delete(e.key);
+    }
+  };
+  drop(e => S.shown.some(x => x.e === e));
+  if (cacheBytes <= CACHE_BYTES || !S.shown.some(x => !wanted.has(x.e.key))) return;
+  // What is on screen and what the selection waits for do not fit together (large frames at full resolution, many
+  // channels): what is on screen goes.
+  S.shown = []; S.shownSel = null; $('empty').textContent = 'Loading the image.'; draw();
+  drop(() => false);
+}
+function wantedStep() {
+  const perDevicePx = 1 / S.view.scale;         // image pixels per device pixel
+  for (const st of STEPS) if (st <= perDevicePx) return st;
+  return 1;
+}
+function visibleChannels() { return S.solo >= 0 ? [S.solo] : S.ch.map((c, i) => c.on ? i : -1).filter(i => i >= 0); }
+function requestPlanes() {
+  if (!S.plan || !S.frame) return;
+  const step = wantedStep(), channels = visibleChannels(), sels = [{ ...S.sel }];
+  // While the time points play, the planes of the coming ones are asked for too: they are here when their turn comes.
+  // Only as many as fit beside what is on screen and the selection (2 bytes a pixel at most).
+  const each = channels.length * Math.ceil(S.frame.width / step) * Math.ceil(S.frame.height / step) * 2;
+  const ahead = Math.min(PLAY_AHEAD, Math.floor(CACHE_BYTES / Math.max(1, each)) - 2);
+  if (S.playing) for (let i = 0, t = S.sel.t; i < ahead; i++) { t = nextImagedTime(t); if (sels.some(x => x.t === t)) break; sels.push({ ...S.sel, t }); }
+  const wanted = new Set(sels.flatMap(s => channels.map(c => keyOf(s, c, step))));
+  for (const e of cache.values()) if (e.status === 'loading' && !wanted.has(e.key)) { e.ctl.abort(); cache.delete(e.key); }
+  for (const s of sels) for (const c of channels) {
+    const key = keyOf(s, c, step), count = S.counts[visitOf(s.t, flatOf(s.well, s.fov))]; let e = cache.get(key);
+    if (e && e.status === 'none' && e.seenCount !== count) { cache.delete(key); e = null; }   // new planes arrived: ask again
+    if (e) { touch(e); continue; }
+    if (!count) { cache.set(key, { key, status: 'none', seenCount: 0 }); continue; }
+    e = { key, status: 'loading', ctl: new AbortController(), seenCount: count };
+    cache.set(key, e);
+    getFramed(`/api/plane?run=${S.runId}&well=${s.well}&fov=${s.fov}&t=${s.t}&c=${c}&z=${s.z}&step=${step}`, e.ctl.signal).then(r => {
+      if (cache.get(key) !== e) return;
+      if (!r) e.status = 'none';
+      else Object.assign(e, { status: 'ok', data: r.data, w: r.head.width, h: r.head.height, step, fullW: r.head.full_width, fullH: r.head.full_height,
+        hist: r.head.hist, bin: r.head.hist_bin, bytes: r.data.byteLength });
+      cacheBytes += e.bytes || 0; evict(); settle();
+    }).catch(err => { if (cache.get(key) === e) cache.delete(key); if (err.name !== 'AbortError') { console.warn(err); settle(); } });
+  }
+  settle();
+}
+function settle() {                             // put the selection on screen once every plane it needs has answered
+  if (!S.plan) return;
+  const s = S.sel, step = wantedStep(), list = [];
+  let unloadable = false;
+  for (const c of visibleChannels()) {
+    const e = cache.get(keyOf(s, c, step));
+    if (!e || e.status === 'loading') {         // not here yet: keep what is shown, unless another level of it is
+      const other = STEPS.map(st => cache.get(keyOf(s, c, st))).find(x => x && x.status === 'ok');
+      if (other) { list.push({ c, e: other }); continue; }
+      if (S.stopped) { unloadable = true; continue; }   // it will not come: do not keep another FOV's image on screen
+      if (S.shownSel && sameSel(S.shownSel, s)) continue;
+      return;
+    }
+    if (e.status === 'ok') list.push({ c, e });
+  }
+  const fresh = !(S.shownSel && sameSel(S.shownSel, s));
+  S.shown = list; S.shownSel = { ...s };
+  if (S.playing && fresh) armPlay(Math.max(0, playDue - performance.now()));   // the next time point when this one has had its time
+  let widened = false;
+  for (const { c, e } of list) {
+    const ch = S.ch[c]; ch.hist = e.hist; ch.bin = e.bin;
+    if (autoFollow(ch)) widened = true;
+  }
+  S.ch.forEach(drawHist);
+  if (widened) picturesChanged();
+  const st = visitState(s.t, s.well, s.fov);
+  $('empty').textContent = list.length ? '' : unloadable ? 'The plate viewer has stopped, so this image cannot be loaded.'
+    : !S.frame ? 'Waiting for the first image.' : st === 'planned' ? 'Not imaged yet at this time point.'
+    : visibleChannels().length ? 'This plane is not imaged yet.' : 'No channel is ticked.';
+  draw();
+}
+const sameSel = (a, b) => a.t === b.t && a.well === b.well && a.fov === b.fov && a.z === b.z;
+
+// ---------------------------------------------------------------- WebGL
+const canvas = $('gl');
+const gl = canvas.getContext('webgl2', { antialias: false, alpha: false });
+let prog = null, U = {};
+function initGl() {
+  if (!gl) { $('empty').textContent = 'This page needs WebGL 2 (Edge or Chrome).'; return; }
+  const sh = (type, src) => { const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s)); return s; };
+  prog = gl.createProgram();
+  gl.attachShader(prog, sh(gl.VERTEX_SHADER, `#version 300 es
+    in vec2 aPos; uniform vec2 uScale, uOffset; out vec2 vUv;
+    void main() { vUv = aPos; gl_Position = vec4(aPos * uScale + uOffset, 0.0, 1.0); }`));
+  gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, `#version 300 es
+    precision highp float; precision highp int; precision highp usampler2D;
+    uniform usampler2D uTex; uniform vec2 uWin; uniform vec3 uColor; uniform bool uSmooth;
+    in vec2 vUv; out vec4 o;
+    float px(ivec2 p, ivec2 size) { return float(texelFetch(uTex, clamp(p, ivec2(0), size - 1), 0).r); }
+    void main() {
+      ivec2 size = textureSize(uTex, 0); vec2 p = vUv * vec2(size) - 0.5; float v;
+      if (uSmooth) { ivec2 i = ivec2(floor(p)); vec2 f = fract(p);
+        v = mix(mix(px(i, size), px(i + ivec2(1, 0), size), f.x), mix(px(i + ivec2(0, 1), size), px(i + ivec2(1, 1), size), f.x), f.y);
+      } else v = px(ivec2(floor(p + 0.5)), size);
+      float s = clamp((v - uWin.x) / max(uWin.y - uWin.x, 1.0), 0.0, 1.0);
+      o = vec4(uColor * s, 1.0);
+    }`));
+  gl.linkProgram(prog);
+  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog));
+  for (const n of ['uScale', 'uOffset', 'uTex', 'uWin', 'uColor', 'uSmooth']) U[n] = gl.getUniformLocation(prog, n);
+  const buf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([0, 0, 1, 0, 0, 1, 1, 1]), gl.STATIC_DRAW);
+  const loc = gl.getAttribLocation(prog, 'aPos'); gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+  gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+}
+function texOf(e) {
+  if (e.tex) return e.tex;
+  e.tex = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, e.tex);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.R16UI, e.w, e.h, 0, gl.RED_INTEGER, gl.UNSIGNED_SHORT, e.data);
+  for (const p of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) gl.texParameteri(gl.TEXTURE_2D, p, gl.NEAREST);
+  for (const p of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T]) gl.texParameteri(gl.TEXTURE_2D, p, gl.CLAMP_TO_EDGE);
+  return e.tex;
+}
+let drawQueued = false;
+function draw() { if (!drawQueued) { drawQueued = true; requestAnimationFrame(() => { drawQueued = false; drawNow(); }); } }
+function drawNow() {
+  if (!gl || !prog) return;
+  const W = canvas.width, H = canvas.height, v = S.view;
+  gl.viewport(0, 0, W, H); gl.clearColor(0, 0, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT);
+  if (!S.frame || !S.shown.length) return;
+  gl.useProgram(prog); gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE);
+  const fw = S.frame.width, fh = S.frame.height;
+  gl.uniform2f(U.uScale, 2 * fw * v.scale / W, -2 * fh * v.scale / H);
+  gl.uniform2f(U.uOffset, -2 * v.cx * v.scale / W, 2 * v.cy * v.scale / H);
+  gl.activeTexture(gl.TEXTURE0); gl.uniform1i(U.uTex, 0);
+  for (const { c, e } of S.shown) {
+    const ch = S.ch[c], col = S.solo >= 0 ? [1, 1, 1] : ch.color;
+    gl.bindTexture(gl.TEXTURE_2D, texOf(e));
+    gl.uniform2f(U.uWin, ch.lo, ch.hi); gl.uniform3f(U.uColor, col[0], col[1], col[2]);
+    gl.uniform1i(U.uSmooth, v.scale * e.step < 1 || e.step > 1 ? 1 : 0);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  }
+}
+canvas.addEventListener('webglcontextlost', e => { e.preventDefault(); });
+canvas.addEventListener('webglcontextrestored', () => { for (const e of cache.values()) e.tex = null; initGl(); draw(); });
+
+// ---------------------------------------------------------------- zoom and pan
+function fitScale() { return S.frame ? Math.min(canvas.width / S.frame.width, canvas.height / S.frame.height) : 1; }
+function fitView() {
+  if (!S.frame) return;
+  S.view = { scale: fitScale(), cx: S.frame.width / 2, cy: S.frame.height / 2, fit: true };
+  viewChanged();
+}
+function clampView() {
+  const v = S.view, f = S.frame; if (!f) return;
+  v.scale = Math.max(fitScale() * 0.5, Math.min(40 * (devicePixelRatio || 1), v.scale));
+  v.cx = Math.max(0, Math.min(f.width, v.cx)); v.cy = Math.max(0, Math.min(f.height, v.cy));
+}
+let levelTimer = 0;
+function viewChanged() { clampView(); draw(); clearTimeout(levelTimer); levelTimer = setTimeout(requestPlanes, 150); }
+function zoomAt(factor, px, py) {               // px, py: device pixels in the canvas
+  const v = S.view, ix = v.cx + (px - canvas.width / 2) / v.scale, iy = v.cy + (py - canvas.height / 2) / v.scale;
+  v.scale *= factor; v.fit = false; clampView();
+  v.cx = ix - (px - canvas.width / 2) / v.scale; v.cy = iy - (py - canvas.height / 2) / v.scale;
+  viewChanged();
+}
+function resizeCanvas() {
+  const dpr = devicePixelRatio || 1, r = $('stage').getBoundingClientRect();
+  const W = Math.max(1, Math.round(r.width * dpr)), H = Math.max(1, Math.round(r.height * dpr));
+  if (canvas.width === W && canvas.height === H) return;
+  canvas.width = W; canvas.height = H;
+  if (S.view.fit) fitView(); else viewChanged();
+}
+const devXY = e => { const r = canvas.getBoundingClientRect(), d = devicePixelRatio || 1; return [(e.clientX - r.left) * d, (e.clientY - r.top) * d]; };
+canvas.addEventListener('wheel', e => { e.preventDefault(); const [x, y] = devXY(e); zoomAt(Math.exp(-e.deltaY * (e.ctrlKey ? 0.01 : 0.0015)), x, y); }, { passive: false });
+let dragFrom = null;
+canvas.onpointerdown = e => { dragFrom = [...devXY(e), S.view.cx, S.view.cy]; canvas.setPointerCapture(e.pointerId); canvas.classList.add('drag'); };
+canvas.onpointermove = e => {
+  const [x, y] = devXY(e), v = S.view;
+  if (dragFrom) { v.cx = dragFrom[2] - (x - dragFrom[0]) / v.scale; v.cy = dragFrom[3] - (y - dragFrom[1]) / v.scale; v.fit = false; viewChanged(); return; }
+  readout(v.cx + (x - canvas.width / 2) / v.scale, v.cy + (y - canvas.height / 2) / v.scale);
+};
+canvas.onpointerup = canvas.onpointercancel = () => { dragFrom = null; canvas.classList.remove('drag'); };
+canvas.onpointerleave = () => { $('readout').textContent = ''; };
+canvas.ondblclick = fitView;
+$('fit').onclick = fitView;
+$('zoomIn').onclick = () => zoomAt(1.5, canvas.width / 2, canvas.height / 2);
+$('zoomOut').onclick = () => zoomAt(1 / 1.5, canvas.width / 2, canvas.height / 2);
+function readout(ix, iy) {
+  const f = S.frame;
+  if (!f || ix < 0 || iy < 0 || ix >= f.width || iy >= f.height || !S.shown.length) { $('readout').textContent = ''; return; }
+  const parts = S.shown.map(({ c, e }) => {
+    const x = Math.min(e.w - 1, Math.floor(ix / e.step)), y = Math.min(e.h - 1, Math.floor(iy / e.step));
+    return `${shortName(S.plan.channels[c].name)}: ${e.data[y * e.w + x]}`;
+  });
+  $('readout').textContent = `x ${Math.floor(ix)}, y ${Math.floor(iy)} · ` + parts.join(' · ');
+}
+const shortName = n => { const m = n.match(/(\d{3})\s*nm/); return m ? m[1] : n.length > 10 ? n.slice(0, 10) : n; };
+
+// ---------------------------------------------------------------- thumbnails
+const thumbs = new Map();                       // `${t}|${well}` -> {sig, at, loading, head, data}
+const wellPics = new Map();                     // `${t}|${well}` -> canvas of the well's FOVs in the current contrast
+let thumbQueue = [], thumbBusy = 0;
+let thumbPx = 0;                                // the pixels of one FOV's small picture, known from the first answer
+function wellSig(t, well) { let s = 0; const w = S.plan.wells[well]; for (let f = 0; f < w.fovs.length; f++) s += S.counts[visitOf(t, flatOf(well, f))]; return s; }
+function wantThumbs(t, well, first) {
+  const key = t + '|' + well, sig = wellSig(t, well); let e = thumbs.get(key);
+  if (!sig || (e && (e.sig === sig || e.loading))) return;
+  if (!e) { e = { sig: -1, at: 0 }; thumbs.set(key, e); }
+  if (e.queued) return;
+  e.queued = true; first ? thumbQueue.unshift([t, well]) : thumbQueue.push([t, well]);
+  pumpThumbs();
+}
+function pumpThumbs() {
+  while (thumbBusy < 3 && thumbQueue.length) {
+    const [t, well] = nextThumb(), key = t + '|' + well, e = thumbs.get(key);
+    if (!e) continue;
+    const wait = e.at + THUMB_MIN_GAP_MS - performance.now();
+    if (wait > 0) { setTimeout(() => { thumbQueue.push([t, well]); pumpThumbs(); }, wait); continue; }
+    e.queued = false; e.loading = true; thumbBusy++;
+    const sig = wellSig(t, well);
+    getFramed(`/api/thumbs?run=${S.runId}&well=${well}&t=${t}`).then(r => {
+      if (r) { e.head = r.head; e.data = r.data; e.sig = sig; wellPics.delete(key); thumbPx = thumbPx || r.head.height * r.head.width; }
+    }).catch(err => console.warn(err)).finally(() => {
+      e.loading = false; e.at = performance.now(); thumbBusy--;
+      if (t === S.sel.t) { drawPlate(); if (well === S.sel.well) drawTiles(); }
+      if (wellSig(t, well) !== e.sig) wantThumbs(t, well);
+      pumpThumbs();
+    });
+  }
+}
+const THUMB_BYTES = 200e6;
+function nextThumb() {                          // of the queued ones: the time point on screen first, then the ones after it in turn
+  const t = S.sel.t, nt = S.plan.nt; let best = 0, least = Infinity;
+  for (let i = 0; i < thumbQueue.length && least; i++) {
+    const d = (thumbQueue[i][0] - t + nt) % nt;
+    if (d < least) { least = d; best = i; }
+  }
+  return thumbQueue.splice(best, 1)[0];
+}
+function keptTimes(t) {                         // the time point on screen and the ones after it, going round: as many as fit in THUMB_BYTES
+  const { nt, nFovs, channels } = S.plan, each = nFovs * channels.length * thumbPx * 2;   // bytes of one time point's small pictures
+  const n = each ? Math.max(1, Math.min(nt, Math.floor(THUMB_BYTES / each))) : 1;
+  return Array.from({ length: n }, (_, i) => (t + i) % nt);
+}
+function requestThumbs() {
+  // The plate's pictures of the later time points are loaded too, behind the ones on screen: playing the time points
+  // then finds them here, where asking for them at each step cannot keep up with it.
+  const t = S.sel.t, times = keptTimes(t), keep = new Set(times);
+  for (const [qt, well] of thumbQueue) if (!keep.has(qt)) { const e = thumbs.get(qt + '|' + well); if (e) e.queued = false; }
+  thumbQueue = thumbQueue.filter(([qt]) => keep.has(qt));
+  for (const [k, e] of thumbs) if (!keep.has(+k.split('|')[0]) && !e.loading) { thumbs.delete(k); wellPics.delete(k); }
+  wantThumbs(t, S.sel.well, true);
+  for (const u of times) S.plan.wells.forEach((_, i) => wantThumbs(u, i));
+}
+function fovPicture(e, fov) {                   // one FOV's thumbnail in the current contrast, as ImageData
+  const { height: h, width: w, channels: nc } = e.head, img = new ImageData(w, h), out = img.data, n = w * h;
+  const list = visibleChannels();
+  for (let i = 0; i < n; i++) { out[4 * i + 3] = 255; }
+  for (const c of list) {
+    if (e.head.z[fov][c] < 0) continue;
+    const ch = S.ch[c], col = S.solo >= 0 ? [1, 1, 1] : ch.color, base = (fov * nc + c) * n, k = 255 / Math.max(1, ch.hi - ch.lo);
+    for (let i = 0; i < n; i++) {
+      const s = (e.data[base + i] - ch.lo) * k; if (s <= 0) continue; const q = s > 255 ? 255 : s;
+      out[4 * i] += q * col[0]; out[4 * i + 1] += q * col[1]; out[4 * i + 2] += q * col[2];
+    }
+  }
+  return img;
+}
+function wellPicture(t, well) {                 // a canvas with the well's FOVs in their grid places, or null
+  const key = t + '|' + well, e = thumbs.get(key);
+  if (!e || !e.data) return null;
+  let pic = wellPics.get(key);
+  if (pic) return pic;
+  const w = S.plan.wells[well], { height: h, width: tw } = e.head;
+  // A FOV's place is as large as its thumbnail, or smaller when the well has many grid lines (FOVs at scattered
+  // positions each make their own): the picture is at most WELL_PIC_MOST px a side, not gigabytes.
+  const cw = Math.max(1, Math.min(tw, Math.floor(WELL_PIC_MOST / w.grid[0]))), chh = Math.max(1, Math.min(h, Math.floor(WELL_PIC_MOST / w.grid[1])));
+  pic = document.createElement('canvas'); pic.width = cw * w.grid[0]; pic.height = chh * w.grid[1];
+  const g = pic.getContext('2d'), one = document.createElement('canvas'); one.width = tw; one.height = h;
+  w.fovs.forEach(([gx, gy], f) => {
+    if (!e.head.z[f].some(z => z >= 0)) return;
+    one.getContext('2d').putImageData(fovPicture(e, f), 0, 0); g.drawImage(one, gx * cw, gy * chh, cw, chh);
+  });
+  wellPics.set(key, pic); lastPics.set(well, pic);
+  return pic;
+}
+const lastPics = new Map();                     // well -> its newest picture, shown while another time point's is on its way
+const WELL_PIC_MOST = 1024;                     // px: the longest side of a well's picture on the plate map
+
+// ---------------------------------------------------------------- plate map
+const P = { cell: 20, gap: 2, left: 18, top: 16 };
+function layoutPlate() {
+  const cv = $('plate'), plan = S.plan, wide = cv.parentElement.clientWidth;
+  P.gap = plan.plate.cols > 24 ? 1 : plan.plate.cols > 12 ? 2 : 3;
+  P.cell = Math.max(5, Math.min(46, Math.floor((wide - P.left - 2) / plan.plate.cols)));
+  const dpr = devicePixelRatio || 1, W = P.left + P.cell * plan.plate.cols + 2, H = P.top + P.cell * plan.plate.rows + 2;
+  cv.style.height = H + 'px'; cv.style.width = W + 'px'; cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr);
+}
+const rowName = i => { let s = ''; i += 1; while (i) { const r = (i - 1) % 26; s = String.fromCharCode(65 + r) + s; i = Math.floor((i - 1) / 26); } return s; };
+function drawPlate() {
+  const cv = $('plate'), plan = S.plan; if (!plan) return;
+  const g = cv.getContext('2d'), dpr = devicePixelRatio || 1, t = S.sel.t;
+  g.setTransform(dpr, 0, 0, dpr, 0, 0); g.clearRect(0, 0, cv.width, cv.height);
+  g.font = '11.5px system-ui, "Segoe UI", sans-serif'; g.fillStyle = '#a7b4ba'; g.textBaseline = 'middle';
+  const every = P.cell >= 14 ? 1 : P.cell >= 8 ? 2 : 4;
+  g.textAlign = 'center';
+  for (let c = 0; c < plan.plate.cols; c++) if ((c + 1) % every === 0 || c === 0) g.fillText(c + 1, P.left + c * P.cell + P.cell / 2, P.top / 2);
+  for (let r = 0; r < plan.plate.rows; r++) if ((r + 1) % every === 0 || r === 0) g.fillText(rowName(r), P.left / 2 - 1, P.top + r * P.cell + P.cell / 2);
+  const size = P.cell - P.gap, line = size >= 12 ? 2 : 1;
+  for (let r = 0; r < plan.plate.rows; r++) for (let c = 0; c < plan.plate.cols; c++) {
+    const x = P.left + c * P.cell + P.gap / 2, y = P.top + r * P.cell + P.gap / 2, wi = plan.wellAt.get(r + ',' + c);
+    let stroke = '#232d32', fill = null;
+    if (wi !== undefined) {
+      const q = wellSummary(t, wi);
+      stroke = q.now ? '#e3b35c' : q.any ? '#3d4b52' : '#6b7d85';
+      fill = q.now ? '#2c2414' : q.any ? '#0b1114' : null;
+      if (fill) { g.fillStyle = fill; g.fillRect(x, y, size, size); }
+      const pic = q.any ? (wellPicture(t, wi) || lastPics.get(wi)) : null;
+      if (pic) { g.imageSmoothingEnabled = true; g.imageSmoothingQuality = 'high'; g.drawImage(pic, x + line, y + line, size - 2 * line, size - 2 * line); }
+    }
+    g.lineWidth = line; g.strokeStyle = stroke; g.strokeRect(x + line / 2, y + line / 2, size - line, size - line);
+    if (wi === S.sel.well) { g.lineWidth = 2; g.strokeStyle = '#6fb3ff'; g.strokeRect(x - 1.5, y - 1.5, size + 3, size + 3); }
+  }
+}
+function plateCell(e) {
+  const r = $('plate').getBoundingClientRect(), col = Math.floor((e.clientX - r.left - P.left) / P.cell), row = Math.floor((e.clientY - r.top - P.top) / P.cell);
+  return [row, col];
+}
+$('plate').onclick = e => { const [row, col] = plateCell(e), wi = S.plan && S.plan.wellAt.get(row + ',' + col); if (wi !== undefined) pick({ well: wi, fov: bestFov(wi) }); };
+$('plate').onpointermove = e => {
+  if (!S.plan) return; const [row, col] = plateCell(e), wi = S.plan.wellAt.get(row + ',' + col);
+  if (row < 0 || col < 0 || row >= S.plan.plate.rows || col >= S.plan.plate.cols) { $('plate').title = ''; return; }
+  if (wi === undefined) { $('plate').title = `${rowName(row)}${col + 1}: not in this run`; return; }
+  const q = wellSummary(S.sel.t, wi);
+  $('plate').title = `${S.plan.wells[wi].name}: ${q.now ? 'imaging now, ' : ''}${q.done} of ${q.total} FOVs imaged`;
+};
+$('plate').onkeydown = e => {
+  const d = { ArrowLeft: [0, -1], ArrowRight: [0, 1], ArrowUp: [-1, 0], ArrowDown: [1, 0] }[e.key]; if (!d || !S.plan) return;
+  e.preventDefault(); const w = S.plan.wells[S.sel.well]; let r = w.row + d[0], c = w.col + d[1];
+  while (r >= 0 && c >= 0 && r < S.plan.plate.rows && c < S.plan.plate.cols) {
+    const wi = S.plan.wellAt.get(r + ',' + c); if (wi !== undefined) { pick({ well: wi, fov: bestFov(wi) }); return; }
+    r += d[0]; c += d[1];
+  }
+};
+function bestFov(well) {                        // the newest FOV being imaged in that well, else its first imaged one, else the first
+  const p = S.prog, t = S.sel.t, w = S.plan.wells[well];
+  if (p && p.newest && p.newest.well === well && p.newest.t === t) return p.newest.fov;
+  for (let f = 0; f < w.fovs.length; f++) if (S.counts[visitOf(t, flatOf(well, f))]) return f;
+  return 0;
+}
+
+// ---------------------------------------------------------------- FOV tiles
+function buildTiles() {
+  const box = $('fovTiles'), w = S.plan.wells[S.sel.well];
+  box.textContent = ''; box.dataset.well = S.sel.well;
+  const side = Math.min(220, Math.max(140, w.grid[0] * 52));
+  box.style.width = side + 'px'; box.style.gridTemplateColumns = `repeat(${w.grid[0]}, minmax(0, 1fr))`;
+  w.fovs.forEach(([gx, gy], f) => {
+    const b = document.createElement('button'); b.style.gridColumn = gx + 1; b.style.gridRow = gy + 1;
+    b.innerHTML = '<canvas></canvas><b></b>'; b.lastChild.textContent = f + 1;
+    b.onclick = () => pick({ fov: f });
+    box.appendChild(b);
+  });
+}
+function drawTiles() {
+  const box = $('fovTiles'), s = S.sel, w = S.plan.wells[s.well];
+  if (+box.dataset.well !== s.well) buildTiles();
+  const e = thumbs.get(s.t + '|' + s.well);
+  [...box.children].forEach((b, f) => {
+    const st = visitState(s.t, s.well, f);
+    b.className = (st === 'now' ? 'now' : st === 'planned' ? '' : 'imaged') + (f === s.fov ? ' sel' : '');
+    const words = st === 'now' ? 'newest image' : st === 'imaged' ? 'imaged' : st === 'part' ? 'partly imaged' : 'planned';
+    b.title = `FOV ${f + 1}, ${words}`; b.setAttribute('aria-label', b.title);
+    const cv = b.firstChild, g = cv.getContext('2d');
+    if (e && e.data && e.head.z[f].some(z => z >= 0)) {
+      if (cv.width !== e.head.width || cv.height !== e.head.height) { cv.width = e.head.width; cv.height = e.head.height; }
+      g.putImageData(fovPicture(e, f), 0, 0); cv.style.display = '';
+    } else cv.style.display = 'none';
+  });
+}
+
+// ---------------------------------------------------------------- selection
+function pick(change, keepFollow) {             // the person picked something: stop following unless told otherwise
+  if (!S.plan) return;
+  Object.assign(S.sel, change);
+  if (!keepFollow) S.follow = false;
+  selectionChanged();
+}
+function selectionChanged() { renderAll(); }
+function renderAll() {
+  if (!S.plan) return;
+  renderHeader(); renderTexts(); requestThumbs(); drawPlate(); drawTiles(); requestPlanes();
+}
+$('zSlider').oninput = e => { S.zPinned = true; pick({ z: +e.target.value - 1 }, true); };
+$('tSlider').oninput = e => { setPlaying(false); pick({ t: +e.target.value - 1 }); };
+
+const PLAY_AHEAD = 2;                           // while playing, the planes of this many coming time points are loaded too
+const ICON_PLAY = '<svg viewBox="0 0 12 12" aria-hidden="true"><path d="M2 1l9 5-9 5z"/></svg>';
+const ICON_PAUSE = '<svg viewBox="0 0 12 12" aria-hidden="true"><path d="M2 1h3v10H2zM7 1h3v10H7z"/></svg>';
+let playTimer = 0, playDue = 0;                 // playDue: when the time point on screen has had its time
+const playMs = () => 1000 / (+$('rate').value || 5);
+function armPlay(ms) { clearTimeout(playTimer); playTimer = setTimeout(playStep, ms); }
+function setPlaying(on) {
+  const was = S.playing;
+  S.playing = !!on && !!S.plan && S.plan.nt > 1;
+  clearTimeout(playTimer);
+  const b = $('play'), text = S.playing ? 'Pause' : 'Play the time points (key: p)';
+  b.setAttribute('aria-pressed', S.playing ? 'true' : 'false'); b.innerHTML = S.playing ? ICON_PAUSE : ICON_PLAY;
+  b.title = text; b.setAttribute('aria-label', text);
+  if (S.playing) { S.follow = false; playDue = performance.now() + playMs(); renderHeader(); requestPlanes(); armPlay(playMs()); }
+  else if (was) requestPlanes();                // the loads of the coming time points are dropped
+}
+function nextImagedTime(t) {                    // the next time point with an image of this FOV, going round
+  const flat = flatOf(S.sel.well, S.sel.fov);
+  for (let i = 1; i <= S.plan.nt; i++) { const u = (t + i) % S.plan.nt; if (S.counts[visitOf(u, flat)]) return u; }
+  return t;
+}
+function playStep() {
+  // Runs when the time point on screen has had its time, and when a later one's image has come on screen (settle()).
+  // A time point is left only once its image is shown: playing is as fast as chosen, or as fast as the images load.
+  if (!S.playing) return;
+  const onScreen = () => S.shownSel && sameSel(S.shownSel, S.sel), now = performance.now();
+  if (onScreen() && now >= playDue) {
+    playDue = now + playMs();
+    const next = nextImagedTime(S.sel.t);
+    if (next !== S.sel.t) { S.sel.t = next; renderAll(); }
+  }
+  armPlay(onScreen() ? Math.max(0, playDue - performance.now()) : 100);   // a late image is looked for again shortly
+}
+$('rate').onchange = e => {
+  if (S.playing) { playDue = performance.now() + playMs(); armPlay(playMs()); }
+  e.target.blur();                              // the keys (p, the brackets) work again at once
+};
+$('play').onclick = () => setPlaying(!S.playing);
+$('follow').onclick = () => {
+  S.follow = !S.follow; S.zPinned = false;
+  if (S.follow) setPlaying(false);
+  if (S.follow && S.prog && S.prog.newest) { const n = S.prog.newest; S.sel = { t: n.t, well: n.well, fov: n.fov, z: n.z }; }
+  selectionChanged();
+};
+function stepFov(d) {
+  const flat = flatOf(S.sel.well, S.sel.fov) + d; if (flat < 0 || flat >= S.plan.nFovs) return;
+  const [well, fov] = S.plan.flat[flat]; pick({ well, fov });
+}
+document.addEventListener('keydown', e => {
+  if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey || !S.plan) return;
+  if (e.target.closest && e.target.closest('input:not([type=checkbox]):not([type=range]), textarea, select')) return;
+  const k = e.key, s = S.sel, plan = S.plan;
+  if (k === '[' || k === ']') { const z = s.z + (k === ']' ? 1 : -1); if (z >= 0 && z < plan.nz) { S.zPinned = true; pick({ z }, true); } }
+  else if (k === ',' || k === '.') stepFov(k === '.' ? 1 : -1);
+  else if (k === ';' || k === "'") { const t = s.t + (k === "'" ? 1 : -1); if (t >= 0 && t < plan.nt) { setPlaying(false); pick({ t }); } }
+  else if (k === 'p') $('play').click();
+  else if (k === '0') { S.solo = -1; selectionChanged(); contrastChanged(); }
+  else if (/^[1-9]$/.test(k) && S.ch[k - 1]) { S.solo = k - 1; selectionChanged(); contrastChanged(); }
+  else if (k === 'f') $('follow').click();
+  else if (k === '+' || k === '=') $('zoomIn').click();
+  else if (k === '-') $('zoomOut').click();
+  else return;
+  e.preventDefault();
+});
+
+// The image's place changes size without the window doing so: a slider row that is left out, a title that wraps.
+const resized = new ResizeObserver(() => { resizeCanvas(); if (S.plan) { layoutPlate(); drawPlate(); S.ch.forEach(drawHist); } });
+resized.observe(document.body); resized.observe($('stage'));
+try { initGl(); } catch (err) { $('empty').textContent = 'The image cannot be drawn: ' + err.message; }
+resizeCanvas();
+start();
+</script>
+</body>
+</html>

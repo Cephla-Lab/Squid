@@ -431,6 +431,21 @@ def test_cleanup_stops_the_versalase_tab_before_shutting_the_lasers_down(qtbot, 
     assert order == ["tab stopped", "lasers shut down"]
 
 
+def test_cleanup_ends_the_plate_viewer(qtbot, confirm_exit_yes):
+    """The viewer's process is told to end when Squid closes or restarts, and a failure to do so is only logged."""
+    scope = control.microscope.Microscope.build_from_global_config(True)
+    gui = control.gui_hcs.HighContentScreeningGui(microscope=scope, is_simulation=True)
+    qtbot.add_widget(gui)
+    launcher = unittest.mock.MagicMock()
+    launcher.close.side_effect = RuntimeError("the viewer is in a bad way")
+    gui._plate_viewer_launcher = launcher
+    gui.closeEvent = lambda event: event.accept()  # keep teardown from re-running cleanup
+
+    gui._cleanup_common(for_restart=True)
+
+    launcher.close.assert_called_once_with()
+
+
 def test_create_simulated_hcs_with_dragonfly(qtbot, monkeypatch, confirm_exit_yes):
     """Regression: with a Dragonfly as the spinning disk unit, GUI construction wired the
     X-Light-only iris signals onto DragonflyConfocalWidget and raised AttributeError."""
@@ -1248,7 +1263,7 @@ def test_gallery_is_wired_to_the_history_viewer_and_launcher(qtbot, confirm_exit
     gallery = win.acquisitionGalleryWidget
     assert gallery._store is win.historyStore
     assert win.imageDisplayTabs.tabText(win.imageDisplayTabs.indexOf(gallery)) == "Gallery"
-    assert win.imageDisplayTabs.isTabVisible(win.imageDisplayTabs.indexOf(gallery))  # there is a viewer to start
+    assert win.imageDisplayTabs.isTabVisible(win.imageDisplayTabs.indexOf(gallery))
     assert win._acquisition_saving_root() == win.multipointController.base_path
 
     gallery.reload()
@@ -1361,9 +1376,9 @@ def test_gallery_is_wired_to_the_history_viewer_and_launcher(qtbot, confirm_exit
     assert len(loaded) == 1
 
 
-def test_gallery_tab_is_shown_only_with_a_viewer(qtbot, confirm_exit_yes, monkeypatch):
-    """Without the NDViewer tab or an ndviewer_light to start, the Gallery tab is hidden and the first-launch import
-    is not offered; both come once the Preferences make a viewer available, and the tab goes again with it.
+def test_gallery_tab_is_shown_without_ndviewer(qtbot, confirm_exit_yes, monkeypatch):
+    """Without the NDViewer tab and with no ndviewer_light to start, the Gallery tab is still shown and the
+    first-launch import is offered: the history, a run's settings and the plate viewer need neither.
 
     "Enable NDViewer" is on here, without the submodule the tab needs: the empty folder of one that was never
     fetched imports without error, so the tab used to be made and failed when used. Now it is not made."""
@@ -1371,17 +1386,12 @@ def test_gallery_tab_is_shown_only_with_a_viewer(qtbot, confirm_exit_yes, monkey
     from control.ndviewer_launcher import LauncherResolution
 
     none = LauncherResolution(None, "none", "ndviewer_light is not installed")
-    found = LauncherResolution(["ndviewer-light"], "preference", "the location set in Preferences")
-    resolutions = [none]
-    monkeypatch.setattr(control.gui_hcs, "resolve_ndviewer_light", lambda preference="": resolutions[-1])
+    monkeypatch.setattr(control.gui_hcs, "resolve_ndviewer_light", lambda preference="": none)
     monkeypatch.setattr(control._def, "ENABLE_NDVIEWER", True)
     monkeypatch.setattr(control.widgets.NDViewerTab, "viewer_importable", staticmethod(lambda: False))
-    offers, withdrawn = [], []
+    offers = []
     monkeypatch.setattr(
         control.widgets_gallery.AcquisitionGalleryWidget, "offer_initial_import", lambda self: offers.append(self)
-    )
-    monkeypatch.setattr(
-        control.widgets_gallery.AcquisitionGalleryWidget, "withdraw_initial_import", lambda self: withdrawn.append(self)
     )
 
     win = _gui(qtbot)
@@ -1389,38 +1399,19 @@ def test_gallery_tab_is_shown_only_with_a_viewer(qtbot, confirm_exit_yes, monkey
     index = tabs.indexOf(gallery)
 
     assert win.ndviewerTab is None and tabs.tabText(index) == "Gallery"
-    assert not tabs.isTabVisible(index)
-    qtbot.wait(100)  # the offer is made from a zero-delay timer
-    assert offers == []
-    assert win.multipointController.history_recorder is win.historyRecorder  # runs are recorded all the same
-
-    # A viewer set in Preferences: the tab comes up without a restart, and the import is offered now.
-    resolutions.append(found)
-    win._refresh_viewers()
     assert tabs.isTabVisible(index)
-    qtbot.waitUntil(lambda: offers == [gallery], timeout=2000)
+    qtbot.waitUntil(lambda: offers == [gallery], timeout=2000)  # made from a zero-delay timer
+    assert win.multipointController.history_recorder is win.historyRecorder
 
-    # Applying the Preferences again changes nothing.
-    win._refresh_viewers()
+    # Applying the Preferences looks for ndviewer_light again; the tab stays and the offer is not repeated.
+    win._refresh_ndviewer_launcher()
     qtbot.wait(100)
     assert tabs.isTabVisible(index) and offers == [gallery]
-
-    # The viewer goes away while Squid runs. Showing the tab only looks for it again: the tab stays ...
-    resolutions.append(none)
-    tabs.setCurrentIndex(index)
-    gallery.signal_shown.emit()
-    assert tabs.isTabVisible(index) and tabs.currentWidget() is gallery
-    # ... and goes when the Preferences are applied; an offer whose folder check is still running is withdrawn.
-    withdrawn.clear()
-    win._refresh_viewers()
-    assert not tabs.isTabVisible(index) and tabs.currentWidget() is not gallery
-    assert withdrawn == [gallery]
-    qtbot.wait(100)
-    assert offers == [gallery]
+    assert not gallery._window[0]  # Open in window stays unavailable, with its reason
 
 
-def test_ndviewer_tab_alone_is_viewer_enough_for_the_gallery_tab(qtbot, confirm_exit_yes, monkeypatch):
-    """With the NDViewer tab there, the Gallery tab is shown though no ndviewer_light can be started in a window."""
+def test_ndviewer_tab_is_made_though_no_ndviewer_light_can_be_started(qtbot, confirm_exit_yes, monkeypatch):
+    """The NDViewer tab does not need an ndviewer_light that can be started in a window; the Gallery tab is there."""
     from control.ndviewer_launcher import LauncherResolution
 
     none = LauncherResolution(None, "none", "ndviewer_light is not installed")

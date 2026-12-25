@@ -1249,6 +1249,8 @@ LIVE_ONLY_MODE = False
 ENABLE_NDVIEWER = False
 # Location of a standalone ndviewer_light (file, folder holding ndviewer_light/, or command line); empty = auto-detect
 NDVIEWER_LIGHT_COMMAND = ""
+# Open the plate viewer (a separate window, control/plate_viewer) when a Select Wells run with Zarr saving starts
+OPEN_PLATE_VIEWER = False
 # Also record Snap images in the acquisition history
 RECORD_SNAPS_IN_HISTORY = False
 MOSAIC_VIEW_TARGET_PIXEL_SIZE_UM = 2
@@ -2245,6 +2247,8 @@ if CACHED_CONFIG_FILE_PATH and os.path.exists(CACHED_CONFIG_FILE_PATH):
                     pass
             if _views_config.has_option("VIEWS", "enable_ndviewer"):
                 ENABLE_NDVIEWER = _views_config.get("VIEWS", "enable_ndviewer").lower() in ("true", "1", "yes")
+            if _views_config.has_option("VIEWS", "open_plate_viewer"):
+                OPEN_PLATE_VIEWER = _views_config.get("VIEWS", "open_plate_viewer").lower() in ("true", "1", "yes")
             if _views_config.has_option("VIEWS", "ndviewer_light_command"):
                 NDVIEWER_LIGHT_COMMAND = _views_config.get("VIEWS", "ndviewer_light_command").strip()
             if _views_config.has_option("VIEWS", "record_snaps_in_history"):

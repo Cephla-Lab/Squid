@@ -435,6 +435,44 @@ class TestChangeDetection:
         assert views_change[3] is False  # does not require restart
 
 
+class TestPlateViewerPreference:
+    """Preferences > Views: open the plate viewer when a plate run with Zarr saving starts."""
+
+    def test_the_box_shows_the_current_setting(self, qtbot, sample_config, temp_config_file, monkeypatch):
+        import control._def
+
+        monkeypatch.setattr(control._def, "OPEN_PLATE_VIEWER", True)
+        dialog = control.widgets.PreferencesDialog(sample_config, temp_config_file)
+        qtbot.addWidget(dialog)
+
+        assert dialog.open_plate_viewer_checkbox.isChecked()
+
+    def test_ticking_it_is_a_change_that_needs_no_restart(self, preferences_dialog, monkeypatch):
+        import control._def
+
+        monkeypatch.setattr(control._def, "OPEN_PLATE_VIEWER", False)
+        preferences_dialog.open_plate_viewer_checkbox.setChecked(True)
+
+        change = next(c for c in preferences_dialog._get_changes() if c[0] == "Open the plate viewer")
+
+        assert change[1:] == ("False", "True", False)
+
+    def test_saving_writes_it_to_the_file_and_applies_it_at_once(
+        self, preferences_dialog, temp_config_file, monkeypatch
+    ):
+        import control._def
+
+        monkeypatch.setattr(control._def, "OPEN_PLATE_VIEWER", False)
+        preferences_dialog.open_plate_viewer_checkbox.setChecked(True)
+
+        preferences_dialog._apply_settings()
+
+        saved_config = ConfigParser()
+        saved_config.read(temp_config_file)
+        assert saved_config.get("VIEWS", "open_plate_viewer") == "true"
+        assert control._def.OPEN_PLATE_VIEWER is True
+
+
 class TestApplySettings:
     """Test settings application."""
 
