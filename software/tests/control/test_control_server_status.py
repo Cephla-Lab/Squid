@@ -58,7 +58,46 @@ def test_get_channels_gives_each_channels_exposure_and_intensity(scope):
     assert len({setting["illumination_intensity"] for setting in result["settings"].values()}) > 1
 
 
-@pytest.mark.parametrize("command, word", [("get_status", "channel"), ("get_channels", "exposure")])
+def _light(scope):
+    return server_status(scope)["illumination"]
+
+
+def test_the_status_says_whether_squid_holds_the_light_on(scope):
+    """Before, a client that had turned the light off (or that found the microscope as someone left it) had the
+    command's answer to go by and nothing to check it against."""
+    server = _server(scope)
+    assert server._execute("set_channel", {"channel_name": _channels(scope)[0]})["success"]
+    assert _light(scope) == {"on": False}
+
+    assert server._execute("turn_on_illumination", {})["success"]
+    assert _light(scope) == {"on": True}
+
+    assert server._execute("turn_off_illumination", {})["success"]
+    assert _light(scope) == {"on": False}
+
+
+def test_the_light_of_a_picture_is_on_for_the_picture_and_off_after_it(scope):
+    """What the status says is Squid's own record of the light, the one a picture and live imaging go by."""
+    server = _server(scope)
+    assert server._execute("set_channel", {"channel_name": _channels(scope)[0]})["success"]
+    seen = []
+    trigger = scope.camera.send_trigger
+
+    def trigger_and_look(*args, **kwargs):
+        seen.append(_light(scope))
+        return trigger(*args, **kwargs)
+
+    scope.camera.send_trigger = trigger_and_look
+
+    assert server._execute("acquire_image", {})["success"]
+
+    assert seen == [{"on": True}]
+    assert _light(scope) == {"on": False}
+
+
+@pytest.mark.parametrize(
+    "command, word", [("get_status", "channel"), ("get_status", "light"), ("get_channels", "exposure")]
+)
 def test_a_client_reads_a_whole_sentence_as_the_commands_description(command, word):
     """get_schemas gives the first line of the docstring: it has to stand alone, and name what the answer has."""
     from control.microscope_control_server import MicroscopeControlServer

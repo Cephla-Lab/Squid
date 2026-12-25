@@ -113,7 +113,7 @@ Two other start-up dialogs still wait for an operator, before the server starts:
 | Command | Description |
 |---------|-------------|
 | `ping` | Check if server is running |
-| `get_status` | Get comprehensive microscope status: position, objective, the selected channel (`channel`, null before one is selected), the camera's exposure, whether live is on |
+| `get_status` | Get comprehensive microscope status: position, objective, the selected channel (`channel`, null before one is selected), the camera's exposure, whether live is on, and whether Squid holds the selected channel's light on (`illumination.on`: Squid's own record of what it last told the light, not a reading from the hardware; a light that the controller pulses for each frame is not counted) |
 | `get_position` | Get current XYZ stage position (mm) |
 
 ### Stage Movement

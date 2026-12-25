@@ -678,9 +678,14 @@ class MicroscopeControlServer:
 
     @schema_method
     def _cmd_get_status(self) -> Dict[str, Any]:
-        """Get comprehensive microscope status: position, objective, the selected channel, and camera settings.
+        """Get comprehensive microscope status: position, objective, the selected channel, the light, and the camera.
 
-        "channel" is null before a channel is selected."""
+        "channel" is null before a channel is selected.
+
+        "illumination" has "on": whether Squid holds the selected channel's light on (turn_on_illumination, live
+        imaging, a picture that is being taken). It is Squid's own record of what it last told the light, not a
+        reading from the hardware. A light that the controller pulses for each frame (live imaging or an
+        acquisition with the hardware trigger) is not held on, and is not counted."""
         pos = self.microscope.stage.get_pos()
         objective = self.microscope.objective_store.current_objective
         selected = self.microscope.live_controller.currentConfiguration
@@ -703,6 +708,7 @@ class MicroscopeControlServer:
                     else None
                 ),
             },
+            "illumination": {"on": bool(self.microscope.live_controller.illumination_on)},
         }
 
         return status
