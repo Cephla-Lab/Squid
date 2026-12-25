@@ -773,6 +773,29 @@ class Microscope:
         self._config_repo = repo
         self.illumination_controller.config_repo = repo
 
+    def _send_travel_limits(self) -> None:
+        """Give the stage (and the Z lift) the travel limits of the configuration. They stop a move at the limit."""
+        stage_config = self.stage.get_config()
+        x_config = stage_config.X_AXIS
+        y_config = stage_config.Y_AXIS
+        z_config = stage_config.Z_AXIS
+        self._log.info(
+            f"Setting stage limits: x=[{x_config.MIN_POSITION},{x_config.MAX_POSITION}], "
+            f"y=[{y_config.MIN_POSITION},{y_config.MAX_POSITION}], "
+            f"z=[{z_config.MIN_POSITION},{z_config.MAX_POSITION}]"
+        )
+        self.stage.set_limits(
+            x_pos_mm=x_config.MAX_POSITION,
+            x_neg_mm=x_config.MIN_POSITION,
+            y_pos_mm=y_config.MAX_POSITION,
+            y_neg_mm=y_config.MIN_POSITION,
+            z_pos_mm=z_config.MAX_POSITION,
+            z_neg_mm=z_config.MIN_POSITION,
+        )
+        if self.z_lift is not None:
+            self._log.info(f"Setting Z lift limits: [{self.z_lift.min_mm},{self.z_lift.max_mm}]")
+            self.z_lift.apply_limits()
+
     def _confirm_startup_homing(self, skip_init: bool, warm: bool) -> bool:
         """Piezo-only: the stop sign before startup moves what can hit the sample with the nosepiece up - the stage to
         its X and Y limit switches (not on a restart, skip_init, nor on a warm start), or an objective changer, which
@@ -840,42 +863,25 @@ class Microscope:
             self.addons.camera_focus.set_pixel_format(squid.config.CameraPixelFormat.from_string("MONO8"))
             self.addons.camera_focus.set_acquisition_mode(CameraAcquisitionMode.SOFTWARE_TRIGGER)
 
-        if not skip_init:
-            try:
-                stage_config = self.stage.get_config()
-                x_config = stage_config.X_AXIS
-                y_config = stage_config.Y_AXIS
-                z_config = stage_config.Z_AXIS
-                self._log.info(
-                    f"Setting stage limits: x=[{x_config.MIN_POSITION},{x_config.MAX_POSITION}], "
-                    f"y=[{y_config.MIN_POSITION},{y_config.MAX_POSITION}], "
-                    f"z=[{z_config.MIN_POSITION},{z_config.MAX_POSITION}]"
-                )
-                self.stage.set_limits(
-                    x_pos_mm=x_config.MAX_POSITION,
-                    x_neg_mm=x_config.MIN_POSITION,
-                    y_pos_mm=y_config.MAX_POSITION,
-                    y_neg_mm=y_config.MIN_POSITION,
-                    z_pos_mm=z_config.MAX_POSITION,
-                    z_neg_mm=z_config.MIN_POSITION,
-                )
-                if self.z_lift is not None:
-                    self._log.info(f"Setting Z lift limits: [{self.z_lift.min_mm},{self.z_lift.max_mm}]")
-                    self.z_lift.apply_limits()
-                if warm:
-                    # The controller vouched that the stage is still homed under this configuration (the
-                    # Microcontroller's startup query): no home_xyz and no lift raise. The stage stays where the last
-                    # session left it.
-                    self.startup_homing = StartupHoming.ALREADY_HOMED
-                else:
-                    self.home_xyz(objective_lowered=objective_lowered)
-                    self._raise_z_lift_to_sample_height()
-                    self.startup_homing = StartupHoming.HOMED
-            except TimeoutError:
-                self._log.error("Hardware setup timed out, resetting microcontroller")
-                if self.low_level_drivers.microcontroller:
-                    self.low_level_drivers.microcontroller.reset()
-                raise
+        try:
+            # At every start, the restart from inside Squid (skip_init) too. That restart keeps the controller as it
+            # is, with the travel limits of the session before, and Preferences offers it after a limit was changed:
+            # left out there, the new limit was in Squid (what it plans with and reports) and not in the stage.
+            self._send_travel_limits()
+            if not skip_init and warm:
+                # The controller vouched that the stage is still homed under this configuration (the
+                # Microcontroller's startup query): no home_xyz and no lift raise. The stage stays where the last
+                # session left it.
+                self.startup_homing = StartupHoming.ALREADY_HOMED
+            elif not skip_init:
+                self.home_xyz(objective_lowered=objective_lowered)
+                self._raise_z_lift_to_sample_height()
+                self.startup_homing = StartupHoming.HOMED
+        except TimeoutError:
+            self._log.error("Hardware setup timed out, resetting microcontroller")
+            if self.low_level_drivers.microcontroller:
+                self.low_level_drivers.microcontroller.reset()
+            raise
 
         if self.z_lift is not None and control._def.Z_LIFT_FOCUS_WHEEL_DRIVES_PI:
             self._start_focus_wheel_router()
