@@ -3,6 +3,7 @@ import os
 import queue
 import threading
 import time
+from concurrent.futures import Future
 from typing import Callable, Dict, List, NamedTuple, Optional, Tuple, Type
 from datetime import datetime
 
@@ -24,6 +25,7 @@ from control.core.multi_point_utils import (
     OverallProgressUpdate,
     RegionProgressUpdate,
     PlateViewInit,
+    write_done_file_when,
 )
 from control.core.objective_store import ObjectiveStore
 from control.microcontroller import Microcontroller
@@ -262,6 +264,7 @@ class MultiPointWorker:
         self._is_plate_based_scan = is_select_wells or is_loaded_wells
         self._plate_num_rows = acquisition_parameters.plate_num_rows
         self._plate_num_cols = acquisition_parameters.plate_num_cols
+        self._plate_well_spacing_mm = getattr(acquisition_parameters, "plate_well_spacing_mm", None)
         self._overlap_pixels: Optional[Tuple[int, int, int, int]] = None
         self._plate_layout_emitted = False
         self._region_fov_counts: Dict[str, int] = {}  # Track total FOVs per region
@@ -289,6 +292,12 @@ class MultiPointWorker:
         # can all run any job type.  But 1 per is a reasonable arbitrary arrangement while we don't have a lot
         # of job types.  If we have a lot of custom jobs, this could cause problems via resource hogging.
         self._job_runners: List[Tuple[Type[Job], JobRunner]] = []
+        # For the folders' .done files, which wait for the images to be saved (see _images_saved).
+        self._jobs_over = threading.Event()  # the job runners have ended: nothing more is saved
+        self._image_save_waits: List[threading.Thread] = []
+        self._all_images_saved: Future = Future()
+        self._inline_job_failed = False  # a save job that ran in the camera callback raised
+        self._image_saving_concluding = False
         self._log.info(f"Acquisition.USE_MULTIPROCESSING = {Acquisition.USE_MULTIPROCESSING}")
 
         # Get the current log file path to share with subprocess workers
@@ -713,7 +722,137 @@ class MultiPointWorker:
         self._ready_for_next_trigger.set()
         self._image_callback_idle.set()
 
+    def _wait_for_time_point_images(self):
+        """Wait until the frame callback has handed on the last image of the time point.
+
+        Unlike _wait_for_outstanding_callback_images this forces no flag: the next time point still relies on
+        them. Both waits share one deadline. An abort ends the wait for a frame that may never come at once;
+        a callback already in flight is still waited for, so that its image is not cut off.
+        """
+        deadline = time.monotonic() + self._frame_wait_timeout_s()
+        while not self._ready_for_next_trigger.wait(0.05):
+            if self.abort_requested_fn():
+                break
+            if time.monotonic() >= deadline:
+                self._log.warning("Timed out waiting for the last frame of the time point.")
+                return
+        if not self._image_callback_idle.wait(max(0.0, deadline - time.monotonic())):
+            self._log.warning("Timed out waiting for the last image of the time point to process.")
+
+    # --- When the images are saved. A folder's .done waits for it: another program may upload the folder and
+    # take it away on seeing the .done, and the save jobs run behind the acquisition, in other processes. ---
+
+    IMAGE_SAVE_POLL_S = 0.05
+    # After the acquisition's last image the job runners are given 10 s to finish their jobs and then
+    # RUNNER_SHUTDOWN_TIMEOUT_S to exit (_finish_jobs), so this is never reached unless something there hangs or
+    # fails: the acquisition's .done is not kept back for ever.
+    ALL_IMAGES_SAVED_TIMEOUT_S = 120.0
+
+    def _all_saved(self, marks) -> bool:
+        """Whether the jobs up to these marks ((runner, mark), ...) saved their images, and so did those that
+        ran in the camera callback. After a save that failed no later time point counts as saved either: which
+        folder its image is missing from is not kept."""
+        return not getattr(self, "_inline_job_failed", False) and all(
+            runner.saved_up_to(mark) for runner, mark in marks
+        )
+
+    def _images_saved(self) -> Future:
+        """A future that is done when every image handed to the save jobs so far is saved (True), or some never
+        will be, because their save failed or their job runner has ended (False). Asked after a time point's last image; the
+        acquisition goes on meanwhile, and the jobs of later time points, which run behind these, are not
+        waited for."""
+        future: Future = Future()
+        runners = [runner for _, runner in getattr(self, "_job_runners", []) if runner is not None]
+        over = getattr(self, "_jobs_over", None)
+        try:
+            marks = [(runner, runner.jobs_dispatched()) for runner in runners]
+            if over is None or over.is_set() or all(runner.finished_up_to(mark) for runner, mark in marks):
+                future.set_result(self._all_saved(marks))
+                return future
+        except Exception:
+            self._log.exception("Could not tell whether the images are saved; not waiting for them.")
+            future.set_result(False)
+            return future
+
+        def wait() -> None:
+            saved = False
+            try:
+                while not over.wait(self.IMAGE_SAVE_POLL_S):
+                    if all(runner.finished_up_to(mark) for runner, mark in marks):
+                        break
+                saved = self._all_saved(marks)
+            except Exception:
+                self._log.exception("Waiting for the images to be saved failed.")
+            finally:
+                future.set_result(saved)  # what waits for it (a .done) is written here, on this thread
+
+        thread = threading.Thread(target=wait, name="ImagesSaved", daemon=True)
+        self._image_save_waits.append(thread)
+        thread.start()
+        return future
+
+    def all_images_saved(self) -> Future:
+        """A future that is done when the acquisition's last image is saved and its job runners have ended
+        (they close the files they write), and every future of :meth:`_images_saved` is done with what waited
+        for it. False when some of its images never will be saved, or a job runner did not exit normally.
+        For the .done of the acquisition's folder; asked when the acquisition is over."""
+        future = getattr(self, "_all_images_saved", None)
+        if future is None:
+            future = Future()
+            future.set_result(True)
+        elif not getattr(self, "_image_saving_concluding", True):
+            # The acquisition ended without getting to its job runners (its teardown failed before): they are
+            # not waited for, and what they have not saved by now counts as not saved.
+            self._conclude_image_saving([])
+        return future
+
+    def _conclude_image_saving(self, shutdown_threads: List[threading.Thread]) -> None:
+        """Complete :meth:`all_images_saved` when the job runners have ended. Not waited for here."""
+        self._image_saving_concluding = True
+        future, over = self._all_images_saved, self._jobs_over
+        waits = self._image_save_waits
+        runners = [runner for _, runner in self._job_runners if runner is not None]
+
+        def conclude() -> None:
+            saved = False
+            try:
+                deadline = time.monotonic() + self.ALL_IMAGES_SAVED_TIMEOUT_S
+                for thread in shutdown_threads:
+                    thread.join(max(0.0, deadline - time.monotonic()))
+                over.set()
+                for thread in list(waits):  # the time points' .done files are written before the acquisition's
+                    thread.join(max(0.0, deadline - time.monotonic()))
+                saved = self._all_saved([(runner, runner.jobs_dispatched()) for runner in runners])
+                # A runner closes its files while it exits (a Zarr FOV is marked complete then). One that is
+                # still running, or was terminated because it did not exit in time, may have left them
+                # incomplete though all its jobs have run. Asked only of runners that were told to shut down:
+                # with none, the acquisition broke off before it got to them.
+                unfinished = [runner for runner in runners if runner.exitcode != 0] if shutdown_threads else []
+                if unfinished:
+                    states = ["still running" if r.exitcode is None else f"exit code {r.exitcode}" for r in unfinished]
+                    self._log.error(
+                        f"{len(unfinished)} job runner(s) did not exit normally ({', '.join(states)}): the "
+                        f"acquisition's last files may be incomplete, and it does not count as saved."
+                    )
+                    saved = False
+            except Exception:
+                self._log.exception("Could not tell whether the acquisition's images are saved.")
+            finally:
+                over.set()
+                if not future.done():
+                    future.set_result(saved)
+
+        threading.Thread(target=conclude, name="AllImagesSaved", daemon=True).start()
+
     def _finish_jobs(self, timeout_s=10):
+        shutdown_threads: List[threading.Thread] = []
+        try:
+            self._finish_jobs_and_shut_down(timeout_s, shutdown_threads)
+        finally:
+            if getattr(self, "_all_images_saved", None) is not None:
+                self._conclude_image_saving(shutdown_threads)
+
+    def _finish_jobs_and_shut_down(self, timeout_s, shutdown_threads: List[threading.Thread]) -> None:
         # Drain and summarize all currently available job results before waiting for completion
         self._summarize_runner_outputs(drain_all=True)
 
@@ -765,14 +904,15 @@ class MultiPointWorker:
                 log.error(f"Error shutting down job runner: {e}")
 
         self._log.info("Shutting down job runners...")
-        shutdown_threads = []
+        runner_threads = []
         for job_class, job_runner in active_runners:
             t = threading.Thread(target=shutdown_runner, args=(job_runner, self.RUNNER_SHUTDOWN_TIMEOUT_S), daemon=True)
+            shutdown_threads.append(t)  # the caller's list: the acquisition's .done waits for these too
             t.start()
-            shutdown_threads.append((job_class, t))
+            runner_threads.append((job_class, t))
         # shutdown() terminates a process that has not exited after its timeout; the margin is for that.
         give_up_time = time.time() + self.RUNNER_SHUTDOWN_TIMEOUT_S + 5
-        for job_class, t in shutdown_threads:
+        for job_class, t in runner_threads:
             t.join(max(give_up_time - time.time(), 0))
             if t.is_alive():
                 self._log.error(
@@ -828,6 +968,11 @@ class MultiPointWorker:
             # finished region scan
             self.coordinates_pd.to_csv(os.path.join(current_path, "coordinates.csv"), index=False, header=True)
 
+            # The last frame can still be in the camera callback. Let it finish, so that every image of this
+            # time point has gone out before the time point is reported finished: the mosaic overview is
+            # saved on that report.
+            self._wait_for_time_point_images()
+
             # Send Slack timepoint notification via callback (allows main thread to capture screenshot)
             if self._slack_notifier is not None:
                 try:
@@ -853,12 +998,23 @@ class MultiPointWorker:
                 except Exception as e:
                     self._log.warning(f"Failed to send Slack timepoint notification: {e}")
 
+            # The folder's .done waits until this time point's images are saved; the acquisition does not.
+            images_saved = self._images_saved()
+            # Asked before the end of the time point is told, so that the .done can travel with it.
+            done_file_taken = False
+            try:
+                done_file_taken = (
+                    self.callbacks.take_timepoint_done_file(self.time_point, current_path, images_saved) is True
+                )
+            except Exception:
+                self._log.exception("take_timepoint_done_file callback failed")
             try:
                 self.callbacks.signal_timepoint_finished(self.time_point)
             except Exception:
                 self._log.exception("signal_timepoint_finished callback failed")
 
-            utils.create_done_file(current_path)
+            if not done_file_taken:
+                write_done_file_when(images_saved, current_path, self._log)
             self._log.debug(f"Single time point took: {time.time() - start} [s]")
         finally:
             self.microcontroller.enable_joystick(True)
@@ -1078,13 +1234,9 @@ class MultiPointWorker:
     def _emit_plate_layout(self, image: np.ndarray) -> None:
         """Emit plate_view_init for the unified mosaic widget on the first image.
 
-        Slot dimensions must match what UnifiedMosaicWidget actually renders:
-          - effective µm/px is ``pixel_size_um * int(target_um / pixel_size_um)``
-            (integer downsample factor, can be smaller than target_um)
-          - tile dims are full (the widget does not crop overlap; adjacent tiles
-            simply overlap on the canvas)
-        Mismatching either of these can under-size slots and cause tiles to spill
-        into neighboring wells.
+        A well's slot covers the largest well scan, full tiles included (the widget does not crop
+        overlap; adjacent tiles simply overlap). The size goes out in mm: the widget turns it into
+        pixels at the pixel size it renders at, which is exactly the target, and adds its own margin.
 
         Only fires on plate-based scans, only once per run.
         """
@@ -1096,17 +1248,12 @@ class MultiPointWorker:
         height, width = image.shape[:2]
         pixel_size_um = self._pixel_size_um or 1.0
         target_um = float(control._def.MOSAIC_VIEW_TARGET_PIXEL_SIZE_UM)
-        # Must match downsample_tile's `int(round(...))` so the slot pixel
-        # space exactly equals what the widget renders (any disagreement under-
-        # or over-sizes slots and tiles spill into neighbors).
-        downsample_factor = max(1, int(round(target_um / pixel_size_um)))
-        effective_um_per_px = pixel_size_um * downsample_factor
 
         tile_w_mm = width * pixel_size_um / 1000.0
         tile_h_mm = height * pixel_size_um / 1000.0
 
-        well_extent_x_mm = 0.0
-        well_extent_y_mm = 0.0
+        well_extent_x_mm = tile_w_mm
+        well_extent_y_mm = tile_h_mm
         for coords in self.scan_region_fov_coords_mm.values():
             if not coords:
                 continue
@@ -1115,12 +1262,8 @@ class MultiPointWorker:
             well_extent_x_mm = max(well_extent_x_mm, max(x_coords) - min(x_coords) + tile_w_mm)
             well_extent_y_mm = max(well_extent_y_mm, max(y_coords) - min(y_coords) + tile_h_mm)
 
-        well_slot_w = int(round(well_extent_x_mm * 1000.0 / effective_um_per_px))
-        well_slot_h = int(round(well_extent_y_mm * 1000.0 / effective_um_per_px))
-        min_slot_w = int(round(tile_w_mm * 1000.0 / effective_um_per_px))
-        min_slot_h = int(round(tile_h_mm * 1000.0 / effective_um_per_px))
-        well_slot_w = max(well_slot_w, min_slot_w)
-        well_slot_h = max(well_slot_h, min_slot_h)
+        well_slot_w = int(math.ceil(well_extent_x_mm * 1000.0 / target_um))
+        well_slot_h = int(math.ceil(well_extent_y_mm * 1000.0 / target_um))
 
         fov_grid_shape: Tuple[int, int] = (1, 1)
         for coords in self.scan_region_fov_coords_mm.values():
@@ -1139,12 +1282,14 @@ class MultiPointWorker:
                 well_slot_shape=(well_slot_h, well_slot_w),
                 fov_grid_shape=fov_grid_shape,
                 well_ids=well_ids,
+                well_slot_size_mm=(well_extent_y_mm, well_extent_x_mm),
+                well_spacing_mm=getattr(self, "_plate_well_spacing_mm", None),
             )
         )
         self._plate_layout_emitted = True
         self._log.info(
             f"Emitted plate layout: {self._plate_num_rows}x{self._plate_num_cols} wells, "
-            f"slot shape ({well_slot_h}, {well_slot_w}) px @ {effective_um_per_px:.3f}µm/px, "
+            f"slot shape ({well_slot_h}, {well_slot_w}) px @ {target_um:.3f}µm/px, "
             f"well extent ({well_extent_x_mm:.2f}x{well_extent_y_mm:.2f} mm)"
         )
 
@@ -1838,6 +1983,7 @@ class MultiPointWorker:
                                 # grab and ignore it.
                                 result = job.run()
                             except Exception:
+                                self._inline_job_failed = True
                                 self._log.exception("Failed to execute job, abandoning acquisition!")
                                 self._abort_due_to_error()
                                 return
