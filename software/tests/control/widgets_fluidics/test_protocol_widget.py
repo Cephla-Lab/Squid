@@ -299,6 +299,29 @@ def test_a_resume_starts_nothing_when_the_record_is_no_longer_the_one_shown(
     assert manifest_io.read_manifest(run_dir) == replacement  # and the newer record was not written over
 
 
+def test_a_resume_starts_nothing_when_only_the_place_inside_the_step_changed(qtbot, widget, quiet_dialogs, monkeypatch):
+    # The same step, one fluidics sequence further: a comparison of the step alone sees no change, and the runner
+    # would resume from the earlier sequence. The whole record is compared.
+    w, fluidics, imaging, save_to = widget
+    run_dir, crashed = _a_run_that_stopped_in_its_first_step(w, save_to)
+    first_runner = w.runner
+    fluidics_starts = len(fluidics.starts)
+    replacement = crashed.model_copy(deep=True)
+    replacement.cursor.sequence = 1
+    assert (replacement.cursor.step, replacement.passed_last_step) == (crashed.cursor.step, crashed.passed_last_step)
+
+    def accept_after_the_record_changed(dialog):
+        manifest_io.write_manifest(run_dir, replacement)
+        return QDialog.Accepted
+
+    monkeypatch.setattr(protocol_widget_module.RecoveryDialog, "exec_", accept_after_the_record_changed)
+    w.offer_recovery()
+
+    assert w.runner is first_runner and not w.is_run_active() and len(fluidics.starts) == fluidics_starts
+    assert quiet_dialogs and "changed while this dialog was open" in quiet_dialogs[-1][1]
+    assert manifest_io.read_manifest(run_dir) == replacement
+
+
 def test_a_close_that_cannot_be_written_is_said_and_the_run_stays_unfinished(qtbot, widget, quiet_dialogs, monkeypatch):
     w, fluidics, imaging, save_to = widget
     run_dir, crashed = _a_run_that_stopped_after_its_last_step(w, save_to)

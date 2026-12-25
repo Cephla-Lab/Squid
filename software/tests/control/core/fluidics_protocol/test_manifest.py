@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 from datetime import datetime
 
 import pytest
@@ -67,6 +68,21 @@ def test_find_unfinished_runs_reports_dead_non_terminal_runs_newest_first(tmp_pa
 
     assert [os.path.basename(x.run_dir) for x in found] == ["c", "a"]
     assert m.pid_alive(os.getpid()) is True and m.pid_alive(dead_pid) is False
+
+
+def test_a_copied_run_folder_is_not_offered_for_the_folder_it_was_copied_from(tmp_path):
+    # A copy of a run folder still names the original in its record. Resuming or closing "the copy" would act on
+    # the original's folder, and the copy would stay unfinished for ever.
+    original = tmp_path / "liver_1"
+    original.mkdir()
+    m.write_manifest(original, _manifest(original, pid=2**22 - 7))
+    copy = tmp_path / "liver_1 copy"
+    shutil.copytree(original, copy)
+    moved = tmp_path / "moved here"
+    moved.mkdir()
+    m.write_manifest(moved, _manifest(tmp_path / "no longer there", pid=2**22 - 7))
+
+    assert [x.run_dir for x in m.find_unfinished_runs(tmp_path)] == [str(original)]
 
 
 def _past_the_last_step(run_dir):

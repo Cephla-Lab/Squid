@@ -16,7 +16,10 @@ from datetime import datetime
 from pathlib import Path
 from typing import List, Optional, Union
 
+import squid.logging
 from control.models.fluidics_run import RunManifest
+
+_log = squid.logging.get_logger(__name__)
 
 MANIFEST_NAME = "run_manifest.json"
 PROTOCOL_COPY_NAME = "protocol.yaml"
@@ -114,8 +117,17 @@ def pid_alive(pid: int) -> bool:
     return True
 
 
+def _is_this_folder(recorded: str, folder: Path) -> bool:
+    try:
+        return os.path.samefile(recorded, folder)
+    except OSError:  # the recorded folder is not there
+        return False
+
+
 def find_unfinished_runs(base_dir: PathLike) -> List[RunManifest]:
-    """Runs under base_dir whose manifest is non-terminal and whose writer process is gone, newest first."""
+    """Runs under base_dir whose manifest is non-terminal and whose writer process is gone, newest first.
+
+    Only records that name the folder they are in."""
     base = Path(base_dir)
     if not base.is_dir():
         return []
@@ -129,6 +141,11 @@ def find_unfinished_runs(base_dir: PathLike) -> List[RunManifest]:
         except Exception:
             continue
         if manifest.is_terminal or pid_alive(manifest.pid):
+            continue
+        if not _is_this_folder(manifest.run_dir, child):
+            # A run folder that was copied or moved still names the folder it was written in, and everything
+            # done for a run is done in the folder its record names: this record is about another folder.
+            _log.warning(f"The run record in {child} names another folder ({manifest.run_dir}): it is not offered")
             continue
         found.append(manifest)
     return sorted(found, key=lambda man: man.started_at, reverse=True)
