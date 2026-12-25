@@ -73,6 +73,8 @@ class FluidicsProtocolWidget(QFrame):
     signal_reagent_rows = Signal(list)  # rows for the Reagents table
     signal_run_started = Signal(str, str)  # run dir, run name: a runner was created and is starting
     signal_run_finished = Signal(str, str)  # run dir, the runner's outcome word (finished | stopped | failed)
+    # run dir, outcome word, when the run ended (epoch s): the end of a run was written after the fact, no runner ran
+    signal_run_closed = Signal(str, str, float)
     signal_size_changed = Signal()  # the run card or the HELD panel was shown or hidden: the tab must refit it
 
     REFRESH_MS = 500
@@ -337,17 +339,11 @@ class FluidicsProtocolWidget(QFrame):
         if RecoveryDialog(manifest, self).exec_() != QDialog.Accepted:
             return
         run_dir = manifest.run_dir
+        if manifest.passed_last_step:
+            if self._still_as_shown(manifest):
+                self._close_run_past_its_last_step(manifest)
+            return
         try:
-            fresh = manifest_io.read_manifest(run_dir)
-            if fresh != manifest:
-                # What is done must be what the dialog said. A record that differs is shown again first.
-                raise ValueError(
-                    "The run's record changed while this dialog was open. Nothing was started.\n"
-                    'Press "Resume unfinished run…" to see the run as it is now.'
-                )
-            if fresh.passed_last_step:
-                self._close_run_past_its_last_step(fresh)
-                return
             protocol = load_protocol(os.path.join(run_dir, manifest_io.PROTOCOL_COPY_NAME))
             resolved = resolve_protocol(protocol, run_dir, fluidics=self.fluidics_port)
             runner = self._new_runner(
@@ -355,18 +351,39 @@ class FluidicsProtocolWidget(QFrame):
                 run_dir,
                 imaging=self.imaging_port,
                 fluidics=self.fluidics_port,
-                run_name=fresh.run_name,
-                manifest=fresh,
+                run_name=manifest.run_name,
+                manifest=manifest.model_copy(deep=True),  # the runner writes into its record; `manifest` stays as shown
             )
         except Exception as e:
             QMessageBox.warning(self, "Cannot resume", str(e))
             return
         if not confirm_despite_windows_restart(self):
             return
+        if not self._still_as_shown(manifest):  # the last thing before the start: no dialog comes after it
+            return
         # The editor must show the protocol the run is riding: highlights and the
         # run-lock apply to it, not to whatever protocol happened to be open.
         self.protocol_tab.set_protocol(protocol, os.path.join(run_dir, manifest_io.PROTOCOL_COPY_NAME))
         self._launch(runner, resolved)
+
+    def _still_as_shown(self, manifest) -> bool:
+        """True when the run's record on disk is still the one the recovery dialog showed.
+
+        What is done must be what the dialog said, and a runner writes the record it was given over the one on
+        disk. A record that differs is not acted on: the person looks at it again first."""
+        try:
+            unchanged = manifest_io.read_manifest(manifest.run_dir) == manifest
+        except Exception as e:
+            QMessageBox.warning(self, "Cannot resume", f"The run's record cannot be read:\n{e}")
+            return False
+        if not unchanged:
+            QMessageBox.warning(
+                self,
+                "Cannot resume",
+                "The run's record changed while this dialog was open. Nothing was started.\n"
+                'Press "Resume unfinished run…" to see the run as it is now.',
+            )
+        return unchanged
 
     def _close_run_past_its_last_step(self, manifest) -> None:
         """Write the end of a run that has nothing left to run.
@@ -384,7 +401,7 @@ class FluidicsProtocolWidget(QFrame):
             )
             return
         self._log.info(f"Run '{manifest.run_name}' had passed its last step when it stopped: closed as finished")
-        self.signal_run_finished.emit(manifest.run_dir, "finished")
+        self.signal_run_closed.emit(manifest.run_dir, "finished", manifest.heartbeat_at)
 
     def _new_runner(self, *args, **kwargs) -> ProtocolRunner:
         """A runner whose events arrive together with the runner that sent them.

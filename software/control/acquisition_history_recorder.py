@@ -435,14 +435,16 @@ class AcquisitionHistoryRecorder:
             return
         self._append(event)
 
-    def protocol_finished(self, run_dir: str, outcome: str) -> None:
+    def protocol_finished(self, run_dir: str, outcome: str, ended_at: Optional[float] = None) -> None:
+        """The end of a protocol run. `ended_at` is given for an end that is written after the fact (a run whose
+        process stopped before it wrote its end, closed at a later start of Squid); otherwise the end is now."""
         try:
             event = {
                 "type": "protocol_finished",
                 "id": entry_id_for(run_dir),
                 "outcome": map_protocol_outcome(outcome),
                 "reason": outcome,
-                "ended_at": time.time(),
+                "ended_at": time.time() if ended_at is None else ended_at,
             }
         except Exception:
             _log.exception(f"Could not build the history end event for the protocol run {run_dir}")
@@ -541,7 +543,7 @@ class NullAcquisitionHistoryRecorder:
     def protocol_started(self, run_dir, run_name, protocol_name) -> None:
         pass
 
-    def protocol_finished(self, run_dir, outcome) -> None:
+    def protocol_finished(self, run_dir, outcome, ended_at=None) -> None:
         pass
 
     def reconcile_orphans(self, *, pid_alive=None, process_started_at=None) -> int:

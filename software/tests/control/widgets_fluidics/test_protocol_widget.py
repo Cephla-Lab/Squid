@@ -197,8 +197,9 @@ def test_recovery_of_a_run_past_its_last_step_closes_it_and_starts_nothing(qtbot
     used_before = dict(w._since_init_ul)
     w.protocol_tab.set_protocol(ProtocolFile(name="being edited"))
     w.protocol_tab._dirty = True
-    ends = []
-    w.signal_run_finished.connect(lambda folder, outcome: ends.append((folder, outcome)))
+    ends, runner_ends = [], []
+    w.signal_run_closed.connect(lambda folder, outcome, ended_at: ends.append((folder, outcome, ended_at)))
+    w.signal_run_finished.connect(lambda folder, outcome: runner_ends.append((folder, outcome)))
 
     w.offer_recovery()
 
@@ -207,7 +208,8 @@ def test_recovery_of_a_run_past_its_last_step_closes_it_and_starts_nothing(qtbot
     closed = manifest_io.read_manifest(run_dir)
     assert closed.status == "finished" and closed.ended_at == crashed.heartbeat_at
     assert manifest_io.find_unfinished_runs(save_to) == []
-    assert ends == [(str(run_dir), "finished")]  # the acquisition history learns the end
+    # The acquisition history learns the end, dated when the run ended and not when it was closed.
+    assert ends == [(str(run_dir), "finished", crashed.heartbeat_at)] and runner_ends == []
     # What a person was doing is left alone: the protocol in the editor with its unsaved changes, and the
     # reagent count since Initialize (the run used its reagents before this start of Squid).
     assert w.protocol_tab.protocol.name == "being edited" and w.protocol_tab._dirty
@@ -239,11 +241,69 @@ def test_a_record_that_changed_under_the_recovery_dialog_starts_nothing(qtbot, w
     assert manifest_io.read_manifest(run_dir).status == "running"  # and nothing was written
 
 
+def _a_run_that_stopped_in_its_first_step(w, save_to):
+    w.start_run()
+    assert w.runner.wait(15)
+    run_dir = next(save_to.glob("liver_*"))
+    crashed = manifest_io.read_manifest(run_dir)
+    crashed.status = "running"
+    crashed.ended_at = None
+    crashed.pid = 2**22 - 7
+    crashed.cursor.step, crashed.cursor.attempt, crashed.cursor.sequence = 0, 1, 0
+    crashed.steps[0].attempts[0].outcome = None
+    manifest_io.write_manifest(run_dir, crashed)
+    return run_dir, crashed
+
+
+def _not_begun(crashed):
+    """The same run before its first step: a runner handed this record starts at the first step, with no hold."""
+    not_begun = crashed.model_copy(deep=True)
+    not_begun.cursor.step, not_begun.cursor.attempt, not_begun.cursor.sequence = None, 0, None
+    for step in not_begun.steps:
+        step.attempts, step.skipped = [], False
+    assert not not_begun.passed_last_step
+    return not_begun
+
+
+@pytest.mark.parametrize("changes_during", ["the recovery dialog", "the restart warning"])
+def test_a_resume_starts_nothing_when_the_record_is_no_longer_the_one_shown(
+    qtbot, widget, quiet_dialogs, monkeypatch, changes_during
+):
+    # The dialog said "held at step 1". Before the start, the record became that of a run that has not begun.
+    # Neither record has passed its last step, so a check of that alone sees no change; and the runner would
+    # write the record it was given over the newer one. The last look is after the last dialog.
+    w, fluidics, imaging, save_to = widget
+    run_dir, crashed = _a_run_that_stopped_in_its_first_step(w, save_to)
+    first_runner = w.runner
+    fluidics_starts, imaging_requests = len(fluidics.starts), len(imaging.requests)
+    w.protocol_tab.set_protocol(ProtocolFile(name="being edited"))
+    replacement = _not_begun(crashed)
+
+    def replace_the_record(answer):
+        def answered(*_args):
+            manifest_io.write_manifest(run_dir, replacement)
+            return answer
+
+        return answered
+
+    if changes_during == "the recovery dialog":
+        monkeypatch.setattr(protocol_widget_module.RecoveryDialog, "exec_", replace_the_record(QDialog.Accepted))
+    else:
+        monkeypatch.setattr(protocol_widget_module, "confirm_despite_windows_restart", replace_the_record(True))
+    w.offer_recovery()
+
+    assert w.runner is first_runner and not w.is_run_active()
+    assert len(fluidics.starts) == fluidics_starts and len(imaging.requests) == imaging_requests
+    assert quiet_dialogs and "changed while this dialog was open" in quiet_dialogs[-1][1]
+    assert w.protocol_tab.protocol.name == "being edited"  # the editor is replaced only for a run that starts
+    assert manifest_io.read_manifest(run_dir) == replacement  # and the newer record was not written over
+
+
 def test_a_close_that_cannot_be_written_is_said_and_the_run_stays_unfinished(qtbot, widget, quiet_dialogs, monkeypatch):
     w, fluidics, imaging, save_to = widget
     run_dir, crashed = _a_run_that_stopped_after_its_last_step(w, save_to)
     ends = []
-    w.signal_run_finished.connect(lambda folder, outcome: ends.append((folder, outcome)))
+    w.signal_run_closed.connect(lambda folder, outcome, ended_at: ends.append((folder, outcome, ended_at)))
 
     def full_disk(path, data):
         raise OSError("No space left on device")
