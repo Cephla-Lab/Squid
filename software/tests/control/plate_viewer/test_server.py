@@ -764,6 +764,93 @@ def test_a_port_in_use_is_not_taken_again_on_windows():
     assert viewer_server.reuses_address("darwin") is True
 
 
+class TestLayers:
+    """Runs beside the open one, at other objectives, over its wells."""
+
+    def save(self, folder, objective, pixel_size_um, wells, offset=None, angle=0.8, imaged=True, **options):
+        record = None if offset is None else helpers.image_to_stage(pixel_size_um, angle, offset)
+        helpers.write_run_yaml(
+            folder,
+            wells,
+            nz=1,
+            nt=1,
+            pixel_size_um=pixel_size_um,
+            objective=objective,
+            image_to_stage=record,
+            **options
+        )
+        plan = run_reader.load_plan(str(folder))
+        (folder / "plate.ome.zarr").mkdir()
+        images = {}
+        if imaged:
+            writer = helpers.PlateWriter(plan, height=64, width=80)
+            images = {
+                (w, f): writer.write(w, f, 0, 0, 0) for w in range(len(wells)) for f in range(len(plan.wells[w].fovs))
+            }
+            writer.close()
+        return images
+
+    @pytest.fixture
+    def overview(self, tmp_path, server):
+        """Two wells at 4x: frames of 800 x 640 um."""
+        self.save(tmp_path / "overview", "4x", 10.0, {"A1": [(20.0, 16.0)], "A2": [(29.0, 16.0)]}, offset=(0.0, 0.0))
+        return tmp_path / "overview"
+
+    def layers(self, client):
+        status, answer = client.json("/api/layers?run=1")
+        assert status == 200
+        return answer["layers"]
+
+    def test_a_run_over_a_well_is_a_layer(self, server, client, tmp_path, overview):
+        images = self.save(tmp_path / "close", "20x", 2.0, {"X": [(20.1, 16.1), (20.2, 16.1)]}, offset=(-15.0, 9.0))
+        server.open_run(str(overview))
+
+        (layer,) = self.layers(client)
+        _, plan = client.json(f"/api/layer?run=1&layer={layer['layer']}")
+        _, header, pixels = client.framed(f"/api/fovs?run=1&layer={layer['layer']}&well=0&t=0&c=0&z=0&step=1&fovs=1")
+
+        assert (layer["name"], layer["objective"], layer["wells"], layer["not_aligned"]) == ("close", "20x", [0], "")
+        assert plan["shift_um"] == [15.0, -9.0] and plan["frame"] == {"height": 64, "width": 80, "dtype": "uint16"}
+        assert plan["wells"][0]["corner_mm"] == [20.1, 16.1] and plan["matrix_um"][0][0] == pytest.approx(2, abs=0.01)
+        np.testing.assert_array_equal(pixels.reshape(64, 80), images[(0, 1)])
+
+    def test_without_the_offsets_the_layer_says_so(self, server, client, tmp_path, overview):
+        self.save(tmp_path / "close", "20x", 2.0, {"X": [(29.0, 16.0)]})
+        server.open_run(str(overview))
+
+        (layer,) = self.layers(client)
+        _, plan = client.json(f"/api/layer?run=1&layer={layer['layer']}")
+
+        assert layer["wells"] == [1] and layer["not_aligned"] == plan["not_aligned"] == "20x was not calibrated"
+        assert plan["shift_um"] == [0, 0]
+
+    def test_what_is_not_a_layer(self, server, client, tmp_path, overview):
+        self.save(tmp_path / "same objective", "4x", 10.0, {"A1": [(20.0, 16.0)]})
+        self.save(tmp_path / "elsewhere", "20x", 2.0, {"C1": [(20.0, 34.0)]})
+        self.save(tmp_path / "no images", "20x", 2.0, {"A1": [(20.0, 16.0)]}, imaged=False)
+        (tmp_path / "broken" / "plate.ome.zarr").mkdir(parents=True)
+        (tmp_path / "broken" / "acquisition.yaml").write_text("[")
+        (tmp_path / "a file").write_text("x")
+        server.open_run(str(overview))
+
+        assert self.layers(client) == []
+
+    def test_a_layer_keeps_its_number_and_only_given_numbers_are_answered(self, server, client, tmp_path, overview):
+        self.save(tmp_path / "close", "20x", 2.0, {"X": [(20.0, 16.0)]})
+        server.open_run(str(overview))
+
+        assert client.json("/api/layer?run=1&layer=1")[0] == 404
+        assert [layer["layer"] for layer in self.layers(client) + self.layers(client)] == [1, 1]
+        assert client.json("/api/layer?run=1&layer=1")[0] == 200
+        for path in (
+            "/api/layer?run=1",
+            "/api/layer?run=1&layer=2",
+            "/api/fovs?run=1&layer=0&well=0&t=0&c=0&z=0&step=1&fovs=0",
+        ):
+            assert client.json(path)[0] == 404
+        assert client.json("/api/layers?run=2")[0] == 409
+
+
 class TestFovs:
     """One plane of several FOVs of a well in one answer: what the page makes the whole well of."""
 

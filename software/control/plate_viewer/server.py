@@ -7,10 +7,14 @@ GET /api/progress?since=N  what the scan has found; the visits whose count chang
 GET /api/plane?...         one plane as 16-bit values, whole or averaged down, with its histogram
 GET /api/thumbs?...        thumbnails of every FOV of a well at a time point
 GET /api/fovs?...&fovs=0-3-4   one plane of several FOVs of a well, averaged down, for the whole well in the image
+                           (&layer=N: of that layer, not of the open run)
+GET /api/layers            runs at other objectives beside the open one that cover some of its wells
+GET /api/layer?layer=N     the plan of one of those, and how its images are placed on the open run's
 
 Every request must name this server in its Host header (127.0.0.1 or localhost, this port), so a page of
 another site that resolves its own name to 127.0.0.1 (DNS rebinding) is refused. Only GET is answered and no
-request changes anything. Planes are asked for by their indexes in the plan, never by a path.
+request changes anything. Planes are asked for by their indexes in the plan, and layers by the numbers /api/layers
+gave them, never by a path.
 
 A plane, thumbnail or FOVs answer is: a uint32 (little endian) with the length of a JSON header, the header
 (padded with spaces so that the pixels start at a multiple of 4 bytes), then the pixels as uint16, little
@@ -41,6 +45,8 @@ DEFAULT_PORT = 5075
 LOCAL_HOSTS = ("127.0.0.1", "localhost")
 STEPS = (1, 2, 4, 8)
 WELL_STEPS = (1, 2, 4, 8, 16, 32, 64)  # of the whole well: a well of many FOVs is seen from further away
+LAYERS_LOOKED_AT = 60  # runs beside the open one whose plans are read to find layers, nearest in time first
+LAYERS_OPEN = 4  # layers whose arrays are kept open
 FOVS_MOST_BYTES = 64e6  # the most pixels one answer of /api/fovs holds; the page asks for far less
 THUMB_SIZE = 64
 MAX_THUMBS = 8000
@@ -84,6 +90,9 @@ class RunSession:
         self._stop = threading.Event()
         self._lock = threading.Lock()
         self._thumbs: "OrderedDict[Plane, np.ndarray]" = OrderedDict()
+        self._layer_lock = threading.Lock()
+        self._layer_plans: Dict[int, run_reader.RunPlan] = {}  # by the number given to the page
+        self._layer_sessions: "OrderedDict[int, RunSession]" = OrderedDict()
 
     def ready(self) -> bool:
         """True once the plan is read. Tried again on every call until then: the yaml may not be there yet."""
@@ -113,6 +122,84 @@ class RunSession:
         with self._lock:
             if self.reader is not None:
                 self.reader.close()
+        with self._layer_lock:
+            for layer in self._layer_sessions.values():
+                layer.close()
+            self._layer_sessions.clear()
+
+    # ---- layers ----
+
+    def layers(self, q: Dict[str, int]) -> dict:
+        """The runs in the same folder, at another objective, that image some place of this run's wells. By stage
+        position only: whether it was the same plate, and whether it was moved between the runs, is not known."""
+        plan = self._plan_for(q)
+        layout = self.reader.layout()
+        if layout is None or not plan.pixel_size_um > 0:
+            return {"layers": []}
+        out = []
+        with self._layer_lock:
+            numbers = {p.folder: n for n, p in self._layer_plans.items()}
+            for folder, saved in run_reader.runs_beside(self.folder, LAYERS_LOOKED_AT):
+                number = numbers.get(folder)
+                try:
+                    other = run_reader.load_plan(folder) if number is None else self._layer_plans[number]
+                except (run_reader.PlanNotReady, run_reader.PlanError):
+                    continue
+                if other.objective == plan.objective or not other.pixel_size_um > 0:
+                    continue
+                frame = run_reader.PlaneReader(other).layout()
+                if frame is None:
+                    continue
+                wells = run_reader.shared_wells(plan, _frame_mm(plan, layout), other, _frame_mm(other, frame))
+                if not wells:
+                    continue
+                if number is None:
+                    number = len(self._layer_plans) + 1
+                    self._layer_plans[number] = other
+                why = run_reader.shift_between(plan, other)[1]
+                out.append(
+                    {
+                        "layer": number,
+                        "name": other.name,
+                        "objective": other.objective,
+                        "saved": saved,
+                        "wells": wells,
+                        "not_aligned": why,  # "" where the recorded offsets line the two up
+                    }
+                )
+        return {"layers": out}
+
+    def layer(self, q: Dict[str, int]) -> dict:
+        session = self.layer_session(q)
+        layout = session.reader.layout()
+        shift, why = run_reader.shift_between(self.plan, session.plan)
+        return {
+            **session.plan.to_json(),
+            "layer": q["layer"],
+            "frame": {"height": layout.height, "width": layout.width, "dtype": layout.dtype},
+            "shift_um": list(shift),
+            "not_aligned": why,
+        }
+
+    def layer_session(self, q: Dict[str, int]) -> "RunSession":
+        self._plan_for(q)
+        with self._layer_lock:
+            number = q.get("layer")
+            if number not in self._layer_plans:
+                raise Refused(404, "no such layer")
+            session = self._layer_sessions.get(number)
+            if session is None:
+                # A layer is a run of its own, only read: no scan of its files, so it is not followed while it is saved.
+                session = RunSession(self.run_id, self._layer_plans[number].folder, self._scan_interval_s)
+                session.plan = self._layer_plans[number]
+                session.reader = run_reader.PlaneReader(session.plan)
+                if session.reader.layout() is None:
+                    raise Refused(404, "the layer's images are not there any more")
+                self._layer_sessions[number] = session
+            self._layer_sessions.move_to_end(number)
+            while len(self._layer_sessions) > LAYERS_OPEN:
+                self._layer_sessions.popitem(last=False)[1].close()
+            return session
 
     # ---- answers ----
 
@@ -341,6 +428,10 @@ class RunSession:
         return well_i, _index(q, "fov", len(self.plan.wells[well_i].fovs))
 
 
+def _frame_mm(plan: run_reader.RunPlan, layout: run_reader.ArrayLayout) -> Tuple[float, float]:
+    return layout.width * plan.pixel_size_um / 1000.0, layout.height * plan.pixel_size_um / 1000.0
+
+
 def _index(q: Dict[str, int], name: str, size: int) -> int:
     value = q.get(name)
     if value is None or not 0 <= value < size:
@@ -399,7 +490,14 @@ class _Handler(BaseHTTPRequestHandler):
                 if session is None:
                     raise Refused(404, "no run is open")
                 query, fovs = _fov_list(url.query)
-                return self._send(200, "application/octet-stream", session.fovs(_numbers(query), fovs))
+                q = _numbers(query)
+                of = session.layer_session(q) if "layer" in q else session
+                return self._send(200, "application/octet-stream", of.fovs(q, fovs))
+            if url.path in ("/api/layers", "/api/layer"):
+                if session is None:
+                    raise Refused(404, "no run is open")
+                q = _numbers(url.query)
+                return self._json(200, session.layers(q) if url.path == "/api/layers" else session.layer(q))
             return self._json(404, {"error": "no such address"})
         except Refused as e:
             self._json(e.status, {"error": str(e)})

@@ -1,8 +1,9 @@
 """Run folders for the plate viewer's tests: an acquisition.yaml with the sections Squid writes, and planes
 written with Squid's own ZarrWriter (so the files are the real ones)."""
 
+import math
 import os
-from typing import Dict, List, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import yaml
@@ -23,6 +24,8 @@ def write_run_yaml(
     plate: Tuple[object, object] = (8, 12),
     scan_section: str = "wellplate_scan",
     xy_mode: str = "Select Wells",
+    objective: str = "20x",
+    image_to_stage: Optional[dict] = None,
 ) -> str:
     """Write <run_dir>/acquisition.yaml. wells maps a well name to its FOV positions (x, y) in mm.
     scan_section "flexible_scan" writes the file as the flexible tab does: its regions are "positions"."""
@@ -51,7 +54,12 @@ def write_run_yaml(
             "widget_type": "flexible" if scan_section == "flexible_scan" else "wellplate",
             "xy_mode": xy_mode,
         },
-        "objective": {"name": "20x", "magnification": 20.0, "pixel_size_um": pixel_size_um},
+        "objective": {
+            "name": objective,
+            "magnification": float(objective.rstrip("x")),
+            "pixel_size_um": pixel_size_um,
+            "image_to_stage": image_to_stage,
+        },
         "sample": {"wellplate_format": "96 well plate"},
         "z_stack": {"nz": nz, "delta_z_mm": dz_mm, "config": "FROM BOTTOM", "order": "CHANNEL FIRST"},
         "time_series": {"nt": nt, "delta_t_s": dt_s},
@@ -64,6 +72,18 @@ def write_run_yaml(
         f.write("# Acquisition Parameters\n\n")
         yaml.dump(data, f, default_flow_style=False, sort_keys=False)
     return path
+
+
+def image_to_stage(pixel_size_um: float, angle_deg: float, offset_um, reference: str = "4x") -> dict:
+    """The record an objective calibration leaves with a run (objective.image_to_stage)."""
+    c, s = (pixel_size_um * f(math.radians(angle_deg)) for f in (math.cos, math.sin))
+    return {
+        "matrix_um_per_px": [[c, -s], [s, c]],
+        "camera_rotation_deg": angle_deg,
+        "xy_offset_um": None if offset_um is None else list(offset_um),
+        "reference_objective": reference,
+        "xy_offset_reason": "" if offset_um is not None else "not measured",
+    }
 
 
 def square_fovs(cx: float, cy: float, n: int = 2, pitch_mm: float = 0.7) -> List[Tuple[float, float]]:

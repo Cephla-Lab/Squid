@@ -10,6 +10,7 @@ runs without a microscope's configuration.
 
 import json
 import logging
+import math
 import os
 import re
 import threading
@@ -21,6 +22,9 @@ import numpy as np
 import yaml
 
 log = logging.getLogger(__name__)
+
+# The same safe loader, in C where PyYAML has it: the plans of many runs are read when layers are looked for.
+_YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
 
 YAML_NAME = "acquisition.yaml"
 PLATE_NAME = "plate.ome.zarr"
@@ -71,6 +75,17 @@ class Channel:
 
 
 @dataclass(frozen=True)
+class ImageToStage:
+    """Squid's record of how a run's images lie on the stage (objective.image_to_stage in acquisition.yaml), from
+    the objective calibration. A pixel p = (column, row) from the centre of an image taken at stage position S (um)
+    is at S + matrix p - offset, in the stage coordinates of the reference objective."""
+
+    matrix: Tuple[Tuple[float, float], Tuple[float, float]]  # um per pixel: the pixel size, the camera's angle, a flip
+    offset_um: Optional[Tuple[float, float]]  # None: not known, so the run cannot be lined up with another objective's
+    reference: str  # the objective the offset is from
+
+
+@dataclass(frozen=True)
 class RunPlan:
     folder: str
     name: str
@@ -86,6 +101,7 @@ class RunPlan:
     pixel_size_um: float
     objective: str
     fov_index: Tuple[Tuple[int, int], ...]  # flat FOV index -> (well index, FOV in the well)
+    image_to_stage: Optional[ImageToStage] = None  # None: the objective was not calibrated
 
     @property
     def plate_dir(self) -> str:
@@ -122,6 +138,7 @@ class RunPlan:
                     "grid": list(w.grid),
                     "fovs": [[f.gx, f.gy] for f in w.fovs],
                     "mm": _from_corner(w.fovs),
+                    "corner_mm": list(_corner(w.fovs)),
                 }
                 for w in self.wells
             ],
@@ -132,13 +149,18 @@ class RunPlan:
             "dt_s": self.dt_s,
             "pixel_size_um": self.pixel_size_um,
             "objective": self.objective,
+            "matrix_um": self.image_to_stage and [list(row) for row in self.image_to_stage.matrix],
         }
+
+
+def _corner(fovs: Sequence[Fov]) -> Tuple[float, float]:
+    return min(f.x_mm for f in fovs), min(f.y_mm for f in fovs)
 
 
 def _from_corner(fovs: Sequence[Fov]) -> List[List[float]]:
     """Each FOV's stage position in mm, counted from the well's smallest x and y. The page places a well's FOVs
     by these where they tile (the whole well in the list of FOVs)."""
-    x0, y0 = min(f.x_mm for f in fovs), min(f.y_mm for f in fovs)
+    x0, y0 = _corner(fovs)
     return [[round(f.x_mm - x0, 6), round(f.y_mm - y0, 6)] for f in fovs]
 
 
@@ -225,6 +247,76 @@ def _number(value, default: float) -> float:
         return default
 
 
+def _image_to_stage(record) -> Optional[ImageToStage]:
+    """The record of that name, or None where there is none or it cannot be used (the images are then placed by the
+    pixel size alone, as those of a run without a calibration)."""
+    try:
+        (a, b), (c, d) = ((float(v) for v in row) for row in record["matrix_um_per_px"])
+        offset = record.get("xy_offset_um")
+        if offset is not None:
+            x, y = (float(v) for v in offset)
+            offset = (x, y)
+        numbers = (a, b, c, d) + (offset or ())
+        if not all(math.isfinite(v) for v in numbers) or a * d == b * c:
+            return None
+        return ImageToStage(((a, b), (c, d)), offset, str(record.get("reference_objective") or ""))
+    except (TypeError, ValueError, KeyError, AttributeError):
+        return None
+
+
+def shift_between(run: RunPlan, other: RunPlan) -> Tuple[Tuple[float, float], str]:
+    """(shift in um, why it is not known): what is added to the stage positions of other's images to have them in
+    run's own stage coordinates. (0, 0) and the reason where the objectives' offsets are not known."""
+    for plan in (run, other):
+        if plan.image_to_stage is None:
+            return (0.0, 0.0), f"{plan.objective or plan.name} was not calibrated"
+        if plan.image_to_stage.offset_um is None:
+            return (0.0, 0.0), f"the XY offset of {plan.objective or plan.name} is not known"
+    a, b = run.image_to_stage, other.image_to_stage
+    if a.reference != b.reference:
+        return (0.0, 0.0), f"their offsets are from different objectives ({a.reference}, {b.reference})"
+    return (a.offset_um[0] - b.offset_um[0], a.offset_um[1] - b.offset_um[1]), ""
+
+
+def shared_wells(run: RunPlan, frame_mm: Sequence[float], other: RunPlan, other_frame_mm: Sequence[float]) -> List[int]:
+    """The wells of run whose area a region of other lies in or touches, by stage position. frame_mm: (width, height)
+    of an image. The areas are the regions' bounding boxes."""
+
+    def boxes(plan: RunPlan, frame: Sequence[float]) -> np.ndarray:
+        x = [[f.x_mm for f in w.fovs] for w in plan.wells]
+        y = [[f.y_mm for f in w.fovs] for w in plan.wells]
+        w, h = frame[0] / 2, frame[1] / 2
+        return np.array([[min(a) - w, max(a) + w, min(b) - h, max(b) + h] for a, b in zip(x, y)])
+
+    theirs = boxes(other, other_frame_mm)
+    return [
+        i
+        for i, (x0, x1, y0, y1) in enumerate(boxes(run, frame_mm))
+        if ((theirs[:, 0] < x1) & (theirs[:, 1] > x0) & (theirs[:, 2] < y1) & (theirs[:, 3] > y0)).any()
+    ]
+
+
+def runs_beside(folder: str, most: int) -> List[Tuple[str, float]]:
+    """(folder, when its plan was saved) of the other Zarr runs in the folder that holds this run, the ones saved
+    nearest in time to it first."""
+    folder = os.path.abspath(folder)
+    found = []
+    try:
+        mine = os.path.getmtime(os.path.join(folder, YAML_NAME))
+        for entry in os.scandir(os.path.dirname(folder)):
+            if entry.path == folder or not entry.is_dir():
+                continue
+            try:
+                saved = os.path.getmtime(os.path.join(entry.path, YAML_NAME))
+            except OSError:
+                continue
+            if any(os.path.isdir(os.path.join(entry.path, name)) for name in (PLATE_NAME, REGIONS_NAME)):
+                found.append((entry.path, saved))
+    except OSError:
+        return []
+    return sorted(found, key=lambda run: abs(run[1] - mine))[:most]
+
+
 def load_plan(run_folder: str) -> RunPlan:
     """The plan of the run in run_folder. PlanNotReady while the folder has no acquisition.yaml, PlanError when
     it cannot be read or shown."""
@@ -232,7 +324,7 @@ def load_plan(run_folder: str) -> RunPlan:
     path = os.path.join(folder, YAML_NAME)
     try:
         with open(path, "r", encoding="utf-8") as f:
-            data = yaml.safe_load(f)
+            data = yaml.load(f, Loader=_YAML_LOADER)
     except FileNotFoundError:
         raise PlanNotReady(f"Waiting for {YAML_NAME} in {folder}") from None
     except (OSError, yaml.YAMLError, UnicodeDecodeError) as e:
@@ -302,6 +394,7 @@ def load_plan(run_folder: str) -> RunPlan:
         pixel_size_um=_number(objective.get("pixel_size_um"), 0.0),
         objective=str(objective.get("name") or ""),
         fov_index=tuple((wi, fi) for wi, w in enumerate(wells) for fi in range(len(w.fovs))),
+        image_to_stage=_image_to_stage(objective.get("image_to_stage")),
     )
 
 
