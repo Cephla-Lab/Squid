@@ -21,6 +21,8 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 IMAGING_TYPE = "imaging"
 _FOLDER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+# The folder a step saves to when it is run again: {its folder}_attempt{n}, n from 2 (ProtocolRunner).
+_ATTEMPT_FOLDER_RE = re.compile(r"^(.+)_attempt([1-9][0-9]*)$")
 
 
 class ObjectiveInfo(BaseModel):
@@ -262,10 +264,27 @@ def folder_problems_by_row(protocol: ProtocolFile) -> Dict[int, str]:
             problems[i] = f"{label}: folder name '{row.folder}' must be a plain name (letters, digits, . _ -)"
             continue
         actual = imaging_folder(row.round, row.folder)  # the output folder is {round}_{folder_name}
+        if os.path.basename(actual) != actual:
+            # The folder name is a plain name (above), so it is the round label that brings a path in: the
+            # pictures would go to a folder inside another one, or outside the run's folder ("../x").
+            problems[i] = (
+                f"{label}: round label '{row.round}' cannot be part of a folder name "
+                f"('{actual}' is not one folder inside the run's folder)"
+            )
+            continue
         if actual in seen:
             problems[i] = f"{label}: folder '{actual}' collides with row {seen[actual] + 1}"
         else:
             seen[actual] = i
+    for actual, i in seen.items():
+        attempt_of = _ATTEMPT_FOLDER_RE.match(actual)
+        if attempt_of is None or int(attempt_of.group(2)) < 2 or attempt_of.group(1) not in seen:
+            continue
+        row = protocol.sequences[i]
+        problems[i] = (
+            f"{row.get('name') or f'row {i + 1}'}: folder '{actual}' is the folder that attempt "
+            f"{attempt_of.group(2)} of row {seen[attempt_of.group(1)] + 1} would get"
+        )
     return problems
 
 
