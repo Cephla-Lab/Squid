@@ -1885,8 +1885,10 @@ class PreferencesDialog(QDialog):
         self.limit_x_pos.setSuffix(" mm")
         limits_layout.addRow("X Positive:", self.limit_x_pos)
 
+        # A lower limit can be below zero (two shipped configurations have Z at -0.05 mm). A box that began at 0
+        # showed 0 for it, and a save of anything else then wrote 0 over it.
         self.limit_x_neg = QDoubleSpinBox()
-        self.limit_x_neg.setRange(0, 500)
+        self.limit_x_neg.setRange(-500, 500)
         self.limit_x_neg.setValue(self._get_config_float("SOFTWARE_POS_LIMIT", "x_negative", 5))
         self.limit_x_neg.setSuffix(" mm")
         limits_layout.addRow("X Negative:", self.limit_x_neg)
@@ -1898,7 +1900,7 @@ class PreferencesDialog(QDialog):
         limits_layout.addRow("Y Positive:", self.limit_y_pos)
 
         self.limit_y_neg = QDoubleSpinBox()
-        self.limit_y_neg.setRange(0, 500)
+        self.limit_y_neg.setRange(-500, 500)
         self.limit_y_neg.setValue(self._get_config_float("SOFTWARE_POS_LIMIT", "y_negative", 4))
         self.limit_y_neg.setSuffix(" mm")
         limits_layout.addRow("Y Negative:", self.limit_y_neg)
@@ -1910,7 +1912,7 @@ class PreferencesDialog(QDialog):
         limits_layout.addRow("Z Positive:", self.limit_z_pos)
 
         self.limit_z_neg = QDoubleSpinBox()
-        self.limit_z_neg.setRange(0, 50)
+        self.limit_z_neg.setRange(-50, 50)
         self.limit_z_neg.setDecimals(3)
         self.limit_z_neg.setValue(self._get_config_float("SOFTWARE_POS_LIMIT", "z_negative", 0.05))
         self.limit_z_neg.setSuffix(" mm")
