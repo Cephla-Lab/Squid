@@ -443,6 +443,32 @@ def test_an_acquisition_that_broke_off_before_its_job_runners_is_not_waited_for(
     assert (tmp_path / "0" / ".done").exists() is saved
 
 
+@pytest.mark.parametrize("exitcode, saved", [(0, True), (None, False), (-15, False)])
+def test_a_job_runner_that_did_not_exit_normally_leaves_the_acquisition_without_a_done_file(tmp_path, exitcode, saved):
+    """It closes its files while it exits. All its jobs have run, and it hangs there (exit code None) or was
+    terminated: the time point's images are saved, but the acquisition is not marked as complete."""
+    import threading
+
+    runner = _Runner()
+    runner.exitcode = exitcode
+    w = _worker_with_runner(tmp_path, runner)
+    runner.dispatched = runner.done = 1
+    w.run_single_time_point()
+    assert (tmp_path / "0" / ".done").exists()
+
+    w.ALL_IMAGES_SAVED_TIMEOUT_S = 0.2
+    release = threading.Event()
+    shutdown = threading.Thread(target=release.wait, args=(30,), daemon=True)
+    shutdown.start()
+    if exitcode is not None:
+        release.set()
+    try:
+        w._conclude_image_saving([shutdown])
+        assert w.all_images_saved().result(10) is saved
+    finally:
+        release.set()
+
+
 def test_a_done_file_that_nobody_took_over_is_not_written_for_images_that_were_not_saved(tmp_path):
     from concurrent.futures import Future
 

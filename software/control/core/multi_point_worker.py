@@ -794,8 +794,8 @@ class MultiPointWorker:
     def all_images_saved(self) -> Future:
         """A future that is done when the acquisition's last image is saved and its job runners have ended
         (they close the files they write), and every future of :meth:`_images_saved` is done with what waited
-        for it. False when some of its images never will be saved. For the .done of the acquisition's folder;
-        asked when the acquisition is over."""
+        for it. False when some of its images never will be saved, or a job runner did not exit normally.
+        For the .done of the acquisition's folder; asked when the acquisition is over."""
         future = getattr(self, "_all_images_saved", None)
         if future is None:
             future = Future()
@@ -823,6 +823,18 @@ class MultiPointWorker:
                 for thread in list(waits):  # the time points' .done files are written before the acquisition's
                     thread.join(max(0.0, deadline - time.monotonic()))
                 saved = self._all_saved([(runner, runner.jobs_dispatched()) for runner in runners])
+                # A runner closes its files while it exits (a Zarr FOV is marked complete then). One that is
+                # still running, or was terminated because it did not exit in time, may have left them
+                # incomplete though all its jobs have run. Asked only of runners that were told to shut down:
+                # with none, the acquisition broke off before it got to them.
+                unfinished = [runner for runner in runners if runner.exitcode != 0] if shutdown_threads else []
+                if unfinished:
+                    states = ["still running" if r.exitcode is None else f"exit code {r.exitcode}" for r in unfinished]
+                    self._log.error(
+                        f"{len(unfinished)} job runner(s) did not exit normally ({', '.join(states)}): the "
+                        f"acquisition's last files may be incomplete, and it does not count as saved."
+                    )
+                    saved = False
             except Exception:
                 self._log.exception("Could not tell whether the acquisition's images are saved.")
             finally:
