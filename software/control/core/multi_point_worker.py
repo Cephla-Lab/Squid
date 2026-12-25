@@ -1869,10 +1869,6 @@ class MultiPointWorker:
 
         # trigger acquisition (including turning on the illumination) and read frame
         camera_illumination_time = self.camera.get_exposure_time()
-        if self.liveController.trigger_mode == TriggerMode.SOFTWARE:
-            self.liveController.turn_on_illumination()
-            self.wait_till_operation_is_completed()
-            camera_illumination_time = None
         # In HARDWARE mode with an NL5/AION (NL5_USE_DOUT), camera.send_trigger() below starts the confocal
         # scan through the camera's hardware trigger function. Do not also start one here: that second scan
         # gave every image an extra, untracked camera frame (black frames, channels mixed, aborts).
@@ -1892,6 +1888,19 @@ class MultiPointWorker:
                     self._log.error(
                         f"Backpressure timeout - disk I/O cannot keep up. Stats: {self._backpressure.get_stats()}"
                     )
+
+        # Stop may have been pressed during either wait: the wait for the disk can take 30 s and does not look.
+        # No more light and no more image then; the caller sees the request when this returns.
+        if self.abort_requested_fn():
+            return
+
+        # SOFTWARE mode lights the sample itself, from before the trigger until the frame has arrived. The light
+        # goes on only here, after both waits above: the wait for the disk can take up to 30 s per image, and it
+        # used to be spent with the sample lit. (An abort in the first wait also left the light on.)
+        if self.liveController.trigger_mode == TriggerMode.SOFTWARE:
+            self.liveController.turn_on_illumination()
+            self.wait_till_operation_is_completed()
+            camera_illumination_time = None
 
         with self._timing.get_timer("get_ready_for_trigger re-check"):
             # This should be a noop - we have the frame already.  Still, check!
