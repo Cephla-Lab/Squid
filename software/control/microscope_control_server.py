@@ -452,12 +452,19 @@ class MicroscopeControlServer:
         """Get the stage's travel limits in millimeters: the lowest and the highest X, Y and Z position.
 
         They are the software position limits (Preferences > Advanced > Position Limits), the ones Squid keeps
-        its own acquisitions inside. They are read when asked: a change made there is in the next answer."""
-        limits = control._def.SOFTWARE_POS_LIMIT
+        its own acquisitions inside, and never wider than the limits the stage controller was given when Squid
+        started. They are read when asked: a limit made narrower in Preferences is in the next answer. One made
+        wider is in the answer after a restart, because until then the stage still stops at the old one."""
+        preferences = control._def.SOFTWARE_POS_LIMIT
+        given = self.microscope.stage.get_config()  # sent to the stage once, when the microscope was set up
+
+        def both(low: float, high: float, axis) -> Dict[str, float]:
+            return {"min": max(low, axis.MIN_POSITION), "max": min(high, axis.MAX_POSITION)}
+
         return {
-            "x_mm": {"min": limits.X_NEGATIVE, "max": limits.X_POSITIVE},
-            "y_mm": {"min": limits.Y_NEGATIVE, "max": limits.Y_POSITIVE},
-            "z_mm": {"min": limits.Z_NEGATIVE, "max": limits.Z_POSITIVE},
+            "x_mm": both(preferences.X_NEGATIVE, preferences.X_POSITIVE, given.X_AXIS),
+            "y_mm": both(preferences.Y_NEGATIVE, preferences.Y_POSITIVE, given.Y_AXIS),
+            "z_mm": both(preferences.Z_NEGATIVE, preferences.Z_POSITIVE, given.Z_AXIS),
         }
 
     @schema_method
