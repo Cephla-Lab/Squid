@@ -48,6 +48,27 @@ def test_a_change_of_the_limits_is_in_the_next_answer(scope, monkeypatch):
     assert limits["z_mm"]["min"] == 0.25
 
 
+def test_a_limit_made_wider_is_not_reported_before_the_stage_has_it(scope, monkeypatch):
+    """The stage controller is given its limits once, when Squid starts, and Preferences does not send them again.
+    Until the restart a move beyond the old limit is still cut short there, so the old limit is the true answer."""
+    server = _server(scope)
+    before = _limits(scope, server)
+    monkeypatch.setattr(control._def.SOFTWARE_POS_LIMIT, "X_POSITIVE", before["x_mm"]["max"] + 5)
+    monkeypatch.setattr(control._def.SOFTWARE_POS_LIMIT, "Y_NEGATIVE", before["y_mm"]["min"] - 2)
+    monkeypatch.setattr(control._def.SOFTWARE_POS_LIMIT, "Z_POSITIVE", before["z_mm"]["max"] + 1)
+
+    assert _limits(scope, server) == before
+
+
+def test_the_limits_are_never_wider_than_what_the_stage_was_given(scope):
+    config = scope.stage.get_config()
+
+    limits = _limits(scope)
+
+    for name, axis in (("x_mm", config.X_AXIS), ("y_mm", config.Y_AXIS), ("z_mm", config.Z_AXIS)):
+        assert axis.MIN_POSITION <= limits[name]["min"] < limits[name]["max"] <= axis.MAX_POSITION
+
+
 def test_a_client_reads_a_whole_sentence_as_the_commands_description():
     """get_schemas gives the first line of the docstring: it has to stand alone."""
     from control.microscope_control_server import MicroscopeControlServer
