@@ -214,6 +214,87 @@ def test_a_start_that_raises_before_it_counts_as_starting_is_reported_as_failed(
     assert scope.stage_motion.holder is None
 
 
+@pytest.mark.parametrize("check", ["validate_acquisition_settings", "start_blocker"])
+def test_a_start_whose_checks_raise_is_reported_as_failed(scope, check):
+    """The checks at the top of a start can raise (the start blocker is another part's code). That start failed
+    too: the outcome of the run before must not stand as if nothing had been asked."""
+    server, mpc, finished = _server_and_run(scope)
+    _run_to_its_end(mpc, finished)
+    setattr(mpc, check, _fail)
+
+    with pytest.raises(RuntimeError, match="the start fails here"):
+        mpc.run_acquisition()
+
+    assert _ended(server) == ("failed_to_start", 0)
+    assert scope.stage_motion.holder is None
+
+
+def test_a_failed_start_is_reported_under_the_experiment_it_was_started_for(scope):
+    """A start can take seconds to fail, and Snap Images begins an experiment of its own meanwhile: the controller's
+    experiment is the snap's by the time the failure is recorded."""
+    server, mpc, _ = _server_and_run(scope)
+    mpc.start_new_experiment("the run")
+    the_run = mpc.experiment_ID
+
+    def a_snap_begins_then_the_start_fails():
+        mpc.start_new_experiment("a snap")
+        _fail()
+
+    mpc.callbacks = dataclasses.replace(mpc.callbacks, signal_acquisition_preparing=a_snap_begins_then_the_start_fails)
+
+    with pytest.raises(RuntimeError, match="the start fails here"):
+        mpc.run_acquisition()
+
+    assert mpc.experiment_ID != the_run
+    assert _status(server)["last_run"]["experiment_id"] == the_run
+
+
+def test_a_start_that_fails_its_check_while_a_run_restores_leaves_that_runs_outcome(scope):
+    """As the start that finds the stage held: any start refused under another run is not the last run."""
+    server, mpc, finished = _server_and_run(scope)
+    restore = mpc._restore_hardware_after_acquisition
+    validate = mpc.validate_acquisition_settings
+    second_start = []
+
+    def a_second_start_then_restore():
+        mpc.validate_acquisition_settings = lambda: False
+        second_start.append(mpc.run_acquisition())
+        mpc.validate_acquisition_settings = validate
+        restore()
+
+    mpc._restore_hardware_after_acquisition = a_second_start_then_restore
+
+    _run_to_its_end(mpc, finished)
+
+    assert second_start == [False]
+    assert _ended(server) == ("completed", 1)
+
+
+def test_a_start_that_begins_between_the_servers_questions_is_not_read_as_idle(scope):
+    """The server asks "starting?", "running?" and then for the outcome. A start that begins to count after the
+    first two drops the outcome of the run before: the three answers together said "idle, no last run"."""
+    server, mpc, finished = _server_and_run(scope)
+    _run_to_its_end(mpc, finished)
+    in_progress = mpc.acquisition_in_progress
+    begun = []
+
+    def a_start_begins_and_then_the_answer():
+        if not begun:
+            begun.append(True)
+            mpc._starting = True  # as run_acquisition does where a start begins to count
+            mpc._forget_outcome()
+        return in_progress()
+
+    mpc.acquisition_in_progress = a_start_begins_and_then_the_answer
+    try:
+        status = _status(server)
+    finally:
+        mpc._starting = False
+
+    assert begun
+    assert (status["status"], status["in_progress"], status["last_run"]) == ("starting", True, None)
+
+
 def test_a_start_that_the_server_refuses_itself_leaves_the_last_run(scope):
     """run_acquisition is refused by the server before the acquisition is asked (here: the stage is held). The
     caller has the refusal as its answer; last_run stays the run before, under that run's experiment."""
@@ -240,6 +321,7 @@ def test_a_client_reads_what_last_run_counts(scope):
 
     assert "experiment_id" in text
     assert "refused before" in text and "not counted" in text, text
+    assert "while another acquisition is in progress" in text, text
 
 
 def test_a_client_reads_a_whole_sentence_as_the_commands_description():

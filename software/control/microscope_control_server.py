@@ -902,21 +902,30 @@ class MicroscopeControlServer:
         started under: compare that with the experiment_id that run_acquisition answered, because a Snap in the
         window or another client's run replaces last_run. A start that this server refused before the acquisition
         was asked (the stage was held, a well or a channel was wrong) is not counted: its caller has the refusal
-        as the answer. last_run is null before any has ended, and while one is in progress: the end of the one
-        before would be read as this one's."""
+        as the answer. Nor is a start that is refused while another acquisition is in progress: that
+        acquisition's end is the last run. last_run is null before any has ended, and while one is in progress:
+        the end of the one before would be read as this one's."""
         if not self.multipoint_controller:
             raise RuntimeError("MultiPointController not available")
+        controller = self.multipoint_controller
 
-        # Starting first, then progress: a run that goes on to the next state between the questions is then
-        # still reported, and never as idle together with its progress.
-        starting = self.multipoint_controller.acquisition_starting()
-        progress = self.multipoint_controller.acquisition_progress()
-        running = progress is not None or self.multipoint_controller.acquisition_in_progress()
+        while True:
+            outcome = controller.last_outcome
+            # Starting first, then progress: a run that goes on to the next state between the questions is then
+            # still reported, and never as idle together with its progress.
+            starting = controller.acquisition_starting()
+            progress = controller.acquisition_progress()
+            running = progress is not None or controller.acquisition_in_progress()
+            # "Idle" is answered only with an outcome that stood before and after the questions. A start that
+            # began to count between them has dropped it: the answers together would say "idle, no last run",
+            # which was true at no moment. Then all are asked again.
+            if starting or running or controller.last_outcome is outcome:
+                break
 
         result = {
             "in_progress": starting or running,
             "status": "running" if running else "starting" if starting else "idle",
-            "last_run": None if starting or running else self._last_run(),
+            "last_run": None if starting or running else self._last_run(outcome),
         }
 
         # current_timepoint, total_timepoints, fovs_done, total_fovs, images_acquired
@@ -924,18 +933,18 @@ class MicroscopeControlServer:
             result.update(progress)
 
         # Add experiment info if available
-        if self.multipoint_controller.experiment_ID:
-            result["experiment_id"] = self.multipoint_controller.experiment_ID
-        if self.multipoint_controller.base_path:
-            result["base_path"] = self.multipoint_controller.base_path
+        if controller.experiment_ID:
+            result["experiment_id"] = controller.experiment_ID
+        if controller.base_path:
+            result["base_path"] = controller.base_path
 
         return result
 
-    def _last_run(self) -> Optional[Dict[str, Any]]:
-        """How the last acquisition ended (MultiPointController.last_outcome: the reason in the controller's own
-        words, the image count, the experiment). None before any has ended: a start drops the outcome of the run
-        before it."""
-        outcome = self.multipoint_controller.last_outcome  # read once: the three belong to one run
+    @staticmethod
+    def _last_run(outcome) -> Optional[Dict[str, Any]]:
+        """How the last acquisition ended, from MultiPointController.last_outcome (one object: the reason in the
+        controller's own words, the image count and the experiment belong to one run). None before any has ended:
+        a start drops the outcome of the run before it."""
         if outcome is None:
             return None
         return {

@@ -363,15 +363,25 @@ class MultiPointController:
             self._log.exception("acquisition_finished callback failed after a failed acquisition start")
 
     def _end_refused_start(
-        self, acquire_current_fov: bool, run_protocol_info: Optional[dict], another_run_holds_the_stage: bool = False
+        self,
+        acquire_current_fov: bool,
+        run_protocol_info: Optional[dict],
+        experiment_id: Optional[str],
+        another_run_holds_the_stage: bool = False,
     ) -> None:
         """Close out a start refused before anything was prepared: record it and tell the callers."""
-        if not (another_run_holds_the_stage or self._another_acquisition_in_progress()):
-            # Under another run that run's outcome is the one to keep: it may have recorded it already and still
-            # hold the stage for the way back.
-            self._record_outcome("failed_to_start", 0, self.experiment_ID)
+        self._record_start_that_held_nothing(experiment_id, another_run_holds_the_stage)
         self._record_failed_start("failed_to_start", acquire_current_fov, run_protocol_info, own_entry_id=None)
         self._signal_failed_start(another_run_holds_the_stage)
+
+    def _record_start_that_held_nothing(
+        self, experiment_id: Optional[str], another_run_holds_the_stage: bool = False
+    ) -> None:
+        """The outcome of a start that ended before it held the stage: refused, or one of its checks raised. Not
+        under another run: that run's outcome is the one to keep. It may have recorded it already and still hold
+        the stage for the way back."""
+        if not (another_run_holds_the_stage or self._another_acquisition_in_progress()):
+            self._record_outcome("failed_to_start", 0, experiment_id)
 
     def _record_outcome(self, end_reason: str, image_count: int, experiment_id: Optional[str]) -> None:
         self.last_end_reason, self.last_image_count = end_reason, image_count
@@ -852,15 +862,28 @@ class MultiPointController:
         run_protocol_info = self.protocol_info
         self.protocol_info = None
         self.last_start_refusal = None
-        if not self.validate_acquisition_settings():
-            self._end_refused_start(acquire_current_fov, run_protocol_info)  # tells the callers, to re-enable the UI
-            return False
-        refusal = self._hold_stage_for_run()
+        # The experiment this start is for. When the start fails, the controller's can be another one already:
+        # Snap Images begins an experiment of its own before its start is refused.
+        experiment_id = self.experiment_ID
+        try:
+            if not self.validate_acquisition_settings():
+                # tells the callers, to re-enable the UI
+                self._end_refused_start(acquire_current_fov, run_protocol_info, experiment_id)
+                return False
+            refusal = self._hold_stage_for_run()
+        except BaseException:
+            # A check that raised (the start blocker is another part's code). This start failed too: the outcome
+            # of the run before must not stand as the last one.
+            self._record_start_that_held_nothing(experiment_id)
+            raise
         if refusal:
             self._log.error(f"Acquisition not started: {refusal}")
             self.last_start_refusal = refusal
             self._end_refused_start(
-                acquire_current_fov, run_protocol_info, another_run_holds_the_stage=refusal == ACQUISITION_RUNNING
+                acquire_current_fov,
+                run_protocol_info,
+                experiment_id,
+                another_run_holds_the_stage=refusal == ACQUISITION_RUNNING,
             )
             return False
         try:
@@ -878,7 +901,7 @@ class MultiPointController:
                 log_memory("ACQUISITION START", include_children=True)
         except BaseException:
             self._release_stage_after_run()  # before the protected region: nothing below runs to give it back
-            self._record_outcome("failed_to_start", 0, self.experiment_ID)
+            self._record_outcome("failed_to_start", 0, experiment_id)
             raise
 
         thread_started = False
@@ -1194,7 +1217,7 @@ class MultiPointController:
         finally:
             if not thread_started:
                 # Before the start stops counting as starting: whoever reads idle from here on has the outcome.
-                self._record_outcome("failed_to_start", 0, self.experiment_ID)
+                self._record_outcome("failed_to_start", 0, experiment_id)
             if starting_here:
                 self._starting = False
             if not thread_started:
