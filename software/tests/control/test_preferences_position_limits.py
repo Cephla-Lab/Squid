@@ -111,36 +111,92 @@ def test_a_limit_put_back_to_what_the_stage_has_is_used_at_once(preferences_dial
     assert getattr(limits, name) == given
 
 
-def _stage_given(monkeypatch, x_max):
-    """The stage was given this upper X limit when Squid started."""
-    given = GIVEN.model_copy(update={"X_AXIS": GIVEN.X_AXIS.model_copy(update={"MAX_POSITION": x_max})})
+def _stage_given(monkeypatch, row, limit_mm):
+    """The stage was given this limit when Squid started."""
+    axis = row[0] + "_AXIS"
+    end = "MAX_POSITION" if "Positive" in row else "MIN_POSITION"
+    given = GIVEN.model_copy(update={axis: getattr(GIVEN, axis).model_copy(update={end: limit_mm})})
     monkeypatch.setattr("control.widgets.get_stage_config", lambda: given)
 
 
-def test_a_limit_that_its_box_shows_rounded_is_not_a_wider_limit(preferences_dialog, limits, monkeypatch):
-    """The box has two decimals. A limit of 112.346 mm in the configuration is 112.35 in the box: the limit the
-    stage has, as near as the box can show it, and not one that somebody made wider."""
-    _stage_given(monkeypatch, 112.346)
+# A limit with more decimals than its box shows (two; the lower Z limit's box three). 8.125 and the like are half a
+# step from both neighbours: compared as numbers, half of them were "more than half a step" from what the box shows.
+ROUNDED_IN_THE_BOX = [
+    ("X Positive Limit", 112.346),
+    ("X Positive Limit", 8.125),
+    ("X Positive Limit", 63.945),
+    ("X Positive Limit", 0.065),
+    ("X Negative Limit", 8.045),
+    ("X Negative Limit", 8.295),
+    ("Y Positive Limit", 70.004),
+    ("Z Positive Limit", 5.125),
+    ("Z Negative Limit", 0.0155),
+]
 
-    preferences_dialog.limit_x_pos.setValue(112.35)
 
-    assert _change(preferences_dialog, "X Positive Limit")[3] is False
+def _show(dialog, row, limit_mm):
+    """Put a limit in its box, as the dialog does with the limit it finds; returns the box and what it shows."""
+    box = getattr(dialog, ENDS[row][0])
+    box.setValue(limit_mm)
+    return box, box.value()
+
+
+@pytest.mark.parametrize("row, limit_mm", ROUNDED_IN_THE_BOX)
+def test_a_limit_that_its_box_shows_rounded_is_not_a_wider_limit(
+    preferences_dialog, limits, monkeypatch, row, limit_mm
+):
+    """A limit of 112.346 mm in the configuration is 112.35 in a box with two decimals: the limit the stage has, as
+    near as the box can show it, and not one that somebody made wider."""
+    _stage_given(monkeypatch, row, limit_mm)
+
+    _, shown = _show(preferences_dialog, row, limit_mm)
+
+    assert shown != limit_mm
+    assert _change(preferences_dialog, row)[3] is False
+
+
+@pytest.mark.parametrize("row, limit_mm", ROUNDED_IN_THE_BOX)
+def test_one_step_of_the_box_past_what_it_shows_for_the_stages_limit_is_a_wider_limit(
+    preferences_dialog, limits, monkeypatch, row, limit_mm
+):
+    _stage_given(monkeypatch, row, limit_mm)
+    box, shown = _show(preferences_dialog, row, limit_mm)
+
+    box.setValue(shown + ENDS[row][3] * 10 ** -box.decimals())
+
+    assert box.value() != shown
+    assert _change(preferences_dialog, row)[3] is True
+
+
+@pytest.mark.parametrize("row, limit_mm", ROUNDED_IN_THE_BOX)
+def test_one_step_of_the_box_inside_what_it_shows_for_the_stages_limit_needs_no_restart(
+    preferences_dialog, limits, monkeypatch, row, limit_mm
+):
+    _stage_given(monkeypatch, row, limit_mm)
+    box, shown = _show(preferences_dialog, row, limit_mm)
+
+    box.setValue(shown - ENDS[row][3] * 10 ** -box.decimals())
+
+    assert box.value() != shown
+    assert _change(preferences_dialog, row)[3] is False
+
+
+@pytest.mark.parametrize("row", list(ENDS))
+def test_one_step_of_its_box_past_the_stages_limit_is_a_wider_limit(preferences_dialog, limits, row):
+    """With the stage's limit a value the box shows exactly: the smallest change a person can make."""
+    box = getattr(preferences_dialog, ENDS[row][0])
+
+    _set(preferences_dialog, row, 10 ** -box.decimals())
+
+    assert _change(preferences_dialog, row)[3] is True
 
 
 def test_a_limit_that_its_box_shows_rounded_is_never_used_wider_than_the_stage_has_it(
     preferences_dialog, limits, monkeypatch
 ):
-    _stage_given(monkeypatch, 112.346)
+    _stage_given(monkeypatch, "X Positive Limit", 112.346)
     preferences_dialog.limit_x_pos.setValue(112.35)
 
     assert preferences_dialog._apply_settings()
 
     assert limits.X_POSITIVE == 112.346
-
-
-def test_one_step_of_the_box_past_the_stages_limit_is_a_wider_limit(preferences_dialog, limits, monkeypatch):
-    _stage_given(monkeypatch, 112.346)
-
-    preferences_dialog.limit_x_pos.setValue(112.36)
-
-    assert _change(preferences_dialog, "X Positive Limit")[3] is True

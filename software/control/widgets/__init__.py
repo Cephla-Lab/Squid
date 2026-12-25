@@ -3125,9 +3125,12 @@ class PreferencesDialog(QDialog):
             old_val = self._get_config_float("SOFTWARE_POS_LIMIT", name.lower(), default)
             new_val = spinbox.value()
             if not self._floats_equal(old_val, new_val):
-                # Wider than the stage has it, by more than the box's rounding of that limit (112.346 mm is shown
-                # as 112.35): half a step of the box is the same limit, and nobody made it wider.
-                wider = outwards * (new_val - given) > 10 ** -spinbox.decimals() / 2
+                # Wider than the stage has it? Asked of what the box shows for the stage's limit (112.346 mm is
+                # shown as 112.35): that is the same limit and nobody made it wider, one step of the box past it
+                # is. Two values of the box are whole steps apart, so half a step tells them apart whatever the
+                # last bits of the numbers are; the limit itself can be half a step from what the box shows.
+                shown = spinbox.valueFromText(spinbox.textFromValue(given))
+                wider = outwards * (new_val - shown) > 10 ** -spinbox.decimals() / 2
                 changes.append((row, f"{old_val} mm", f"{new_val} mm", wider))
 
         # Advanced - Tracking (hidden but still tracked)
