@@ -174,6 +174,8 @@ class UnifiedMosaicWidget(QWidget):
         # never block the GUI. Acquisition path is set at acquisition start.
         self._save_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="UnifiedMosaicSave")
         self._acquisition_save_dir: Optional[str] = None
+        # Whether a tile of the run that _acquisition_save_dir belongs to has been drawn on the canvas.
+        self._run_drew_a_tile = False
 
         self.shapes_mm: list = []
         self.shape_layer = None
@@ -574,6 +576,7 @@ class UnifiedMosaicWidget(QWidget):
             self.viewer_extents[3] = max(self.viewer_extents[3], tl_x_mm + image.shape[1] * self.viewer_pixel_size_mm)
             self.top_left_coordinate = [self.viewer_extents[0], self.viewer_extents[2]]
             self._update_mosaic_layer(self.viewer.layers[channel_name], image, tl_x_mm, tl_y_mm, prev_top_left, combine)
+            self._run_drew_a_tile = True
         else:
             # well_origin_mm is None when the source acquisition isn't a plate
             # scan (anything other than Select Wells). We can't position the
@@ -593,6 +596,7 @@ class UnifiedMosaicWidget(QWidget):
 
             layer = self.viewer.layers[channel_name]
             blit_tiles_to_canvas(layer.data, [(image, y_px, x_px)], combine)
+            self._run_drew_a_tile = True
             self._refresh_or_defer(layer.refresh)
             self._refresh_or_defer(self._draw_plate_boundaries)
             # The fit-the-whole-plate camera reset only fires when the canvas
@@ -868,6 +872,7 @@ class UnifiedMosaicWidget(QWidget):
         """Called from gui_hcs at acquisition start with the run's output dir.
         Cleared (None) on acquisitions without a known path."""
         self._acquisition_save_dir = experiment_path
+        self._run_drew_a_tile = False
 
     def save_for_timepoint(self, time_point: int) -> None:
         """Save the canvas under the worker's per-timepoint folder. The
@@ -879,6 +884,11 @@ class UnifiedMosaicWidget(QWidget):
             return
         if not self._acquisition_save_dir:
             self._log.warning("Per-timepoint save requested but no acquisition save dir is set; skipping.")
+            return
+        if not self._run_drew_a_tile:
+            # Plate View during a run that is not a plate scan (a snap, a scan at the current position): its
+            # tiles are not drawn, so the canvas shows an earlier run and must not be filed under this one.
+            self._log.info("No tile of this acquisition is on the canvas; its view is not saved.")
             return
         timepoint_dir = os.path.join(self._acquisition_save_dir, f"{time_point:0{FILE_ID_PADDING}}")
         self._dispatch_save(os.path.join(timepoint_dir, "mosaic_view"))

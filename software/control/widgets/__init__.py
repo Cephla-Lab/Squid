@@ -8224,6 +8224,10 @@ class FlexibleMultiPointWidget(AcquisitionYAMLDropMixin, _ApplyChannelOffsetMixi
         self.multipointController.set_base_path(self.lineEdit_savingDir.text())
         self.multipointController.set_skip_saving(self.checkbox_skipSaving.isChecked())
         self.multipointController.set_widget_type("flexible")
+        # The scan mode says what the regions of a run are, and Select Wells says that they are the plate's wells:
+        # the Zarr folders (plate.ome.zarr/<row>/<column>) and the plate view go by it. Only the Wellplate tab
+        # handed one on, so a run of this tab kept the last one. Its regions are no wells, whatever their names.
+        self.multipointController.set_xy_mode("Flexible")
         self.multipointController.set_selected_configurations(self.channel_sequence.ordered_selected_names())
         return None
 
@@ -10615,7 +10619,17 @@ class WellplateMultiPointWidget(
         self.multipointController.set_widget_type("wellplate")
         self.multipointController.set_scan_size(self.entry_scan_size.value())
         self.multipointController.set_overlap_percent(self.entry_overlap.value())
-        self.multipointController.set_xy_mode(self.combobox_xy_mode.currentText())
+        xy_mode = self.combobox_xy_mode.currentText()
+        if not self.checkbox_xy.isChecked() or (
+            xy_mode == "Select Wells" and self.scanCoordinates.format == "glass slide"
+        ):
+            # Both are a scan where the stage is, as one region named "current": XY unticked, whatever the mode box
+            # was left at (an acquisition.yaml without regions unticks XY and leaves the box at the file's mode),
+            # and a sample without wells (ScanCoordinates.set_well_coordinates). Handed on as Select Wells it was
+            # taken for a plate: saved as Zarr in the plate's folders, where a region that is no well lost every
+            # image.
+            xy_mode = "Current Position"
+        self.multipointController.set_xy_mode(xy_mode)
         self.multipointController.set_selected_configurations(self.channel_sequence.ordered_selected_names())
         return None
 
