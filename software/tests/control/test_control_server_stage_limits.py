@@ -4,6 +4,8 @@ Before, a client had no way to ask how far the stage may go: a program that plan
 agent) had to be given the numbers by hand, and they went stale when someone changed them in Preferences.
 """
 
+import pytest
+
 import control._def
 from tests.control.test_stage_motion_exclusion import _server, scope  # noqa: F401
 
@@ -31,31 +33,46 @@ def test_the_limits_have_the_axes_of_get_position(scope):
     assert set(_limits(scope)) == set(position)
 
 
-def test_a_change_of_the_limits_is_in_the_next_answer(scope, monkeypatch):
+# each end of each axis: (the axis in the answer, "min" or "max", its name in control._def, the direction outwards)
+ENDS = {
+    "x max": ("x_mm", "max", "X_POSITIVE", +1),
+    "x min": ("x_mm", "min", "X_NEGATIVE", -1),
+    "y max": ("y_mm", "max", "Y_POSITIVE", +1),
+    "y min": ("y_mm", "min", "Y_NEGATIVE", -1),
+    "z max": ("z_mm", "max", "Z_POSITIVE", +1),
+    "z min": ("z_mm", "min", "Z_NEGATIVE", -1),
+}
+
+
+@pytest.mark.parametrize("end", list(ENDS))
+def test_a_limit_made_narrower_is_in_the_next_answer(scope, monkeypatch, end):
     """Preferences changes the limits while Squid runs (control._def.SOFTWARE_POS_LIMIT is assigned to).
 
     One server answers before and after the change, as the running Squid's does: limits that the server read once,
     when it was made, would be the old ones in the second answer."""
+    axis, which, name, outwards = ENDS[end]
     server = _server(scope)
     before = _limits(scope, server)
-    monkeypatch.setattr(control._def.SOFTWARE_POS_LIMIT, "X_POSITIVE", 42.5)
-    monkeypatch.setattr(control._def.SOFTWARE_POS_LIMIT, "Z_NEGATIVE", 0.25)
+    narrower = before[axis][which] - outwards * 0.5
+    monkeypatch.setattr(control._def.SOFTWARE_POS_LIMIT, name, narrower)
 
     limits = _limits(scope, server)
 
-    assert (before["x_mm"]["max"], before["z_mm"]["min"]) != (42.5, 0.25)
-    assert limits["x_mm"]["max"] == 42.5
-    assert limits["z_mm"]["min"] == 0.25
+    assert limits[axis][which] == narrower
+    assert {key: value for key, value in limits.items() if key != axis} == {
+        key: value for key, value in before.items() if key != axis
+    }
 
 
-def test_a_limit_made_wider_is_not_reported_before_the_stage_has_it(scope, monkeypatch):
-    """The stage controller is given its limits once, when Squid starts, and Preferences does not send them again.
-    Until the restart a move beyond the old limit is still cut short there, so the old limit is the true answer."""
+@pytest.mark.parametrize("end", list(ENDS))
+def test_a_limit_made_wider_is_not_reported_before_the_stage_has_it(scope, monkeypatch, end):
+    """The stage controller is given its limits when Squid starts, and Preferences does not send them again. Until
+    the next start a move beyond the old limit still stops there, so the old limit is the true answer."""
+    _, _, name, outwards = ENDS[end]
     server = _server(scope)
     before = _limits(scope, server)
-    monkeypatch.setattr(control._def.SOFTWARE_POS_LIMIT, "X_POSITIVE", before["x_mm"]["max"] + 5)
-    monkeypatch.setattr(control._def.SOFTWARE_POS_LIMIT, "Y_NEGATIVE", before["y_mm"]["min"] - 2)
-    monkeypatch.setattr(control._def.SOFTWARE_POS_LIMIT, "Z_POSITIVE", before["z_mm"]["max"] + 1)
+    wider = getattr(control._def.SOFTWARE_POS_LIMIT, name) + outwards * 0.5
+    monkeypatch.setattr(control._def.SOFTWARE_POS_LIMIT, name, wider)
 
     assert _limits(scope, server) == before
 
