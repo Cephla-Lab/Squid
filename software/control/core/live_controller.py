@@ -361,16 +361,20 @@ class LiveController(QObject):
     # ─────────────────────────────────────────────────────────────────────────────
 
     def turn_on_illumination(self):
-        if not self._is_led_matrix():
-            wavelength = self._get_illumination_wavelength()
-            if wavelength:
-                self.microscope.illumination_controller.turn_on_illumination(wavelength)
-        elif self.microscope.addons.sci_microscopy_led_array and self._is_led_matrix():
-            self.microscope.addons.sci_microscopy_led_array.turn_on_illumination()
-        # LED matrix without SciMicroscopy array
-        else:
-            self.microscope.low_level_drivers.microcontroller.turn_on_illumination()
-        self.illumination_on = True
+        try:
+            if not self._is_led_matrix():
+                wavelength = self._get_illumination_wavelength()
+                if wavelength:
+                    self.microscope.illumination_controller.turn_on_illumination(wavelength)
+            elif self.microscope.addons.sci_microscopy_led_array and self._is_led_matrix():
+                self.microscope.addons.sci_microscopy_led_array.turn_on_illumination()
+            # LED matrix without SciMicroscopy array
+            else:
+                self.microscope.low_level_drivers.microcontroller.turn_on_illumination()
+        finally:
+            # Also after a failure: the command may have reached the light before it (an acknowledgement that
+            # never came), and nothing turns off a light that counts as off.
+            self.illumination_on = True
 
     def turn_off_illumination(self):
         if not self._is_led_matrix():
@@ -787,15 +791,21 @@ class LiveController(QObject):
             return
         self._log.info("setting microscope mode to " + configuration.name)
 
+        # A light that is held on with live off (turn_on_illumination from the control server or a script) moves to
+        # the new channel, as it does during live. Left on, nothing would turn it off again: turn_off_illumination()
+        # turns off the light of the channel that is selected then, and the controller lights the new channel's
+        # source as well when its intensity is set while the light counts as on.
+        light_held_on = self.control_illumination and not self.is_live and self.illumination_on
+
         # temporarily stop live while changing mode
         if self.is_live is True:
             self._stop_existing_timer()
-            if self.control_illumination:
-                # Turn off illumination BEFORE switching self.currentConfiguration.
-                # turn_off_illumination() reads self.currentConfiguration to determine which
-                # laser wavelength to turn off. If we switch first, we'd turn off the NEW
-                # channel's laser instead of the OLD channel's laser (which is still on).
-                self.turn_off_illumination()
+        if self.control_illumination and (self.is_live is True or light_held_on):
+            # Turn off illumination BEFORE switching self.currentConfiguration.
+            # turn_off_illumination() reads self.currentConfiguration to determine which
+            # laser wavelength to turn off. If we switch first, we'd turn off the NEW
+            # channel's laser instead of the OLD channel's laser (which is still on).
+            self.turn_off_illumination()
 
         with self._laser_level_lock:
             self.currentConfiguration = configuration
@@ -814,6 +824,9 @@ class LiveController(QObject):
         with self._channel_holds_lock:
             for hold in self._channel_holds.values():
                 hold.update(self._current_wavelengths())
+
+        if light_held_on:
+            self.turn_on_illumination()
 
         # restart live
         if self.is_live is True:
