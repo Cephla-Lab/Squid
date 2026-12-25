@@ -8,8 +8,8 @@ import control._def
 from tests.control.test_stage_motion_exclusion import _server, scope  # noqa: F401
 
 
-def _limits(scope):
-    answer = _server(scope)._execute("get_stage_limits", {})
+def _limits(scope, server=None):
+    answer = (server or _server(scope))._execute("get_stage_limits", {})
     assert answer["success"], answer
     return answer["result"]
 
@@ -32,12 +32,18 @@ def test_the_limits_have_the_axes_of_get_position(scope):
 
 
 def test_a_change_of_the_limits_is_in_the_next_answer(scope, monkeypatch):
-    """Preferences changes the limits while Squid runs (control._def.SOFTWARE_POS_LIMIT is assigned to)."""
+    """Preferences changes the limits while Squid runs (control._def.SOFTWARE_POS_LIMIT is assigned to).
+
+    One server answers before and after the change, as the running Squid's does: limits that the server read once,
+    when it was made, would be the old ones in the second answer."""
+    server = _server(scope)
+    before = _limits(scope, server)
     monkeypatch.setattr(control._def.SOFTWARE_POS_LIMIT, "X_POSITIVE", 42.5)
     monkeypatch.setattr(control._def.SOFTWARE_POS_LIMIT, "Z_NEGATIVE", 0.25)
 
-    limits = _limits(scope)
+    limits = _limits(scope, server)
 
+    assert (before["x_mm"]["max"], before["z_mm"]["min"]) != (42.5, 0.25)
     assert limits["x_mm"]["max"] == 42.5
     assert limits["z_mm"]["min"] == 0.25
 
