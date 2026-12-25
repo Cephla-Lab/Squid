@@ -340,7 +340,7 @@ class FluidicsProtocolWidget(QFrame):
             return
         run_dir = manifest.run_dir
         if manifest.passed_last_step:
-            if self._still_as_shown(manifest):
+            if self._still_offered(save_to, manifest):
                 self._close_run_past_its_last_step(manifest)
             return
         try:
@@ -359,31 +359,28 @@ class FluidicsProtocolWidget(QFrame):
             return
         if not confirm_despite_windows_restart(self):
             return
-        if not self._still_as_shown(manifest):  # the last thing before the start: no dialog comes after it
+        if not self._still_offered(save_to, manifest):  # the last thing before the start: no dialog comes after it
             return
         # The editor must show the protocol the run is riding: highlights and the
         # run-lock apply to it, not to whatever protocol happened to be open.
         self.protocol_tab.set_protocol(protocol, os.path.join(run_dir, manifest_io.PROTOCOL_COPY_NAME))
         self._launch(runner, resolved)
 
-    def _still_as_shown(self, manifest) -> bool:
-        """True when the run's record on disk is still the one the recovery dialog showed.
+    def _still_offered(self, save_to: str, manifest) -> bool:
+        """True when a new search of the Save to directory still offers the run the recovery dialog showed.
 
-        What is done must be what the dialog said, and a runner writes the record it was given over the one on
-        disk. A record that differs is not acted on: the person looks at it again first."""
-        try:
-            unchanged = manifest_io.read_manifest(manifest.run_dir) == manifest
-        except Exception as e:
-            QMessageBox.warning(self, "Cannot resume", f"The run's record cannot be read:\n{e}")
-            return False
-        if not unchanged:
+        One question for everything that can have changed since: the record (a runner writes the record it was
+        given over the one on disk), the folder the record is in, its end, and whether its writer lives. What is
+        done must be what the dialog said: a run that is no longer offered as it was shown is not acted on."""
+        still = manifest in manifest_io.find_unfinished_runs(save_to)
+        if not still:
             QMessageBox.warning(
                 self,
                 "Cannot resume",
-                "The run's record changed while this dialog was open. Nothing was started.\n"
+                "The run's record or folder changed while this dialog was open. Nothing was started.\n"
                 'Press "Resume unfinished run…" to see the run as it is now.',
             )
-        return unchanged
+        return still
 
     def _close_run_past_its_last_step(self, manifest) -> None:
         """Write the end of a run that has nothing left to run.

@@ -1,3 +1,4 @@
+import shutil
 import threading
 import time
 from types import SimpleNamespace
@@ -151,6 +152,7 @@ def test_recovery_reopens_a_crashed_run_held(qtbot, widget):
     w, fluidics, imaging, save_to = widget
     w.start_run()
     assert wait_until(lambda: w.runner.outcome is not None, timeout=15)
+    assert w.runner.wait(15)  # its last write is on disk: it cannot land on the record written below
     run_dir = next(save_to.glob("liver_*"))
     crashed = manifest_io.read_manifest(run_dir)
     crashed.status = "running"
@@ -320,6 +322,42 @@ def test_a_resume_starts_nothing_when_only_the_place_inside_the_step_changed(qtb
     assert w.runner is first_runner and not w.is_run_active() and len(fluidics.starts) == fluidics_starts
     assert quiet_dialogs and "changed while this dialog was open" in quiet_dialogs[-1][1]
     assert manifest_io.read_manifest(run_dir) == replacement
+
+
+@pytest.mark.parametrize("past_the_end", [True, False], ids=["a close", "a resume"])
+def test_nothing_is_done_when_the_recorded_folder_has_become_another_folder(
+    qtbot, widget, quiet_dialogs, monkeypatch, tmp_path, past_the_end
+):
+    # The run was started through a link to the Save to directory, so its record names the folder by the link.
+    # While the dialog is open the link is pointed at a backup with an identical copy of the run. The record read
+    # through the recorded path is then the same as before, and acting on that path would close or resume the
+    # backup's run. A new search of the Save to directory no longer offers the run.
+    w, fluidics, imaging, save_to = widget
+    link = tmp_path / "current"
+    link.symlink_to(save_to, target_is_directory=True)
+    w.save_to_edit.setText(str(link))
+    make = _a_run_that_stopped_after_its_last_step if past_the_end else _a_run_that_stopped_in_its_first_step
+    run_dir, crashed = make(w, save_to)
+    assert crashed.run_dir == str(link / run_dir.name)
+    w.save_to_edit.setText(str(save_to))
+    first_runner = w.runner
+    fluidics_starts = len(fluidics.starts)
+    backup = tmp_path / "backup"
+
+    def accept_after_the_link_moved(dialog):
+        shutil.copytree(save_to, backup)
+        link.unlink()
+        link.symlink_to(backup, target_is_directory=True)
+        return QDialog.Accepted
+
+    monkeypatch.setattr(protocol_widget_module.RecoveryDialog, "exec_", accept_after_the_link_moved)
+    w.offer_recovery()
+
+    assert w.runner is first_runner and not w.is_run_active() and len(fluidics.starts) == fluidics_starts
+    assert quiet_dialogs and "changed while this dialog was open" in quiet_dialogs[-1][1]
+    as_it_was = crashed.model_dump()
+    assert manifest_io.read_manifest(run_dir).model_dump() == as_it_was
+    assert manifest_io.read_manifest(backup / run_dir.name).model_dump() == as_it_was
 
 
 def test_a_close_that_cannot_be_written_is_said_and_the_run_stays_unfinished(qtbot, widget, quiet_dialogs, monkeypatch):
@@ -661,6 +699,7 @@ def test_after_a_gui_restart_the_held_panel_counts_from_when_the_run_went_held(q
     crashed = manifest_io.read_manifest(run_dir)
     w.runner.hold_action(protocol_widget_module.HoldAction.END)
     assert wait_until(lambda: w.runner.outcome == "stopped", timeout=15)
+    assert w.runner.wait(15)  # its last write is on disk: it cannot land on the record written below
     crashed.held_at = time.time() - (7 * 3600 + 32 * 60 + 10)
     crashed.pid = 2**22 - 7
     manifest_io.write_manifest(run_dir, crashed)
