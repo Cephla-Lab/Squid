@@ -261,7 +261,8 @@ def test_a_tcp_move_that_fails_keeps_the_stage_until_it_reports_stopped(scope):
     stopped = threading.Event()
     with patch.object(scope, "_stage_reports_stopped", side_effect=stopped.is_set):
         with patch.object(scope.stage, "move_y", side_effect=TimeoutError("y stalled")):
-            reply = server._execute("move_relative", {"dy_mm": 1.0})
+            # 10 mm: the simulated stage starts at y = 0, below the travel limits, and a move has to end inside them.
+            reply = server._execute("move_relative", {"dy_mm": 10.0})
 
         assert reply["success"] is False and "y stalled" in reply["error"]
         assert scope.stage_motion.holder == UNSETTLED

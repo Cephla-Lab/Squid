@@ -121,9 +121,22 @@ Two other start-up dialogs still wait for an operator, before the server starts:
 
 | Command | Parameters | Description |
 |---------|------------|-------------|
-| `move_to` | `x_mm`, `y_mm`, `z_mm`, `blocking` | Move to absolute position |
-| `move_relative` | `dx_mm`, `dy_mm`, `dz_mm`, `blocking` | Move by relative amount |
+| `move_to` | `x_mm`, `y_mm`, `z_mm`, `blocking` | Move to absolute position. Refused for a position outside the travel limits |
+| `move_relative` | `dx_mm`, `dy_mm`, `dz_mm`, `blocking` | Move by relative amount. Refused when it would end outside the travel limits |
 | `home` | - | Home all axes (X, Y, Z) |
+
+The travel limits are those of `get_stage_limits`. A move whose target is outside them gets
+`Refused: x_mm = 165 is outside the stage's travel limits (5 to 115 mm)` and no axis moves. A target within a
+micrometer of a limit counts as at it: the stage moves in whole steps, so the position it reports at a limit can be
+a fraction of a micrometer past it, and that position can be sent back. `move_to` sends such a target to the stage
+as the limit itself.
+
+Only the axes that a command moves are checked. With one axis outside the limits (they were made narrower in
+Preferences, for instance) the other axes can still be moved, and the axis outside is moved by a command whose
+target is inside the limits. A step that would still end outside is refused, also when it goes towards them.
+For `move_to`, an axis that stands outside the limits is left where it is, and not refused, when its target is
+exactly the position that `get_position` reports for it: the whole reported position can be sent back with
+another axis changed, also when the stage has no Z of its own and reports 0 for it.
 
 One thing drives the stage at a time. These commands, and the acquisition commands below, are refused while an
 acquisition is running, while a move to or from the loading position is running, while the stage is at the loading

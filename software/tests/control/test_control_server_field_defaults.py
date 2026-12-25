@@ -16,6 +16,7 @@ import numpy as np
 import pytest
 from pydantic.fields import FieldInfo
 
+from squid.config import get_stage_config
 from control.microscope_control_server import Field, MicroscopeControlServer, schema_method
 
 
@@ -42,6 +43,7 @@ def _send(port: int, command: str, params: dict) -> Optional[dict]:
 def microscope():
     microscope = MagicMock()
     microscope.stage.get_pos.return_value = MagicMock(x_mm=10.0, y_mm=20.0, z_mm=1.0)
+    microscope.stage.get_config.return_value = get_stage_config()  # the limits a move is checked against
     microscope.stage_homing_in_progress = False  # a MagicMock attribute is truthy: every command would be refused
     return microscope
 
