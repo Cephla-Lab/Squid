@@ -6,6 +6,7 @@ Writes, with fixed save settings whatever the loaded config file says:
   (fast compression, one chunk per plane, no shards);
 - a per-FOV image with best compression and 256-pixel tiles, so each z-level
   is one shard holding 2 channels x 4 tiles;
+each with the previews Squid writes by default (two small arrays next to the image's own);
 plus expected.json describing what a reader should find. read_samples.py then
 opens them with ngff-zarr and iohub, which need a newer Python than the Squid
 environment.
@@ -35,12 +36,14 @@ DEFAULT_SETTINGS = SaveSettings(
     file_saving_option=FileSavingOption.ZARR_V3,
     zarr_compression=ZarrCompression.FAST,
     zarr_chunk_mode=ZarrChunkMode.FULL_FRAME,
+    zarr_previews=True,
 )
 # One shard per z-level, holding 256-pixel tiles (best and balanced compression both shard)
 SHARDED_TILED_SETTINGS = SaveSettings(
     file_saving_option=FileSavingOption.ZARR_V3,
     zarr_compression=ZarrCompression.BEST,
     zarr_chunk_mode=ZarrChunkMode.TILED_256,
+    zarr_previews=True,
 )
 
 

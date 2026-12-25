@@ -35,7 +35,9 @@ When acquiring from wellplate positions (region names match pattern `[A-Z]+\d+`)
     │       ├── zarr.json  # Well metadata (ome.well)
     │       ├── 0/
     │       │   ├── zarr.json  # FOV group (ome.multiscales, omero)
-    │       │   └── 0/         # 5D array (T, C, Z, Y, X)
+    │       │   ├── 0/               # 5D array (T, C, Z, Y, X)
+    │       │   ├── preview_middle/  # the middle z plane of every T and C, 8 times smaller (see "Previews")
+    │       │   └── preview_mip/     # the max over z of every T and C, 8 times smaller (z-stacks only)
     │       └── 1/
     │           └── ...
     └── B/
@@ -86,6 +88,37 @@ Shape: `(T, C, Z, Y, X)` where:
 Shape: `(FOV, T, C, Z, Y, X)` where:
 - FOV = number of fields of view in the region
 - Other dimensions same as 5D
+
+### Previews
+
+In HCS and per-FOV mode two small arrays are written next to `0`, for a program that shows many FOVs at once
+(the plate viewer's plate) to read in place of the full planes. Each holds one picture per time point and
+channel, 8 times smaller than a plane (blocks of 8 x 8 pixels averaged, same data type), shape
+`(T, C, 1, Y // 8, X // 8)`:
+
+- `preview_middle`: the middle z plane (z index `Z // 2`).
+- `preview_mip`: the max over z, taken over the planes' 8 x 8 averages. Not written when there is one z plane
+  (it would be the middle plane again).
+
+A 2084 x 2084 plane gives a 260 x 260 picture. The cost is a few ms per plane in the saving process (the
+averaging) and two small files per z-stack.
+
+- They are not levels of the image (they do not hold every z): `multiscales` lists `0` only, so napari and
+  other readers of the image are not affected. The FOV group's `_squid.previews` says where they are:
+  `{"step": 8, "middle_plane": "preview_middle", "middle_z": 2, "max_projection": "preview_mip"}`.
+- A picture is one file, whatever the chunk mode and compression of the images, and it is written before the
+  plane that completes it: a reader that finds the middle plane's file finds the middle preview, and one that
+  finds every plane of a stack finds its max projection. The planes of a stack can come in any order.
+- A stack that is not finished (an aborted run) has no max projection.
+- A preview that cannot be written is logged once and no more are written for that FOV; the images are saved
+  all the same. A reader must fall back on the planes.
+- None in 6D mode, for images that are not 8-bit or 16-bit, or with a side under 8 pixels.
+- What they cost a run, in the save process: the 8 x 8 averages of every plane (about 4 ms for a 2084 x 2084
+  frame, 17 ms for 5472 x 3648) and one small file per preview. A preview file is written without waiting for
+  the disk to confirm it (the images do wait): for one lost in a power cut a reader falls back on the planes.
+  The plate viewer then shows that stack by its middle plane, also where the max projection was asked for.
+- To turn them off: `zarr_previews = False` under `[GENERAL]` in the configuration `.ini`. The output is then
+  `0` only.
 
 ## Metadata Structure (OME-NGFF 0.5)
 
@@ -150,6 +183,7 @@ Zarr v3 uses sharding to optimize both read and write performance:
 | `ZARR_COMPRESSION` | none, fast, balanced, best | Compression level |
 | `ZARR_CHUNK_MODE` | full_frame, tiled_512, tiled_256 | Chunk size |
 | `ZARR_USE_6D_FOV_DIMENSION` | True/False | 6D array with FOV dimension |
+| `ZARR_PREVIEWS` | True/False | The middle plane and the max projection of every z-stack, 8 times smaller (default True) |
 
 ## Live Viewing
 

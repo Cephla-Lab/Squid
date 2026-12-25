@@ -44,9 +44,14 @@ MAX_THUMBS = 8000
 # 13 FOVs and 5 channels took over a second). No more at a time than this, and than fit in this much memory.
 READ_TOGETHER_MAX = 16
 READ_TOGETHER_BYTES = 128e6
+# A run can hold previews (Squid writes the middle z plane and the max over z of every stack 8 times smaller):
+# the small pictures are then made from those, up to this many at a time (and no more than fit in the same memory).
+PREVIEW_READ_TOGETHER = 256
+MIP = -1  # in the place of z in the key of a kept picture: the stack's max projection
 PAGE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "page.html")
 
 Plane = Tuple[int, int, int, int, int]  # well, fov, t, c, z
+Stack = Tuple[int, int, int, int]  # well, fov, t, c
 
 
 class Refused(Exception):
@@ -136,13 +141,17 @@ class RunSession:
         plan = self._plan_for(q)
         well_i = _index(q, "well", len(plan.wells))
         t = _index(q, "t", plan.nt)
+        if q.get("mip", 0) not in (0, 1):
+            raise Refused(400, "mip must be 0 or 1")
         layout = self.reader.layout()
         if layout is None:
             raise Refused(404, "nothing imaged yet")
-        factor = -(-max(layout.height, layout.width) // THUMB_SIZE)
-        height, width = (
-            (layout.height // factor, layout.width // factor) if factor > 1 else (layout.height, layout.width)
-        )
+        # A picture is made from a preview where the run has those, else from a plane: the same size either way.
+        step = layout.preview_step or 1
+        height, width = layout.height // step, layout.width // step
+        factor = -(-max(height, width) // THUMB_SIZE)
+        if factor > 1:
+            height, width = height // factor, width // factor
         n_fovs, n_channels = len(plan.wells[well_i].fovs), len(plan.channels)
         out = np.zeros((n_fovs, n_channels, height, width), dtype=np.uint16)
         chosen = []  # per FOV and channel: the z of its picture (the middle plane, or the last one imaged), or -1
@@ -154,37 +163,55 @@ class RunSession:
                 present = np.flatnonzero(have[c])
                 row.append(middle if have[c, middle] else (int(present[-1]) if len(present) else -1))
             chosen.append(row)
-        frame_bytes = layout.height * layout.width * np.dtype(layout.dtype).itemsize
+        imaged = [(fov, c, z) for fov, row in enumerate(chosen) for c, z in enumerate(row) if z >= 0]
+        # The max projection where it is asked for and there: a stack still being imaged, or one whose max
+        # projection is missing, is shown by its plane as above.
+        mips: Dict[Stack, np.ndarray] = {}
+        if q.get("mip") and layout.preview_mip:
+            mips = self._mips_of([(well_i, fov, t, c) for fov, c, _ in imaged], layout)
         made = self._thumbs_of(
-            [(well_i, fov, t, c, z) for fov, row in enumerate(chosen) for c, z in enumerate(row) if z >= 0],
-            max(1, min(READ_TOGETHER_MAX, int(READ_TOGETHER_BYTES // frame_bytes))),
+            [(well_i, fov, t, c, z) for fov, c, z in imaged if (well_i, fov, t, c) not in mips], layout
         )
-        for fov, row in enumerate(chosen):
-            for c, z in enumerate(row):
+        is_mip = [[False] * n_channels for _ in range(n_fovs)]
+        for fov, c, z in imaged:
+            thumb = mips.get((well_i, fov, t, c))
+            is_mip[fov][c] = thumb is not None
+            if thumb is None:
                 thumb = made.get((well_i, fov, t, c, z))
-                if thumb is None or thumb.shape != (height, width):
-                    row[c] = -1
-                else:
-                    out[fov, c] = thumb
-        header = {"height": height, "width": width, "fovs": n_fovs, "channels": n_channels, "z": chosen}
+            if thumb is None or thumb.shape != (height, width):
+                chosen[fov][c], is_mip[fov][c] = -1, False
+            else:
+                out[fov, c] = thumb
+        header = {
+            "height": height,
+            "width": width,
+            "fovs": n_fovs,
+            "channels": n_channels,
+            "z": chosen,
+            "mip": is_mip,  # per FOV and channel: its picture is the max projection
+            "mip_available": layout.preview_mip,  # the run has max projections
+        }
         return framed(header, out)
 
-    def _thumbs_of(self, planes: List[Plane], together: int) -> Dict[Plane, np.ndarray]:
-        """The small pictures of these planes (none for a plane that cannot be read). The ones not kept from an
-        earlier call are made from their full frames, read `together` at a time."""
+    def _kept(self, keys: List[Plane]) -> Dict[Plane, np.ndarray]:
+        """The pictures kept from earlier calls, by key: a plane, or a stack with MIP in the place of z."""
         found: Dict[Plane, np.ndarray] = {}
         with self._lock:
-            for plane in planes:
-                thumb = self._thumbs.get(plane)
+            for key in keys:
+                thumb = self._thumbs.get(key)
                 if thumb is not None:
-                    self._thumbs.move_to_end(plane)
-                    found[plane] = thumb
-        missing = [plane for plane in planes if plane not in found]
-        for i in range(0, len(missing), together):
-            group = missing[i : i + together]
+                    self._thumbs.move_to_end(key)
+                    found[key] = thumb
+        return found
+
+    def _make(self, keys: List[Plane], read, group_size: int, shrink) -> Dict[Plane, np.ndarray]:
+        """Pictures of the keys, read group_size at a time and kept: read(keys) gives each one's frame or None."""
+        found: Dict[Plane, np.ndarray] = {}
+        for i in range(0, len(keys), group_size):
+            group = keys[i : i + group_size]
             made = {
-                plane: run_reader.thumbnail(frame, THUMB_SIZE)
-                for plane, frame in zip(group, self.reader.read_many(group))
+                key: run_reader.thumbnail(shrink(frame), THUMB_SIZE)
+                for key, frame in zip(group, read(group))
                 if frame is not None
             }
             with self._lock:
@@ -192,6 +219,56 @@ class RunSession:
                 while len(self._thumbs) > MAX_THUMBS:
                     self._thumbs.popitem(last=False)
             found.update(made)
+        return found
+
+    @staticmethod
+    def _together(most: int, nbytes: int) -> int:
+        return max(1, min(most, int(READ_TOGETHER_BYTES // max(1, nbytes))))
+
+    @staticmethod
+    def _preview_bytes(layout: run_reader.ArrayLayout) -> int:
+        step = layout.preview_step
+        return (layout.height // step) * (layout.width // step) * np.dtype(layout.dtype).itemsize
+
+    def _mips_of(self, stacks: List[Stack], layout: run_reader.ArrayLayout) -> Dict[Stack, np.ndarray]:
+        """The small pictures of these stacks' max projections: none for a stack that has none."""
+        keys = [(*stack, MIP) for stack in stacks]
+        found = self._kept(keys)
+        found.update(
+            self._make(
+                [key for key in keys if key not in found],
+                lambda group: self.reader.read_previews(run_reader.PREVIEW_MIP, [key[:4] for key in group]),
+                self._together(PREVIEW_READ_TOGETHER, self._preview_bytes(layout)),
+                lambda preview: preview,
+            )
+        )
+        return {key[:4]: thumb for key, thumb in found.items()}
+
+    def _thumbs_of(self, planes: List[Plane], layout: run_reader.ArrayLayout) -> Dict[Plane, np.ndarray]:
+        """The small pictures of these planes (none for a plane that cannot be read). The ones not kept from an
+        earlier call are made from the middle planes' previews where the run has them, and from the full frames
+        for the rest: the same picture either way. Both are read several at a time."""
+        step = layout.preview_step or 1
+        found = self._kept(planes)
+        if step > 1:
+            middle = self.plan.nz // 2
+            found.update(
+                self._make(
+                    [plane for plane in planes if plane not in found and plane[4] == middle],
+                    lambda group: self.reader.read_previews(run_reader.PREVIEW_MIDDLE, [plane[:4] for plane in group]),
+                    self._together(PREVIEW_READ_TOGETHER, self._preview_bytes(layout)),
+                    lambda preview: preview,
+                )
+            )
+        frame_bytes = layout.height * layout.width * np.dtype(layout.dtype).itemsize
+        found.update(
+            self._make(
+                [plane for plane in planes if plane not in found],
+                self.reader.read_many,
+                self._together(READ_TOGETHER_MAX, frame_bytes),
+                lambda frame: run_reader.bin_mean(frame, step),
+            )
+        )
         return found
 
     def _plan_for(self, q: Dict[str, int]) -> run_reader.RunPlan:

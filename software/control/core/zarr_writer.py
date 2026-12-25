@@ -9,6 +9,8 @@ Key features:
 - Per-z-level sharding for efficient memory usage
 - OME-NGFF HCS plate hierarchy support
 - Blosc compression with LZ4/Zstd codecs
+- Optionally previews of every z-stack (its middle plane and its max projection, 8 times smaller), for viewers
+  that show many FOVs at once
 """
 
 import asyncio
@@ -23,6 +25,12 @@ import squid.logging
 from control._def import ZarrChunkMode, ZarrCompression
 
 log = squid.logging.get_logger(__name__)
+
+# Each side of a preview is this many times shorter than the images.
+PREVIEW_STEP = 8
+# The preview arrays, next to the images' own array in a FOV's group.
+PREVIEW_MIDDLE = "preview_middle"  # of every time point and channel: its middle z plane
+PREVIEW_MIP = "preview_mip"  # of every time point and channel: its max over z (not written for one z plane)
 
 # TensorStore is an optional dependency - import lazily to allow module import
 # even when tensorstore is not installed
@@ -58,6 +66,8 @@ class ZarrAcquisitionConfig:
         compression: Compression preset (FAST, BALANCED, BEST)
         is_hcs: Whether this is an HCS (5D) or non-HCS (6D with FOV) dataset
         plate_name: Name for HCS plate (if is_hcs)
+        previews: Also write, 8 times smaller, the middle z plane and the max over z of every time point and
+            channel (5D per-FOV datasets only)
     """
 
     output_path: str
@@ -73,6 +83,7 @@ class ZarrAcquisitionConfig:
     compression: ZarrCompression = ZarrCompression.FAST
     is_hcs: bool = True  # Default to HCS (5D); non-HCS uses 6D with FOV dimension
     plate_name: str = "plate"
+    previews: bool = False
 
     @property
     def ndim(self) -> int:
@@ -240,6 +251,16 @@ def _dtype_to_zarr(dtype: np.dtype) -> str:
     raise ValueError(f"Unsupported dtype for zarr: {dtype}")
 
 
+def preview_of(image: np.ndarray) -> np.ndarray:
+    """The image (8-bit or 16-bit counts) with blocks of PREVIEW_STEP x PREVIEW_STEP pixels averaged, rounded to
+    the nearest count. An incomplete block at an edge is dropped."""
+    step = PREVIEW_STEP
+    height, width = image.shape[0] // step, image.shape[1] // step
+    blocks = image[: height * step, : width * step].reshape(height, step, width, step)
+    area = step * step
+    return ((blocks.sum(axis=(1, 3), dtype=np.uint32) + area // 2) // area).astype(image.dtype)
+
+
 # HCS Plate Metadata Functions
 
 
@@ -357,6 +378,9 @@ class ZarrWriter:
         """
         self._config = config
         self._dataset = None
+        self._previews: Dict[str, Any] = {}  # the preview arrays by name, while they can be written
+        # Of each (t, c) whose max projection is not written yet: the z planes that came, the max so far.
+        self._stacks: Dict[Tuple[int, int], Tuple[set, np.ndarray]] = {}
         self._pending_futures: List[Any] = []
         # One flag per planned plane, set when its write has finished: [fov, t, c, z], fov 0 for a 5D dataset.
         self._written = np.zeros((config.fov_size, config.t_size, config.c_size, config.z_size), dtype=bool)
@@ -464,11 +488,20 @@ class ZarrWriter:
                 )
 
             # Use asyncio only for the TensorStore open operation
-            async def _open():
+            async def _open(spec):
                 return await ts.open(spec, create=True, delete_existing=True)
 
             loop = self._get_loop()
-            self._dataset = loop.run_until_complete(_open())
+            # The previews first: a reader that finds the images' array can then count on finding them too.
+            try:
+                for name, preview_spec in self._preview_specs(
+                    dimension_names, transpose_order, compression_codec
+                ).items():
+                    self._previews[name] = loop.run_until_complete(_open(preview_spec))
+            except Exception as e:  # the images are the data, their previews a convenience
+                log.error(f"No previews of {config.output_path}: {e}")
+                self._previews = {}
+            self._dataset = loop.run_until_complete(_open(spec))
             self._initialized = True
             log.info("Zarr v3 dataset initialized successfully")
 
@@ -478,6 +511,72 @@ class ZarrWriter:
             # Clean up event loop if we created it during failed initialization
             self._cleanup_event_loop()
             raise
+
+    def _preview_specs(self, dimension_names, transpose_order, compression_codec) -> Dict[str, Dict[str, Any]]:
+        """The TensorStore specs of the preview arrays by name; none when this dataset gets no previews.
+
+        A preview array is (t, c, 1, y, x) and each of its pictures is one file, whatever the chunk mode and
+        compression of the images, so that a viewer can read a picture as soon as it is written.
+        """
+        config = self._config
+        height, width = config.y_size // PREVIEW_STEP, config.x_size // PREVIEW_STEP
+        if not (
+            config.previews
+            and config.ndim == 5
+            and self._is_ome_ngff_array_path()
+            and np.dtype(config.dtype) in (np.dtype("uint8"), np.dtype("uint16"))
+            and height > 0
+            and width > 0
+        ):
+            return {}
+        codecs = [
+            {"name": "transpose", "configuration": {"order": transpose_order}},
+            {"name": "bytes", "configuration": {"endian": "little"}},
+        ]
+        if compression_codec is not None:
+            codecs.append(compression_codec)
+        group = os.path.dirname(config.output_path.rstrip(os.sep))
+        # The max over one plane is that plane: a dataset with one z plane gets no second copy of it.
+        names = [PREVIEW_MIDDLE] + ([PREVIEW_MIP] if config.z_size > 1 else [])
+        return {
+            name: {
+                "driver": "zarr3",
+                # Written without waiting for the disk to confirm (TensorStore's file_io_sync, on for the images): a
+                # preview lost in a power cut is replaced by a plane in a reader, and the wait would be a
+                # second flush for every plane of a run without z-stacks.
+                "kvstore": {"driver": "file", "path": os.path.join(group, name), "file_io_sync": False},
+                "metadata": {
+                    "shape": [config.t_size, config.c_size, 1, height, width],
+                    "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [1, 1, 1, height, width]}},
+                    "chunk_key_encoding": {"name": "default"},
+                    "data_type": _dtype_to_zarr(config.dtype),
+                    "codecs": codecs,
+                    "fill_value": 0,
+                    "dimension_names": dimension_names,
+                },
+            }
+            for name in names
+        }
+
+    def _write_previews(self, image: np.ndarray, t: int, c: int, z: int) -> None:
+        """Write the previews this plane completes, and wait for them: the middle one when it is the middle plane
+        of its stack, the max projection when it is the last plane of its stack to come (in any order). The max
+        is taken over the planes' 8 x 8 averages. Never raises: a failure ends the previews of this dataset (one
+        log line, not one per plane) and leaves the images alone."""
+        try:
+            small = preview_of(image)
+            if z == self._config.z_size // 2:
+                self._previews[PREVIEW_MIDDLE][t, c, 0, :, :].write(small).result()
+            if PREVIEW_MIP in self._previews:
+                seen, highest = self._stacks.setdefault((t, c), (set(), small))
+                np.maximum(highest, small, out=highest)
+                seen.add(z)
+                if len(seen) == self._config.z_size:
+                    del self._stacks[(t, c)]
+                    self._previews[PREVIEW_MIP][t, c, 0, :, :].write(highest).result()
+        except Exception as e:
+            log.error(f"Previews of {self._config.output_path} stopped: {e}")
+            self._previews, self._stacks = {}, {}
 
     def _is_ome_ngff_array_path(self) -> bool:
         """Check if output_path is an OME-NGFF array path (needs group-level metadata).
@@ -625,6 +724,14 @@ class ZarrWriter:
                 "acquisition_complete": False,
             },
         }
+        if self._previews:
+            # Where a reader finds the previews, which are not levels of the image (they do not hold every z).
+            zattrs["_squid"]["previews"] = {
+                "step": PREVIEW_STEP,
+                "middle_plane": PREVIEW_MIDDLE,
+                "middle_z": config.z_size // 2,
+                **({"max_projection": PREVIEW_MIP} if PREVIEW_MIP in self._previews else {}),
+            }
 
         # Write metadata to zarr.json attributes (strict Zarr v3 compliance)
         # For HCS, output_path is the array path ({fov}/0), but OME-NGFF metadata
@@ -670,7 +777,8 @@ class ZarrWriter:
         waits for that async operation to complete.
 
         This ensures data is visible to other processes reading the same zarr store
-        before this method returns.
+        before this method returns. A dataset with previews (config.previews) gets
+        the previews this frame completes first, written and waited for the same way.
 
         Args:
             image: 2D image array (Y, X)
@@ -703,6 +811,11 @@ class ZarrWriter:
         # Ensure image is correct dtype
         if image.dtype != config.dtype:
             image = image.astype(config.dtype)
+
+        # The previews first: a reader that finds the middle plane can then count on the middle preview, and one
+        # that finds every plane of a stack on its max projection.
+        if self._previews:
+            self._write_previews(image, t, c, z)
 
         # Write using TensorStore and wait for completion
         # This ensures data is flushed before we notify the viewer

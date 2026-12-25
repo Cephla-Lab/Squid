@@ -70,10 +70,19 @@ def frame(height: int, width: int, seed: int, dtype=np.uint16) -> np.ndarray:
 class PlateWriter:
     """Writes planes of a plan's FOVs with Squid's ZarrWriter, one writer per FOV, as a run does."""
 
-    def __init__(self, plan, height: int = 32, width: int = 40, dtype=np.uint16, compression=None, chunk_mode=None):
+    def __init__(
+        self,
+        plan,
+        height: int = 32,
+        width: int = 40,
+        dtype=np.uint16,
+        compression=None,
+        chunk_mode=None,
+        previews: bool = False,
+    ):
         self.plan = plan
         self.height, self.width, self.dtype = height, width, np.dtype(dtype)
-        self._compression, self._chunk_mode = compression, chunk_mode
+        self._compression, self._chunk_mode, self._previews = compression, chunk_mode, previews
         self._writers = {}
         self._seed = 0
 
@@ -96,6 +105,7 @@ class PlateWriter:
                 dtype=self.dtype,
                 pixel_size_um=self.plan.pixel_size_um,
                 channel_names=[c.name for c in self.plan.channels],
+                previews=self._previews,
                 **extra,
             )
             writer = ZarrWriter(config)

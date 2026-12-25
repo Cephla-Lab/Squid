@@ -1,12 +1,14 @@
 """Make a plate run folder with made-up, cell-like images, to try the plate viewer without a microscope.
 
     python tools/make_demo_plate_run.py OUT_FOLDER [--wells B2:D6] [--plate 96] [--fovs 2] [--channels 3]
-                                        [--nz 5] [--nt 3] [--size 1024] [--interval 0.2]
+                                        [--nz 5] [--nt 3] [--size 1024] [--interval 0.2] [--no-previews]
     python -m control.plate_viewer OUT_FOLDER
 
 The folder is what Squid writes for a Select Wells run with Zarr saving: acquisition.yaml, a folder per time
 point, plate.ome.zarr (written with Squid's own ZarrWriter) and .done at the end. With --interval the planes
 arrive that many seconds apart, as in a run that is going on, so the viewer can be watched following it.
+--no-previews leaves out the previews of every stack (its middle plane and its max projection, 8 times
+smaller), as in a run saved before Squid wrote those.
 Run from Squid's software folder.
 """
 
@@ -136,6 +138,7 @@ def main(argv=None) -> int:
     parser.add_argument("--size", type=int, default=1024, help="frame width and height in pixels")
     parser.add_argument("--interval", type=float, default=0.0, help="seconds between planes (0: as fast as possible)")
     parser.add_argument("--seed", type=int, default=1)
+    parser.add_argument("--no-previews", action="store_true", help="planes only, as Squid saved runs before")
     args = parser.parse_args(argv)
 
     out = os.path.abspath(args.out)
@@ -202,6 +205,7 @@ def main(argv=None) -> int:
                             z_step_um=DZ_UM,
                             channel_names=channel_names,
                             channel_colors=channel_colors,
+                            previews=not args.no_previews,
                         )
                         writers[key] = ZarrWriter(config)
                         writers[key].initialize()
