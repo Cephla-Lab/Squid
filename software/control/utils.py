@@ -19,7 +19,8 @@ from scipy.ndimage import label, gaussian_filter
 from scipy import signal
 from skimage.registration import phase_cross_correlation
 import os
-from typing import Optional, Tuple, List, Callable
+import unicodedata
+from typing import Optional, Tuple, List, Callable, Iterable
 
 from control._def import (
     LASER_AF_Y_WINDOW,
@@ -866,6 +867,52 @@ def build_hcs_zarr_fov_path(base_path: str, well_id: str, fov: int) -> str:
     """
     row_letter, col_num = parse_well_id(well_id)
     return os.path.join(base_path, "plate.ome.zarr", row_letter, col_num, str(fov))
+
+
+REGION_NAME_MAX_LENGTH = 64
+_WINDOWS_DEVICE_NAMES = frozenset(
+    ["CON", "PRN", "AUX", "NUL"] + [f"COM{i}" for i in range(10)] + [f"LPT{i}" for i in range(10)]
+)
+
+
+def _same_folder_key(name: str) -> str:
+    """Two names with the same key are one folder on some computer. Capitals do not count on Windows and macOS.
+    macOS also takes two spellings of the same text as one: a letter with its mark in one code point or in two."""
+    return unicodedata.normalize("NFD", unicodedata.normalize("NFD", name).casefold())
+
+
+def region_name_problem(name: str, other_names: Iterable[str] = ()) -> Optional[str]:
+    """Why a region cannot have this name, in one sentence, or None when it can.
+
+    A region's name becomes a folder (zarr/{name}/fov_{n}.ome.zarr) and the start of every file name of the TIFF
+    formats, and a run made on one computer is read on another, by other programs too. So a name has letters,
+    digits, spaces, - and _ only: that leaves out what Windows refuses in a folder's name (: ? * and others), the
+    separators / and \\, and what trips a program that reads the files ([ ] % #). And no other region may have
+    it: with only the capitals different (edge, EDGE) the two are one folder on Windows and macOS, and the second
+    region's images replace the first's.
+    """
+    if not name.strip():
+        return "A region needs a name."
+    if len(name) > REGION_NAME_MAX_LENGTH:
+        return f"A region name can have at most {REGION_NAME_MAX_LENGTH} characters."
+    if name != name.strip():
+        return "A region name cannot start or end with a space."
+    not_allowed = []
+    for ch in name:
+        # A mark (category M) is part of a letter: the vowel signs of Hindi or Thai, the accent of a decomposed é.
+        if not (ch.isalnum() or ch in " -_" or unicodedata.category(ch).startswith("M")):
+            shown = ch if ch.isprintable() else "a tab or another control character"
+            if shown not in not_allowed:
+                not_allowed.append(shown)
+    if not_allowed:
+        return f"A region name has letters, digits, spaces, - and _ only, not {' '.join(not_allowed)}"
+    # NFKC: Windows also reserves COM and LPT with a superscript digit, and it reads them as the plain digit
+    if unicodedata.normalize("NFKC", name).upper() in _WINDOWS_DEVICE_NAMES:
+        return f"{name} cannot be a folder's name on Windows."
+    for other in other_names:
+        if _same_folder_key(str(other)) == _same_folder_key(name):
+            return f"Another region is already named {other}."
+    return None
 
 
 def build_per_fov_zarr_path(base_path: str, region_id: str, fov: int) -> str:

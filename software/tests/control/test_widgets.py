@@ -3235,7 +3235,176 @@ def _flexible_ui_fake(z_stacking_config="FROM CENTER"):
         multipointController=MagicMock(),
         stage=stage,
         _log=MagicMock(),
+        location_ids=np.array(["R0", "R1"]),
     )
+
+
+def test_flexible_start_is_refused_when_a_region_name_cannot_be_a_folder():
+    # Names also come from a list file or an acquisition.yaml, so the start is where every one is checked.
+    fake = _flexible_ui_fake()
+    fake.location_ids = np.array(["R0", "1:10"])
+
+    problem = control.widgets.FlexibleMultiPointWidget.configure_controller_from_ui(fake)
+
+    assert problem and "1:10" in problem
+    assert fake.multipointController.method_calls == []  # refused before anything is handed on
+
+
+def test_flexible_start_is_refused_when_two_regions_share_a_name():
+    fake = _flexible_ui_fake()
+    fake.location_ids = np.array(["edge", "R1", "EDGE"])
+
+    problem = control.widgets.FlexibleMultiPointWidget.configure_controller_from_ui(fake)
+
+    assert problem and "EDGE" in problem and "edge" in problem
+    assert fake.multipointController.method_calls == []
+
+
+def _flexible_table_fake(ids, typed=""):
+    """The flexible tab's list of regions, with `typed` in the cell that was edited."""
+    cell = MagicMock()
+    cell.text.return_value = typed
+    table = MagicMock()
+    table.item.return_value = cell
+    table.rowCount.return_value = len(ids)
+    scan_coordinates = MagicMock()
+    scan_coordinates.region_fov_coordinates = {name: [] for name in ids}
+    stage = MagicMock()
+    stage.get_pos.return_value = SimpleNamespace(x_mm=50.0, y_mm=60.0, z_mm=1.0)
+    fake = SimpleNamespace(
+        location_ids=np.array(ids, dtype="<U20"),
+        location_list=np.array([[float(i), float(i), 0.0] for i in range(len(ids))]).reshape(len(ids), 3),
+        scanCoordinates=scan_coordinates,
+        navigationViewer=MagicMock(),
+        table_location_list=table,
+        dropdown_location_list=MagicMock(),
+        go_to=MagicMock(),
+        stage=stage,
+        use_overlap=True,
+        entry_NX=MagicMock(),
+        entry_NY=MagicMock(),
+        entry_overlap=MagicMock(),
+        _log=MagicMock(),
+    )
+    fake._free_region_name = lambda wanted=None: control.widgets.FlexibleMultiPointWidget._free_region_name(
+        fake, wanted
+    )
+    return fake, cell
+
+
+@pytest.mark.parametrize("typed", ["1:10", "a/b", "", "r0"])  # r0: another region is named R0
+def test_flexible_a_typed_region_name_that_cannot_be_used_is_refused_and_the_old_one_put_back(monkeypatch, typed):
+    warning = MagicMock()
+    monkeypatch.setattr(control.widgets.QMessageBox, "warning", warning)
+    fake, cell = _flexible_table_fake(["R0", "R1"], typed=typed)
+
+    control.widgets.FlexibleMultiPointWidget.cell_was_changed(fake, 1, 3)
+
+    assert list(fake.location_ids) == ["R0", "R1"]
+    cell.setText.assert_called_once_with("R1")
+    warning.assert_called_once()
+    # nothing of the region is touched
+    fake.scanCoordinates.rename_region.assert_not_called()
+    fake.navigationViewer.deregister_fovs_from_image.assert_not_called()
+
+
+def test_flexible_a_typed_region_name_is_kept_whole(monkeypatch):
+    # The names are in an array of 20 characters: a longer one was cut there, and not in the scan's own list.
+    monkeypatch.setattr(control.widgets.QMessageBox, "warning", MagicMock())
+    long_name = "tumor margin left side slice 3"
+    fake, _ = _flexible_table_fake(["R0", "R1"], typed=long_name)
+
+    control.widgets.FlexibleMultiPointWidget.cell_was_changed(fake, 1, 3)
+
+    assert list(fake.location_ids) == ["R0", long_name]
+    fake.scanCoordinates.rename_region.assert_called_once_with("R1", long_name)
+
+
+def test_flexible_a_new_region_never_gets_a_name_that_is_in_use():
+    # R0 was removed: the count of regions is 2, and R2 is taken
+    fake, _ = _flexible_table_fake(["R1", "R2"])
+
+    control.widgets.FlexibleMultiPointWidget.add_location(fake)
+
+    assert list(fake.location_ids) == ["R1", "R2", "R3"]
+
+
+def test_flexible_a_name_that_nobody_typed_opens_no_message(monkeypatch):
+    # Loading an acquisition.yaml fills the table cell by cell, and each cell runs this handler with the name the
+    # row already has. A message here would wait for a person: a run started over the control server has none.
+    # The name is refused at Start.
+    warning = MagicMock()
+    monkeypatch.setattr(control.widgets.QMessageBox, "warning", warning)
+    fake, cell = _flexible_table_fake(["R0", "1:10"], typed="1:10")
+
+    control.widgets.FlexibleMultiPointWidget.cell_was_changed(fake, 1, 3)
+
+    warning.assert_not_called()
+    cell.setText.assert_not_called()
+    assert list(fake.location_ids) == ["R0", "1:10"]
+
+
+def _flexible_list_fake(ids=()):
+    """The flexible tab's list of regions, for the functions that fill it from a file."""
+    fake, _ = _flexible_table_fake(list(ids))
+    fake.clear_only_location_list = MagicMock()
+    return fake
+
+
+def _regions_added(fake):
+    return [call.args[0] for call in fake.scanCoordinates.add_flexible_region.call_args_list]
+
+
+def test_flexible_a_list_file_without_names_gives_every_position_its_own_region(monkeypatch, tmp_path):
+    # Every row was named "None": the scan keeps its regions by name, so only the last position was imaged.
+    file = tmp_path / "list.csv"
+    file.write_text("x (mm),y (mm),z (mm)\n1.0,2.0,0.5\n3.0,4.0,0.5\n5.0,6.0,0.5\n")
+    monkeypatch.setattr(control.widgets.QFileDialog, "getOpenFileName", lambda *args, **kwargs: (str(file), ""))
+    fake = _flexible_list_fake()
+
+    control.widgets.FlexibleMultiPointWidget.import_location_list(fake)
+
+    assert list(fake.location_ids) == ["R0", "R1", "R2"]
+    assert _regions_added(fake) == ["R0", "R1", "R2"]
+
+
+def test_flexible_a_list_file_with_a_name_twice_or_left_out_keeps_every_position(monkeypatch, tmp_path):
+    file = tmp_path / "list.csv"
+    file.write_text("x (mm),y (mm),z (mm),ID\n1.0,2.0,0.5,edge\n3.0,4.0,0.5,EDGE\n5.0,6.0,0.5,\n7.0,8.0,0.5,core\n")
+    monkeypatch.setattr(control.widgets.QFileDialog, "getOpenFileName", lambda *args, **kwargs: (str(file), ""))
+    fake = _flexible_list_fake()
+
+    control.widgets.FlexibleMultiPointWidget.import_location_list(fake)
+
+    # EDGE is edge for a folder on Windows and macOS; the row without a name gets one too
+    assert list(fake.location_ids) == ["edge", "R1", "R2", "core"]
+    assert _regions_added(fake) == ["edge", "R1", "R2", "core"]
+
+
+def test_flexible_a_list_file_keeps_its_names_as_they_are_written(monkeypatch, tmp_path):
+    # Numbers with one name left out were read as 1.0 and 7.0, which Start then refuses for the dot.
+    file = tmp_path / "list.csv"
+    file.write_text("x (mm),y (mm),z (mm),ID\n1.0,2.0,0.5,1\n3.0,4.0,0.5,\n5.0,6.0,0.5,007\n")
+    monkeypatch.setattr(control.widgets.QFileDialog, "getOpenFileName", lambda *args, **kwargs: (str(file), ""))
+    fake = _flexible_list_fake()
+
+    control.widgets.FlexibleMultiPointWidget.import_location_list(fake)
+
+    assert list(fake.location_ids) == ["1", "R1", "007"]
+
+
+def test_flexible_positions_from_a_yaml_keep_every_position_when_a_name_is_there_twice_or_left_out():
+    fake = _flexible_list_fake()
+    positions = [
+        {"name": "edge", "center_mm": [1.0, 2.0, 0.5]},
+        {"name": "edge", "center_mm": [3.0, 4.0, 0.5]},
+        {"center_mm": [5.0, 6.0, 0.5]},
+    ]
+
+    control.widgets.FlexibleMultiPointWidget._load_positions(fake, positions)
+
+    assert list(fake.location_ids) == ["edge", "R1", "R2"]
+    assert _regions_added(fake) == ["edge", "R1", "R2"]
 
 
 @pytest.mark.parametrize("z_stacking_config", ["FROM BOTTOM", "FROM CENTER"])
