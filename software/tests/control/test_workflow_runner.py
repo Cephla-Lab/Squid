@@ -427,6 +427,58 @@ class TestWorkflowRunner:
         runner.on_acquisition_finished()
         assert runner._acquisition_complete_event.is_set()
 
+    @staticmethod
+    def _run_one_acquisition_step(runner, on_request):
+        """Run the default workflow (one acquisition step); on_request stands for the window. Returns what the
+        runner reported: each step's success, the workflow's success, its output lines."""
+        from qtpy.QtCore import Qt
+
+        runner.set_workflow(Workflow.create_default())
+        runner.set_acquisition_path_getter(lambda: "/data/an_older_run")
+        steps, ends, lines = [], [], []
+        # Direct: the runner's thread calls them (the test has no event loop to deliver a queued call)
+        runner.signal_request_acquisition.connect(lambda path: on_request(), Qt.DirectConnection)
+        runner.signal_sequence_finished.connect(lambda index, name, ok: steps.append(ok), Qt.DirectConnection)
+        runner.signal_workflow_finished.connect(ends.append, Qt.DirectConnection)
+        runner.signal_script_output.connect(lines.append, Qt.DirectConnection)
+        runner.start()
+        runner._thread.join(10)
+        assert not runner._thread.is_alive()
+        return steps, ends, lines
+
+    def test_an_acquisition_step_that_ran_is_a_done_step(self, runner):
+        steps, ends, lines = self._run_one_acquisition_step(runner, runner.on_acquisition_finished)
+
+        assert steps == [True]
+        assert ends == [True]
+        assert "Acquisition saved to: /data/an_older_run" in lines
+
+    def test_an_acquisition_step_that_could_not_start_is_a_failed_step(self, runner):
+        """Before, the window's "this step could not start" (no tab that runs one, a file that did not load) ended
+        the step as a finished run does: the step was reported as done, "Acquisition saved to" named the folder of
+        an older run, and the workflow finished with success."""
+        steps, ends, lines = self._run_one_acquisition_step(runner, runner.on_acquisition_not_started)
+
+        assert steps == [False]
+        assert ends == [False]
+        assert not any("Acquisition saved to" in line for line in lines)
+
+    def test_a_step_that_starts_after_one_that_could_not_is_judged_on_its_own(self, runner):
+        """The mark of a failed start does not stay for the next step."""
+        from qtpy.QtCore import Qt
+
+        workflow = Workflow.create_default()
+        workflow.num_cycles = 2
+        answers = [runner.on_acquisition_not_started, runner.on_acquisition_finished]
+        runner.set_workflow(workflow)
+        steps = []
+        runner.signal_request_acquisition.connect(lambda path: answers.pop(0)(), Qt.DirectConnection)
+        runner.signal_sequence_finished.connect(lambda index, name, ok: steps.append(ok), Qt.DirectConnection)
+        runner.start()
+        runner._thread.join(10)
+
+        assert steps == [False, True]
+
     def test_run_script_success(self, runner):
         """Test running a successful script."""
         # Create a simple script that exits successfully
