@@ -1,12 +1,12 @@
 """Qt-thread bridge for GUI side effects. Headless-safe: no-ops without a GUI."""
 
 from contextlib import contextmanager
-from typing import Optional
+from typing import Callable, Optional
 
 import squid.logging
 
 try:
-    from qtpy.QtCore import Q_ARG, QMetaObject, Qt
+    from qtpy.QtCore import Q_ARG, QMetaObject, Qt, QThread
 
     QT_AVAILABLE = True
 except ImportError:
@@ -103,6 +103,29 @@ class GuiBridge:
                 )
             except Exception as e:
                 self._log.error(f"The window's tab was not told that the start is over: {e}")
+
+    def show_reserved(self, reserved: bool) -> None:
+        """Show in the window whether the microscope is reserved over the API, and wait for it.
+
+        Also called on the window's own thread (its "Take back" button ends the reservation): a blocking call from a
+        thread to itself never returns, so there the slot is called as it is."""
+        if not QT_AVAILABLE or self._gui is None:
+            return
+        try:
+            if QThread.currentThread() == self._gui.thread():
+                self._gui.set_reserved_over_the_api(reserved)
+            else:
+                QMetaObject.invokeMethod(
+                    self._gui, "set_reserved_over_the_api", Qt.BlockingQueuedConnection, Q_ARG(bool, reserved)
+                )
+        except Exception as e:
+            self._log.error(f"The window was not told that the microscope is {'' if reserved else 'not '}reserved: {e}")
+
+    def offer_take_back(self, take_back: Callable[[], Optional[str]]) -> None:
+        """Give the window what its "Take back" button calls: it ends the reservation, and returns None, or the
+        sentence that says why the reservation stays. Without a window there is no button."""
+        if self._gui is not None:
+            self._gui.take_back_from_the_api = take_back
 
     def get_performance_mode(self) -> Optional[bool]:
         """None when headless (no GUI attached) -- callers surface this as null."""

@@ -52,6 +52,18 @@ curl -X POST http://127.0.0.1:8060/v1/acquisitions \
   -d '{"yaml_path": "/path/to/acquisition.yaml"}'
 ```
 
+## Who Starts Runs
+
+Runs are started in one place at a time: in Squid's window, or over the REST API. With the window open, a start
+over the API is accepted only while the microscope is reserved there (`POST /v1/system/reserve`), and the
+window's own Start and Snap Images are refused for that time; the window shows "Reserved over the API" with a
+**Take back** button. See [Core Service API](core-service-api.md#one-starter-of-runs-at-a-time).
+
+`run_acquisition.py` does this for you: it reserves the microscope before its start. With `--wait` it gives it
+back when the run has ended. Without `--wait` the script ends while the run goes on, so the microscope stays
+reserved: give it back afterwards with `curl -X POST http://127.0.0.1:8060/v1/system/release`, or with
+**Take back** in the window. A microscope that was reserved before the script ran is left reserved.
+
 ## Basic Usage
 
 ### Run an acquisition

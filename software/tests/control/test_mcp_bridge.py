@@ -131,6 +131,18 @@ def test_dispatch_run_acquisition_maps_legacy_grid_args(asgi_client, sim_scope):
     assert result["error"]["code"] == 3003
 
 
+def test_reserve_and_release_are_tools(asgi_client):
+    """With Squid's window, a run is started over the API only while the microscope is reserved there: an agent
+    that is to start one needs both tools, and each run tool says so."""
+    tools = {t.name: t for t in bridge.tool_definitions()}
+    for run_tool in ("microscope_run_acquisition", "microscope_run_acquisition_from_yaml", "microscope_run_method"):
+        assert "microscope_reserve" in tools[run_tool].description
+
+    assert _run(bridge.dispatch(asgi_client, "microscope_reserve", {})) == {"state": "RESERVED", "no_op": False}
+    assert _run(bridge.dispatch(asgi_client, "microscope_get_status", {}))["state"] == "RESERVED"
+    assert _run(bridge.dispatch(asgi_client, "microscope_release", {})) == {"state": "INITIALIZED", "no_op": False}
+
+
 def test_dispatch_run_method_maps_legacy_args(asgi_client):
     result = _run(
         bridge.dispatch(

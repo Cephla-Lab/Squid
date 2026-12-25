@@ -75,6 +75,12 @@ class QtImagingPort(QObject):
 
     @Slot(object)
     def _do_start(self, request: ImagingRequest) -> None:
+        # The step puts its settings, regions and folder on the controller that the window and the Core Service
+        # share: nobody reserves the microscope from before that until its run_acquisition() has returned.
+        with self._controller.preparing_a_start() as start:
+            self._start_claimed(request, start)
+
+    def _start_claimed(self, request: ImagingRequest, start) -> None:
         # Qt swallows slot exceptions under BlockingQueuedConnection: report through _start_error.
         self._start_error = None
         controller = self._controller
@@ -84,6 +90,8 @@ class QtImagingPort(QObject):
         try:
             if controller.acquisition_in_progress():
                 raise ImagingStartError("another acquisition is already in progress")
+            if not start.allowed:  # reserved over the API: the regions and the experiment are the reserver's
+                raise ImagingStartError(start.refusal)
             data = acquisition_data_from_blocks(request.settings.model_dump(), request.coordinates.model_dump())
             applied = apply_acquisition_settings(controller, self._scan_coordinates, self._microscope, data)
             controller.set_base_path(request.run_dir)

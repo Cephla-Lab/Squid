@@ -187,6 +187,8 @@ stage until the stage reports it stopped.
 
 | Command | Parameters | Description |
 |---------|------------|-------------|
+| `reserve` | - | Take the microscope for runs started with these tools. With Squid's window open, each of the three run commands below is refused until this is called; the window then refuses its own Start and Snap Images and shows a **Take back** button |
+| `release` | - | Give the microscope back to the window. Refused while a run is going |
 | `run_acquisition` | `wells`, `channels`, `nx`, `ny`, `wellplate_format`, `overlap_percent`, `experiment_id`, `base_path` | Run a grid-mode multi-well acquisition; returns a job handle |
 | `run_acquisition_from_yaml` | `yaml_path`, `wells`, `base_path`, `experiment_id` | Run acquisition from a saved YAML config; returns a job handle |
 | `get_methods` | - | List named acquisition methods stored on the server |

@@ -47,6 +47,10 @@ class _Window(QObject):
     def set_performance_mode(self, enabled):
         self.calls.append(("performance mode", enabled, QThread.currentThread() is self.thread()))
 
+    @Slot(bool)
+    def set_reserved_over_the_api(self, reserved):
+        self.calls.append(("reserved", reserved, QThread.currentThread() is self.thread()))
+
 
 def _from_another_thread(qtbot, call):
     """Run call() on a thread without a Qt event loop, as the REST server does; returns what it returned."""
@@ -132,6 +136,46 @@ def test_performance_mode_is_switched_on_the_window_s_thread_before_the_call_ret
         return list(window.calls)
 
     assert _from_another_thread(qtbot, switch_then_look) == [("performance mode", True, True)]
+
+
+def test_the_window_shows_the_reservation_before_the_call_returns(qtbot):
+    window = _Window()
+    bridge = GuiBridge(window)
+
+    def reserve_then_look():
+        bridge.show_reserved(True)
+        return list(window.calls)
+
+    assert _from_another_thread(qtbot, reserve_then_look) == [("reserved", True, True)]
+
+
+def test_the_window_s_own_thread_ends_the_reservation_without_waiting_for_itself(qtbot):
+    """The "Take back" button is clicked on the window's thread. A blocking call from a thread to itself never
+    returns: the bridge must call the slot as it is."""
+    window = _Window()
+    bridge = GuiBridge(window)
+
+    bridge.show_reserved(False)  # this thread is the window's
+
+    assert window.calls == [("reserved", False, True)]
+
+
+def test_the_window_gets_what_its_take_back_button_calls():
+    window = _Window()
+
+    def take_back():
+        return None
+
+    GuiBridge(window).offer_take_back(take_back)
+
+    assert window.take_back_from_the_api is take_back
+
+
+def test_without_a_window_nobody_is_shown_or_offered_anything():
+    bridge = GuiBridge()
+
+    bridge.show_reserved(True)
+    bridge.offer_take_back(lambda: None)
 
 
 def test_without_a_window_the_regions_need_no_hold():
