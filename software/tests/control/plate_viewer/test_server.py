@@ -762,3 +762,187 @@ def test_a_port_in_use_is_not_taken_again_on_windows():
     assert viewer_server.reuses_address("win32") is False
     assert viewer_server.reuses_address("linux") is True
     assert viewer_server.reuses_address("darwin") is True
+
+
+class TestLayers:
+    """Runs beside the open one, at other objectives, over its wells."""
+
+    def save(self, folder, objective, pixel_size_um, wells, offset=None, angle=0.8, imaged=True, **options):
+        record = None if offset is None else helpers.image_to_stage(pixel_size_um, angle, offset)
+        helpers.write_run_yaml(
+            folder,
+            wells,
+            nz=1,
+            nt=1,
+            pixel_size_um=pixel_size_um,
+            objective=objective,
+            image_to_stage=record,
+            **options
+        )
+        plan = run_reader.load_plan(str(folder))
+        (folder / "plate.ome.zarr").mkdir()
+        images = {}
+        if imaged:
+            writer = helpers.PlateWriter(plan, height=64, width=80)
+            images = {
+                (w, f): writer.write(w, f, 0, 0, 0) for w in range(len(wells)) for f in range(len(plan.wells[w].fovs))
+            }
+            writer.close()
+        return images
+
+    @pytest.fixture
+    def overview(self, tmp_path, server):
+        """Two wells at 4x: frames of 800 x 640 um."""
+        self.save(tmp_path / "overview", "4x", 10.0, {"A1": [(20.0, 16.0)], "A2": [(29.0, 16.0)]}, offset=(0.0, 0.0))
+        return tmp_path / "overview"
+
+    def layers(self, client):
+        status, answer = client.json("/api/layers?run=1")
+        assert status == 200
+        return answer["layers"]
+
+    def test_a_run_over_a_well_is_a_layer(self, server, client, tmp_path, overview):
+        images = self.save(tmp_path / "close", "20x", 2.0, {"X": [(20.1, 16.1), (20.2, 16.1)]}, offset=(-15.0, 9.0))
+        server.open_run(str(overview))
+
+        (layer,) = self.layers(client)
+        _, plan = client.json(f"/api/layer?run=1&layer={layer['layer']}")
+        _, header, pixels = client.framed(f"/api/fovs?run=1&layer={layer['layer']}&well=0&t=0&c=0&z=0&step=1&fovs=1")
+
+        assert (layer["name"], layer["objective"], layer["wells"], layer["not_aligned"]) == ("close", "20x", [0], "")
+        assert plan["shift_um"] == [15.0, -9.0] and plan["frame"] == {"height": 64, "width": 80, "dtype": "uint16"}
+        assert plan["wells"][0]["corner_mm"] == [20.1, 16.1] and plan["matrix_um"][0][0] == pytest.approx(2, abs=0.01)
+        np.testing.assert_array_equal(pixels.reshape(64, 80), images[(0, 1)])
+
+    def test_without_the_offsets_the_layer_says_so(self, server, client, tmp_path, overview):
+        self.save(tmp_path / "close", "20x", 2.0, {"X": [(29.0, 16.0)]})
+        server.open_run(str(overview))
+
+        (layer,) = self.layers(client)
+        _, plan = client.json(f"/api/layer?run=1&layer={layer['layer']}")
+
+        assert layer["wells"] == [1] and layer["not_aligned"] == plan["not_aligned"] == "20x was not calibrated"
+        assert plan["shift_um"] == [0, 0]
+
+    def test_what_is_not_a_layer(self, server, client, tmp_path, overview):
+        self.save(tmp_path / "same objective", "4x", 10.0, {"A1": [(20.0, 16.0)]})
+        self.save(tmp_path / "elsewhere", "20x", 2.0, {"C1": [(20.0, 34.0)]})
+        self.save(tmp_path / "no images", "20x", 2.0, {"A1": [(20.0, 16.0)]}, imaged=False)
+        (tmp_path / "broken" / "plate.ome.zarr").mkdir(parents=True)
+        (tmp_path / "broken" / "acquisition.yaml").write_text("[")
+        (tmp_path / "a file").write_text("x")
+        server.open_run(str(overview))
+
+        assert self.layers(client) == []
+
+    def test_a_layer_keeps_its_number_and_only_given_numbers_are_answered(self, server, client, tmp_path, overview):
+        self.save(tmp_path / "close", "20x", 2.0, {"X": [(20.0, 16.0)]})
+        server.open_run(str(overview))
+
+        assert client.json("/api/layer?run=1&layer=1")[0] == 404
+        assert [layer["layer"] for layer in self.layers(client) + self.layers(client)] == [1, 1]
+        assert client.json("/api/layer?run=1&layer=1")[0] == 200
+        for path in (
+            "/api/layer?run=1",
+            "/api/layer?run=1&layer=2",
+            "/api/fovs?run=1&layer=0&well=0&t=0&c=0&z=0&step=1&fovs=0",
+        ):
+            assert client.json(path)[0] == 404
+        assert client.json("/api/layers?run=2")[0] == 409
+
+
+class TestFovs:
+    """One plane of several FOVs of a well in one answer: what the page makes the whole well of."""
+
+    def imaged(self, server, client, run, fovs=range(4), height=256, width=320, **options):
+        (run / "0").mkdir()
+        server.open_run(str(run))
+        writer = helpers.PlateWriter(run_reader.load_plan(str(run)), height=height, width=width, **options)
+        images = {(fov, c, z): writer.write(0, fov, t=0, c=c, z=z) for fov in fovs for c in range(2) for z in range(2)}
+        writer.close()
+        found(client, len(images))
+        return images
+
+    @pytest.mark.parametrize("step", [1, 2, 4, 8, 16, 32, 64])
+    def test_every_level_is_the_average_of_the_full_planes(self, server, client, run, step):
+        images = self.imaged(server, client, run)
+
+        status, header, pixels = client.framed(f"/api/fovs?run=1&well=0&t=0&c=1&z=0&step={step}&fovs=2-0")
+
+        assert status == 200
+        assert (header["height"], header["width"]) == (256 // step, 320 // step)
+        assert header["fovs"] == [2, 0] and header["imaged"] == [True, True] and header["step"] == step
+        got = pixels.reshape(2, 256 // step, 320 // step)
+        for place, fov in enumerate((2, 0)):
+            np.testing.assert_array_equal(got[place], run_reader.bin_mean(images[(fov, 1, 0)], step))
+        assert sum(header["hist"]) == pixels.size
+
+    @pytest.mark.parametrize("step", [8, 16, 64])
+    def test_zoomed_out_the_middle_plane_comes_from_the_previews(self, server, client, run, monkeypatch, step):
+        images = self.imaged(server, client, run, previews=True)
+        monkeypatch.setattr(server.session.reader, "read_many", lambda planes: pytest.fail("a full plane was read"))
+
+        status, _, pixels = client.framed(f"/api/fovs?run=1&well=0&t=0&c=0&z=1&step={step}&fovs=0-1-2-3")
+
+        assert status == 200
+        got = pixels.reshape(4, 256 // step, 320 // step).astype(int)
+        for fov in range(4):  # an average of averages: at most one count from the average of the pixels
+            assert np.abs(got[fov] - run_reader.bin_mean(images[(fov, 0, 1)], step)).max() <= 1
+
+    def test_another_z_plane_is_not_taken_from_the_previews(self, server, client, run):
+        images = self.imaged(server, client, run, previews=True)
+
+        _, _, pixels = client.framed("/api/fovs?run=1&well=0&t=0&c=0&z=0&step=8&fovs=3")
+
+        np.testing.assert_array_equal(pixels.reshape(32, 40), small(images[(3, 0, 0)]))
+
+    def test_a_fov_that_is_not_imaged_is_named_and_left_out_of_the_histogram(self, server, client, run):
+        self.imaged(server, client, run, fovs=[0, 1])
+
+        status, header, pixels = client.framed("/api/fovs?run=1&well=0&t=0&c=0&z=0&step=4&fovs=1-3")
+
+        assert status == 200 and header["imaged"] == [True, False]
+        assert not pixels.reshape(2, 64, 80)[1].any()
+        assert sum(header["hist"]) == 64 * 80
+
+    def test_an_eight_bit_run_has_bins_of_one_count(self, server, client, run):
+        images = self.imaged(server, client, run, dtype=np.uint8)
+
+        _, header, pixels = client.framed("/api/fovs?run=1&well=0&t=0&c=0&z=0&step=1&fovs=0")
+
+        assert header["hist_bin"] == 1 and len(header["hist"]) == 256
+        np.testing.assert_array_equal(pixels.reshape(256, 320), images[(0, 0, 0)])
+
+    @pytest.mark.parametrize(
+        "rest",
+        [
+            "step=8",
+            "step=8&fovs=",
+            "step=8&fovs=4",
+            "step=8&fovs=0-0",
+            "step=8&fovs=-1",
+            "step=8&fovs=a",
+            "step=8&fovs=0&fovs=1",
+            "step=3&fovs=0",
+            "fovs=0",
+        ],
+    )
+    def test_a_bad_request_is_refused(self, server, client, run, rest):
+        self.imaged(server, client, run)
+
+        status, _, _ = client.framed(f"/api/fovs?run=1&well=0&t=0&c=0&z=0&{rest}")
+
+        assert status == 400
+
+    def test_an_answer_has_a_largest_size(self, server, client, run, monkeypatch):
+        self.imaged(server, client, run)
+        monkeypatch.setattr(viewer_server, "FOVS_MOST_BYTES", 256 * 320 * 2 * 2)
+
+        assert client.framed("/api/fovs?run=1&well=0&t=0&c=0&z=0&step=1&fovs=0-1")[0] == 200
+        assert client.framed("/api/fovs?run=1&well=0&t=0&c=0&z=0&step=1&fovs=0-1-2")[0] == 400
+        assert client.framed("/api/fovs?run=1&well=0&t=0&c=0&z=0&step=2&fovs=0-1-2")[0] == 200
+
+    def test_another_run_is_refused(self, server, client, run):
+        self.imaged(server, client, run)
+
+        assert client.framed("/api/fovs?run=2&well=0&t=0&c=0&z=0&step=8&fovs=0")[0] == 409

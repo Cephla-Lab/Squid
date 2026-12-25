@@ -109,7 +109,7 @@ class TestPlan:
         assert data["name"] == "run_a"
         assert data["plate"] == {"rows": 8, "cols": 12}
         well = data["wells"][0]
-        assert {k: v for k, v in well.items() if k != "mm"} == {
+        assert {k: v for k, v in well.items() if k not in ("mm", "corner_mm")} == {
             "name": "A1",
             "row": 0,
             "col": 0,
@@ -118,8 +118,61 @@ class TestPlan:
         }
         # where each FOV is, from the well's smallest x and y: the page places the FOVs by these
         assert well["mm"] == [pytest.approx(p) for p in ([0, 0], [0.7, 0], [0, 0.7], [0.7, 0.7])]
+        assert len(well["corner_mm"]) == 2 and data["matrix_um"] is None
         assert data["channels"][0] == {"name": "Fluorescence 405 nm Ex", "color": "#20ADF8"}
         assert (data["nz"], data["nt"], data["dz_um"]) == (5, 3, pytest.approx(1.5))
+
+
+class TestImageToStage:
+    """The objective calibration's record in acquisition.yaml, and what it says of two runs together."""
+
+    def plan(self, folder, objective="20x", record=None):
+        helpers.write_run_yaml(folder, {"A1": [(20.0, 16.0)]}, objective=objective, image_to_stage=record)
+        return run_reader.load_plan(str(folder))
+
+    def test_the_record_is_read(self, tmp_path):
+        record = helpers.image_to_stage(0.5, 0.8, (-15.0, 9.0))
+
+        plan = self.plan(tmp_path / "a", record=record)
+
+        assert plan.image_to_stage.offset_um == (-15.0, 9.0) and plan.image_to_stage.reference == "4x"
+        assert plan.to_json()["matrix_um"] == record["matrix_um_per_px"]
+
+    @pytest.mark.parametrize(
+        "record",
+        [
+            None,
+            "yes",
+            {},
+            {"matrix_um_per_px": None},
+            {"matrix_um_per_px": [[1, 0]]},
+            {"matrix_um_per_px": [[0, 0], [0, 0]]},
+            {"matrix_um_per_px": [[float("nan"), 0], [0, 1]]},
+            {"matrix_um_per_px": [[1, 0], [0, 1]], "xy_offset_um": [1]},
+        ],
+    )
+    def test_a_record_that_cannot_be_used_is_none(self, tmp_path, record):
+        assert self.plan(tmp_path / "a", record=record).image_to_stage is None
+
+    def test_the_shift_is_the_difference_of_the_offsets(self, tmp_path):
+        run = self.plan(tmp_path / "a", "10x", helpers.image_to_stage(0.7, 0.8, (2.0, 3.0)))
+        other = self.plan(tmp_path / "b", "20x", helpers.image_to_stage(0.4, 0.8, (-15.0, 9.0)))
+
+        assert run_reader.shift_between(run, other) == ((17.0, -6.0), "")
+        assert run_reader.shift_between(other, run) == ((-17.0, 6.0), "")
+
+    def test_an_offset_that_is_not_known_is_named_not_taken_for_zero(self, tmp_path):
+        known = self.plan(tmp_path / "a", "4x", helpers.image_to_stage(1.9, 0.8, (0.0, 0.0)))
+        for i, (record, why) in enumerate(
+            [
+                (None, "20x was not calibrated"),
+                (helpers.image_to_stage(0.4, 0.8, None), "the XY offset of 20x is not known"),
+                (helpers.image_to_stage(0.4, 0.8, (1.0, 1.0), "10x"), "different objectives (4x, 10x)"),
+            ]
+        ):
+            other = self.plan(tmp_path / f"b{i}", "20x", record)
+            assert why in run_reader.shift_between(known, other)[1]
+            assert why.split(" (")[0] in run_reader.shift_between(other, known)[1]
 
 
 class TestRegionRuns:

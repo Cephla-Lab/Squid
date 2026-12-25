@@ -88,6 +88,12 @@ aside section { display: flex; flex-direction: column; gap: 8px; }
 #fovText { min-width: 0; display: flex; flex-direction: column; gap: 4px; }
 #navSeg { align-self: flex-start; margin-top: 4px; }
 
+#layers { display: flex; flex-direction: column; gap: 6px; max-height: 190px; overflow-y: auto; }
+#layers label { display: grid; grid-template-columns: 16px auto minmax(0, 1fr); gap: 0 8px; align-items: center; cursor: pointer; }
+#layers input { width: 16px; height: 16px; margin: 0; }
+#layers span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#layers .note { grid-column: 2 / 4; white-space: normal; color: var(--muted); }
+#layers .note.warn { color: var(--amber); }
 .ch { display: flex; flex-direction: column; gap: 4px; }
 .ch .top { display: flex; align-items: center; gap: 8px; }
 .ch label { display: inline-flex; align-items: center; gap: 8px; min-height: 26px; flex: 1 1 0; min-width: 0; }
@@ -112,7 +118,10 @@ aside section { display: flex; flex-direction: column; gap: 8px; }
 #titleBar .grow { flex: 1 1 0; }
 #titleBar button { min-height: 30px; padding: 4px 10px; }
 #titleBar button.sq { width: 34px; padding: 4px 0; }
-#readout { font-variant-numeric: tabular-nums; white-space: nowrap; }
+/* over the image, not in the title bar: there its text wrapped the buttons and changed the image's size */
+#readout { position: absolute; left: 0; bottom: 0; max-width: 100%; padding: 3px 10px; background: rgba(16, 22, 26, 0.75);
+  color: var(--text); pointer-events: none; font-variant-numeric: tabular-nums; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#readout:empty { display: none; }
 #stage { flex: 1 1 0; min-height: 160px; position: relative; background: #000; overflow: hidden; }
 #gl { position: absolute; inset: 0; width: 100%; height: 100%; display: block; cursor: grab; touch-action: none; }
 #gl.drag { cursor: grabbing; }
@@ -187,13 +196,19 @@ kbd { font: 12px ui-monospace, Consolas, monospace; background: var(--raised); b
       </div>
     </section>
 
+    <section id="layersSection" aria-label="Layers" hidden>
+      <div class="row"><h2>Layers</h2><span class="muted small">Other objectives over this <span class="unit">well</span></span></div>
+      <div id="layers"></div>
+      <span class="muted tiny">Runs in the same folder, by stage position. Tick only runs of this plate, not moved in between.</span>
+    </section>
+
     <section aria-label="Channels">
       <div class="row"><h2>Channels</h2><span class="muted small" id="soloNote"></span></div>
       <div id="channels" style="display:flex;flex-direction:column;gap:10px"></div>
       <p class="muted tiny" style="margin:0">Camera counts; the height is on a log scale. Drag the lines, or type a value.
         Keys: <kbd>[</kbd> <kbd>]</kbd> z, <kbd>,</kbd> <kbd>.</kbd> FOV, <kbd>;</kbd> <kbd>'</kbd> time,
         <kbd>1</kbd>–<kbd>9</kbd> one channel in grey, <kbd>0</kbd> all, <kbd>f</kbd> follow, <kbd>p</kbd> play,
-        <kbd>m</kbd> max projection or middle plane.</p>
+        <kbd>m</kbd> max projection or middle plane, <kbd>w</kbd> whole <span class="unit">well</span> or one FOV.</p>
     </section>
   </aside>
 
@@ -202,15 +217,19 @@ kbd { font: 12px ui-monospace, Consolas, monospace; background: var(--raised); b
       <h2 id="title">&nbsp;</h2>
       <span id="badge"></span>
       <span class="muted small" id="frameNote"></span>
-      <span class="muted small" id="readout"></span>
       <span class="grow"></span>
+      <span class="seg" id="wholeSeg" role="group" aria-label="What the image shows" hidden>
+        <button id="wholeOff" aria-pressed="true" title="One FOV (key: w)">FOV</button>
+        <button id="wholeOn" aria-pressed="false" title="All FOVs at their stage positions, down to the camera's pixels (key: w)">Whole <span class="unit">well</span></button>
+      </span>
       <button id="fit" title="Fit the image to the window (double click)">Fit</button>
       <button id="zoomOut" class="sq" aria-label="Zoom out">−</button>
       <button id="zoomIn" class="sq" aria-label="Zoom in">+</button>
     </div>
     <div id="stage">
-      <canvas id="gl" role="img" aria-label="Image of the selected FOV"></canvas>
+      <canvas id="gl" role="img" aria-label="Image of the selected FOV or well"></canvas>
       <div id="scaleBar" hidden><span></span><i></i></div>
+      <div class="small" id="readout"></div>
       <div id="empty"></div>
     </div>
     <div id="sliders">
@@ -237,10 +256,11 @@ const S = {
   mip: true,                                // the thumbnails of a z-stack: its max projection (else its middle plane)
   mipAvailable: false,                      // the run has max projections (known from the first thumbnails)
   nav: null,                                // 'grid' | 'well': how the person wants a well's FOVs shown (null: as navMode() chooses)
+  whole: false,                             // the image shows the whole well where its FOVs tile (else one FOV)
   ch: [],                                   // {on, lo, hi, set, color:[r,g,b], top, hist, bin, cv, loIn, hiIn, box, row}
   view: { scale: 1, cx: 0, cy: 0, fit: true },
   frame: null,                              // {height, width, dtype}
-  shown: [],                                // the planes on screen: [{c, e}] (e = a cache entry)
+  shown: [],                                // the planes on screen: [{c, e}] (e = a cache entry; of the whole well also f, the FOV)
   shownSel: null,
   stopped: false,                           // the viewer no longer answers: nothing more can be loaded
 };
@@ -346,7 +366,7 @@ async function poll() {
   S.rev = p.rev;
   const wasEnded = S.prog && S.prog.state === 'ended';
   S.prog = p;
-  if (p.frame && !S.frame) { S.frame = p.frame; S.view.fit = true; fitView(); }
+  if (p.frame && !S.frame) { S.frame = p.frame; S.view.fit = true; fitView(); findLayers(); }
   if (firstPoll) {
     firstPoll = false;
     S.follow = p.state !== 'ended';
@@ -357,7 +377,7 @@ async function poll() {
     // One image at a time: the next one is taken when the one before it is on screen (or has not come for long).
     // Taking each newest at once ended the loading of the one before it, so a run that makes images faster than
     // they load showed none. The last image of a run is always taken: it may come with the news of the end.
-    const n = p.newest, next = { t: n.t, well: n.well, fov: n.fov, z: S.zPinned ? S.sel.z : n.z };
+    const n = p.newest, next = { t: n.t, well: n.well, fov: n.fov, z: S.zPinned || isWhole() ? S.sel.z : n.z };
     const onScreen = !!S.shownSel && sameSel(S.shownSel, S.sel);
     if (ending || onScreen || performance.now() - followedAt > FOLLOW_WAIT_MS) {
       if (!sameSel(next, S.sel)) followedAt = performance.now();
@@ -419,13 +439,22 @@ function wellSummary(t, well) {
 }
 function renderTexts() {
   const plan = S.plan, s = S.sel, w = plan.wells[s.well], st = visitState(s.t, s.well, s.fov);
-  $('title').textContent = `${w.name} · FOV ${s.fov + 1} of ${w.fovs.length}`;
+  const whole = isWhole();
+  $('wholeSeg').hidden = !wholeOf(s.well);
+  $('wholeOff').setAttribute('aria-pressed', whole ? 'false' : 'true'); $('wholeOn').setAttribute('aria-pressed', whole ? 'true' : 'false');
+  renderLayers();
+  $('title').textContent = whole ? `${w.name} · whole ${unit()}` : `${w.name} · FOV ${s.fov + 1} of ${w.fovs.length}`;
   const b = $('badge'), n = S.counts[visitOf(s.t, flatOf(s.well, s.fov))];
   b.className = st === 'now' ? 'now' : st === 'imaged' ? 'imaged' : '';
   // 'now' is the FOV being imaged; its newest plane is one z of it, and another z may be on screen
   b.textContent = st === 'now' ? (S.prog.newest.z === s.z ? 'Newest image' : 'Imaging now')
     : st === 'imaged' ? 'Imaged' : st === 'part' ? `${n} of ${ppv()} planes` : 'Planned';
-  $('frameNote').textContent = S.frame ? `${S.frame.width} × ${S.frame.height} px` + (plan.pixel_size_um ? ` · ${+plan.pixel_size_um.toFixed(3)} µm per px` : '') : '';
+  if (whole) {                                  // the badge and the size are the well's
+    const q = wellSummary(s.t, s.well), size = extent();
+    b.className = q.now ? 'now' : q.done === q.total ? 'imaged' : '';
+    b.textContent = q.done === q.total ? 'Imaged' : `${q.done} of ${q.total} FOVs imaged`;
+    $('frameNote').textContent = `${nf(Math.round(size.width))} × ${nf(Math.round(size.height))} px` + (plan.pixel_size_um ? ` · ${+plan.pixel_size_um.toFixed(3)} µm per px` : '');
+  } else $('frameNote').textContent = S.frame ? `${S.frame.width} × ${S.frame.height} px` + (plan.pixel_size_um ? ` · ${+plan.pixel_size_um.toFixed(3)} µm per px` : '') : '';
   $('zSlider').value = s.z + 1; $('tSlider').value = s.t + 1;
   $('zText').textContent = `${s.z + 1}/${plan.nz}` + (plan.nz > 1 && plan.dz_um ? ` · ${+plan.dz_um.toFixed(2)} µm steps` : '');
   let found = 0; for (let f = 0; f < plan.nFovs; f++) found += S.counts[visitOf(s.t, f)];
@@ -545,7 +574,9 @@ function touch(e) { cache.delete(e.key); cache.set(e.key, e); }
 function evict() {
   // Never a plane the selection waits for: it could not come on screen without it. (Its planes alone may be over
   // the limit: they are kept all the same.)
-  const s = S.sel, step = wantedStep(), wanted = new Set(visibleChannels().map(c => keyOf(s, c, step)));
+  const s = S.sel, step = wantedStep();
+  const wanted = isWhole() ? wholeWanted().keys : new Set(visibleChannels().map(c => keyOf(s, c, step)));
+  const onScreen = new Set(S.shown.map(x => x.e));
   const drop = keep => {
     for (const e of cache.values()) {
       if (cacheBytes <= CACHE_BYTES) return;
@@ -554,7 +585,7 @@ function evict() {
       cacheBytes -= e.bytes || 0; cache.delete(e.key);
     }
   };
-  drop(e => S.shown.some(x => x.e === e));
+  drop(e => onScreen.has(e));
   if (cacheBytes <= CACHE_BYTES || !S.shown.some(x => !wanted.has(x.e.key))) return;
   // What is on screen and what the selection waits for do not fit together (large frames at full resolution, many
   // channels): what is on screen goes.
@@ -569,6 +600,7 @@ function wantedStep() {
 function visibleChannels() { return S.solo >= 0 ? [S.solo] : S.ch.map((c, i) => c.on ? i : -1).filter(i => i >= 0); }
 function requestPlanes() {
   if (!S.plan || !S.frame) return;
+  if (isWhole()) return requestWhole();
   const step = wantedStep(), channels = visibleChannels(), sels = [{ ...S.sel }];
   // While the time points play, the planes of the coming ones are asked for too: they are here when their turn comes.
   // Only as many as fit beside what is on screen and the selection (2 bytes a pixel at most).
@@ -596,6 +628,7 @@ function requestPlanes() {
 }
 function settle() {                             // put the selection on screen once every plane it needs has answered
   if (!S.plan) return;
+  if (isWhole()) return settleWhole();
   const s = S.sel, step = wantedStep(), list = [];
   let unloadable = false;
   for (const c of visibleChannels()) {
@@ -610,7 +643,7 @@ function settle() {                             // put the selection on screen o
     if (e.status === 'ok') list.push({ c, e });
   }
   const fresh = !(S.shownSel && sameSel(S.shownSel, s));
-  S.shown = list; S.shownSel = { ...s };
+  S.shown = list; S.shownSel = { ...s }; S.shownWhole = false;
   if (S.playing && fresh) armPlay(Math.max(0, playDue - performance.now()));   // the next time point when this one has had its time
   let widened = false;
   for (const { c, e } of list) {
@@ -625,7 +658,221 @@ function settle() {                             // put the selection on screen o
     : visibleChannels().length ? 'This plane is not imaged yet.' : 'No channel is ticked.';
   draw();
 }
-const sameSel = (a, b) => a.t === b.t && a.well === b.well && a.fov === b.fov && a.z === b.z;
+const sameSel = (a, b) => a.t === b.t && a.well === b.well && (a.fov === b.fov || isWhole()) && a.z === b.z;
+
+// ---------------------------------------------------------------- the whole well in the image
+// The well's FOVs at their stage positions, as one image that can be zoomed down to the camera's pixels. Nothing is
+// stitched: the page asks for the FOVs in view at the level the zoom needs (1/64 to full size) and draws each at its
+// place, the later one on top where two overlap. What it asks for is bounded by the window, not by the well.
+const WHOLE_STEPS = [64, 32, 16, 8, 4, 2, 1], WHOLE_LOADS = 4, WHOLE_ANSWER_BYTES = 4e6, WHOLE_FOVS_MOST = 32;
+const wholes = new Map();                       // well -> {x0, y0, width, height, parts}, or null; see wholeOf()
+let wholeLoads = [];                            // the requests that are out: {ctl, keys}
+// Layers: runs of the same folder at other objectives (/api/layers), drawn with the open run at their stage
+// positions, the finest pixels on top. The recorded calibration (matrix_um: pixel size and camera angle; shift_um:
+// the objectives' XY offset) places them where the runs have it; else the stage position and the pixel size do.
+let layerRuns = [];                             // what /api/layers named
+const layersOn = new Map();                     // layer number -> {plan, frame, ch} of the ticked ones
+function quadsOf(plan, frame, w, shift, origin, whole) {
+  // Each FOV as a parallelogram in the open run's camera pixels: o (its first pixel's corner), u and v (its sides).
+  // One camera takes them all, so where one of the two runs was not calibrated a layer lies as the open run does.
+  const px = S.plan.pixel_size_um, p = plan.pixel_size_um, mine = S.plan.matrix_um;
+  const m = mine && plan.matrix_um || (mine ? mine.map(row => row.map(x => x * p / px)) : [[p, 0], [0, p]]);
+  const u = [m[0][0] * frame.width / px, m[1][0] * frame.width / px], v = [m[0][1] * frame.height / px, m[1][1] * frame.height / px];
+  return w.mm.map(at => {
+    let o = [0, 1].map(i => ((w.corner_mm[i] + at[i]) * 1000 + shift[i] - origin[i]) / px - (u[i] + v[i]) / 2);
+    if (whole) o = o.map(Math.round);           // pixels on pixels where nothing is rotated or scaled
+    const xs = [o[0], o[0] + u[0], o[0] + v[0], o[0] + u[0] + v[0]], ys = [o[1], o[1] + u[1], o[1] + v[1], o[1] + u[1] + v[1]];
+    return { o, u, v, x0: Math.min(...xs), x1: Math.max(...xs), y0: Math.min(...ys), y1: Math.max(...ys) };
+  });
+}
+const boundsOf = quads => quads.reduce((b, q) => ({ x0: Math.min(b.x0, q.x0), x1: Math.max(b.x1, q.x1), y0: Math.min(b.y0, q.y0), y1: Math.max(b.y1, q.y1) }),
+  { x0: Infinity, x1: -Infinity, y0: Infinity, y1: -Infinity });
+const overlap = (a, b) => a.x0 < b.x1 && a.x1 > b.x0 && a.y0 < b.y1 && a.y1 > b.y0;
+function wholeOf(well) {
+  // The well's FOVs, and those of the ticked layers over it, coarse pixels first. Null where there is no such view:
+  // the frame's size is not known yet, or the FOVs do not tile and no other run covers the well.
+  if (!S.plan || !S.frame) return null;
+  if (!wholes.has(well)) {
+    const w = S.plan.wells[well], px = S.plan.pixel_size_um;
+    if (!(px > 0) || !(wellLayout(w) || layerRuns.some(r => r.wells.includes(well)))) wholes.set(well, null);
+    else {
+      const origin = [w.corner_mm[0] * 1000 - S.frame.width * px / 2, w.corner_mm[1] * 1000 - S.frame.height * px / 2];
+      const own = quadsOf(S.plan, S.frame, w, [0, 0], origin, !S.plan.matrix_um), box = boundsOf(own);
+      const parts = [{ layer: 0, plan: S.plan, frame: S.frame, well, quads: own, ch: S.ch }];
+      for (const [layer, L] of layersOn) L.plan.wells.forEach((lw, i) => {
+        const quads = quadsOf(L.plan, L.frame, lw, L.plan.shift_um, origin, false);
+        if (overlap(boundsOf(quads), box)) parts.push({ layer, plan: L.plan, frame: L.frame, well: i, quads, ch: L.ch });
+      });
+      parts.sort((a, b) => b.plan.pixel_size_um - a.plan.pixel_size_um);
+      const all = boundsOf(parts.map(p => boundsOf(p.quads)));
+      wholes.set(well, { x0: all.x0, y0: all.y0, width: all.x1 - all.x0, height: all.y1 - all.y0, parts });
+    }
+  }
+  return wholes.get(well);
+}
+const isWhole = () => S.whole && !!S.plan && !!wholeOf(S.sel.well);
+// What the view is of: {x0, y0, width, height} in the open run's camera pixels.
+const extent = () => isWhole() ? wholeOf(S.sel.well) : S.frame && { x0: 0, y0: 0, width: S.frame.width, height: S.frame.height };
+// A layer has no sliders: it is shown by its first time point and its middle z plane.
+const wholeAt = part => part.layer ? { t: 0, z: Math.floor(part.plan.nz / 2) } : { t: S.sel.t, z: S.sel.z };
+const wholeKey = (part, at, f, c, step) => `w|${part.layer}|${at.t}|${part.well}|${f}|${c}|${at.z}|${step}`;
+function channelsOf(part) {
+  // A layer's channel follows the tick of the open run's channel of that name; one the open run lacks is shown.
+  const seen = visibleChannels();
+  if (!part.layer) return seen;
+  return part.plan.channels.map((c, i) => {
+    const mine = S.plan.channels.findIndex(x => x.name === c.name);
+    return (mine < 0 ? S.solo < 0 : seen.includes(mine)) ? i : -1;
+  }).filter(i => i >= 0);
+}
+function wholeWanted() {
+  // Per part: the FOVs in view, the channels, and the level for the zoom (coarser where all would not fit in memory).
+  const v = S.view, w = canvas.width / 2 / v.scale, h = canvas.height / 2 / v.scale, view = { x0: v.cx - w, x1: v.cx + w, y0: v.cy - h, y1: v.cy + h };
+  const parts = wholeOf(S.sel.well).parts.map(part => {
+    const fovs = part.quads.map((q, i) => overlap(q, view) ? i : -1).filter(i => i >= 0), channels = channelsOf(part), { width, height } = part.frame;
+    const perDevicePx = S.plan.pixel_size_um / part.plan.pixel_size_um / v.scale, least = Math.min(width, height);
+    const step = WHOLE_STEPS.find(st => st <= perDevicePx && st <= least) || 1;
+    return { part, at: wholeAt(part), fovs, channels, step, least, bytes: st => fovs.length * channels.length * (width / st) * (height / st) * 2 };
+  });
+  const total = () => parts.reduce((n, p) => n + p.bytes(p.step), 0);
+  while (total() > 0.6 * CACHE_BYTES) {
+    const most = parts.filter(p => p.step < 64 && p.step * 2 <= p.least).sort((a, b) => b.bytes(b.step) - a.bytes(a.step))[0];
+    if (!most) break;
+    most.step *= 2;
+  }
+  return { parts, keys: new Set(parts.flatMap(p => p.fovs.flatMap(f => p.channels.map(c => wholeKey(p.part, p.at, f, c, p.step))))) };
+}
+function requestWhole() {
+  const { parts, keys } = wholeWanted();
+  // Out of view, or another plane by now: not waited for any more. The same for what one FOV had asked for.
+  wholeLoads = wholeLoads.filter(l => { if (l.keys.some(k => keys.has(k))) return true; l.ctl.abort(); l.keys.forEach(k => cache.delete(k)); return false; });
+  for (const e of cache.values()) if (e.status === 'loading' && !e.whole) { e.ctl.abort(); cache.delete(e.key); }
+  const groups = [];                            // what is missing, every channel of some FOVs before the next FOVs
+  for (const { part, at, fovs, channels, step } of parts) {
+    const { width, height } = part.frame, each = Math.floor(width / step) * Math.floor(height / step) * 2;
+    const together = Math.max(1, Math.min(WHOLE_FOVS_MOST, Math.floor(WHOLE_ANSWER_BYTES / each)));
+    const countOf = f => part.layer ? 1 : S.counts[visitOf(at.t, flatOf(part.well, f))];   // a layer is asked for once
+    for (let i = 0; i < fovs.length; i += together) for (const c of channels) {
+      const missing = fovs.slice(i, i + together).filter(f => {
+        const key = wholeKey(part, at, f, c, step), count = countOf(f); let e = cache.get(key);
+        if (e && e.status === 'none' && e.seenCount !== count) { cache.delete(key); e = null; }   // new planes arrived: ask again
+        if (e) { touch(e); return false; }
+        if (!count) { cache.set(key, { key, status: 'none', seenCount: 0 }); return false; }
+        return true;
+      });
+      if (missing.length) groups.push({ part, at, c, step, fovs: missing, countOf });
+    }
+  }
+  // A few requests at a time: the browser has six connections to the viewer, and the progress and thumbnails need some.
+  for (const { part, at, c, step, fovs, countOf } of groups) {
+    if (wholeLoads.length >= WHOLE_LOADS) break;
+    const load = { ctl: new AbortController(), keys: fovs.map(f => wholeKey(part, at, f, c, step)) };
+    const entries = fovs.map((f, i) => ({ key: load.keys[i], status: 'loading', whole: true, ctl: load.ctl, seenCount: countOf(f) }));
+    entries.forEach(e => cache.set(e.key, e)); wholeLoads.push(load);
+    const of = part.layer ? `&layer=${part.layer}` : '';
+    getFramed(`/api/fovs?run=${S.runId}${of}&well=${part.well}&t=${at.t}&c=${c}&z=${at.z}&step=${step}&fovs=${fovs.join('-')}`, load.ctl.signal).then(r => {
+      const hist = r && { counts: r.head.hist, bin: r.head.hist_bin };   // of all the FOVs of this answer together
+      entries.forEach((e, i) => {
+        if (cache.get(e.key) !== e) return;
+        if (!r || !r.head.imaged[i]) { e.status = 'none'; return; }
+        const { width: w, height: h } = r.head, data = r.data.slice(i * w * h, (i + 1) * w * h);
+        Object.assign(e, { status: 'ok', data, w, h, step, group: hist, bytes: data.byteLength });
+        cacheBytes += e.bytes;
+      });
+      evict();
+    }).catch(err => {
+      for (const e of entries) if (cache.get(e.key) === e) cache.delete(e.key);
+      if (err.name !== 'AbortError') { console.warn(err); load.failed = true; }
+    }).finally(() => {
+      wholeLoads = wholeLoads.filter(l => l !== load);
+      if (load.failed) settle();                // asked for again with the next progress answer, not at once
+      else if (isWhole()) requestPlanes();
+    });
+  }
+  settleWhole();
+}
+function settleWhole() {
+  const s = S.sel, { parts } = wholeWanted(), list = []; let waiting = 0;
+  for (const { part, at, fovs, channels, step } of parts) for (const f of fovs) for (const c of channels) {
+    const e = cache.get(wholeKey(part, at, f, c, step));
+    if (e && e.status !== 'loading') { if (e.status === 'ok') list.push({ part, f, c, e }); continue; }
+    waiting++;
+    const other = WHOLE_STEPS.map(st => cache.get(wholeKey(part, at, f, c, st))).filter(x => x && x.status === 'ok').pop();
+    if (other) list.push({ part, f, c, e: other });   // another level of it until this one is here
+  }
+  const same = S.shownSel && S.shownWhole && sameSel(S.shownSel, s);
+  // Another plane or time point: what is on screen stays until the new one is complete. Another well comes piece by piece.
+  if (waiting && !same && !S.stopped && S.shownSel && S.shownWhole && S.shownSel.well === s.well) return;
+  S.shown = list; S.shownSel = { ...s }; S.shownWhole = true;
+  if (S.playing && !same) armPlay(Math.max(0, playDue - performance.now()));
+  let widened = false;
+  const answers = new Map();                    // a channel's range and histogram -> the answers its planes on screen came in
+  for (const { part, c, e } of list) { const ch = part.ch[c]; if (!answers.has(ch)) answers.set(ch, new Set()); answers.get(ch).add(e.group); }
+  for (const [ch, groups] of answers) {
+    const sum = new Float64Array(groups.values().next().value.counts.length);
+    for (const g of groups) { ch.bin = g.bin; g.counts.forEach((n, i) => { sum[i] += n; }); }
+    ch.hist = Array.from(sum);
+    if (autoFollow(ch) && S.ch.includes(ch)) widened = true;
+  }
+  S.ch.forEach(drawHist);
+  if (widened) picturesChanged();
+  $('empty').textContent = list.length ? '' : S.stopped ? 'The plate viewer has stopped, so this image cannot be loaded.'
+    : !visibleChannels().length ? 'No channel is ticked.' : waiting ? 'Loading the image.' : 'Not imaged yet.';
+  draw();
+}
+async function findLayers() {                   // once a run: what else in its folder covers its wells
+  const run = S.runId;
+  try {
+    const found = await getJson('/api/layers?run=' + run);
+    if (run !== S.runId || !found.layers) return;
+    layerRuns = found.layers; wholes.clear(); renderAll();
+  } catch (e) { console.warn(e); }
+}
+async function setLayer(r, on) {
+  if (!on) layersOn.delete(r.layer);
+  else {
+    let plan;
+    try { plan = await getJson(`/api/layer?run=${S.runId}&layer=${r.layer}`); } catch (e) { console.warn(e); }
+    if (!plan || !plan.frame) { r.failed = true; return renderLayers(); }
+    layersOn.set(r.layer, { plan, frame: plan.frame, ch: plan.channels.map(c => ({ lo: 0, hi: 65535, set: false, color: hexRgb(c.color), top: 4095, hist: null, bin: 16 })) });
+  }
+  wholes.clear();
+  if (on && !S.whole) return setWhole(true);
+  if (S.view.fit) fitView();
+  renderAll();
+}
+function renderLayers() {
+  const runs = layerRuns.filter(r => r.wells.includes(S.sel.well)), box = $('layers');
+  $('layersSection').hidden = !runs.length;
+  const shown = S.sel.well + '|' + runs.map(r => r.layer + (layersOn.has(r.layer) ? '+' : '-') + (r.failed ? '!' : '')).join();
+  if (box.dataset.shown === shown) return;
+  box.dataset.shown = shown; box.textContent = '';
+  for (const r of runs) {
+    const row = document.createElement('label');
+    row.innerHTML = '<input type="checkbox"><b></b><span class="muted small"></span><span class="tiny note"></span>';
+    const [cb, name, run, note] = row.children;
+    cb.checked = layersOn.has(r.layer); cb.onchange = () => setLayer(r, cb.checked);
+    name.textContent = r.objective || '?'; run.textContent = run.title = `${r.name} · ${new Date(r.saved * 1000).toLocaleString()}`;
+    note.textContent = r.failed ? 'Its images cannot be read.' : r.not_aligned ? `Placed by stage position only: ${r.not_aligned}.` : 'Placed with the recorded calibration.';
+    note.classList.toggle('warn', !!(r.failed || r.not_aligned));
+    box.appendChild(row);
+  }
+}
+function setWhole(on) {
+  if (!S.plan || on === S.whole || (on && !wholeOf(S.sel.well))) return;
+  S.whole = on; S.shown = []; S.shownSel = null; S.shownWhole = false;
+  for (const l of wholeLoads) { l.ctl.abort(); l.keys.forEach(k => cache.delete(k)); }
+  wholeLoads = [];
+  fitView(); renderAll();
+}
+function showFov(fov, zoom) {                   // in the whole well: move to a FOV, and with zoom make it fill the window
+  const q = wholeOf(S.sel.well).parts.find(p => !p.layer).quads[fov], f = S.frame, v = S.view;
+  v.cx = (q.x0 + q.x1) / 2; v.cy = (q.y0 + q.y1) / 2; v.fit = false;
+  if (zoom) v.scale = Math.min(canvas.width / f.width, canvas.height / f.height);
+  viewChanged();
+}
+$('wholeOff').onclick = () => setWhole(false);
+$('wholeOn').onclick = () => setWhole(true);
 
 // ---------------------------------------------------------------- WebGL
 const canvas = $('gl');
@@ -637,8 +884,8 @@ function initGl() {
     if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s)); return s; };
   prog = gl.createProgram();
   gl.attachShader(prog, sh(gl.VERTEX_SHADER, `#version 300 es
-    in vec2 aPos; uniform vec2 uScale, uOffset; out vec2 vUv;
-    void main() { vUv = aPos; gl_Position = vec4(aPos * uScale + uOffset, 0.0, 1.0); }`));
+    in vec2 aPos; uniform mat2 uSides; uniform vec2 uOffset; out vec2 vUv;
+    void main() { vUv = aPos; gl_Position = vec4(uSides * aPos + uOffset, 0.0, 1.0); }`));
   gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, `#version 300 es
     precision highp float; precision highp int; precision highp usampler2D;
     uniform usampler2D uTex; uniform vec2 uWin; uniform vec3 uColor; uniform bool uSmooth;
@@ -654,7 +901,7 @@ function initGl() {
     }`));
   gl.linkProgram(prog);
   if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog));
-  for (const n of ['uScale', 'uOffset', 'uTex', 'uWin', 'uColor', 'uSmooth']) U[n] = gl.getUniformLocation(prog, n);
+  for (const n of ['uSides', 'uOffset', 'uTex', 'uWin', 'uColor', 'uSmooth']) U[n] = gl.getUniformLocation(prog, n);
   const buf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, buf);
   gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([0, 0, 1, 0, 0, 1, 1, 1]), gl.STATIC_DRAW);
   const loc = gl.getAttribLocation(prog, 'aPos'); gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
@@ -677,15 +924,21 @@ function drawNow() {
   placeMarks();
   if (!S.frame || !S.shown.length) return;
   gl.useProgram(prog); gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE);
-  const fw = S.frame.width, fh = S.frame.height;
-  gl.uniform2f(U.uScale, 2 * fw * v.scale / W, -2 * fh * v.scale / H);
-  gl.uniform2f(U.uOffset, -2 * v.cx * v.scale / W, 2 * v.cy * v.scale / H);
+  const kx = 2 * v.scale / W, ky = -2 * v.scale / H, frame = { o: [0, 0], u: [S.frame.width, 0], v: [0, S.frame.height] };
   gl.activeTexture(gl.TEXTURE0); gl.uniform1i(U.uTex, 0);
-  for (const { c, e } of S.shown) {
-    const ch = S.ch[c], col = S.solo >= 0 ? [1, 1, 1] : ch.color;
+  let last = null;
+  for (const { part, f, c, e } of S.shown) {
+    const q = part ? part.quads[f] : frame, ch = (part ? part.ch : S.ch)[c], col = S.solo >= 0 ? [1, 1, 1] : ch.color;
+    if (q !== last) {
+      gl.uniformMatrix2fv(U.uSides, false, [q.u[0] * kx, q.u[1] * ky, q.v[0] * kx, q.v[1] * ky]);
+      gl.uniform2f(U.uOffset, (q.o[0] - v.cx) * kx, (q.o[1] - v.cy) * ky);
+    }
+    // of a whole well: a FOV's first channel covers what lies under it, the others are added
+    gl.blendFunc(gl.ONE, part && q !== last ? gl.ZERO : gl.ONE); last = q;
+    const size = part ? part.plan.pixel_size_um / S.plan.pixel_size_um : 1;   // of its pixels, in the open run's
     gl.bindTexture(gl.TEXTURE_2D, texOf(e));
     gl.uniform2f(U.uWin, ch.lo, ch.hi); gl.uniform3f(U.uColor, col[0], col[1], col[2]);
-    gl.uniform1i(U.uSmooth, v.scale * e.step < 1 || e.step > 1 ? 1 : 0);
+    gl.uniform1i(U.uSmooth, v.scale * size * e.step < 1 || e.step > 1 ? 1 : 0);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   }
 }
@@ -703,16 +956,17 @@ canvas.addEventListener('webglcontextlost', e => { e.preventDefault(); });
 canvas.addEventListener('webglcontextrestored', () => { for (const e of cache.values()) e.tex = null; initGl(); draw(); });
 
 // ---------------------------------------------------------------- zoom and pan
-function fitScale() { return S.frame ? Math.min(canvas.width / S.frame.width, canvas.height / S.frame.height) : 1; }
+function fitScale() { const f = extent(); return f ? Math.min(canvas.width / f.width, canvas.height / f.height) : 1; }
 function fitView() {
   if (!S.frame) return;
-  S.view = { scale: fitScale(), cx: S.frame.width / 2, cy: S.frame.height / 2, fit: true };
+  const f = extent();
+  S.view = { scale: fitScale(), cx: f.x0 + f.width / 2, cy: f.y0 + f.height / 2, fit: true };
   viewChanged();
 }
 function clampView() {
-  const v = S.view, f = S.frame; if (!f) return;
+  const v = S.view, f = extent(); if (!f) return;
   v.scale = Math.max(fitScale() * 0.5, Math.min(40 * (devicePixelRatio || 1), v.scale));
-  v.cx = Math.max(0, Math.min(f.width, v.cx)); v.cy = Math.max(0, Math.min(f.height, v.cy));
+  v.cx = Math.max(f.x0, Math.min(f.x0 + f.width, v.cx)); v.cy = Math.max(f.y0, Math.min(f.y0 + f.height, v.cy));
 }
 let levelTimer = 0;
 function viewChanged() { clampView(); draw(); clearTimeout(levelTimer); levelTimer = setTimeout(requestPlanes, 150); }
@@ -749,12 +1003,25 @@ $('zoomIn').onclick = () => zoomAt(1.5, canvas.width / 2, canvas.height / 2);
 $('zoomOut').onclick = () => zoomAt(1 / 1.5, canvas.width / 2, canvas.height / 2);
 function readout(ix, iy) {
   const f = S.frame;
+  if (S.shownWhole && S.shown.length) {         // the pixel of the FOV on top there
+    for (let i = S.shown.length - 1; i >= 0; i--) {
+      const { part, f: fov } = S.shown[i], { o, u, v } = part.quads[fov], dx = ix - o[0], dy = iy - o[1], det = u[0] * v[1] - u[1] * v[0];
+      const a = (dx * v[1] - dy * v[0]) / det, b = (dy * u[0] - dx * u[1]) / det;   // the place in the frame, 0 to 1
+      if (a < 0 || b < 0 || a >= 1 || b >= 1) continue;
+      const objective = layersOn.size && part.plan.objective ? part.plan.objective + ' · ' : '';
+      return readoutOf(S.shown.filter(x => x.part === part && x.f === fov), a * part.frame.width, b * part.frame.height, `${objective}FOV ${fov + 1} · `, part.plan);
+    }
+    $('readout').textContent = ''; return;
+  }
   if (!f || ix < 0 || iy < 0 || ix >= f.width || iy >= f.height || !S.shown.length) { $('readout').textContent = ''; return; }
-  const parts = S.shown.map(({ c, e }) => {
+  readoutOf(S.shown, ix, iy, '');
+}
+function readoutOf(shown, ix, iy, before, plan = S.plan) {
+  const parts = shown.map(({ c, e }) => {
     const x = Math.min(e.w - 1, Math.floor(ix / e.step)), y = Math.min(e.h - 1, Math.floor(iy / e.step));
-    return `${shortName(S.plan.channels[c].name)}: ${e.data[y * e.w + x]}`;
+    return `${shortName(plan.channels[c].name)}: ${e.data[y * e.w + x]}`;
   });
-  $('readout').textContent = `x ${Math.floor(ix)}, y ${Math.floor(iy)} · ` + parts.join(' · ');
+  $('readout').textContent = before + `x ${Math.floor(ix)}, y ${Math.floor(iy)} · ` + parts.join(' · ');
 }
 const shortName = n => { const m = n.match(/(\d{3})\s*nm/); return m ? m[1] : n.length > 10 ? n.slice(0, 10) : n; };
 
@@ -1004,7 +1271,7 @@ function buildTiles(places, mode) {
   w.fovs.forEach((_, f) => {
     const b = document.createElement('button'); place(b, f);
     b.innerHTML = '<canvas></canvas><b></b>'; b.lastChild.textContent = f + 1;
-    b.onclick = () => pick({ fov: f });
+    b.onclick = () => { pick({ fov: f }); if (isWhole()) showFov(f, true); };
     box.appendChild(b);
   });
 }
@@ -1037,8 +1304,12 @@ function pick(change, keepFollow) {             // the person picked something: 
   selectionChanged();
 }
 function selectionChanged() { renderAll(); }
+let viewOf = '';                                // what the view was fitted to: a well (whole) or a FOV
 function renderAll() {
   if (!S.plan) return;
+  // One FOV follows another at the same place in the frame. Of the whole well, another well may have another size.
+  const of = isWhole() ? 'well ' + S.sel.well : 'fov';
+  if (of !== viewOf) { const kind = of.slice(0, 4) !== viewOf.slice(0, 4); viewOf = of; if (kind || S.view.fit) fitView(); else clampView(); }
   renderHeader(); renderTexts(); requestThumbs(); drawPlate(); drawTiles(); requestPlanes();
 }
 $('zSlider').oninput = e => { S.zPinned = true; pick({ z: +e.target.value - 1 }, true); };
@@ -1061,8 +1332,8 @@ function setPlaying(on) {
   else if (was) requestPlanes();                // the loads of the coming time points are dropped
 }
 function nextImagedTime(t) {                    // the next time point with an image of this FOV, going round
-  const flat = flatOf(S.sel.well, S.sel.fov);
-  for (let i = 1; i <= S.plan.nt; i++) { const u = (t + i) % S.plan.nt; if (S.counts[visitOf(u, flat)]) return u; }
+  const flat = flatOf(S.sel.well, S.sel.fov), any = isWhole();   // of the whole well: of any of its FOVs
+  for (let i = 1; i <= S.plan.nt; i++) { const u = (t + i) % S.plan.nt; if (any ? wellSig(u, S.sel.well) : S.counts[visitOf(u, flat)]) return u; }
   return t;
 }
 function playStep() {
@@ -1085,12 +1356,13 @@ $('play').onclick = () => setPlaying(!S.playing);
 $('follow').onclick = () => {
   S.follow = !S.follow; S.zPinned = false;
   if (S.follow) setPlaying(false);
-  if (S.follow && S.prog && S.prog.newest) { const n = S.prog.newest; S.sel = { t: n.t, well: n.well, fov: n.fov, z: n.z }; }
+  if (S.follow && S.prog && S.prog.newest) { const n = S.prog.newest; S.sel = { t: n.t, well: n.well, fov: n.fov, z: isWhole() ? S.sel.z : n.z }; }
   selectionChanged();
 };
 function stepFov(d) {
   const flat = flatOf(S.sel.well, S.sel.fov) + d; if (flat < 0 || flat >= S.plan.nFovs) return;
   const [well, fov] = S.plan.flat[flat]; pick({ well, fov });
+  if (isWhole() && !S.view.fit) showFov(fov, false);
 }
 document.addEventListener('keydown', e => {
   if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey || !S.plan) return;
@@ -1103,6 +1375,7 @@ document.addEventListener('keydown', e => {
   else if (k === '0') { S.solo = -1; selectionChanged(); contrastChanged(); }
   else if (/^[1-9]$/.test(k) && S.ch[k - 1]) { S.solo = k - 1; selectionChanged(); contrastChanged(); }
   else if (k === 'f') $('follow').click();
+  else if (k === 'w') setWhole(!S.whole);
   else if (k === 'm' && S.mipAvailable) setMip(!S.mip);
   else if (k === '+' || k === '=') $('zoomIn').click();
   else if (k === '-') $('zoomOut').click();
