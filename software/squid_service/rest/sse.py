@@ -25,13 +25,16 @@ async def sse_event_stream(
     service,
     raw_last: Optional[str],
     is_disconnected: Callable[[], Awaitable[bool]],
+    server_stopping: Callable[[], bool] = lambda: False,
 ) -> AsyncIterator[dict]:
-    """Yield SSE dicts: session_started, optional replay + resume_gap, then live tail.
+    """Yield SSE dicts: session_started, optional resume_gap + replay, then live tail.
 
     Subscribes to the bus BEFORE computing the replay so no event published between
     subscribe and the first yield is missed. ``is_disconnected`` (production:
     ``request.is_disconnected``) is re-checked every loop iteration so the live tail
-    stops promptly when the client goes away. The ``finally`` always unsubscribes,
+    stops promptly when the client goes away. When ``server_stopping`` says so, the stream
+    sends what was published until then and ends: the client gets a whole answer, and the
+    server has no stream left to wait for and then cut. The ``finally`` always unsubscribes,
     so closing the generator (client disconnect, cancellation, or ``aclose()``)
     releases the subscription.
     """
@@ -39,17 +42,20 @@ async def sse_event_stream(
     q = bus.subscribe()  # subscribe BEFORE replay so nothing is missed
     yielded_up_to = 0
     try:
-        yield {
-            "id": str(bus.last_event_id),
+        newest = bus.last_event_id
+        session_started = {
             "event": "session_started",
             "data": json.dumps(
-                {
-                    "session_id": bus.session_id,
-                    "current_state": service.state.value,
-                    "last_event_id": bus.last_event_id,
-                }
+                {"session_id": bus.session_id, "current_state": service.state.value, "last_event_id": newest}
             ),
         }
+        # A client sends back the id of the last message it received, whatever that message was. A new client
+        # gets its starting point here. A client that resumes keeps its own: with the newest id on this message
+        # (or on resume_gap) and the connection lost before the events it missed arrive, it would come back
+        # saying it has them, and they would never be sent.
+        if raw_last is None:
+            session_started["id"] = str(newest)
+        yield session_started
         if raw_last is not None:
             try:
                 last_id = int(raw_last)
@@ -57,11 +63,7 @@ async def sse_event_stream(
                 last_id = 0
             missed, gap = bus.replay_since(last_id)
             if gap:
-                yield {
-                    "id": str(bus.last_event_id),
-                    "event": "resume_gap",
-                    "data": json.dumps({"last_event_id": bus.last_event_id}),
-                }
+                yield {"event": "resume_gap", "data": json.dumps({"last_event_id": bus.last_event_id})}
             for ev in missed:
                 yielded_up_to = ev.id
                 yield {"id": str(ev.id), "event": ev.event, "data": json.dumps(ev.data)}
@@ -69,9 +71,17 @@ async def sse_event_stream(
         while True:
             if await is_disconnected():
                 break
+            # Asked before the queue is read: everything published before the stop is in the queue by then, and
+            # is sent before the stream ends.
+            stopping = server_stopping()
             try:
-                ev = await loop.run_in_executor(None, functools.partial(q.get, timeout=0.5))
+                if stopping:
+                    ev = q.get_nowait()
+                else:
+                    ev = await loop.run_in_executor(None, functools.partial(q.get, timeout=0.5))
             except queue.Empty:
+                if stopping:
+                    break
                 continue
             if ev.id <= yielded_up_to:  # already delivered via replay
                 continue
@@ -86,8 +96,12 @@ def build_sse_router() -> APIRouter:
     @router.get("/v1/events")
     async def events(request: Request):
         service = request.app.state.service
+        server_stopping = request.app.state.server_stopping
+
         return EventSourceResponse(
-            sse_event_stream(service, request.headers.get("last-event-id"), request.is_disconnected)
+            sse_event_stream(
+                service, request.headers.get("last-event-id"), request.is_disconnected, server_stopping.is_set
+            )
         )
 
     return router

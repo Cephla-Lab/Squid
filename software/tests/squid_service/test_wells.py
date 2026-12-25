@@ -78,3 +78,15 @@ def test_well_center_rejects_out_of_plate():
 def test_well_center_rejects_an_unknown_format():
     with pytest.raises(ValueError):
         well_center_mm("A1", "no such plate")
+
+
+def test_a_range_no_plate_could_hold_is_refused_before_it_is_built():
+    # "A1:A1000000000" in a request or a saved method would build a billion names before the first is checked
+    # against the plate. (A smaller range here: without the refusal this test fails; it does not take the
+    # computer down.)
+    with pytest.raises(ValueError, match="more wells than any plate"):
+        parse_well_names("A1:A200000")
+
+
+def test_the_largest_plate_can_still_be_named_as_one_range():
+    assert len(parse_well_names("A1:AF48")) == 1536

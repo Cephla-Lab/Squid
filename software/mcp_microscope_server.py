@@ -19,6 +19,8 @@ from mcp.server.stdio import stdio_server
 from mcp.types import TextContent, Tool
 
 DEFAULT_API_URL = "http://127.0.0.1:8060"
+# The service's fault code for "there is no such thing" (squid_service.faults.PROTOCOL_UNKNOWN_RESOURCE)
+_NO_SUCH_RESOURCE = 1001
 
 
 def make_client(transport: Optional[httpx.AsyncBaseTransport] = None) -> httpx.AsyncClient:
@@ -57,8 +59,22 @@ async def _call(
     try:
         payload = response.json()
     except json.JSONDecodeError:
-        payload = {"raw": response.text}
-    return payload  # non-2xx bodies already carry {"error": Fault}
+        payload = None
+    if response.is_success:
+        return payload if payload is not None else {"raw": response.text}
+    if isinstance(payload, dict) and "error" in payload:
+        return payload  # the service's own Fault
+    # Not the service's error form: something in between answered (a proxy's 502 page), or the server failed
+    # outside the service. Handed on as a result it would read as success to whoever checks for "error".
+    return {
+        "error": {
+            "category": "HARDWARE_TRANSIENT",
+            "code": 4001,
+            "message": f"The Squid Core Service at {client.base_url} answered HTTP {response.status_code} "
+            f"without its error form: {response.text[:200]}",
+            "terminal": False,
+        }
+    }
 
 
 # ---- tool handlers ----------------------------------------------------------
@@ -98,7 +114,9 @@ async def _move_relative(c, a):
 
 async def _home(c, a):
     # Homing all axes can take a while; give the HTTP call a generous timeout.
-    return await _call(c, "POST", "/v1/motion/home", timeout=300.0)
+    return await _call(
+        c, "POST", "/v1/motion/home", _pick(a, {"objective_lowered": "objective_lowered"}), timeout=300.0
+    )
 
 
 async def _start_live(c, a):
@@ -171,12 +189,19 @@ async def _run_acquisition_from_yaml(c, a):
 
 
 async def _get_acquisition_status(c, a):
+    # A question that could not be asked is an error, not an answer: "no job" must mean there is none.
     status = await _call(c, "GET", "/v1/system/status")
+    if "error" in status:
+        return status
     if status.get("current_job_id"):
         job = await _call(c, "GET", f"/v1/jobs/{status['current_job_id']}")
-        return {"status": status, "job": job}
+        return job if "error" in job else {"status": status, "job": job}
     last = await _call(c, "GET", "/v1/jobs/last")
-    return {"status": status, "last_job": None if "error" in last else last}
+    if "error" in last:
+        if last["error"].get("code") != _NO_SUCH_RESOURCE:
+            return last
+        last = None  # no job has finished yet
+    return {"status": status, "last_job": last}
 
 
 async def _get_job(c, a):
@@ -185,6 +210,8 @@ async def _get_job(c, a):
 
 async def _abort_acquisition(c, a):
     status = await _call(c, "GET", "/v1/system/status")
+    if "error" in status:
+        return status  # the status could not be read: that is not "the microscope is idle"
     job_id = status.get("current_job_id")
     if not job_id:
         return {
@@ -239,7 +266,11 @@ async def _get_view_settings(c, a):
 async def _set_view_settings(c, a):
     body = _pick(
         a,
-        {"save_downsampled_well_images": "save_downsampled_well_images", "display_mosaic_view": "display_mosaic_view"},
+        {
+            "save_downsampled_well_images": "save_downsampled_well_images",
+            "save_downsampled_overview": "save_downsampled_overview",
+            "display_mosaic_view": "display_mosaic_view",
+        },
     )
     return await _call(c, "POST", "/v1/debug/settings", body)
 
@@ -320,7 +351,15 @@ _TOOLS: Dict[str, tuple] = {
         ),
         _move_relative,
     ),
-    "microscope_home": (_tool("home", "Home all stage axes (X, Y, Z)"), _home),
+    "microscope_home": (
+        _tool(
+            "home",
+            "Home all stage axes (X, Y, Z). A piezo-only system needs objective_lowered=true: the caller's word "
+            "that the objective was lowered by hand.",
+            {"objective_lowered": _BOOL},
+        ),
+        _home,
+    ),
     "microscope_start_live": (_tool("start_live", "Start live camera streaming"), _start_live),
     "microscope_stop_live": (_tool("stop_live", "Stop live camera streaming"), _stop_live),
     "microscope_acquire_image": (
@@ -452,7 +491,7 @@ _TOOLS: Dict[str, tuple] = {
         _tool(
             "set_view_settings",
             "Set multiple view settings at once (mosaic view: immediate; others: next acquisition)",
-            {"save_downsampled_well_images": _BOOL, "display_mosaic_view": _BOOL},
+            {"save_downsampled_well_images": _BOOL, "save_downsampled_overview": _BOOL, "display_mosaic_view": _BOOL},
         ),
         _set_view_settings,
     ),

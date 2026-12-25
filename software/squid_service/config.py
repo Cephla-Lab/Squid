@@ -38,6 +38,11 @@ class ServiceConfig(BaseModel):
     def from_def(cls) -> "ServiceConfig":
         import control._def
 
+        if control._def.CORE_SERVICE_CONFIG_ERROR:
+            raise ValueError(
+                f"The [CORE_SERVICE] settings could not be read ({control._def.CORE_SERVICE_CONFIG_ERROR}); "
+                "the service does not start on settings it has read in part"
+            )
         return cls(
             host=getattr(control._def, "CORE_SERVICE_HOST", "127.0.0.1"),
             port=getattr(control._def, "CORE_SERVICE_PORT", 8060),

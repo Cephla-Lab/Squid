@@ -83,3 +83,35 @@ def test_headless_full_acquisition(service, sim_scope, tmp_path):
     assert job["outcome"] == "SUCCESS"
     assert job["progress"]["images_acquired"] > 0
     assert service.state == InstrumentState.INITIALIZED
+
+
+def test_headless_contrast_autofocus_steps_as_the_window_s_does(service):
+    # The window sets 1.524 um a step when it is built. Without it the controller's own number, 1.524, is read
+    # as millimetres: a ten-step autofocus would sweep the objective through 15 mm.
+    assert service._mpc.autofocusController.deltaZ == pytest.approx(1.524e-3)
+
+
+def _main_without_hardware(monkeypatch, capsys):
+    """Run main_headless.main() with everything after the settings check made to fail loudly."""
+    import main_headless
+
+    def reached(*args, **kwargs):
+        raise AssertionError("the settings were accepted")
+
+    monkeypatch.setattr("sys.argv", ["main_headless.py", "--simulation"])
+    monkeypatch.setattr(main_headless.squid.logging, "add_file_logging", lambda path: True)
+    monkeypatch.setattr(main_headless, "acquire_single_instance_lock", reached)
+    monkeypatch.setattr(main_headless, "run_auto_migration", reached)
+    monkeypatch.setattr(control.microscope.Microscope, "build_from_global_config", reached)
+    return main_headless.main()
+
+
+def test_headless_does_not_start_with_the_service_switched_off(monkeypatch, capsys):
+    monkeypatch.setattr(control._def, "CORE_SERVICE_ENABLED", False)
+    assert _main_without_hardware(monkeypatch, capsys) == 1
+
+
+def test_headless_does_not_start_on_settings_that_could_not_be_read(monkeypatch, capsys):
+    monkeypatch.setattr(control._def, "CORE_SERVICE_ENABLED", True)
+    monkeypatch.setattr(control._def, "CORE_SERVICE_CONFIG_ERROR", "port: invalid literal for int()")
+    assert _main_without_hardware(monkeypatch, capsys) == 1

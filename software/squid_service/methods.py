@@ -6,6 +6,7 @@ A method is an acquisition YAML stored server-side; clients reference it by name
 import os
 import re
 import tempfile
+import threading
 from pathlib import Path
 from typing import List
 
@@ -13,6 +14,7 @@ import yaml
 
 from control.acquisition_yaml_loader import parse_acquisition_yaml
 from squid_service import faults as F
+from squid_service.files import replacing
 
 _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_\-]*$")
 
@@ -42,6 +44,9 @@ def _invalid_name(name: str) -> F.FaultError:
 class MethodRegistry:
     def __init__(self, methods_dir: Path):
         self._dir = Path(methods_dir)
+        # One change at a time: "is there a method of this name?" and the writing of its file are one step, so two
+        # requests that create one name at the same moment make one method and one refusal.
+        self._change = threading.Lock()
 
     def path_for(self, name: str) -> Path:
         if not _NAME_RE.match(name or ""):
@@ -71,25 +76,28 @@ class MethodRegistry:
     def save(self, name: str, config: dict, overwrite: bool) -> None:
         if not _NAME_RE.match(name or ""):
             raise _invalid_name(name)
-        exists = (self._dir / f"{name}.yaml").exists()
-        if exists and not overwrite:
-            raise F.FaultError(
-                F.make_fault(
-                    F.FaultCategory.INVALID_PARAM,
-                    F.INVALID_PARAM_BAD_VALUE,
-                    f"Method {name!r} already exists (use PUT to update)",
-                    detail={"method": name},
+        with self._change:
+            exists = (self._dir / f"{name}.yaml").exists()
+            if exists and not overwrite:
+                raise F.FaultError(
+                    F.make_fault(
+                        F.FaultCategory.INVALID_PARAM,
+                        F.INVALID_PARAM_BAD_VALUE,
+                        f"Method {name!r} already exists (use PUT to update)",
+                        detail={"method": name},
+                    )
                 )
-            )
-        if not exists and overwrite:
-            raise _unknown_method(name)
-        self._validate_config(config)
-        self._dir.mkdir(parents=True, exist_ok=True)
-        with open(self._dir / f"{name}.yaml", "w", encoding="utf-8") as f:
-            yaml.safe_dump(config, f)
+            if not exists and overwrite:
+                raise _unknown_method(name)
+            self._validate_config(config)
+            self._dir.mkdir(parents=True, exist_ok=True)
+            # An update that fails while it is written (a full disk) leaves the method as it was
+            with replacing(self._dir / f"{name}.yaml") as f:
+                yaml.safe_dump(config, f)
 
     def delete(self, name: str) -> None:
-        os.remove(self.path_for(name))
+        with self._change:
+            os.remove(self.path_for(name))
 
     def _validate_config(self, config: dict) -> None:
         """Parse-level validation via the canonical loader (no hardware access)."""

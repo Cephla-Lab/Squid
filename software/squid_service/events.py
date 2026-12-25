@@ -47,9 +47,10 @@ class EventBus:
             ev = Event(id=next(self._counter), event=event, data=data)
             self._last_id = ev.id
             self._buffer.append(ev)
-            subscribers = list(self._subscribers)
-        for q in subscribers:
-            q.put(ev)
+            # Handed over inside the lock: a subscriber receives events in the order of their ids. (The queues
+            # have no size limit, so a put never waits.)
+            for q in self._subscribers:
+                q.put(ev)
         return ev
 
     def subscribe(self) -> queue.Queue:

@@ -210,3 +210,77 @@ def test_dispatch_acquire_laser_af_image_not_ready(asgi_client):
     # with no AF hardware at all) rather than being dropped/unmapped.
     result = _run(bridge.dispatch(asgi_client, "microscope_acquire_laser_af_image", {}))
     assert result["error"]["category"] in ("CONFIG", "AUTOFOCUS")
+
+
+# ---- what a tool of the bridge before this one took, and what it answered -----------------------------------
+
+
+def _client_answering(status_code: int, **response):
+    """A client whose server answers every request the same way."""
+    return bridge.make_client(transport=httpx.MockTransport(lambda request: httpx.Response(status_code, **response)))
+
+
+def test_home_tool_takes_the_confirmation_a_piezo_only_system_needs(asgi_client, monkeypatch):
+    import control._def
+
+    home = next(t for t in bridge.tool_definitions() if t.name == "microscope_home")
+    assert home.inputSchema["properties"]["objective_lowered"] == {"type": "boolean"}
+
+    monkeypatch.setattr(control._def, "IS_PIEZO_ONLY", True)
+    monkeypatch.setattr(control._def, "HOMING_ENABLED_X", True)
+    monkeypatch.setattr(control._def, "HOMING_ENABLED_Y", True)
+    refused = _run(bridge.dispatch(asgi_client, "microscope_home", {}))
+    assert "objective_lowered" in refused["error"]["message"]
+    assert _run(bridge.dispatch(asgi_client, "microscope_home", {"objective_lowered": True}))["homed"] is True
+
+
+def test_view_settings_tool_still_takes_the_overview_setting(asgi_client):
+    import control._def
+
+    tool = next(t for t in bridge.tool_definitions() if t.name == "microscope_set_view_settings")
+    assert "save_downsampled_overview" in tool.inputSchema["properties"]
+    before = control._def.SAVE_DOWNSAMPLED_OVERVIEW
+    try:
+        _run(bridge.dispatch(asgi_client, "microscope_set_view_settings", {"save_downsampled_overview": not before}))
+        assert control._def.SAVE_DOWNSAMPLED_OVERVIEW is (not before)
+    finally:
+        control._def.SAVE_DOWNSAMPLED_OVERVIEW = before
+
+
+def test_grid_tool_still_takes_the_overlap_the_old_command_took(asgi_client):
+    # -10 % leaves a gap between the fields of view; the old command took -1000 to 99
+    from squid_service.models import GridSpec
+
+    assert GridSpec(wells="A1", channels=["any"], overlap_percent=-10).overlap_percent == -10
+    assert GridSpec(wells="A1", channels=["any"], overlap_percent=75).overlap_percent == 75
+    with pytest.raises(ValueError):
+        GridSpec(wells="A1", channels=["any"], overlap_percent=100)
+
+
+def test_an_answer_that_is_no_json_and_no_success_is_an_error():
+    # A proxy in front of the service answers 502 with a page of HTML: the tool used to hand that on as a result
+    client = _client_answering(502, text="<html><body>Bad Gateway</body></html>")
+    result = _run(bridge.dispatch(client, "microscope_get_position", {}))
+    assert result["error"]["code"] == 4001 and "502" in result["error"]["message"]
+
+
+def test_a_failed_answer_without_the_error_form_is_an_error():
+    client = _client_answering(500, json={"detail": "Internal Server Error"})
+    result = _run(bridge.dispatch(client, "microscope_get_position", {}))
+    assert "error" in result and "500" in result["error"]["message"]
+
+
+def test_abort_says_why_it_could_not_ask_instead_of_no_acquisition():
+    # 401: the token is wrong. "No acquisition in progress" would be read as "the microscope is idle".
+    refused = {"error": {"category": "PROTOCOL", "code": 1004, "message": "Missing or invalid bearer token"}}
+    result = _run(bridge.dispatch(_client_answering(401, json=refused), "microscope_abort_acquisition", {}))
+    assert result == refused
+
+
+def test_acquisition_status_says_why_it_could_not_ask(asgi_client):
+    refused = {"error": {"category": "PROTOCOL", "code": 1004, "message": "Missing or invalid bearer token"}}
+    result = _run(bridge.dispatch(_client_answering(401, json=refused), "microscope_get_acquisition_status", {}))
+    assert result == refused
+    # and "no job has finished yet" is still an answer, not an error
+    idle = _run(bridge.dispatch(asgi_client, "microscope_get_acquisition_status", {}))
+    assert idle["status"]["state"] == "INITIALIZED" and idle["last_job"] is None

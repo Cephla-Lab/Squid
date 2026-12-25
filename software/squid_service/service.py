@@ -79,6 +79,13 @@ class SquidCoreService:
         self._acq_t0 = time.monotonic()
         self._images_seen = 0
         self._last_progress_pub = 0.0
+        self._run_saves = True
+        # Laser autofocus failures of the time points that ended, and how many ended: the worker counts one time
+        # point's failures and starts again from 0 at the next.
+        self._af_failures_of_ended_timepoints = 0
+        self._timepoints_ended = 0
+        # Set by shut_down(), never cleared: the process is ending.
+        self._shutting_down = threading.Event()
         if self._mpc is not None:
             self._wrap_controller_callbacks()
 
@@ -109,6 +116,7 @@ class SquidCoreService:
         on the illegal ERROR->ACQUIRING transition, orphaning that job behind a raw 500.
         Only ``reset()``/``initialize()`` recover from ERROR, and neither uses this guard.
         """
+        self._refuse_when_shutting_down(component)
         if not self._command_lock.acquire(blocking=False):
             self._fail(
                 F.make_fault(
@@ -133,6 +141,46 @@ class SquidCoreService:
             yield
         finally:
             self._command_lock.release()
+
+    def _refuse_when_shutting_down(self, component: str) -> None:
+        if self._shutting_down.is_set():
+            self._fail(
+                F.make_fault(
+                    F.FaultCategory.PROTOCOL,
+                    F.PROTOCOL_WRONG_STATE,
+                    "Refused: the service is shutting down",
+                    component=component,
+                    detail={"current_state": self.state.value},
+                )
+            )
+
+    def shut_down(self, abort_timeout_s: float = 60.0) -> bool:
+        """Take no more commands, stop the run in progress, and return once nothing uses the hardware.
+
+        For the program's end, before the hardware is closed. From the first line on, every command that changes
+        something is refused. A command already in flight (a start too) is waited for; a run is asked to stop and
+        waited for, up to abort_timeout_s. Returns False when the run did not stop in that time: the hardware may
+        still be in use then.
+        """
+        self._shutting_down.set()
+        with self._command_lock:  # the command in flight has returned; no other can follow it
+            active = self.jobs.active
+            if active is not None:
+                self._log.info(f"Shutting down while job {active.job_id} is running: stopping it first")
+                self._mpc.request_abort_aquisition()  # controller API is misspelled; do not "fix"
+        stopped = active is None or self.jobs.wait(active.job_id, timeout_s=abort_timeout_s)
+        if stopped and self.state in (
+            InstrumentState.INITIALIZED,
+            InstrumentState.ERROR,
+            InstrumentState.UNINITIALIZED,
+        ):
+            self._state.transition(InstrumentState.SHUTTING_DOWN)
+        else:
+            # No way from this state to SHUTTING_DOWN (a run that did not stop is still ACQUIRING): the refusals above
+            # hold all the same.
+            why = "" if stopped else f": the run did not stop in {abort_timeout_s:.0f} s"
+            self._log.warning(f"Shutting down from {self.state.value}{why}")
+        return stopped
 
     def _stage_refused(self, refusal: StageMotionRefused, component: str) -> F.Fault:
         """Something else drives the stage (an acquisition, a move to or from the loading position or the stay
@@ -175,13 +223,13 @@ class SquidCoreService:
             detail={"current_state": self.state.value},
         )
 
-    def _home_xyz(self) -> None:
+    def _home_xyz(self, objective_lowered: bool) -> None:
         """Home X, Y and Z. The Microscope takes the stage for it (its homing claim) and refuses, with nothing moved,
-        while anything else drives the stage; on a piezo-only system it refuses every home that does not confirm
-        the objective was lowered, which this API has no parameter for. A refusal is a fault that says why, not a
-        hardware failure."""
+        while anything else drives the stage; on a piezo-only system it refuses every home whose caller does not
+        confirm that the objective was lowered by hand (objective_lowered, as the control server's home command
+        has it). A refusal is a fault that says why, not a hardware failure."""
         try:
-            self._microscope.home_xyz()
+            self._microscope.home_xyz(objective_lowered=objective_lowered)
         except (StageHomingRefused, StageHomingInProgressError) as refusal:
             raise F.FaultError(self._homing_refused(refusal))
         except ObjectiveNotLoweredError as refusal:
@@ -291,7 +339,7 @@ class SquidCoreService:
             ]
         }
 
-    def initialize(self, home: bool = False) -> dict:
+    def initialize(self, home: bool = False, objective_lowered: bool = False) -> dict:
         """Recover to INITIALIZED, verifying read-only subsystem access (URS API-LIFE-002).
 
         With `home=False` and the instrument already INITIALIZED, this is a
@@ -301,6 +349,7 @@ class SquidCoreService:
         and raises a HARDWARE_FAULT naming the failed component.
         """
         started = time.monotonic()
+        self._refuse_when_shutting_down("system")
         if self.state == InstrumentState.INITIALIZED and not home:
             return {
                 "state": self.state.value,
@@ -358,7 +407,7 @@ class SquidCoreService:
             home_performed = False
             if home:
                 try:
-                    self._home_xyz()
+                    self._home_xyz(objective_lowered)
                 except F.FaultError as refused:
                     # Refused with nothing moved: not a failure of the hardware. The instrument is where it was.
                     self._state.transition(state_before)
@@ -389,6 +438,7 @@ class SquidCoreService:
 
     def reset(self) -> dict:
         started = time.monotonic()
+        self._refuse_when_shutting_down("system")
         if self.state == InstrumentState.INITIALIZED:
             return {"state": self.state.value, "no_op": True, "duration_s": time.monotonic() - started}
         if self.state == InstrumentState.ERROR:
@@ -453,10 +503,10 @@ class SquidCoreService:
                     self._microscope.move_z_to(targets["z"], blocking=blocking)
             return {"position": self.get_position()}
 
-    def home(self) -> dict:
+    def home(self, objective_lowered: bool = False) -> dict:
         with self._exclusive("stage"):
             try:
-                self._home_xyz()
+                self._home_xyz(objective_lowered)
             except F.FaultError as refused:
                 raise F.FaultError(self._record_fault(refused.fault))
             return {"homed": True, "position": self.get_position()}
@@ -843,9 +893,7 @@ class SquidCoreService:
             signal_acquisition_finished=chain(original.signal_acquisition_finished, self._on_acq_finished),
             signal_new_image=chain(original.signal_new_image, self._on_new_image),
             signal_overall_progress=chain(original.signal_overall_progress, self._on_overall_progress),
-            signal_slack_timepoint_notification=chain(
-                original.signal_slack_timepoint_notification, self._on_timepoint_stats
-            ),
+            signal_timepoint_finished=chain(original.signal_timepoint_finished, self._on_timepoint_finished),
             signal_slack_acquisition_finished=chain(original.signal_slack_acquisition_finished, self._on_acq_stats),
         )
 
@@ -861,6 +909,9 @@ class SquidCoreService:
         self._acq_t0 = time.monotonic()
         self._images_seen = 0
         self._last_progress_pub = 0.0
+        self._run_saves = not params.skip_saving
+        self._af_failures_of_ended_timepoints = 0
+        self._timepoints_ended = 0
         self.jobs.mark_running(job.job_id)
 
     def _on_new_image(self, frame, info) -> None:
@@ -888,15 +939,15 @@ class SquidCoreService:
             total_timepoints=update.total_timepoints,
         )
 
-    def _on_timepoint_stats(self, stats) -> None:
-        """Per-timepoint granularity: accumulate laser-AF failures across the run
-        (URS ERR-RES-001/003). Fires once per completed timepoint via Slack callback."""
+    def _on_timepoint_finished(self, time_point: int) -> None:
+        """A time point ended: its laser autofocus failures join the job's count. The worker calls this at the end
+        of every time point, before it starts the next one's count from 0, with or without Slack."""
         job = self.jobs.active
         if job is None:
             return
-        failures = getattr(stats, "laser_af_failures", 0) or 0
-        if failures:
-            self.jobs.update_progress(job.job_id, af_failures=job.progress.af_failures + failures)
+        self._af_failures_of_ended_timepoints += self._mpc.multiPointWorker._laser_af_failures
+        self._timepoints_ended += 1
+        self.jobs.update_progress(job.job_id, af_failures=self._af_failures_of_ended_timepoints)
 
     def _on_acq_stats(self, stats) -> None:
         self._acq_stats = stats
@@ -996,12 +1047,14 @@ class SquidCoreService:
                 output_dir = os.path.join(self._mpc.base_path, self._mpc.experiment_ID)
             if stats is not None:
                 errors_encountered = getattr(stats, "errors_encountered", 0)
-                image_count_written = getattr(stats, "total_images", self._images_seen)
+                images_taken = getattr(stats, "total_images", self._images_seen)
             else:
                 # No stats (no Slack notifier): fall back to the worker's own
                 # error counter and the service's own per-image counted total.
                 errors_encountered = getattr(worker, "_acquisition_error_count", 0)
-                image_count_written = self._images_seen
+                images_taken = self._images_seen
+            # A run that was told to save nothing wrote nothing, however many images it took
+            image_count_written = images_taken if self._run_saves else 0
             result = JobResult(
                 output_dir=output_dir,
                 image_count_written=image_count_written,
@@ -1011,14 +1064,11 @@ class SquidCoreService:
             )
             # save_failures mirrors the terminal error count (URS API-POLL-001).
             progress_update = {"save_failures": errors_encountered}
-            if stats is None:
-                # signal_slack_timepoint_notification (which normally accumulates
-                # af_failures across the run via _on_timepoint_stats) is gated the
-                # same way, so without a notifier job.progress.af_failures never
-                # moves off 0. Merge the worker's own running total in now.
-                af_failures = getattr(worker, "_laser_af_failures", 0) or 0
-                if af_failures > job.progress.af_failures:
-                    progress_update["af_failures"] = af_failures
+            # The time points that ended are counted already (_on_timepoint_finished). One that was cut short (a
+            # stop, an error) never reported its end: its failures are still the worker's count.
+            run_worker = self._mpc.multiPointWorker
+            if run_worker is not None and run_worker._timepoint_number > self._timepoints_ended:
+                progress_update["af_failures"] = self._af_failures_of_ended_timepoints + run_worker._laser_af_failures
             self.jobs.update_progress(job.job_id, **progress_update)
             fault = None
             if go_error:
@@ -1100,7 +1150,8 @@ class SquidCoreService:
                     F.make_fault(F.FaultCategory.IO, F.IO_GENERIC, "No output path and no DEFAULT_SAVING_PATH")
                 )
             ctx["base_path"] = base
-            probe = base
+            # The nearest folder that exists, from the full path: "new_output" alone has no folder part to climb to
+            probe = os.path.abspath(base)
             while probe and not os.path.isdir(probe):
                 parent = os.path.dirname(probe)
                 if parent == probe:
@@ -1572,60 +1623,63 @@ class SquidCoreService:
             # Resolve the Z baseline z0 for this run (z_reference policy). z_mm limits
             # were already enforced by the z_reference check above.
             z0 = self._resolve_z_reference(req)
-            if req.grid is not None:
-                grid = req.grid
-                self._configure_grid_regions(grid, z0)
-                self._configure_grid_controller(grid, z0)
-                channel_count = len(grid.channels)
-                nz, nt = 1, 1
-                source = "grid"
-                yaml_data = None
-            else:
-                yaml_data = ctx["yaml_data"]
-                # The tab's controls first, and waited for: loading the file there rebuilds the shared regions from
-                # the controls, so it must have ended before the regions are built from the file here.
-                self._gui_bridge.sync_yaml_to_widgets(yaml_data, ctx["yaml_path"])
-                self._apply_yaml_settings(yaml_data, req.overrides.wells, req.overrides.sample_format, z0)
-                channel_count = len(yaml_data.channel_names)
-                nz, nt = yaml_data.nz, yaml_data.nt
-                source = req.method if req.method is not None else req.yaml_path
+            # From here until the run's thread is alive the shared regions are this start's: the window's tab that
+            # follows the stage must not put its own grid there in between.
+            with self._gui_bridge.scan_regions_held():
+                if req.grid is not None:
+                    grid = req.grid
+                    self._configure_grid_regions(grid, z0)
+                    self._configure_grid_controller(grid, z0)
+                    channel_count = len(grid.channels)
+                    nz, nt = 1, 1
+                    source = "grid"
+                    yaml_data = None
+                else:
+                    yaml_data = ctx["yaml_data"]
+                    # The tab's controls first, and waited for: loading the file there rebuilds the shared regions from
+                    # the controls, so it must have ended before the regions are built from the file here.
+                    self._gui_bridge.sync_yaml_to_widgets(yaml_data, ctx["yaml_path"])
+                    self._apply_yaml_settings(yaml_data, req.overrides.wells, req.overrides.sample_format, z0)
+                    channel_count = len(yaml_data.channel_names)
+                    nz, nt = yaml_data.nz, yaml_data.nt
+                    source = req.method if req.method is not None else req.yaml_path
 
-            self._apply_autofocus_override(req)
-            self._mpc.set_base_path(base_path)
-            self._mpc.start_new_experiment(req.experiment_id or "api_acquisition")
-            output_dir = os.path.join(base_path, self._mpc.experiment_ID)
-            self._write_api_request_json(req, output_dir, source)
+                self._apply_autofocus_override(req)
+                self._mpc.set_base_path(base_path)
+                self._mpc.start_new_experiment(req.experiment_id or "api_acquisition")
+                output_dir = os.path.join(base_path, self._mpc.experiment_ID)
+                self._write_api_request_json(req, output_dir, source)
 
-            total_fovs = sum(len(v) for v in self._scan_coordinates.region_fov_coordinates.values())
-            total_images = total_fovs * channel_count * nz * nt
-            job = self.jobs.create(
-                experiment_id=self._mpc.experiment_ID,
-                origin="api",
-                expected_total_images=total_images,
-                expected_total_regions=len(self._scan_coordinates.region_fov_coordinates),
-                expected_total_timepoints=nt,
-                operator=req.operator,
-                scheduler_job_id=req.scheduler_job_id,
-            )
-            self._api_yaml_data = yaml_data
-            if yaml_data is not None:
-                self._gui_bridge.set_acquisition_state(yaml_data, running=True)
-            self._state.transition(InstrumentState.ACQUIRING)
-            try:
-                started = self._mpc.run_acquisition()
-            except Exception as e:
-                self._close_unstarted_job(job.job_id)
-                fault = self._record_fault(
-                    F.make_fault(
-                        F.FaultCategory.ACQUISITION,
-                        F.ACQUISITION_START_FAILED,
-                        f"Failed to start acquisition: {e}",
-                        terminal=True,
-                        component="acquisition",
-                    )
+                total_fovs = sum(len(v) for v in self._scan_coordinates.region_fov_coordinates.values())
+                total_images = total_fovs * channel_count * nz * nt
+                job = self.jobs.create(
+                    experiment_id=self._mpc.experiment_ID,
+                    origin="api",
+                    expected_total_images=total_images,
+                    expected_total_regions=len(self._scan_coordinates.region_fov_coordinates),
+                    expected_total_timepoints=nt,
+                    operator=req.operator,
+                    scheduler_job_id=req.scheduler_job_id,
                 )
-                self.jobs.complete(job.job_id, JobOutcome.FAILURE, JobResult(end_reason="error"), fault=fault)
-                raise F.FaultError(fault)
+                self._api_yaml_data = yaml_data
+                if yaml_data is not None:
+                    self._gui_bridge.set_acquisition_state(yaml_data, running=True)
+                self._state.transition(InstrumentState.ACQUIRING)
+                try:
+                    started = self._mpc.run_acquisition()
+                except Exception as e:
+                    self._close_unstarted_job(job.job_id)
+                    fault = self._record_fault(
+                        F.make_fault(
+                            F.FaultCategory.ACQUISITION,
+                            F.ACQUISITION_START_FAILED,
+                            f"Failed to start acquisition: {e}",
+                            terminal=True,
+                            component="acquisition",
+                        )
+                    )
+                    self.jobs.complete(job.job_id, JobOutcome.FAILURE, JobResult(end_reason="error"), fault=fault)
+                    raise F.FaultError(fault)
             if not started:
                 # Refused, or not valid for the controller: the job is accepted and ends as FAILURE with the
                 # fault that says why, as a start that failed the controller's validation always has here.
@@ -1691,9 +1745,14 @@ class SquidCoreService:
                     detail={"job_id": job_id},
                 )
             )
-        if job.state == JobState.COMPLETED:
-            return {"clean": job.outcome == JobOutcome.ABORTED, "timed_out": False, "job": job.model_dump()}
-        self._mpc.request_abort_aquisition()  # controller API is misspelled; do not "fix"
+        # A start holds the command lock. Under it, "this job still runs" and the stop are one step: the job cannot
+        # end and the next run begin in between, to be stopped in its place. (A job that ends inside the step leaves
+        # a stop request behind with no run; the next start clears it.)
+        with self._command_lock:
+            job = self.jobs.get(job_id)
+            if job.state == JobState.COMPLETED:
+                return {"clean": job.outcome == JobOutcome.ABORTED, "timed_out": False, "job": job.model_dump()}
+            self._mpc.request_abort_aquisition()  # controller API is misspelled; do not "fix"
         finished = self.jobs.wait(job_id, timeout_s=timeout_s)
         final = self.jobs.get(job_id)
         return {
@@ -1784,6 +1843,7 @@ class SquidCoreService:
         NOT SANDBOXED. Gated by the GUI opt-in toggle; the service refuses when
         disabled. Only expose this endpoint on loopback binds.
         """
+        self._refuse_when_shutting_down("debug")
         import tempfile
 
         import numpy as np
@@ -1804,6 +1864,7 @@ class SquidCoreService:
             "objective_store": self._microscope.objective_store,
             "multipoint_controller": self._mpc,
             "scan_coordinates": self._scan_coordinates,
+            "gui": self._gui_bridge.gui,
             "np": np,
             "result": None,
             "image": None,
@@ -1876,8 +1937,8 @@ class SquidCoreService:
         _cmd_set_view_settings / _cmd_set_performance_mode commands. View settings
         are applied directly to `control._def` (module import, so MCP-driven
         reloads and other readers see the change immediately); `performance_mode`
-        is dispatched fire-and-forget to the GUI thread (see GuiBridge.set_performance_mode)
-        and so may not be reflected in the returned snapshot yet.
+        is switched on the window's thread and waited for (see GuiBridge.set_performance_mode),
+        so the returned snapshot shows it.
         """
         import control._def
 

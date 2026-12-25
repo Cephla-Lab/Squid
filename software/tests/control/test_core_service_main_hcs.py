@@ -71,7 +71,10 @@ def _run_main(setting: str, *flags: str) -> str:
         text=True,
         timeout=180,
     )
-    return result.stdout + result.stderr
+    output = result.stdout + result.stderr
+    # A program that printed its line and then failed is a failed program
+    assert result.returncode == 0, f"main_hcs ended with {result.returncode}:\n{output[-3000:]}"
+    return output
 
 
 @pytest.mark.parametrize(

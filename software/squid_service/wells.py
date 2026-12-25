@@ -14,6 +14,10 @@ from control.core.plate_transform import plate_transform_for
 
 _WELL_RE = re.compile(r"^([A-Za-z]+)(\d+)$")
 
+# The largest plate has 1536 wells. A range is refused before its names are built when it asks for more: whether
+# each well is on the plate in use is checked later, name by name, and "A1:A1000000000" would never get there.
+MOST_WELLS_IN_A_RANGE = 1536
+
 
 def row_to_index(row: str) -> int:
     index = 0
@@ -51,6 +55,8 @@ def parse_well_names(wells: str) -> List[str]:
             r1, c1 = _parse_one(end)
             if r1 < r0 or c1 < c0:
                 raise ValueError(f"Range end before start: {part!r}")
+            if (r1 - r0 + 1) * (c1 - c0 + 1) > MOST_WELLS_IN_A_RANGE:
+                raise ValueError(f"Range {part!r} has more wells than any plate ({MOST_WELLS_IN_A_RANGE})")
             for r in range(r0, r1 + 1):
                 for c in range(c0, c1 + 1):
                     names.append(f"{index_to_row(r)}{c + 1}")

@@ -92,6 +92,7 @@ def _wellplate_stub(acquiring, spy):
         entry_overlap=types.SimpleNamespace(value=lambda: 10.0),
         combobox_shape=types.SimpleNamespace(currentText=lambda: "Square"),
         scanCoordinates=spy,
+        _regions_held_for_a_start=False,
     )
 
 
@@ -107,3 +108,21 @@ def test_live_scan_grid_does_not_follow_stage_during_acquisition():
     spy = _SpyScanCoordinates()
     update(_wellplate_stub(acquiring=True, spy=spy), _pos(30.0, 40.0))
     assert spy.calls == [], "live scan grid must not follow the stage during acquisition"
+
+
+def test_live_scan_grid_leaves_the_regions_alone_while_a_start_from_outside_holds_them():
+    """A run started from outside the window (the Core Service) builds its regions in the shared ScanCoordinates and
+    then starts. Until the run's thread is alive nothing says "acquiring": in the simulated window a grid started
+    right after a stage move was imaged as the tab's one field at the stage's position, with the job a success."""
+    update = control.widgets.WellplateMultiPointWidget.update_live_coordinates
+    hold = control.widgets.WellplateMultiPointWidget.hold_scan_regions_for_a_start
+    spy = _SpyScanCoordinates()
+    tab = _wellplate_stub(acquiring=False, spy=spy)
+
+    hold(tab, True)
+    update(tab, _pos(10.0, 20.0))
+    assert spy.calls == [], "the tab replaced the regions of a run that is being started"
+
+    hold(tab, False)
+    update(tab, _pos(10.0, 20.0))
+    assert len(spy.calls) == 1, "the tab follows the stage again once the start let go"
