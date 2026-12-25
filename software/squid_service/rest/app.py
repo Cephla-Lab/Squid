@@ -14,9 +14,10 @@ import squid.logging
 from squid_service import faults as F
 from squid_service.config import ServiceConfig, is_loopback
 from squid_service.rest.routers import build_routers
+from squid_service.rest.scan_page import SCAN_PAGE_PATH, build_scan_router
 from squid_service.rest.sse import build_sse_router
 
-OPEN_PATHS = {"/v1/healthz", "/v1/system/auth_status", "/openapi.json", "/docs", "/redoc"}
+OPEN_PATHS = {"/v1/healthz", "/v1/system/auth_status", "/openapi.json", "/docs", "/redoc", SCAN_PAGE_PATH}
 
 _log = squid.logging.get_logger("squid_service.rest.app")
 
@@ -123,4 +124,5 @@ def create_app(service, config: ServiceConfig) -> FastAPI:
     for router in build_routers():
         app.include_router(router)
     app.include_router(build_sse_router())
+    app.include_router(build_scan_router())
     return app

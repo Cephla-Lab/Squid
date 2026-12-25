@@ -77,6 +77,7 @@ def main() -> int:
         from squid_service.config import ServiceConfig
         from squid_service.headless import create_headless_service
         from squid_service.rest.app import create_app
+        from squid_service.rest.scan_page import SCAN_PAGE_PATH, close_plate_scan
         from squid_service.rest.server import CoreServiceServer
 
         # Fail fast on a bad [CORE_SERVICE] config before touching hardware.
@@ -93,11 +94,17 @@ def main() -> int:
             # Run uvicorn in a thread (same as the GUI) and own the signals here.
             # uvicorn's main-thread signal capture replays SIGTERM after serve(),
             # which would kill the process before any teardown below could run.
-            server = CoreServiceServer(create_app(service, service_config), service_config.host, service_config.port)
+            if args.simulation:
+                from squid_service.simulated_sample import SimulatedSample
+
+                SimulatedSample(microscope)
+            app = create_app(service, service_config)
+            server = CoreServiceServer(app, service_config.host, service_config.port)
             shutdown_requested = threading.Event()
             signal.signal(signal.SIGINT, lambda *_: shutdown_requested.set())
             signal.signal(signal.SIGTERM, lambda *_: shutdown_requested.set())
             server.start()
+            log.info(f"Scan page: http://{service_config.host}:{service_config.port}{SCAN_PAGE_PATH}")
             log.info("Headless mode: Ctrl+C or SIGTERM to stop.")
             # Wait with a timeout so the main thread returns to the interpreter
             # regularly; a bare wait() can delay signal-handler delivery.
@@ -105,6 +112,7 @@ def main() -> int:
                 pass
             log.info("Shutdown requested.")
             _finish_active_acquisition(service, log)
+            close_plate_scan(app)
             server.stop()
         finally:
             microscope.close()
@@ -116,6 +124,11 @@ def main() -> int:
                 if child.is_alive():
                     log.warning(f"Terminating lingering subprocess {child.pid}")
                     child.terminate()
+                    child.join(timeout=2.0)
+                    if child.is_alive():
+                        # A forked child has this process's SIGTERM handler, which only asks for a shutdown: left
+                        # alone, it would keep this process waiting for it at exit, for good.
+                        child.kill()
     finally:
         lock_result.lock.unlock()
     return 0

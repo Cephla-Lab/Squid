@@ -1,0 +1,265 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Scan a plate · Squid</title>
+<style>
+:root { color-scheme: dark; --bg: #0f1518; --card: #182023; --line: #2b373c; --text: #e6edf0; --muted: #9db0b8;
+  --blue: #6cb0ff; --green: #5fd38a; --amber: #f0b35a; --red: #ff8078; }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.45 system-ui, "Segoe UI", sans-serif; }
+header { display: flex; align-items: center; gap: 14px; padding: 12px 18px; }
+h1 { font-size: 17px; margin: 0; } h2 { font-size: 14px; margin: 0 0 8px; }
+main { display: grid; grid-template-columns: minmax(340px, 460px) minmax(0, 1fr); gap: 14px; padding: 0 18px 18px; }
+@media (max-width: 860px) { main { grid-template-columns: 1fr; } }
+.col { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+section { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 14px; }
+.row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.grow { flex: 1; min-width: 0; } .muted { color: var(--muted); } .small { font-size: 12.5px; }
+[hidden] { display: none !important; }
+label { display: block; margin-bottom: 4px; }
+input, select, button { font: inherit; color: inherit; background: #10171a; border: 1px solid var(--line); border-radius: 6px; padding: 7px 10px; }
+input, select { width: 100%; } .row select { width: auto; max-width: 260px; }
+button { cursor: pointer; background: #212c31; } button:hover:not(:disabled) { border-color: var(--blue); }
+button:disabled { opacity: .45; cursor: default; }
+:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
+#start { width: 100%; padding: 14px; font-size: 17px; font-weight: 600; background: var(--blue); color: #07121e; border: 0; }
+#stop { background: #59211f; border-color: #8b3a36; font-weight: 600; padding: 9px 22px; }
+#plate { display: grid; gap: 2px; user-select: none; touch-action: none; }
+#plate b { font-weight: 400; font-size: 10.5px; color: var(--muted); text-align: center; align-self: center; overflow: hidden; cursor: pointer; }
+#plate i { aspect-ratio: 1; border: 1px solid #3a494f; border-radius: 50%; min-width: 0; cursor: pointer; }
+#plate.dense i { border-radius: 1px; border-width: 0; background: #26323700; box-shadow: inset 0 0 0 .5px #3a494f; } #plate.dense b { visibility: hidden; }
+#plate i.on { background: var(--blue); border-color: var(--blue); }
+#picture { position: relative; background: #000; border-radius: 6px; height: min(62vh, 640px); display: grid; place-items: center; overflow: hidden; }
+#picture img { max-width: 100%; max-height: 100%; } #picture p { position: absolute; margin: 0; padding: 0 20px; text-align: center; }
+#bar { height: 10px; background: #10171a; border-radius: 5px; overflow: hidden; margin: 10px 0 6px; }
+#bar div { height: 100%; width: 0; background: var(--blue); }
+.good { color: var(--green); } .warn { color: var(--amber); } .bad { color: var(--red); }
+#error { margin: 0 18px 14px; padding: 10px 14px; border: 1px solid #8b3a36; border-radius: 8px; background: #2c1716; }
+#curve { width: 100%; height: 54px; display: block; }
+code { overflow-wrap: anywhere; }
+</style>
+</head>
+<body>
+<header><h1>Scan a plate</h1><span id="machine" class="muted small"></span></header>
+<div id="error" role="alert" hidden><span id="errorText"></span> <button id="reset" hidden>Clear the error</button></div>
+<div id="login" style="padding: 0 18px 14px" hidden>
+  <form id="loginForm" class="row"><label for="token" style="margin:0">Access token</label><input id="token" type="password" style="width:280px" autocomplete="off"><button>Open</button></form>
+</div>
+<main id="main" hidden>
+  <div class="col">
+    <section aria-labelledby="hMethod">
+      <h2 id="hMethod"><label for="method" style="margin:0">Method</label></h2>
+      <select id="method"></select>
+      <p id="methodNote" class="muted small" style="margin:8px 0 0"></p>
+      <div id="objectiveRow" class="row" style="margin-top:8px" hidden><span id="objectiveNote" class="warn small grow"></span><button id="objective"></button></div>
+    </section>
+    <section>
+      <label for="plateName"><b>Plate name</b></label>
+      <input id="plateName" maxlength="80" autocomplete="off" placeholder="For example Plate 12">
+    </section>
+    <section aria-labelledby="hWells">
+      <div class="row" style="margin-bottom:8px"><h2 id="hWells" class="grow" style="margin:0">Wells <span id="wellCount" class="muted small"></span></h2>
+        <button id="wellsMethod" class="small">As in the method</button><button id="wellsAll" class="small">All</button><button id="wellsNone" class="small">None</button></div>
+      <div id="plate" role="group" aria-label="Wells of the plate"></div>
+      <p id="plateNote" class="muted small" style="margin:8px 0 0">Click or drag over wells. Click a letter or a number for a whole row or column.</p>
+    </section>
+    <button id="start">Start scan</button>
+  </div>
+  <div class="col">
+    <section id="progress" aria-labelledby="hProgress" hidden>
+      <div class="row"><h2 id="hProgress" class="grow" style="margin:0"></h2><button id="stop">Stop</button></div>
+      <div id="barBox"><div id="bar"><div></div></div><div id="numbers" class="muted small"></div></div>
+      <div id="output" class="small" style="margin-top:6px" hidden>Saved in <code></code></div>
+    </section>
+    <section aria-labelledby="hFocus">
+      <div class="row"><h2 id="hFocus" style="margin:0">Focus</h2><span id="focusState" class="grow"></span>
+        <button id="check">Check focus</button></div>
+      <p id="focusNote" class="muted small" style="margin:6px 0 0"></p>
+      <canvas id="curve" hidden aria-label="Sharpness by height"></canvas>
+      <div class="row" id="adjust" style="margin-top:10px">
+        <span class="muted small">Move by</span>
+        <button data-um="-10">−10 µm</button><button data-um="-1">−1</button><button data-um="1">+1</button><button data-um="10">+10 µm</button>
+        <span id="z" class="muted small grow"></span>
+        <button id="use">Use this focus</button><button id="forget" hidden>Back to automatic</button>
+      </div>
+    </section>
+    <section aria-labelledby="hPicture">
+      <div class="row" style="margin-bottom:10px"><h2 id="hPicture" class="grow" style="margin:0">Camera</h2>
+        <span id="sharp" class="muted small"></span>
+        <select id="channel" aria-label="Channel of the live picture"></select><button id="live" aria-pressed="false">Live</button></div>
+      <div id="picture"><img id="image" alt="Newest camera image" hidden><p id="noImage" class="muted">Press Live to see the sample. The newest image is shown here during a scan too.</p></div>
+    </section>
+  </div>
+</main>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+let options = null, status = null, methodWells = [], chosen = new Set(), format = null, sending = false, bestSharp = 0, frameNumber = 0;
+const method = () => options && options.methods.find(m => m.name === $('method').value);
+const busy = () => status && ['FOCUSING', 'SCANNING'].includes(status.phase);
+
+async function ask(path, body, raw) {
+  const token = sessionStorage.getItem('squidToken'), headers = token ? { Authorization: 'Bearer ' + token } : {};
+  if (body) headers['Content-Type'] = 'application/json';
+  const r = await fetch(path, { method: body ? 'POST' : 'GET', headers, body: body && JSON.stringify(body), cache: 'no-store' });
+  if (r.status === 401) { $('login').hidden = false; $('main').hidden = true; throw new Error('An access token is needed.'); }
+  if (raw && r.ok) return r;
+  const answer = await r.json();
+  if (!r.ok) throw new Error(answer.error ? answer.error.message : 'The microscope did not accept that (' + r.status + ').');
+  return answer;
+}
+function complain(message, resettable) {
+  $('error').hidden = !message; $('errorText').textContent = message || ''; $('reset').hidden = !resettable;
+}
+async function command(path, body) {            // one at a time; its answer is the new status
+  if (sending) return;
+  sending = true; complain(''); render();
+  try { const answer = await ask(path, body || {}); if (answer.phase) status = answer; }
+  catch (e) { complain(e.message); }
+  sending = false; render();
+}
+
+// ---- wells ----
+const letters = i => { let s = ''; for (i++; i > 0; i = Math.floor((i - 1) / 26)) s = String.fromCharCode(65 + (i - 1) % 26) + s; return s; };
+const wellNames = () => { const out = []; if (format) for (let r = 0; r < format.rows; r++) for (let c = 1; c <= format.cols; c++) out.push(letters(r) + c); return out; };
+function buildPlate() {
+  const box = $('plate'); box.textContent = '';
+  if (!format) return;
+  box.className = format.cols > 24 ? 'dense' : '';
+  box.style.gridTemplateColumns = `${format.cols > 24 ? 0 : 18}px repeat(${format.cols}, minmax(0, 1fr))`;
+  if (format.cols > 24) box.style.gap = '1px'; else box.style.gap = '';
+  const head = (text, wells) => { const b = document.createElement('b'); b.textContent = text; b.onclick = () => { if (busy()) return; const on = !wells.every(w => chosen.has(w)); wells.forEach(w => on ? chosen.add(w) : chosen.delete(w)); paint(); }; box.append(b); };
+  const rows = [...Array(format.rows).keys()].map(letters), cols = [...Array(format.cols).keys()].map(c => c + 1);
+  box.append(document.createElement('b')); cols.forEach(c => head(c, rows.map(r => r + c)));
+  for (const r of rows) { head(r, cols.map(c => r + c)); for (const c of cols) { const i = document.createElement('i'); i.dataset.well = i.title = r + c; box.append(i); } }
+}
+let dragOn = null;
+$('plate').onpointerdown = e => { const w = e.target.dataset.well; if (!w || busy()) return; dragOn = !chosen.has(w); set(w); e.preventDefault(); };
+$('plate').onpointermove = e => { if (dragOn === null) return; const el = document.elementFromPoint(e.clientX, e.clientY); if (el && el.dataset.well) set(el.dataset.well); };
+addEventListener('pointerup', () => { dragOn = null; });
+function set(w) { dragOn ? chosen.add(w) : chosen.delete(w); paint(); }
+const asMethod = () => chosen.size === methodWells.length && methodWells.every(w => chosen.has(w));
+function paint() {
+  document.querySelectorAll('#plate i').forEach(i => i.classList.toggle('on', chosen.has(i.dataset.well)));
+  render();
+}
+function chooseMethod() {
+  const m = method();
+  format = m && options.formats.find(f => f.name === m.wellplate_format) || null;
+  methodWells = m ? m.well_names : []; chosen = new Set(methodWells);
+  const channels = m && m.channels || [], focusOn = channels.find(c => /fluorescence/i.test(c)) || channels[0];
+  if (focusOn && options.channels.includes(focusOn) && !(status && status.live)) $('channel').value = focusOn;   // what a scan focuses on
+  buildPlate(); paint();
+}
+// null: the method's own wells, with the positions saved in it
+const wellsToSend = () => asMethod() ? null : wellNames().filter(w => chosen.has(w)).join(',');
+
+// ---- showing ----
+const time = s => s < 90 ? Math.round(s) + ' s' : s < 5400 ? Math.round(s / 60) + ' min' : (s / 3600).toFixed(1) + ' h';
+const HOW = { laser: 'found with the laser autofocus', images: 'found from the images', person: 'set by you' };
+function render() {
+  if (!options || !status) return;
+  const m = method(), s = status, on = busy(), other = s.other_run, idle = !on && !other && !sending;
+  $('machine').textContent = other ? 'Another run is in progress, started elsewhere' : s.objective + ' objective';
+  const wrongObjective = !!(m && m.objective && m.objective !== s.objective);
+  $('methodNote').textContent = !options.methods.length ? 'There are no saved methods yet. A method is the acquisition.yaml that Squid saves with every run: put a copy of one in ' + options.methods_dir + '.'
+    : !m ? '' : m.error ? m.error : [m.objective, m.wellplate_format, m.nz > 1 ? m.nz + ' z planes' : '', m.nt > 1 ? m.nt + ' time points' : '', (m.channels || []).join(', ')].filter(Boolean).join(' · ');
+  $('objectiveRow').hidden = !wrongObjective;
+  if (wrongObjective) { $('objectiveNote').textContent = `This method needs the ${m.objective} objective; ${s.objective} is set.`; $('objective').textContent = `Change to ${m.objective}`; }
+  $('wellCount').textContent = `${chosen.size} selected`;
+  const usable = m && !m.error && !wrongObjective && (chosen.size || !format);
+  $('start').disabled = !idle || !usable || !$('plateName').value.trim();
+  $('start').textContent = on ? (s.phase === 'FOCUSING' ? 'Finding the focus' : 'Scanning') : 'Start scan';
+  for (const id of ['method', 'plateName', 'wellsMethod', 'wellsAll', 'wellsNone', 'objective']) $(id).disabled = !idle;
+  $('check').disabled = !idle || !usable; $('use').disabled = $('forget').disabled = !idle;
+  document.querySelectorAll('#adjust [data-um]').forEach(b => { b.disabled = !idle; });
+  $('live').disabled = !idle; $('channel').disabled = !idle;
+  $('live').setAttribute('aria-pressed', s.live); $('live').textContent = s.live ? 'Stop live' : 'Live';
+
+  // the run
+  const j = s.job; $('progress').hidden = s.phase === 'IDLE' || s.phase === 'FOCUS_READY';
+  $('hProgress').textContent = (s.plate_name ? s.plate_name + ': ' : '') + s.message;
+  $('hProgress').className = 'grow ' + ({ DONE: 'good', FAILED: 'bad', FOCUS_FAILED: 'warn', STOPPED: 'warn' }[s.phase] || '');
+  $('stop').hidden = !on; $('barBox').hidden = !j; $('output').hidden = !(j && j.result && j.result.output_dir);
+  if (j) {
+    const p = j.progress, part = p.total_images ? Math.min(1, p.images_acquired / p.total_images) : 0;
+    $('bar').firstChild.style.width = 100 * part + '%';
+    $('numbers').textContent = `${p.images_acquired} of ${p.total_images} images` + (on && p.total_regions ? ` · well ${Math.min(p.current_region || 1, p.total_regions)} of ${p.total_regions}` : '')
+      + (on && part > 0.03 ? ` · about ${time(p.elapsed_s * (1 - part) / part)} left` : '');
+    if (j.result) $('output').querySelector('code').textContent = j.result.output_dir;
+  }
+
+  // the focus
+  const f = s.focus, state = $('focusState'); state.className = 'grow ' + (f ? 'good' : s.phase === 'FOCUS_FAILED' ? 'warn' : 'muted');
+  state.textContent = f ? HOW[f.how] + (f.well ? ' in ' + f.well : '') : s.phase === 'FOCUSING' ? 'looking for it' : s.phase === 'FOCUS_FAILED' ? 'needs you' : 'automatic';
+  $('focusNote').textContent = f && f.how === 'person' ? 'The next scan starts from this height.' + (f.laser_reference ? ' Laser autofocus holds it in every field of view.' : '')
+    : s.phase === 'FOCUS_FAILED' ? 'Turn on Live, move until the picture is sharp, then press Use this focus and start the scan.'
+    : 'Every scan finds the focus by itself before it starts. Check it here first if you like, and adjust it if needed.';
+  $('forget').hidden = !(f && f.how === 'person'); $('z').textContent = 'Z ' + s.z_mm.toFixed(4) + ' mm';
+  drawCurve(f && f.curve);
+  if (s.instrument_state === 'ERROR') complain('The microscope reported an error in the last run.', true);
+}
+function drawCurve(points) {
+  const cv = $('curve'); cv.hidden = !(points && points.length > 2); if (cv.hidden) return;
+  const k = devicePixelRatio || 1, W = cv.width = cv.clientWidth * k, H = cv.height = cv.clientHeight * k, g = cv.getContext('2d');
+  const xs = points.map(p => p[0]), ys = points.map(p => p[1]), x0 = Math.min(...xs), x1 = Math.max(...xs), y0 = Math.min(...ys), y1 = Math.max(...ys);
+  const at = p => [(p[0] - x0) / (x1 - x0) * (W - 8 * k) + 4 * k, H - 14 * k - (p[1] - y0) / (y1 - y0 || 1) * (H - 20 * k)];
+  g.strokeStyle = '#6cb0ff'; g.lineWidth = 1.5 * k; g.beginPath(); points.forEach((p, i) => i ? g.lineTo(...at(p)) : g.moveTo(...at(p))); g.stroke();
+  g.fillStyle = '#9db0b8'; g.font = 11 * k + 'px system-ui'; g.fillText('lower', 4 * k, H - 2 * k); g.textAlign = 'right'; g.fillText('higher', W - 4 * k, H - 2 * k);
+  g.textAlign = 'center'; g.fillText('sharpness by height', W / 2, H - 2 * k);
+}
+
+// ---- asking ----
+async function follow() {
+  try {
+    if (!sending) { const s = await ask('/v1/scan'); if (!sending) { status = s; render(); } }
+    if ($('error').dataset.lost) { delete $('error').dataset.lost; complain(''); }
+  } catch (e) { if ($('login').hidden) { $('error').dataset.lost = '1'; complain('The microscope does not answer: ' + e.message); } }
+  setTimeout(follow, busy() ? 500 : 1000);
+}
+async function pictures() {
+  let wait = 500;
+  if (status && (status.live || busy() || status.other_run) && !document.hidden) {
+    try {
+      const r = await ask('/v1/live/frame?after=' + frameNumber, null, true);
+      if (r.status === 200) {
+        frameNumber = +r.headers.get('X-Frame-Number');
+        const url = URL.createObjectURL(await r.blob()), old = $('image').src;
+        $('image').src = url; $('image').hidden = false; $('noImage').hidden = true; if (old) URL.revokeObjectURL(old);
+        const sharp = +r.headers.get('X-Sharpness'); bestSharp = Math.max(bestSharp, sharp);
+        $('sharp').textContent = status.live ? `Sharpness ${Math.round(100 * sharp / bestSharp)}% of the best seen` : '';
+      }
+      wait = 120;
+    } catch (e) { /* the status says when the microscope does not answer */ }
+  }
+  setTimeout(pictures, wait);
+}
+async function open() {
+  options = await ask('/v1/scan/options'); status = await ask('/v1/scan');
+  $('login').hidden = true; $('main').hidden = false;
+  const before = $('method').value;
+  $('method').replaceChildren(...options.methods.map(m => new Option(m.name, m.name)));
+  if (options.methods.some(m => m.name === before)) $('method').value = before;
+  $('channel').replaceChildren(...options.channels.map(c => new Option(c, c)));
+  chooseMethod();
+}
+$('method').onchange = chooseMethod; $('plateName').oninput = render;
+$('wellsMethod').onclick = () => { chosen = new Set(methodWells); paint(); };
+$('wellsAll').onclick = () => { chosen = new Set(wellNames()); paint(); };
+$('wellsNone').onclick = () => { chosen.clear(); paint(); };
+$('start').onclick = () => command('/v1/scan', { method: method().name, plate_name: $('plateName').value.trim(), wells: wellsToSend() });
+$('stop').onclick = () => command('/v1/scan/stop');
+$('check').onclick = () => command('/v1/focus/check', { method: method().name, wells: wellsToSend() });
+$('use').onclick = () => command('/v1/focus/use'); $('forget').onclick = () => command('/v1/focus/forget');
+$('live').onclick = () => { bestSharp = 0; command('/v1/live', { on: !status.live, channel: status.live ? null : $('channel').value }); };
+$('channel').onchange = () => { bestSharp = 0; if (status.live) command('/v1/live', { on: true, channel: $('channel').value }); };
+$('objective').onclick = async () => { await command('/v1/imaging/objective', { name: method().objective }); await open().catch(e => complain(e.message)); };
+$('reset').onclick = async () => { await command('/v1/system/reset'); };
+document.querySelectorAll('#adjust [data-um]').forEach(b => { b.onclick = () => command('/v1/focus/step', { um: +b.dataset.um }); });
+$('loginForm').onsubmit = e => { e.preventDefault(); sessionStorage.setItem('squidToken', $('token').value); complain(''); open().catch(err => complain(err.message)); };
+open().catch(e => complain(e.message)).finally(() => { follow(); pictures(); });
+</script>
+</body>
+</html>

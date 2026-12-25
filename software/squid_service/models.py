@@ -118,6 +118,33 @@ class AcquisitionRequest(_Strict):
         return self
 
 
+class PlateScanRequest(_Strict):
+    """A saved method on a plate, with the focus found first."""
+
+    method: str
+    plate_name: str
+    wells: Optional[str] = None  # None: the method's own
+    operator: Optional[str] = None
+    output_path: Optional[str] = None
+    # "automatic": find it, or take the one a person set, and hold it with autofocus. "as_is": scan at the Z of now
+    # with the autofocus the method has.
+    focus: Literal["automatic", "as_is"] = "automatic"
+
+
+class FocusCheckRequest(_Strict):
+    method: str
+    wells: Optional[str] = None
+
+
+class FocusStepRequest(_Strict):
+    um: float = Field(ge=-50, le=50)
+
+
+class LivePictureRequest(_Strict):
+    on: bool
+    channel: Optional[str] = None
+
+
 class AbortRequest(_Strict):
     timeout_s: float = Field(default=60.0, ge=0, le=600)
 
