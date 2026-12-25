@@ -1261,7 +1261,7 @@ class MultiPointController:
         # Each group runs even when the other one fails, and the end of the run is reported either way: otherwise the
         # GUI stays in "acquiring" with no acquisition left to abort (e.g. after the stage stopped answering).
         try:
-            self._restore_software_state_after_acquisition()
+            self._restore_software_state_after_acquisition(worker.experiment_path)
         except Exception:
             self._log.exception("Restoring after the acquisition failed in _restore_software_state_after_acquisition")
         try:
@@ -1314,8 +1314,9 @@ class MultiPointController:
         else:
             hold.release()
 
-    def _restore_software_state_after_acquisition(self):
-        """The steps that talk to no device, so a dead controller cannot stop them."""
+    def _restore_software_state_after_acquisition(self, experiment_path: str):
+        """The steps that talk to no device, so a dead controller cannot stop them. experiment_path is the folder
+        of the run that ended (its worker's)."""
         # Note: Plate views are saved per timepoint in the worker's run_single_time_point method
 
         # restore the previous focus map
@@ -1344,7 +1345,10 @@ class MultiPointController:
             Thread(target=_stop_monitor_background, daemon=True).start()
 
         self._log.info(f"total time for acquisition + processing + reset: {time.time() - self.recording_start_time}")
-        utils.create_done_file(os.path.join(self.base_path, self.experiment_ID))
+        # In the run's own folder. The controller's experiment can be another one by now: Snap Images begins an
+        # experiment before its start is refused under this run, and the file then went to the snap's folder.
+        if experiment_path:  # as the worker: a run that was given no folder has none
+            utils.create_done_file(experiment_path)
 
         if self.run_acquisition_current_fov:
             self.run_acquisition_current_fov = False
