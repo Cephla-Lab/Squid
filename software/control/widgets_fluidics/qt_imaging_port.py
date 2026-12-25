@@ -14,6 +14,7 @@ from qtpy.QtCore import QObject, Qt, QThread, Signal, Slot
 import squid.logging
 from control.core.acquisition_settings import acquisition_data_from_blocks, apply_acquisition_settings
 from control.core.fluidics_protocol.ports import ImagingRequest, ImagingResult, ImagingStartError
+from control.core.multi_point_controller import ACQUISITION_RUNNING
 
 
 _NO_RESTORE = object()  # distinguishes "nothing to restore" from a legitimate None base path
@@ -82,7 +83,10 @@ class QtImagingPort(QObject):
         # come back to whatever the operator had once the protocol acquisition ends.
         previous_base_path = controller.base_path
         try:
-            if controller.acquisition_in_progress():
+            if controller.acquisition_in_progress() or self._microscope.stage_motion.holder == ACQUISITION_RUNNING:
+                # The second question: a start holds the stage before its thread exists (the control server's
+                # commands start on their own thread). It has not read its regions, its channels and its
+                # experiment yet, and this request would replace all three.
                 raise ImagingStartError("another acquisition is already in progress")
             data = acquisition_data_from_blocks(request.settings.model_dump(), request.coordinates.model_dump())
             applied = apply_acquisition_settings(controller, self._scan_coordinates, self._microscope, data)
@@ -95,10 +99,11 @@ class QtImagingPort(QObject):
             self.signal_acquisition_shape.emit(int(applied.nz), float(data.delta_z_um))
             started = controller.run_acquisition()
             if not started and not self._current._finished.is_set():
-                # A start that failed reports its own end (handled above, in _on_acquisition_finished), except
-                # when another start holds the stage: then the end that will be reported is that run's. Nothing
-                # of this request runs, so nothing may wait for an end and take the other run's result for it.
-                raise ImagingStartError(controller.last_start_refusal or "the acquisition did not start")
+                # A failed start reports its own end at once, on this thread, unless another acquisition is
+                # being started or is running (one that took the stage since the look above): then the
+                # controller reports none, because the end that will come is that run's. Nothing of this
+                # request runs, so nothing may wait for an end and take the other run's result for its own.
+                raise ImagingStartError("another acquisition is already in progress")
         except Exception as e:
             controller.set_base_path(previous_base_path)
             self._current = None
