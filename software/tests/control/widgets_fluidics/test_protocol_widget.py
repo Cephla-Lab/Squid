@@ -324,14 +324,17 @@ def test_a_resume_starts_nothing_when_only_the_place_inside_the_step_changed(qtb
     assert manifest_io.read_manifest(run_dir) == replacement
 
 
+@pytest.mark.parametrize("save_to_is_the_link", [False, True], ids=["Save to the folder", "Save to the link"])
 @pytest.mark.parametrize("past_the_end", [True, False], ids=["a close", "a resume"])
 def test_nothing_is_done_when_the_recorded_folder_has_become_another_folder(
-    qtbot, widget, quiet_dialogs, monkeypatch, tmp_path, past_the_end
+    qtbot, widget, quiet_dialogs, monkeypatch, tmp_path, past_the_end, save_to_is_the_link
 ):
     # The run was started through a link to the Save to directory, so its record names the folder by the link.
     # While the dialog is open the link is pointed at a backup with an identical copy of the run. The record read
     # through the recorded path is then the same as before, and acting on that path would close or resume the
-    # backup's run. A new search of the Save to directory no longer offers the run.
+    # backup's run. With Save to at the folder itself, the record there now names another folder. With Save to
+    # at the link, everything read through it is the backup's and agrees with itself: only which folder on the
+    # disk the run was found in tells the two apart.
     w, fluidics, imaging, save_to = widget
     link = tmp_path / "current"
     link.symlink_to(save_to, target_is_directory=True)
@@ -339,7 +342,8 @@ def test_nothing_is_done_when_the_recorded_folder_has_become_another_folder(
     make = _a_run_that_stopped_after_its_last_step if past_the_end else _a_run_that_stopped_in_its_first_step
     run_dir, crashed = make(w, save_to)
     assert crashed.run_dir == str(link / run_dir.name)
-    w.save_to_edit.setText(str(save_to))
+    if not save_to_is_the_link:
+        w.save_to_edit.setText(str(save_to))
     first_runner = w.runner
     fluidics_starts = len(fluidics.starts)
     backup = tmp_path / "backup"

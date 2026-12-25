@@ -14,7 +14,7 @@ import re
 import tempfile
 from datetime import datetime
 from pathlib import Path
-from typing import List, Optional, Union
+from typing import List, Optional, Tuple, Union
 
 import squid.logging
 from control.models.fluidics_run import RunManifest
@@ -117,6 +117,18 @@ def pid_alive(pid: int) -> bool:
     return True
 
 
+def folder_identity(folder: PathLike) -> Optional[Tuple[int, int]]:
+    """Which folder on the disk a path leads to now, or None when it leads to none.
+
+    Two paths lead to one folder when this is equal for both. A path that leads to another folder later, because
+    a link on the way was pointed elsewhere or the folder was replaced, gives another answer."""
+    try:
+        found = os.stat(folder)
+    except OSError:
+        return None
+    return (found.st_dev, found.st_ino)
+
+
 def _is_this_folder(recorded: str, folder: Path) -> bool:
     try:
         return os.path.samefile(recorded, folder)
@@ -124,30 +136,33 @@ def _is_this_folder(recorded: str, folder: Path) -> bool:
         return False
 
 
-def find_unfinished_runs(base_dir: PathLike) -> List[RunManifest]:
-    """Runs under base_dir whose manifest is non-terminal and whose writer process is gone, newest first.
+def unfinished_run_in(folder: PathLike) -> Optional[RunManifest]:
+    """The record of the run in `folder` when that run can be offered for recovery, else None.
 
-    Only records that name the folder they are in."""
+    It can be offered when its record can be read, is not terminal, was written by a process that is gone, and
+    names this folder. A run folder that was copied or moved still names the folder it was written in, and
+    everything done for a run is done in the folder its record names: such a record is about another folder."""
+    folder = Path(folder)
+    if not (folder / MANIFEST_NAME).is_file():
+        return None
+    try:
+        manifest = read_manifest(folder)
+    except Exception:
+        return None
+    if manifest.is_terminal or pid_alive(manifest.pid):
+        return None
+    if not _is_this_folder(manifest.run_dir, folder):
+        _log.warning(f"The run record in {folder} names another folder ({manifest.run_dir}): it is not offered")
+        return None
+    return manifest
+
+
+def find_unfinished_runs(base_dir: PathLike) -> List[RunManifest]:
+    """The runs under base_dir that can be offered for recovery (unfinished_run_in), newest first."""
     base = Path(base_dir)
     if not base.is_dir():
         return []
-    found: List[RunManifest] = []
-    for child in base.iterdir():
-        manifest_path = child / MANIFEST_NAME
-        if not manifest_path.is_file():
-            continue
-        try:
-            manifest = read_manifest(child)
-        except Exception:
-            continue
-        if manifest.is_terminal or pid_alive(manifest.pid):
-            continue
-        if not _is_this_folder(manifest.run_dir, child):
-            # A run folder that was copied or moved still names the folder it was written in, and everything
-            # done for a run is done in the folder its record names: this record is about another folder.
-            _log.warning(f"The run record in {child} names another folder ({manifest.run_dir}): it is not offered")
-            continue
-        found.append(manifest)
+    found = [manifest for manifest in map(unfinished_run_in, base.iterdir()) if manifest is not None]
     return sorted(found, key=lambda man: man.started_at, reverse=True)
 
 
