@@ -15,7 +15,7 @@ LIMITS = control._def.SOFTWARE_POS_LIMIT
 BEYOND = {
     "x_mm above": ("x_mm", lambda: LIMITS.X_POSITIVE + 50),
     "x_mm below": ("x_mm", lambda: LIMITS.X_NEGATIVE - 1),
-    "y_mm above": ("y_mm", lambda: LIMITS.Y_POSITIVE + 0.001),
+    "y_mm above": ("y_mm", lambda: LIMITS.Y_POSITIVE + 0.01),
     "y_mm below": ("y_mm", lambda: LIMITS.Y_NEGATIVE - 50),
     "z_mm above": ("z_mm", lambda: LIMITS.Z_POSITIVE + 1),
     "z_mm below": ("z_mm", lambda: LIMITS.Z_NEGATIVE - 0.01),
@@ -32,6 +32,12 @@ def _at(expected):
     return pytest.approx(expected, abs=0.001)
 
 
+def _the_stage_never_reports_stopped(scope, monkeypatch):
+    """The simulated stage reports stopped at once, which gives the stage back after a failed move too. With a
+    stage that never does, a refusal that was counted as a failed move keeps the stage for ever."""
+    monkeypatch.setattr(scope, "_stage_reports_stopped", lambda: False)
+
+
 def _inside(scope):
     """A position well inside the limits, and the stage put there."""
     inside = {
@@ -45,9 +51,10 @@ def _inside(scope):
 
 
 @pytest.mark.parametrize("case", list(BEYOND))
-def test_a_move_to_a_position_outside_the_limits_is_refused_and_nothing_moves(scope, case):
+def test_a_move_to_a_position_outside_the_limits_is_refused_and_nothing_moves(scope, monkeypatch, case):
     axis, target = BEYOND[case]
     before = _inside(scope)
+    _the_stage_never_reports_stopped(scope, monkeypatch)
 
     answer = _server(scope)._execute("move_to", {axis: target()})
 
@@ -78,8 +85,9 @@ def test_a_move_with_one_axis_outside_moves_no_axis(scope):
         {"dx_mm": 1.0, "dz_mm": -100.0},
     ],
 )
-def test_a_relative_move_that_would_end_outside_the_limits_is_refused_and_nothing_moves(scope, step):
+def test_a_relative_move_that_would_end_outside_the_limits_is_refused_and_nothing_moves(scope, monkeypatch, step):
     before = _inside(scope)
+    _the_stage_never_reports_stopped(scope, monkeypatch)
 
     answer = _server(scope)._execute("move_relative", step)
 
@@ -97,6 +105,59 @@ def test_a_move_to_the_limit_itself_is_made(scope):
     assert answer["success"], answer
     assert _position(scope)["x_mm"] == _at(LIMITS.X_POSITIVE)
     assert _position(scope)["y_mm"] == _at(LIMITS.Y_NEGATIVE)
+
+
+@pytest.mark.parametrize(
+    "at_a_limit",
+    [
+        lambda: {"x_mm": LIMITS.X_POSITIVE},
+        lambda: {"x_mm": LIMITS.X_NEGATIVE},
+        lambda: {"y_mm": LIMITS.Y_POSITIVE},
+        lambda: {"y_mm": LIMITS.Y_NEGATIVE},
+        lambda: {"z_mm": LIMITS.Z_POSITIVE},
+        lambda: {"z_mm": LIMITS.Z_NEGATIVE},
+    ],
+    ids=["x max", "x min", "y max", "y min", "z max", "z min"],
+)
+def test_the_position_that_squid_reports_at_a_limit_can_be_sent_back(scope, at_a_limit):
+    """The stage moves in whole steps: sent to a limit, it reports a position a fraction of a micrometer away from
+    it, on either side. A client that sends back what get_position told it must not be refused."""
+    _inside(scope)
+    server = _server(scope)
+    assert server._execute("move_to", at_a_limit())["success"]
+    reported = server._execute("get_position", {})["result"]
+
+    sent_back = server._execute("move_to", reported)
+    not_moved = server._execute("move_relative", {"dx_mm": 0.0, "dy_mm": 0.0, "dz_mm": 0.0})
+
+    assert sent_back["success"], (reported, sent_back)
+    assert not_moved["success"], (reported, not_moved)
+
+
+def test_a_target_two_micrometers_outside_a_limit_is_still_refused(scope):
+    _inside(scope)
+
+    answer = _server(scope)._execute("move_to", {"x_mm": LIMITS.X_POSITIVE + 0.002})
+
+    assert not answer["success"], answer
+    assert f"{LIMITS.X_POSITIVE + 0.002:.3f}" in answer["error"], answer  # not "115 is outside ... (5 to 115 mm)"
+
+
+def test_a_relative_moves_start_is_read_while_the_stage_is_held(scope, monkeypatch):
+    """Read before the stage is taken, the start could be the position before another client's move ended."""
+    _inside(scope)
+    holders = []
+    get_pos = scope.stage.get_pos
+
+    def get_pos_and_note_the_holder():
+        holders.append(scope.stage_motion.holder)
+        return get_pos()
+
+    monkeypatch.setattr(scope.stage, "get_pos", get_pos_and_note_the_holder)
+
+    assert _server(scope)._execute("move_relative", {"dx_mm": 0.5})["success"]
+
+    assert holders and holders[0] is not None, holders
 
 
 def test_an_axis_that_is_not_moved_is_not_checked(scope, monkeypatch):

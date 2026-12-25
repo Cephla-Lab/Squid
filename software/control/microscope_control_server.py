@@ -237,6 +237,9 @@ def schema_method(func: Callable) -> Callable:
 
 # What a control-server move holds the stage-motion reservation as (Microscope.stage_motion)
 TCP_STAGE_MOVE = "a stage move from the control server is running"
+# How far outside a travel limit a move's target may be. The stage moves in whole steps: sent to a limit, it
+# reports a position a fraction of a micrometer away from it, and a client may send that position back.
+TRAVEL_LIMIT_TOLERANCE_MM = 0.001
 
 _ACQUISITION_NOT_STARTED = (
     "Acquisition did not start: the microcontroller stayed busy (home the stage or power-cycle the "
@@ -552,13 +555,14 @@ class MicroscopeControlServer:
 
         Nothing below this refuses one. The controller's own limit cuts an XY move short without a word (see
         control.utils.within_travel), and the simulated stage goes all the way: either way the command answered
-        with success."""
+        with success. A target within TRAVEL_LIMIT_TOLERANCE_MM of a limit counts as at it."""
         limits = self._cmd_get_stage_limits()
         for axis, target in targets_mm.items():
             if target is None:
                 continue
             low, high = limits[axis]["min"], limits[axis]["max"]
-            if not low <= target <= high:  # also refuses a target that is not a number (NaN)
+            # written so that a target that is not a number (NaN) is refused too
+            if not low - TRAVEL_LIMIT_TOLERANCE_MM <= target <= high + TRAVEL_LIMIT_TOLERANCE_MM:
                 raise ValueError(
                     f"Refused: {axis} = {target:g} is outside the stage's travel limits ({low:g} to {high:g} mm)"
                 )
