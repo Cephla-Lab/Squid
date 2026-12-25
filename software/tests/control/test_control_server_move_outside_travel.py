@@ -167,6 +167,61 @@ def test_a_target_within_the_tolerance_is_sent_to_the_stage_as_the_limit(scope, 
     assert sent == {axis: limit()}
 
 
+def _what_is_sent(scope, monkeypatch):
+    """Each absolute move that reaches the microscope, as axis: (target, blocking)."""
+    sent = {}
+    for name in ("x", "y", "z"):
+        move = getattr(scope, f"move_{name}_to")
+
+        def note_and_move(mm, blocking=True, name=name, move=move):
+            sent[f"{name}_mm"] = (mm, blocking)
+            return move(mm, blocking=blocking)
+
+        monkeypatch.setattr(scope, f"move_{name}_to", note_and_move)
+    return sent
+
+
+def test_a_target_inside_the_limits_is_sent_as_it_was_asked(scope, monkeypatch):
+    """Only a target taken as "at the limit" is changed. Any other goes to the stage with every digit it had."""
+    inside = _inside(scope)
+    asked = {axis: mm + 0.00012345 for axis, mm in inside.items()}
+    sent = _what_is_sent(scope, monkeypatch)
+
+    assert _server(scope)._execute("move_to", asked)["success"]
+
+    assert {axis: mm for axis, (mm, _) in sent.items()} == asked
+
+
+@pytest.mark.parametrize("blocking", [True, False])
+def test_every_axis_is_moved_with_the_blocking_that_was_asked(scope, monkeypatch, blocking):
+    inside = _inside(scope)
+    sent = _what_is_sent(scope, monkeypatch)
+
+    answer = _server(scope)._execute(
+        "move_to", {**{axis: mm + 0.1 for axis, mm in inside.items()}, "blocking": blocking}
+    )
+
+    assert answer["success"], answer
+    assert {axis: asked_blocking for axis, (_, asked_blocking) in sent.items()} == dict.fromkeys(inside, blocking)
+
+
+@pytest.mark.parametrize("end", list(ENDS))
+def test_a_target_at_a_limit_of_preferences_is_sent_as_that_limit(scope, monkeypatch, end):
+    """The limit a target is sent as is the one of get_stage_limits: a limit made narrower in Preferences, where
+    there is one, and not the wider one the stage was given."""
+    axis, limit, outwards = ENDS[end]
+    _inside(scope)
+    name = {"x_mm": "X", "y_mm": "Y", "z_mm": "Z"}[axis] + ("_POSITIVE" if outwards > 0 else "_NEGATIVE")
+    narrower = limit() - outwards * 0.5
+    monkeypatch.setattr(LIMITS, name, narrower)
+    sent = _what_is_sent(scope, monkeypatch)
+
+    answer = _server(scope)._execute("move_to", {axis: narrower + outwards * 0.0005})
+
+    assert answer["success"], answer
+    assert sent == {axis: (narrower, True)}
+
+
 def test_the_position_that_squid_reports_can_be_sent_back_from_outside_the_limits(scope, monkeypatch):
     """The simulated microscope stands at y = 0 and z = 0 when it is built, outside both limits; a stage without a Z
     of its own reports z = 0 for ever. A client that sends back the position it was given, with one axis changed,
