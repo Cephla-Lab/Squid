@@ -105,6 +105,109 @@ def test_a_change_to_the_selected_channels_settings_leaves_its_light_on(scope, l
     assert live.illumination_on is True
 
 
+def test_the_selected_channel_on_another_light_source_turns_the_old_light_off(scope, light):  # noqa: F811
+    """A channel that was given another light source (the channel editor) and is selected again under its name:
+    the light that is on is not the one a later turn-off would reach."""
+    live, (first, second), sent = light
+    a = _select(live, first)
+    _leave_the_light_on(live)
+    edited = first.model_copy(deep=True)
+    edited.illumination_settings.illumination_channel = second.illumination_settings.illumination_channel
+
+    b = _select(live, edited)
+
+    assert edited.name == first.name and a != b
+    assert sent == [("on", a), ("off", a)]
+    assert _lit(scope) == []
+    assert live.illumination_on is False
+
+
+def test_another_channel_on_the_same_light_source_turns_the_light_off_too(scope, light):  # noqa: F811
+    """One rule for every other channel: a client asks for the light again, also when it is the same laser."""
+    live, (first, _), sent = light
+    a = _select(live, first)
+    _leave_the_light_on(live)
+    another = first.model_copy(deep=True)
+    another.name = "another channel on the same laser"
+
+    b = _select(live, another)
+
+    assert a == b
+    assert sent == [("on", a), ("off", a)]
+    assert _lit(scope) == []
+    assert live.illumination_on is False
+
+
+@pytest.fixture
+def board(scope):  # noqa: F811
+    """The on/off commands that reach the controller board without a wavelength: an LED matrix channel's, and
+    those of a microscope on which no channel was selected yet."""
+    controller = scope.low_level_drivers.microcontroller
+    turn_on, turn_off = controller.turn_on_illumination, controller.turn_off_illumination
+    sent = []
+
+    def on():
+        sent.append("on")
+        turn_on()
+
+    def off():
+        sent.append("off")
+        turn_off()
+
+    controller.turn_on_illumination, controller.turn_off_illumination = on, off
+    return sent
+
+
+def test_a_light_that_was_on_before_any_channel_was_selected_is_off_after_the_first_selection(
+    scope, light, board  # noqa: F811
+):
+    """The microscope built without Squid's window has no channel selected. A turn-on then goes to the controller
+    board as it is, and the board lights the first channel's source when that is set while its light counts as on."""
+    live, (first, _), sent = light
+    assert live.currentConfiguration is None
+    live.turn_on_illumination()
+    assert board == ["on"] and live.illumination_on is True
+
+    _select(live, first)
+
+    assert board == ["on", "off"]
+    assert sent == []
+    assert live.illumination_on is False
+
+
+def test_an_led_matrix_light_is_turned_off_when_a_laser_channel_is_selected(scope, light, board):  # noqa: F811
+    live, (laser, _), sent = light
+    channels = live.get_channels(scope.objective_store.current_objective)
+    _select(live, next(channel for channel in channels if "LED matrix" in channel.name))
+    assert live._is_led_matrix()
+    _leave_the_light_on(live)
+    assert board == ["on"]
+
+    _select(live, laser)
+
+    assert board == ["on", "off"]
+    assert sent == []  # and no laser turned on for the new channel
+    assert live.illumination_on is False
+
+
+def test_during_live_another_channel_turns_the_old_light_off_and_the_new_one_on(
+    scope, light, monkeypatch  # noqa: F811
+):
+    """What live does at a channel change, and did before: the light follows the channel there."""
+    live, (first, second), sent = light
+    monkeypatch.setattr(live, "_start_new_timer", lambda *args, **kwargs: None)  # no frames: only the change
+    a = _select(live, first)
+    monkeypatch.setattr(live, "is_live", True)
+    live.turn_on_illumination()
+
+    b = _select(live, second)
+
+    assert sent == [("on", a), ("off", a), ("on", b)]
+    assert _lit(scope) == [b]
+    assert live.illumination_on is True
+    live.turn_off_illumination()
+
+
 def test_a_pictures_light_is_off_after_another_channel_and_its_owners_clean_up(scope, light):  # noqa: F811
     """A channel selected from another thread while a picture's light is on. Whatever becomes of that picture, no
     light is on after its owner has cleaned up."""
