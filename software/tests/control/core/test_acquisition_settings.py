@@ -78,6 +78,33 @@ def test_apply_without_z_range_resets_the_controllers_z_range():
     assert mpc.z_range is None
 
 
+def test_apply_hands_on_flexible_for_a_file_of_the_flexible_tab_whatever_scan_mode_it_recorded():
+    """The flexible tab used to hand no scan mode on, so its acquisition.yaml recorded what the wellplate tab was
+    at, very often Select Wells. Run again from that file, it is the flexible tab's run all the same."""
+    scope, mpc = _controller()
+    data = AcquisitionYAMLData(
+        widget_type="flexible",
+        xy_mode="Select Wells",
+        channel_names=_channel_names(scope, mpc, 1),
+        flexible_positions=[{"name": "R0", "fovs": _some_fovs(mpc)}],
+    )
+    apply_acquisition_settings(mpc, mpc.scanCoordinates, scope, data)
+    assert mpc.widget_type == "flexible" and mpc.xy_mode == "Flexible"
+
+
+@pytest.mark.parametrize("xy_mode", ["Select Wells", "Current Position", "Manual", "Load Coordinates"])
+def test_apply_keeps_the_scan_mode_of_a_file_of_the_wellplate_tab(xy_mode):
+    scope, mpc = _controller()
+    data = AcquisitionYAMLData(
+        widget_type="wellplate",
+        xy_mode=xy_mode,
+        channel_names=_channel_names(scope, mpc, 1),
+        wellplate_regions=[{"name": "A1", "fovs": _some_fovs(mpc)}],
+    )
+    apply_acquisition_settings(mpc, mpc.scanCoordinates, scope, data)
+    assert mpc.xy_mode == xy_mode
+
+
 def test_apply_rejects_unknown_channels_before_touching_regions():
     scope, mpc = _controller()
     mpc.scanCoordinates.add_region_from_fovs("keep", _some_fovs(mpc))

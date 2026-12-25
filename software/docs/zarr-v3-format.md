@@ -23,7 +23,7 @@ Additional options:
 
 ### HCS (Wellplate) Mode
 
-When acquiring from wellplate positions (region names match pattern `[A-Z]+\d+`):
+When the scan mode is Select Wells. Every region is then a well, named by its row's letters and its column's number (`A1`, `H12`, `AF48`). A Select Wells run with any other region (`current`, `tumor`) is refused when it starts: that region would have no folder here, and its images would be lost.
 
 ```
 {experiment}/

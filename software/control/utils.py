@@ -817,6 +817,13 @@ def parse_well_id(well_id: str) -> Tuple[str, str]:
     return (letter_part, number_part)
 
 
+def is_well_name(name) -> bool:
+    """Is this a well's name as Squid writes it: the row's letters, then the column's number from 1 (A1, H12, AF48)?
+    Only such a name has a folder in a plate saved as Zarr (plate.ome.zarr/<row>/<column>): parse_well_id splits
+    any text into letters and the rest, and a rest that is no number fails later, in the save process."""
+    return re.fullmatch(r"[A-Za-z]+[1-9][0-9]*", str(name)) is not None
+
+
 def within_travel(x_mm: float, y_mm: float) -> bool:
     """Is this XY inside the software travel limits? Read live: the limits
     class is mutated at runtime (Preferences), and nothing below this layer

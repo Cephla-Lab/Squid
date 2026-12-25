@@ -824,6 +824,13 @@ class MultiPointController:
         self.last_end_reason = None
         self.last_image_count = 0
         self.last_start_refusal = None
+        # Every run passes here, whoever starts it, and nothing is held or moved yet.
+        regions_refusal = None if acquire_current_fov else self.select_wells_refusal()
+        if regions_refusal:
+            self._log.error(f"Acquisition not started: {regions_refusal}")
+            self.last_start_refusal = regions_refusal
+            self._end_refused_start(acquire_current_fov, run_protocol_info)
+            return False
         if not self.validate_acquisition_settings():
             self._end_refused_start(acquire_current_fov, run_protocol_info)  # tells the callers, to re-enable the UI
             return False
@@ -1418,6 +1425,27 @@ class MultiPointController:
                 self._log.error(problem)
                 return False
         return True
+
+    def select_wells_refusal(self) -> Optional[str]:
+        """Why this Select Wells run must not start, or None. Saved as Zarr, such a run is written into the plate's
+        folders, one per well (plate.ome.zarr/<row>/<column>). A region that is no well has no such folder: its save
+        jobs fail in the save process, and the run goes on with its images lost. The wellplate tab cannot make such
+        a run from its plate map; an acquisition.yaml, a fluidics protocol step or a script can. Not asked for a
+        snap, which is a run at the current position whatever the scan mode is (build_params)."""
+        if self.xy_mode != "Select Wells" or self.skip_saving:
+            return None
+        if control._def.FILE_SAVING_OPTION != control._def.FileSavingOption.ZARR_V3:
+            return None  # its files are named by region, in one folder: nothing is lost, and such runs are in use
+        no_wells = [f"'{name}'" for name in self.scanCoordinates.region_fov_coordinates if not utils.is_well_name(name)]
+        if not no_wells:
+            return None
+        named = ", ".join(no_wells[:3]) + (f" and {len(no_wells) - 3} more" if len(no_wells) > 3 else "")
+        subject = f"Region {named} is not a well" if len(no_wells) == 1 else f"Regions {named} are not wells"
+        return (
+            f"{subject}, but the scan mode is Select Wells: saved as Zarr, every region goes into the folder of its "
+            "well, and the images of a region that is no well would be lost. Use another XY mode for this run, or "
+            "scan wells only."
+        )
 
     def get_plate_view(self) -> np.ndarray:
         """Get the current plate view array from the acquisition.
