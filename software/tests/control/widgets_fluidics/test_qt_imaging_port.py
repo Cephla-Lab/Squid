@@ -1,4 +1,5 @@
 import threading
+import os
 import time
 
 import pytest
@@ -257,6 +258,7 @@ def test_a_start_that_failed_by_itself_still_reports_its_own_end(
     scope, controller = qt_controller
     port = QtImagingPort(controller, controller.scanCoordinates, scope)
     held = []
+    before = controller.base_path
     if refused_by == "its settings":
         monkeypatch.setattr(controller, "validate_acquisition_settings", lambda: False)
     else:
@@ -270,3 +272,36 @@ def test_a_start_that_failed_by_itself_still_reports_its_own_end(
 
     assert result.end_reason == "failed_to_start" and result.image_count == 0
     assert (controller.last_start_refusal is None) == (refused_by == "its settings")
+    qtbot.waitUntil(lambda: controller.base_path == before, timeout=5000)  # put back after a failed start too
+
+
+@pytest.mark.parametrize("the_round", ["completes", "cannot start"])
+def test_a_base_path_that_another_starter_set_while_the_round_was_set_up(
+    qtbot, qt_controller, tmp_path, monkeypatch, the_round
+):
+    # Another starter sets its base path while the round's settings are applied. A round that completes gives the
+    # operator's path back, as it always did (the other start was refused under it and is over). A round that
+    # cannot start gives back what it replaced: the other starter may still go on to its own start.
+    scope, controller = qt_controller
+    port = QtImagingPort(controller, controller.scanCoordinates, scope)
+    controller.set_base_path(str(tmp_path / "manual"))
+
+    def applied_and_then_the_other_starter(*args, **kwargs):
+        applied = apply_acquisition_settings(*args, **kwargs)
+        controller.set_base_path(str(tmp_path / "server"))
+        return applied
+
+    monkeypatch.setattr(
+        "control.widgets_fluidics.qt_imaging_port.apply_acquisition_settings", applied_and_then_the_other_starter
+    )
+    request = _request(scope, controller, tmp_path, folder="R06_image")
+
+    if the_round == "completes":
+        result = _wait_result(qtbot, port.start(request))
+        assert result.end_reason == "completed"
+        qtbot.waitUntil(lambda: controller.base_path == str(tmp_path / "manual"), timeout=5000)
+    else:
+        os.makedirs(os.path.join(request.run_dir, request.folder))  # the round's folder is already there
+        with pytest.raises(ImagingStartError):
+            port.start(request)
+        assert controller.base_path == str(tmp_path / "server")

@@ -81,7 +81,8 @@ class QtImagingPort(QObject):
         controller = self._controller
         # The multipoint controller is shared with the manual UI: its base path must
         # come back to whatever the operator had once the protocol acquisition ends.
-        replaced_base_path = _NO_RESTORE  # read where this request sets its own, and not before
+        operators_base_path = controller.base_path  # comes back when the round's acquisition has ended
+        replaced_base_path = _NO_RESTORE  # for a start that fails: read where this request sets its own
         try:
             if controller.acquisition_in_progress() or self._microscope.stage_motion.holder == ACQUISITION_RUNNING:
                 # The second question: a start holds the stage before its thread exists (the control server's
@@ -95,7 +96,7 @@ class QtImagingPort(QObject):
             controller.start_new_experiment(request.folder, add_timestamp=False)
             controller.protocol_info = dict(request.protocol)
             self._current = QtImagingHandle(controller, request.folder)
-            self._restore_base_path = replaced_base_path
+            self._restore_base_path = operators_base_path
             self.signal_acquisition_channels.emit(list(applied.channels))
             self.signal_acquisition_shape.emit(int(applied.nz), float(data.delta_z_um))
             started = controller.run_acquisition()
