@@ -762,3 +762,100 @@ def test_a_port_in_use_is_not_taken_again_on_windows():
     assert viewer_server.reuses_address("win32") is False
     assert viewer_server.reuses_address("linux") is True
     assert viewer_server.reuses_address("darwin") is True
+
+
+class TestFovs:
+    """One plane of several FOVs of a well in one answer: what the page makes the whole well of."""
+
+    def imaged(self, server, client, run, fovs=range(4), height=256, width=320, **options):
+        (run / "0").mkdir()
+        server.open_run(str(run))
+        writer = helpers.PlateWriter(run_reader.load_plan(str(run)), height=height, width=width, **options)
+        images = {(fov, c, z): writer.write(0, fov, t=0, c=c, z=z) for fov in fovs for c in range(2) for z in range(2)}
+        writer.close()
+        found(client, len(images))
+        return images
+
+    @pytest.mark.parametrize("step", [1, 2, 4, 8, 16, 32, 64])
+    def test_every_level_is_the_average_of_the_full_planes(self, server, client, run, step):
+        images = self.imaged(server, client, run)
+
+        status, header, pixels = client.framed(f"/api/fovs?run=1&well=0&t=0&c=1&z=0&step={step}&fovs=2-0")
+
+        assert status == 200
+        assert (header["height"], header["width"]) == (256 // step, 320 // step)
+        assert header["fovs"] == [2, 0] and header["imaged"] == [True, True] and header["step"] == step
+        got = pixels.reshape(2, 256 // step, 320 // step)
+        for place, fov in enumerate((2, 0)):
+            np.testing.assert_array_equal(got[place], run_reader.bin_mean(images[(fov, 1, 0)], step))
+        assert sum(header["hist"]) == pixels.size
+
+    @pytest.mark.parametrize("step", [8, 16, 64])
+    def test_zoomed_out_the_middle_plane_comes_from_the_previews(self, server, client, run, monkeypatch, step):
+        images = self.imaged(server, client, run, previews=True)
+        monkeypatch.setattr(server.session.reader, "read_many", lambda planes: pytest.fail("a full plane was read"))
+
+        status, _, pixels = client.framed(f"/api/fovs?run=1&well=0&t=0&c=0&z=1&step={step}&fovs=0-1-2-3")
+
+        assert status == 200
+        got = pixels.reshape(4, 256 // step, 320 // step).astype(int)
+        for fov in range(4):  # an average of averages: at most one count from the average of the pixels
+            assert np.abs(got[fov] - run_reader.bin_mean(images[(fov, 0, 1)], step)).max() <= 1
+
+    def test_another_z_plane_is_not_taken_from_the_previews(self, server, client, run):
+        images = self.imaged(server, client, run, previews=True)
+
+        _, _, pixels = client.framed("/api/fovs?run=1&well=0&t=0&c=0&z=0&step=8&fovs=3")
+
+        np.testing.assert_array_equal(pixels.reshape(32, 40), small(images[(3, 0, 0)]))
+
+    def test_a_fov_that_is_not_imaged_is_named_and_left_out_of_the_histogram(self, server, client, run):
+        self.imaged(server, client, run, fovs=[0, 1])
+
+        status, header, pixels = client.framed("/api/fovs?run=1&well=0&t=0&c=0&z=0&step=4&fovs=1-3")
+
+        assert status == 200 and header["imaged"] == [True, False]
+        assert not pixels.reshape(2, 64, 80)[1].any()
+        assert sum(header["hist"]) == 64 * 80
+
+    def test_an_eight_bit_run_has_bins_of_one_count(self, server, client, run):
+        images = self.imaged(server, client, run, dtype=np.uint8)
+
+        _, header, pixels = client.framed("/api/fovs?run=1&well=0&t=0&c=0&z=0&step=1&fovs=0")
+
+        assert header["hist_bin"] == 1 and len(header["hist"]) == 256
+        np.testing.assert_array_equal(pixels.reshape(256, 320), images[(0, 0, 0)])
+
+    @pytest.mark.parametrize(
+        "rest",
+        [
+            "step=8",
+            "step=8&fovs=",
+            "step=8&fovs=4",
+            "step=8&fovs=0-0",
+            "step=8&fovs=-1",
+            "step=8&fovs=a",
+            "step=8&fovs=0&fovs=1",
+            "step=3&fovs=0",
+            "fovs=0",
+        ],
+    )
+    def test_a_bad_request_is_refused(self, server, client, run, rest):
+        self.imaged(server, client, run)
+
+        status, _, _ = client.framed(f"/api/fovs?run=1&well=0&t=0&c=0&z=0&{rest}")
+
+        assert status == 400
+
+    def test_an_answer_has_a_largest_size(self, server, client, run, monkeypatch):
+        self.imaged(server, client, run)
+        monkeypatch.setattr(viewer_server, "FOVS_MOST_BYTES", 256 * 320 * 2 * 2)
+
+        assert client.framed("/api/fovs?run=1&well=0&t=0&c=0&z=0&step=1&fovs=0-1")[0] == 200
+        assert client.framed("/api/fovs?run=1&well=0&t=0&c=0&z=0&step=1&fovs=0-1-2")[0] == 400
+        assert client.framed("/api/fovs?run=1&well=0&t=0&c=0&z=0&step=2&fovs=0-1-2")[0] == 200
+
+    def test_another_run_is_refused(self, server, client, run):
+        self.imaged(server, client, run)
+
+        assert client.framed("/api/fovs?run=2&well=0&t=0&c=0&z=0&step=8&fovs=0")[0] == 409

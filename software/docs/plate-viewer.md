@@ -57,7 +57,7 @@ default browser. The address is `http://127.0.0.1:5075/` (another port when 5075
 | Wells (or Regions) | The plate with a thumbnail of every imaged well; for a run that is not a plate, the list of its regions (below). Click a well. Amber border: the well being imaged. In a run with several time points the pictures of the later time points are loaded in the background (as many time points as fit in 200 MB), so the plate changes with the image when the time points are played For a run with z-stacks, **Max projection** / **Middle plane** above the plate (or `m`) chooses what the thumbnails show: each FOV by its brightest values over all z planes, or by its middle z plane. A stack that is still being imaged is shown by its middle plane once that one is saved, and by its newest plane before |
 | FOVs | The selected well's FOVs, as thumbnails. Click one to open it in the image. **Grid** shows them as numbered tiles side by side. **Whole well** puts them at their stage positions, edge to edge, so the well is seen as one picture (FOVs that overlap do so there, the later one on top; nothing is blended or aligned). The page starts with the grid, and with the whole well for a well of more than 5 FOVs along a side, where grid tiles would be too small; a click on the switch holds from then on. FOVs with room between them have the grid only |
 | Channels | Tick to show, range in camera counts (drag the two lines on the histogram or type), **Auto** sets the range from the image on screen |
-| Image | Scroll to zoom, drag to move, double-click or **Fit** to fit. The pixel under the pointer is read out in camera counts. The scale bar at the bottom right follows the zoom (from the pixel size in `acquisition.yaml`; none when the run gives no pixel size) |
+| Image | **FOV** shows one FOV. **Whole well** (or `w`) shows all FOVs of the well at their stage positions as one image that zooms down to the camera's pixels; a click on a FOV's tile moves there. The later FOV is on top where two overlap: nothing is blended or aligned, so an error of the stage, the pixel size or the camera's angle is seen as a step at a seam. The button is there when the well's FOVs touch. While a run is followed, the whole well keeps its z. Scroll to zoom, drag to move, double-click or **Fit** to fit. The pixel under the pointer is read out in camera counts. The scale bar at the bottom right follows the zoom (from the pixel size in `acquisition.yaml`; none when the run gives no pixel size) |
 | z, Time | Sliders; the play button steps through the time points of the FOV on screen, at the speed chosen at the right of the time slider (1 to 20 time points per second, 5 at first). A time point is left only once its image is on screen, so playing is never faster than the images load. A run with one z plane has no z slider; a run with one time point has no time slider |
 
 The range of a channel is set from its first image and only widens by itself (a brighter image later widens
@@ -73,6 +73,7 @@ Keys:
 | `p` | play, pause the time points |
 | `f` | follow the run |
 | `m` | thumbnails: max projection or middle plane |
+| `w` | image: whole well or one FOV |
 | `1` to `9` | that channel alone, in grey |
 | `0` | all ticked channels, in colour |
 | `+` `-` | zoom |
@@ -129,8 +130,8 @@ The first command writes a run folder with made-up images through Squid's own Za
 - A region's name is a folder's name: a run with a region named `.` or `..`, or with `/` or `\` in its name
   (on Windows also one that starts with a drive, `D:name`), is not opened.
 - Monochrome 8 or 16 bit images.
-- The image shows one FOV at a time. A whole well there needs stitched images in a full-resolution pyramid, which
-  Squid does not write; the whole well in the list of FOVs is made of the thumbnails.
+- The whole well in the image is not stitched, and it is one well at a time. Zoomed out on another plane than the
+  middle one, or on a run without previews, it is made from the full planes, which takes longer.
 - One run at a time: the window shows the run it was given last.
 - One window per viewer is the rule for windows that are not looked at: a window that is covered, minimised or
   a tab in the background leaves the viewer to the window opened in its place (it closes; a browser tab that
@@ -152,6 +153,10 @@ The first command writes a run folder with made-up images through Squid's own Za
   The flexible tab does not set the scan mode, so its run made while the wellplate tab is at Select Wells is
   saved in the plate's folders, a region's name split into letters and the rest (`R0` in
   `plate.ome.zarr/R/0`). The viewer reads both.
+- The whole well in the image is put together by the page. It asks for the FOVs in view, several in one answer
+  (`/api/fovs`), at the level the zoom needs: 1/64 to full size. From 1/8 on the middle plane comes from the
+  previews; the levels between that and full size are averaged from the planes when they are asked for, a few FOVs
+  at a time. Nothing more is saved on disk for it.
 - `progress.py` finds what has been saved by looking for the plane files, which appear whole (they are written
   under another name and renamed). The run's `.done` file marks the end.
 - `server.py` answers the page on 127.0.0.1 only, GET only, and refuses requests that name another host. It
