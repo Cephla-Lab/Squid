@@ -11,6 +11,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from qtpy.QtCore import QObject, Slot
 
+from squid.config import get_stage_config
 from squid.stage.reservation import StageMotionReservation
 
 
@@ -32,6 +33,7 @@ def create_mock_server(objective: str = "20x", channels: list = None):
     mock_microscope.stage_motion = StageMotionReservation()  # free: a MagicMock holder would refuse every start
     mock_microscope.objective_store.current_objective = objective
     mock_microscope.stage.get_pos.return_value = MagicMock(z_mm=1.0)
+    mock_microscope.stage.get_config.return_value = get_stage_config()  # the limits a move is checked against
     mock_microscope.camera = MagicMock()
     mock_microscope.camera.get_binning.return_value = (1, 1)
 
