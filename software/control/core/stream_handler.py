@@ -5,7 +5,6 @@ from typing import Callable
 import numpy as np
 import cv2
 
-from control import utils
 import control._def
 from squid.abc import CameraFrame
 
@@ -16,6 +15,11 @@ class StreamHandlerFunctions:
     packet_image_to_write: Callable[[np.ndarray, int, float], None]
     signal_new_frame_received: Callable[[], None]
     accept_new_frame: Callable[[], bool]
+    # True to exempt the frame from display-fps throttling. Used by single-frame
+    # captures (snap), where dropping the one frame that was acquired because it
+    # arrived too soon after the previous one would leave the user staring at a
+    # stale image.
+    force_display: Callable[[], bool] = lambda: False
 
 
 NoOpStreamHandlerFunctions = StreamHandlerFunctions(
@@ -23,23 +27,18 @@ NoOpStreamHandlerFunctions = StreamHandlerFunctions(
     packet_image_to_write=lambda a, i, f: None,
     signal_new_frame_received=lambda: None,
     accept_new_frame=lambda: True,
+    force_display=lambda: False,
 )
 
 
 class StreamHandler:
-    def __init__(
-        self,
-        handler_functions: StreamHandlerFunctions,
-        display_resolution_scaling=1,
-    ):
+    def __init__(self, handler_functions: StreamHandlerFunctions):
         self.fps_display = 1
         self.fps_save = 1
         self.fps_track = 1
         self.timestamp_last_display = 0
         self.timestamp_last_save = 0
         self.timestamp_last_track = 0
-
-        self.display_resolution_scaling = display_resolution_scaling
 
         self.save_image_flag = False
         self.handler_busy = False
@@ -62,10 +61,6 @@ class StreamHandler:
 
     def set_save_fps(self, fps):
         self.fps_save = fps
-
-    def set_display_resolution_scaling(self, display_resolution_scaling):
-        self.display_resolution_scaling = display_resolution_scaling / 100
-        print(self.display_resolution_scaling)
 
     def set_functions(self, functions: StreamHandlerFunctions):
         if not functions:
@@ -90,19 +85,12 @@ class StreamHandler:
             if control._def.PRINT_CAMERA_FPS:
                 print("real camera fps is " + str(self.fps_real))
 
-        # crop image
         image = np.squeeze(frame.frame)
 
         # send image to display
         time_now = time.time()
-        if time_now - self.timestamp_last_display >= 1 / self.fps_display:
-            self._fns.image_to_display(
-                utils.crop_image(
-                    image,
-                    round(image.shape[1] * self.display_resolution_scaling),
-                    round(image.shape[0] * self.display_resolution_scaling),
-                )
-            )
+        if self._fns.force_display() or time_now - self.timestamp_last_display >= 1 / self.fps_display:
+            self._fns.image_to_display(image)
             self.timestamp_last_display = time_now
 
         # send image to write

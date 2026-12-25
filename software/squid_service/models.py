@@ -68,6 +68,12 @@ class LaserAfImageRequest(_Strict):
 
 class InitializeRequest(_Strict):
     home: bool = False
+    # Only a piezo-only system asks for it: the caller's word that the objective was lowered by hand
+    objective_lowered: bool = False
+
+
+class HomeRequest(_Strict):
+    objective_lowered: bool = False
 
 
 class MethodCreateRequest(_Strict):
@@ -95,7 +101,8 @@ class GridSpec(_Strict):
     channels: List[str] = Field(min_length=1)
     nx: int = Field(default=2, ge=1, le=100)
     ny: int = Field(default=2, ge=1, le=100)
-    overlap_percent: float = Field(default=10.0, ge=0, le=50)
+    # The range the control server's grid command takes: a negative overlap leaves a gap between the fields of view
+    overlap_percent: float = Field(default=10.0, ge=-1000, le=99)
     wellplate_format: str = "96 well plate"
 
 
@@ -115,6 +122,19 @@ class AcquisitionRequest(_Strict):
         sources = [s for s in (self.method, self.yaml_path, self.grid) if s is not None]
         if len(sources) != 1:
             raise ValueError("Provide exactly one of: method, yaml_path, grid")
+        return self
+
+    @model_validator(mode="after")
+    def _a_grid_names_its_own_wells_and_plate(self) -> "AcquisitionRequest":
+        # overrides.wells and overrides.sample_format replace what a file says. A grid has no file: taking them
+        # and imaging the grid's own wells would be a run of other wells than the request seems to ask for.
+        if self.grid is not None:
+            given = [name for name in ("wells", "sample_format") if getattr(self.overrides, name) is not None]
+            if given:
+                raise ValueError(
+                    f"overrides.{' and overrides.'.join(given)} cannot be given with a grid: "
+                    "a grid names its own wells (grid.wells) and plate (grid.wellplate_format)"
+                )
         return self
 
 

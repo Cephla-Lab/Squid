@@ -3,8 +3,8 @@
 Serves the same API as the GUI-embedded server (see main_hcs.py), but uvicorn
 runs in the main thread of a QApplication-free process — intended for
 scheduler-driven instruments and remote operation. Host/port/auth come from the
-[CORE_SERVICE] INI section, same as the GUI. Ctrl+C or SIGTERM stops the server,
-aborts any in-flight acquisition, and closes the hardware.
+[CORE_SERVICE] INI section, same as the GUI. Ctrl+C or SIGTERM refuses every new
+command, aborts any in-flight acquisition, stops the server, and closes the hardware.
 """
 
 import argparse
@@ -23,22 +23,6 @@ import control.microscope
 import control.utils
 from control.single_instance import acquire_single_instance_lock
 from tools.migrate_acquisition_configs import run_auto_migration
-
-
-def _finish_active_acquisition(service, log) -> None:
-    """Abort an in-flight acquisition so the hardware lands in a safe state."""
-    active = service.jobs.active
-    if active is None:
-        return
-    log.info(f"Shutdown requested while job {active.job_id} is running; aborting it first...")
-    try:
-        result = service.abort_job(active.job_id, timeout_s=60.0)
-        if result["timed_out"]:
-            log.warning("Acquisition did not stop within 60s; hardware may not be in a safe state")
-        else:
-            log.info(f"Job {active.job_id} stopped (outcome: {result['job'].get('outcome')})")
-    except Exception as e:
-        log.error(f"Abort on shutdown failed: {e}")
 
 
 def main() -> int:
@@ -60,8 +44,21 @@ def main() -> int:
         log.error("Couldn't setup logging to file!")
         return 1
 
+    # The settings first, before the lock and the hardware: this program has nothing to do without the service.
+    from squid_service.config import ServiceConfig
+
+    if not control._def.CORE_SERVICE_ENABLED:
+        log.error("[CORE_SERVICE] enabled = false: the Core Service is switched off, so there is nothing to run.")
+        return 1
+    try:
+        service_config = ServiceConfig.from_def()
+    except ValueError as e:
+        log.error(f"The Core Service does not start: {e}")
+        return 1
+
     # Same hardware-exclusivity lock as the GUI (QLockFile needs no QApplication).
-    lock_result = acquire_single_instance_lock()
+    # --skip-init: a restart, and the old process may still be on its way out.
+    lock_result = acquire_single_instance_lock(wait_s=10.0 if args.skip_init else 0.0)
     if lock_result.lock is None:
         if lock_result.busy:
             log.error("Another instance of Squid is already running on this computer.")
@@ -73,13 +70,9 @@ def main() -> int:
         log.info(f"Squid Repository State: {control.utils.get_squid_repo_state_description()}")
         run_auto_migration()
 
-        from squid_service.config import ServiceConfig
         from squid_service.headless import create_headless_service
         from squid_service.rest.app import create_app
         from squid_service.rest.server import CoreServiceServer
-
-        # Fail fast on a bad [CORE_SERVICE] config before touching hardware.
-        service_config = ServiceConfig.from_def()
 
         microscope = control.microscope.Microscope.build_from_global_config(args.simulation, skip_init=args.skip_init)
         try:
@@ -96,14 +89,22 @@ def main() -> int:
             shutdown_requested = threading.Event()
             signal.signal(signal.SIGINT, lambda *_: shutdown_requested.set())
             signal.signal(signal.SIGTERM, lambda *_: shutdown_requested.set())
-            server.start()
+            try:
+                server.start()
+            except RuntimeError as e:
+                # Nothing listens: with no API this program would only keep the hardware from everything else
+                log.error(str(e))
+                return 1
             log.info("Headless mode: Ctrl+C or SIGTERM to stop.")
             # Wait with a timeout so the main thread returns to the interpreter
             # regularly; a bare wait() can delay signal-handler delivery.
             while not shutdown_requested.wait(timeout=1.0):
                 pass
             log.info("Shutdown requested.")
-            _finish_active_acquisition(service, log)
+            # In this order: no new command and no run first, then the server, then (below) the hardware. A start
+            # that arrived while the server was still up would otherwise run on into the closing hardware.
+            if not service.shut_down(abort_timeout_s=60.0):
+                log.warning("The acquisition did not stop within 60 s; the hardware may not be in a safe state")
             server.stop()
         finally:
             microscope.close()

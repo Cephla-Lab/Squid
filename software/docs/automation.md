@@ -13,7 +13,7 @@ The automation workflow:
 2. Run the acquisition programmatically using the saved YAML (or method name) via the REST API
 3. Optionally override parameters like wells or save location
 
-**Note:** Only wellplate mode acquisitions are supported via scripting/the REST API. FlexibleMultiPoint acquisitions must be run from the GUI.
+**Note:** The REST API, and with it `run_acquisition.py` and the MCP bridge, accepts only wellplate mode acquisitions. FlexibleMultiPoint acquisitions must be run from the GUI, or through the legacy TCP control server (port 5050): there, wellplate and flexible acquisition YAMLs are both accepted; the regions/positions and every controller setting come from the file (the tab's controls are refreshed asynchronously).
 
 ## Prerequisites
 
@@ -115,6 +115,14 @@ the bearer token from the `SQUID_API_TOKEN` environment variable and sends it on
 SQUID_API_TOKEN=your-token python scripts/run_acquisition.py --yaml acquisition.yaml --host 192.168.1.100 --port 8060
 ```
 
+The service speaks plain HTTP: sent this way, the token can be read by anyone on the network in between, and the
+script prints a warning. For another computer put an HTTPS proxy in front of the service (or use an encrypted
+tunnel) and give the script the whole address:
+
+```bash
+SQUID_API_TOKEN=your-token python scripts/run_acquisition.py --yaml acquisition.yaml --url https://squid.lab.example
+```
+
 ## Command Line Options
 
 | Option | Description |
@@ -131,6 +139,7 @@ SQUID_API_TOKEN=your-token python scripts/run_acquisition.py --yaml acquisition.
 | `--verbose`, `-v` | Show detailed output |
 | `--host` | REST API host (default: 127.0.0.1) |
 | `--port` | REST API port (default: 8060) |
+| `--url` | Whole address of the REST API, in place of `--host` and `--port`: for a service behind an HTTPS proxy (`https://squid.lab.example`) |
 
 ## Exit Codes
 
@@ -192,7 +201,7 @@ jobs:
 
 ### "Only wellplate-mode YAMLs are supported by the API"
 - The YAML was saved from FlexibleMultiPoint mode
-- FlexibleMultiPoint acquisitions must be run from the GUI, not via the script/REST API
+- FlexibleMultiPoint acquisitions must be run from the GUI, not via the script/REST API (the legacy TCP control server accepts them)
 
 ### "Hardware configuration mismatch"
 - The current objective or camera binning differs from when YAML was saved

@@ -138,3 +138,62 @@ def test_saved_file_is_yaml(tmp_path):
     assert path.exists()
     loaded = yaml.safe_load(path.read_text())
     assert loaded["acquisition"]["widget_type"] == "wellplate"
+
+
+def test_an_update_that_fails_while_it_is_written_keeps_the_method_as_it_was(tmp_path, monkeypatch):
+    import squid_service.methods as methods
+
+    reg = MethodRegistry(tmp_path)
+    reg.save("scan_a", _valid_config(), overwrite=False)
+    saved = reg.get("scan_a")
+    changed = _valid_config()
+    changed["z_stack"]["nz"] = 7
+    real_dump = yaml.safe_dump
+
+    def dump_that_fills_the_disk(data, stream=None, **kwargs):
+        if stream is not None and tmp_path in __import__("pathlib").Path(stream.name).parents:
+            stream.write("acquisition: {widg")
+            raise OSError(28, "No space left on device")
+        return real_dump(data, stream, **kwargs)
+
+    monkeypatch.setattr(methods.yaml, "safe_dump", dump_that_fills_the_disk)
+    with pytest.raises(OSError):
+        reg.save("scan_a", changed, overwrite=True)
+    monkeypatch.undo()
+
+    assert reg.get("scan_a") == saved
+    assert [p.name for p in tmp_path.iterdir()] == ["scan_a.yaml"]
+
+
+def test_two_creations_of_one_name_at_the_same_moment_make_one_method(tmp_path, monkeypatch):
+    # The second request arrives while the first is between "no such method yet" and writing the file.
+    import threading
+
+    reg = MethodRegistry(tmp_path)
+    first_config = _valid_config()
+    second_config = _valid_config()
+    second_config["z_stack"]["nz"] = 7
+    second_result = []
+
+    def create_second():
+        try:
+            reg.save("scan_a", second_config, overwrite=False)
+            second_result.append("created")
+        except FaultError as refused:
+            second_result.append(refused.fault.message)
+
+    second = threading.Thread(target=create_second)
+    validate = reg._validate_config
+
+    def validate_with_a_second_request_arriving(config):
+        if config is first_config:
+            second.start()
+            second.join(timeout=0.5)
+        validate(config)
+
+    monkeypatch.setattr(reg, "_validate_config", validate_with_a_second_request_arriving)
+    reg.save("scan_a", first_config, overwrite=False)
+    second.join(timeout=5)
+
+    assert len(second_result) == 1 and "already exists" in second_result[0]
+    assert reg.get("scan_a")["config"]["z_stack"]["nz"] == 1

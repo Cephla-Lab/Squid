@@ -94,3 +94,60 @@ def test_z_reference_rejects_garbage():
     with pytest.raises(ValidationError):
         # extra keys are forbidden on the strict z_mm model
         AcquisitionRequest(yaml_path="/tmp/a.yaml", z_reference={"z_mm": 3.2, "unit": "mm"})
+
+
+def _core_service_section(text: str):
+    from configparser import ConfigParser
+
+    parser = ConfigParser()
+    parser.read_string("[CORE_SERVICE]\n" + text)
+    return parser
+
+
+def test_the_settings_of_the_section_are_read():
+    import control._def
+
+    settings = control._def.read_core_service_settings(
+        _core_service_section(
+            "enabled = false\nhost = 0.0.0.0\nport = 8061\nauth_enabled = true\nauth_token = s3cret\n"
+        )
+    )
+    assert settings == {
+        "CORE_SERVICE_ENABLED": False,
+        "CORE_SERVICE_HOST": "0.0.0.0",
+        "CORE_SERVICE_PORT": 8061,
+        "CORE_SERVICE_AUTH_ENABLED": True,
+        "CORE_SERVICE_AUTH_TOKEN": "s3cret",
+    }
+
+
+def test_a_setting_that_cannot_be_read_leaves_none_of_the_section_in_use():
+    # port = invalid used to stop the reading at the port: auth_enabled = true further down was never read, and
+    # the service started on the default port without the token the file asks for.
+    import control._def
+
+    with pytest.raises(ValueError, match="port"):
+        control._def.read_core_service_settings(
+            _core_service_section("port = invalid\nauth_enabled = true\nauth_token = s3cret\n")
+        )
+
+
+def test_the_service_does_not_start_on_settings_that_could_not_be_read(monkeypatch):
+    import control._def
+
+    monkeypatch.setattr(
+        control._def, "CORE_SERVICE_CONFIG_ERROR", "port: invalid literal for int() with base 10: 'invalid'"
+    )
+    with pytest.raises(ValueError, match="CORE_SERVICE.*could not be read.*port"):
+        ServiceConfig.from_def()
+
+
+def test_a_grid_names_its_own_wells_and_plate():
+    # overrides.wells and overrides.sample_format replace what a file says. A grid has no file: with both given
+    # the run used to image the grid's wells and say nothing about the other ones.
+    grid = {"wells": "A1", "channels": ["BF LED matrix full"]}
+    with pytest.raises(ValidationError, match="grid"):
+        AcquisitionRequest(grid=grid, overrides={"wells": "B2"})
+    with pytest.raises(ValidationError, match="grid"):
+        AcquisitionRequest(grid=grid, overrides={"sample_format": "384 well plate"})
+    assert AcquisitionRequest(grid=grid, overrides={"output_path": "/data"}).overrides.output_path == "/data"

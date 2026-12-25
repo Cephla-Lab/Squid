@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field
 
 import squid.logging
 from squid_service.faults import Fault
+from squid_service.files import replacing
 from squid_service.timeutil import utc_now_iso
 
 
@@ -200,6 +201,8 @@ class JobStore:
             return
         try:
             self._persist_path.parent.mkdir(parents=True, exist_ok=True)
-            self._persist_path.write_text(job.model_dump_json(indent=2))
+            # A save that fails keeps the job saved before: the next start can still answer "the last job"
+            with replacing(self._persist_path) as f:
+                f.write(job.model_dump_json(indent=2))
         except Exception as e:
             self._log.warning(f"Could not persist last job: {e}")

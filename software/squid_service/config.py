@@ -5,7 +5,7 @@ import ipaddress
 from pydantic import BaseModel, model_validator
 
 
-def _is_loopback(host: str) -> bool:
+def is_loopback(host: str) -> bool:
     if host in ("localhost",):
         return True
     try:
@@ -25,7 +25,7 @@ class ServiceConfig(BaseModel):
     def _require_auth_off_loopback(self) -> "ServiceConfig":
         # Deviation from spec §2.3 (auth default-on), documented in the design doc:
         # loopback binds may run without auth; anything else requires a bearer token.
-        if not _is_loopback(self.host):
+        if not is_loopback(self.host):
             if not self.auth_enabled or not self.auth_token:
                 raise ValueError(
                     "CORE_SERVICE bound to a non-loopback host requires auth_enabled=true " "and a non-empty auth_token"
@@ -38,6 +38,11 @@ class ServiceConfig(BaseModel):
     def from_def(cls) -> "ServiceConfig":
         import control._def
 
+        if control._def.CORE_SERVICE_CONFIG_ERROR:
+            raise ValueError(
+                f"The [CORE_SERVICE] settings could not be read ({control._def.CORE_SERVICE_CONFIG_ERROR}); "
+                "the service does not start on settings it has read in part"
+            )
         return cls(
             host=getattr(control._def, "CORE_SERVICE_HOST", "127.0.0.1"),
             port=getattr(control._def, "CORE_SERVICE_PORT", 8060),

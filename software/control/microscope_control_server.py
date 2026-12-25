@@ -12,6 +12,7 @@ while the GUI is running.
 The server accepts JSON commands and returns JSON responses.
 """
 
+import contextlib
 import functools
 import inspect
 import json
@@ -19,11 +20,15 @@ import socket
 import threading
 import time
 import traceback
-from typing import Any, Callable, Dict, List, Optional, TypedDict, get_type_hints
+import types
+from typing import Any, Callable, Dict, List, Optional, TypedDict, Union, get_args, get_origin, get_type_hints
 
 import squid.logging
+from control.core.acquisition_settings import apply_acquisition_settings, parse_wells
+from squid.stage.reservation import StageMotionRefused
 
 import control._def  # Module import for runtime access to MCP-modifiable settings
+import control.utils
 
 # Qt imports for thread-safe GUI operations
 try:
@@ -71,32 +76,51 @@ except ImportError:
         return {"default": default, "description": description, "ge": ge, "le": le}
 
 
-def resolve_field_value(value, default=None):
-    """
-    Extract actual value from a pydantic FieldInfo object.
-
-    When Field() is used as a default parameter in a regular Python function,
-    the default becomes the FieldInfo object itself. This helper extracts
-    the actual default value.
-    """
-    if PYDANTIC_AVAILABLE and isinstance(value, FieldInfo):
-        field_default = value.default
-        # Check for PydanticUndefined or Ellipsis (required field)
-        if field_default is ... or (
-            hasattr(field_default, "__class__") and "PydanticUndefinedType" in field_default.__class__.__name__
-        ):
-            return default
-        return field_default
-    elif isinstance(value, dict) and "default" in value:
-        # Fallback Field dict
-        return value.get("default", default)
-    return value
+def _call_default(default):
+    """The value a parameter takes when a call leaves it out, given its declared default: a Field()'s own default,
+    or inspect.Parameter.empty when the parameter is required."""
+    if PYDANTIC_AVAILABLE and isinstance(default, FieldInfo):
+        return inspect.Parameter.empty if default.is_required() else default.get_default(call_default_factory=True)
+    if not PYDANTIC_AVAILABLE and isinstance(default, dict):  # the fallback Field() above
+        return inspect.Parameter.empty if default["default"] is ... else default["default"]
+    return default
 
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 5050
 MAX_BUFFER_SIZE = 1 * 1024 * 1024  # 1 MB limit to prevent memory exhaustion
 MAX_CONNECTIONS = 5  # Maximum concurrent client connections
+
+
+# [GENERAL] key in the machine ini (control._def.KEEP_MCP_PYTHON_EXEC_ENABLED) that keeps python_exec on across restarts
+KEEP_PYTHON_EXEC_INI_KEY = "keep_mcp_python_exec_enabled"
+
+
+def python_exec_enabled_at_startup(enable_python_exec_flag: bool, keep_enabled_setting) -> Optional[str]:
+    """Why python_exec should be on as Squid starts, or None to leave it off (the default).
+
+    enable_python_exec_flag is main_hcs.py's --enable-python-exec; keep_enabled_setting is
+    control._def.KEEP_MCP_PYTHON_EXEC_ENABLED. Only the value True counts for the setting, so a typo such as
+    "yes" leaves python_exec off (with a warning) rather than turning on arbitrary code execution.
+    """
+    if keep_enabled_setting is not True and keep_enabled_setting is not False:
+        squid.logging.get_logger(__name__).warning(
+            f"{KEEP_PYTHON_EXEC_INI_KEY} = {keep_enabled_setting!r} is not True or False; treating it as False"
+        )
+    if enable_python_exec_flag:
+        return "--enable-python-exec"
+    if keep_enabled_setting is True:
+        return f"{KEEP_PYTHON_EXEC_INI_KEY} = True in the machine configuration file"
+    return None
+
+
+def save_keep_python_exec_enabled(ini_path: Optional[str], enabled: bool) -> bool:
+    """Save [GENERAL] keep_mcp_python_exec_enabled in the machine ini; False (ini untouched) if it cannot be saved."""
+    return control.utils.save_general_ini_values(
+        ini_path,
+        {KEEP_PYTHON_EXEC_INI_KEY: bool(enabled)},
+        "MCP python_exec on at every start (Settings > Keep MCP Python Exec Enabled Across Restarts)",
+    )
 
 
 def schema_method(func: Callable) -> Callable:
@@ -117,14 +141,20 @@ def schema_method(func: Callable) -> Callable:
             param2: float = Field(0.0, description="Optional float", ge=0, le=100),
         ) -> Dict[str, Any]:
             ...
+
+    A parameter the call leaves out gets its Field()'s default, and a required one left out is a TypeError naming
+    it. (Python alone would hand the method the FieldInfo object itself.)
     """
+    sig = inspect.signature(func)
+    call_sig = sig.replace(parameters=[p.replace(default=_call_default(p.default)) for p in sig.parameters.values()])
 
     @functools.wraps(func)
     def wrapper(*args, **kwargs):
-        return func(*args, **kwargs)
+        bound = call_sig.bind(*args, **kwargs)
+        bound.apply_defaults()
+        return func(*bound.args, **bound.kwargs)
 
     # Extract schema information from function signature
-    sig = inspect.signature(func)
     hints = get_type_hints(func) if hasattr(func, "__annotations__") else {}
 
     schema = {
@@ -143,16 +173,13 @@ def schema_method(func: Callable) -> Callable:
         # Get type hint
         if param_name in hints:
             hint = hints[param_name]
-            # Handle Optional types (Union[X, None])
+            # Optional[X], also written X | None, is X for the schema. The member of the union that stands
+            # for None is the type NoneType, not the value None.
             actual_type = hint
-            if hasattr(hint, "__origin__"):
-                import typing
-
-                # Check for Optional (Union with None)
-                if hint.__origin__ is typing.Union:
-                    args = [a for a in hint.__args__ if a is not None]
-                    if len(args) == 1:
-                        actual_type = args[0]
+            if get_origin(hint) in (Union, types.UnionType):
+                members = [member for member in get_args(hint) if member is not type(None)]
+                if len(members) == 1:
+                    actual_type = members[0]
 
             # Map Python types to JSON Schema types
             if actual_type == float:
@@ -191,15 +218,6 @@ def schema_method(func: Callable) -> Callable:
                     param_info["minimum"] = meta.ge
                 if hasattr(meta, "le") and meta.le is not None:
                     param_info["maximum"] = meta.le
-            # Check if field is required (default is PydanticUndefined or Ellipsis)
-            field_default = default.default
-            is_required = field_default is ... or (
-                hasattr(field_default, "__class__") and "PydanticUndefinedType" in field_default.__class__.__name__
-            )
-            if is_required:
-                schema["required"].append(param_name)
-            elif field_default is not None:
-                param_info["default"] = field_default
         elif isinstance(default, dict) and "description" in default:
             # Fallback Field dict
             if default.get("description"):
@@ -208,19 +226,26 @@ def schema_method(func: Callable) -> Callable:
                 param_info["minimum"] = default["ge"]
             if default.get("le") is not None:
                 param_info["maximum"] = default["le"]
-            if default.get("default") not in (None, ...):
-                param_info["default"] = default["default"]
-            else:
-                schema["required"].append(param_name)
-        elif default is inspect.Parameter.empty:
+
+        call_default = call_sig.parameters[param_name].default
+        if call_default is inspect.Parameter.empty:
             schema["required"].append(param_name)
-        elif default is not None:
-            param_info["default"] = default
+        elif call_default is not None:
+            param_info["default"] = call_default
 
         schema["parameters"][param_name] = param_info
 
     wrapper._schema = schema
     return wrapper
+
+
+# What a control-server move holds the stage-motion reservation as (Microscope.stage_motion)
+TCP_STAGE_MOVE = "a stage move from the control server is running"
+
+_ACQUISITION_NOT_STARTED = (
+    "Acquisition did not start: the microcontroller stayed busy (home the stage or power-cycle the "
+    "controller) or the run was aborted before its worker launched; see the microscope log."
+)
 
 
 class MicroscopeControlServer:
@@ -344,6 +369,21 @@ class MicroscopeControlServer:
             if self._server_socket:
                 self._server_socket.close()
 
+    def _execute(self, command: str, params: dict) -> dict:
+        """Run one command and return the response dict."""
+        if command not in self._commands:
+            return {"success": False, "error": f"Unknown command: {command}"}
+        # While the stage homes, only reads and ping are served: anything else could move
+        # an axis, change the light path or start live under the homing sequence.
+        if self.microscope.stage_homing_in_progress and command != "ping" and not command.startswith("get_"):
+            return {"success": False, "error": "the stage is homing"}
+        try:
+            result = self._commands[command](**params)
+            return {"success": True, "result": result}
+        except Exception as e:
+            self._log.error(f"Command '{command}' failed: {e}\n{traceback.format_exc()}")
+            return {"success": False, "error": str(e)}
+
     def _handle_client(self, client_socket: socket.socket):
         """Handle a single client connection."""
         try:
@@ -378,15 +418,7 @@ class MicroscopeControlServer:
             command = request.get("command")
             params = request.get("params", {})
 
-            if command not in self._commands:
-                response = {"success": False, "error": f"Unknown command: {command}"}
-            else:
-                try:
-                    result = self._commands[command](**params)
-                    response = {"success": True, "result": result}
-                except Exception as e:
-                    self._log.error(f"Command '{command}' failed: {e}\n{traceback.format_exc()}")
-                    response = {"success": False, "error": str(e)}
+            response = self._execute(command, params)
 
             # Send response
             client_socket.sendall((json.dumps(response) + "\n").encode("utf-8"))
@@ -427,13 +459,17 @@ class MicroscopeControlServer:
         z_mm: Optional[float] = Field(None, description="Target Z position in millimeters"),
         blocking: bool = Field(True, description="Wait for move to complete before returning"),
     ) -> Dict[str, Any]:
-        """Move stage to absolute XYZ position in millimeters."""
-        if x_mm is not None:
-            self.microscope.move_x_to(x_mm, blocking=blocking)
-        if y_mm is not None:
-            self.microscope.move_y_to(y_mm, blocking=blocking)
-        if z_mm is not None:
-            self.microscope.move_z_to(z_mm, blocking=blocking)
+        """Move stage to absolute XYZ position in millimeters.
+
+        Refused while anything else drives the stage: an acquisition, a move to or from the loading position or the
+        stay there, a home."""
+        with self._holding_stage(blocking):
+            if x_mm is not None:
+                self.microscope.move_x_to(x_mm, blocking=blocking)
+            if y_mm is not None:
+                self.microscope.move_y_to(y_mm, blocking=blocking)
+            if z_mm is not None:
+                self.microscope.move_z_to(z_mm, blocking=blocking)
 
         pos = self.microscope.stage.get_pos()
         return {"moved_to": {"x_mm": pos.x_mm, "y_mm": pos.y_mm, "z_mm": pos.z_mm}}
@@ -446,21 +482,61 @@ class MicroscopeControlServer:
         dz_mm: float = Field(0, description="Relative Z movement in millimeters"),
         blocking: bool = Field(True, description="Wait for move to complete before returning"),
     ) -> Dict[str, Any]:
-        """Move stage by relative amount in millimeters."""
-        if dx_mm != 0:
-            self.microscope.move_x(dx_mm, blocking=blocking)
-        if dy_mm != 0:
-            self.microscope.move_y(dy_mm, blocking=blocking)
-        if dz_mm != 0:
-            self.microscope.stage.move_z(dz_mm, blocking=blocking)
+        """Move stage by relative amount in millimeters.
+
+        Refused as move_to is."""
+        with self._holding_stage(blocking):
+            if dx_mm != 0:
+                self.microscope.move_x(dx_mm, blocking=blocking)
+            if dy_mm != 0:
+                self.microscope.move_y(dy_mm, blocking=blocking)
+            if dz_mm != 0:
+                self.microscope.move_z(dz_mm, blocking=blocking)
 
         pos = self.microscope.stage.get_pos()
         return {"new_position": {"x_mm": pos.x_mm, "y_mm": pos.y_mm, "z_mm": pos.z_mm}}
 
+    @contextlib.contextmanager
+    def _holding_stage(self, blocking: bool):
+        """Hold the stage for one move: refused (StageMotionRefused) while anything else holds it; given back when the
+        move returns, or once the stage reports it stopped for a move not waited for (blocking False) or one that raised
+        with its command sent (a timeout leaves the controller moving)."""
+        hold = self.microscope.stage_motion.take(TCP_STAGE_MOVE)
+        try:
+            yield
+        except BaseException:
+            self.microscope.release_stage_motion_when_stopped(hold, after_failed_move=True)
+            raise
+        if blocking:
+            hold.release()
+        else:
+            self.microscope.release_stage_motion_when_stopped(hold)
+
+    def _refuse_while_stage_held(self) -> None:
+        """An acquisition command, before it replaces the GUI's regions and experiment: refused while anything holds
+        the stage. run_acquisition() takes the stage itself, in one step, so this is only the early answer."""
+        holder = self.microscope.stage_motion.holder
+        if holder:
+            raise StageMotionRefused(holder)
+
+    def _acquisition_not_started(self) -> RuntimeError:
+        refusal = self.multipoint_controller.last_start_refusal
+        return RuntimeError(f"Refused: {refusal}" if refusal else _ACQUISITION_NOT_STARTED)
+
     @schema_method
-    def _cmd_home(self) -> Dict[str, Any]:
-        """Home all stage axes (X, Y, Z) to reference position."""
-        self.microscope.home_xyz()
+    def _cmd_home(
+        self,
+        objective_lowered: bool = Field(
+            False,
+            description="Required on a piezo-only system: true once the objective has been lowered with the focus knob",
+        ),
+    ) -> Dict[str, Any]:
+        """Home all stage axes (X, Y, Z) to reference position.
+
+        Refused while anything else drives the stage: an acquisition, a move to or from the loading position or the
+        stay there, another move."""
+        # Passed as sent: the Microscope's check counts only true (a truthy string or number is not a confirmation).
+        self.microscope.home_xyz(objective_lowered=objective_lowered)
         pos = self.microscope.stage.get_pos()
         return {"homed": True, "position": {"x_mm": pos.x_mm, "y_mm": pos.y_mm, "z_mm": pos.z_mm}}
 
@@ -583,6 +659,7 @@ class MicroscopeControlServer:
     @schema_method
     def _cmd_turn_on_illumination(self) -> Dict[str, Any]:
         """Turn on the illumination for the current channel."""
+        self.microscope.live_controller.hold_current_channel("tcp")  # wakes the line; opens a mechanical shutter
         self.microscope.live_controller.turn_on_illumination()
         return {"illumination": "on"}
 
@@ -590,6 +667,7 @@ class MicroscopeControlServer:
     def _cmd_turn_off_illumination(self) -> Dict[str, Any]:
         """Turn off all illumination."""
         self.microscope.live_controller.turn_off_illumination()
+        self.microscope.live_controller.release_current_channel("tcp")
         return {"illumination": "off"}
 
     @schema_method
@@ -701,14 +779,6 @@ class MicroscopeControlServer:
 
         import control._def
 
-        # Resolve FieldInfo objects to actual values (fixes bug when params not provided)
-        nx = resolve_field_value(nx, 2)
-        ny = resolve_field_value(ny, 2)
-        experiment_id = resolve_field_value(experiment_id, None)
-        base_path = resolve_field_value(base_path, None)
-        wellplate_format = resolve_field_value(wellplate_format, "96 well plate")
-        overlap_percent = resolve_field_value(overlap_percent, 10.0)
-
         # Check requirements
         if not self.multipoint_controller:
             raise RuntimeError(
@@ -723,10 +793,10 @@ class MicroscopeControlServer:
         # Check if acquisition already running
         if self.multipoint_controller.acquisition_in_progress():
             raise RuntimeError("Acquisition already in progress")
+        self._refuse_while_stage_held()
 
-        # Parse well coordinates
-        wellplate_settings = control._def.get_wellplate_settings(wellplate_format)
-        well_coords = self._parse_wells(wells, wellplate_settings)
+        # Parse well coordinates (raises on unknown formats)
+        well_coords = self._parse_wells(wells, wellplate_format)
 
         if not well_coords:
             raise ValueError(f"Could not parse wells: {wells}")
@@ -791,7 +861,8 @@ class MicroscopeControlServer:
             total_images = total_fovs * len(channels)
 
             # Run the acquisition (non-blocking - runs in worker thread)
-            self.multipoint_controller.run_acquisition()
+            if not self.multipoint_controller.run_acquisition():
+                raise self._acquisition_not_started()
 
             return {
                 "started": True,
@@ -812,95 +883,34 @@ class MicroscopeControlServer:
             self._log.error(traceback.format_exc())
             raise RuntimeError(f"Failed to start acquisition: {str(e)}") from e
 
-    def _parse_wells(self, wells: str, wellplate_settings: dict) -> Dict[str, tuple]:
+    def _parse_wells(self, wells: str, wellplate_format: str) -> Dict[str, tuple]:
+        """Parse 'A1:B3' / 'A1,A2,B1' into {well_id: (x_mm, y_mm)} (shared with the acquisition-settings module).
+
+        Resolves through plate_transform_for(wellplate_format), so WELLPLATE_OFFSET is applied like at
+        every other site and an unknown format raises instead of falling back to invented geometry.
         """
-        Parse well string into stage coordinates.
-
-        Supports two formats:
-        - Range: 'A1:B3' expands to A1, A2, A3, B1, B2, B3
-        - List: 'A1,A2,B1' for specific wells
-
-        Args:
-            wells: Well selection string (e.g., 'A1:B3' or 'A1,A2,B1').
-            wellplate_settings: Dict with 'a1_x_mm', 'a1_y_mm', 'well_spacing_mm'.
-
-        Returns:
-            Dict mapping well IDs to (x_mm, y_mm) coordinates.
-        """
-        import re
-
-        def row_to_index(row: str) -> int:
-            index = 0
-            for char in row.upper():
-                index = index * 26 + (ord(char) - ord("A") + 1)
-            return index - 1
-
-        def index_to_row(index: int) -> str:
-            index += 1
-            row = ""
-            while index > 0:
-                index -= 1
-                row = chr(index % 26 + ord("A")) + row
-                index //= 26
-            return row
-
-        a1_x = wellplate_settings.get("a1_x_mm", 0)
-        a1_y = wellplate_settings.get("a1_y_mm", 0)
-        spacing = wellplate_settings.get("well_spacing_mm", 9)
-
-        well_coords = {}
-        pattern = r"([A-Za-z]+)(\d+):?([A-Za-z]*)(\d*)"
-
-        for desc in wells.split(","):
-            match = re.match(pattern, desc.strip())
-            if not match:
-                continue
-
-            start_row, start_col, end_row, end_col = match.groups()
-            start_row_idx = row_to_index(start_row)
-            start_col_idx = int(start_col) - 1
-
-            if end_row and end_col:
-                # Range like A1:B3
-                end_row_idx = row_to_index(end_row)
-                end_col_idx = int(end_col) - 1
-
-                for row_idx in range(start_row_idx, end_row_idx + 1):
-                    for col_idx in range(start_col_idx, end_col_idx + 1):
-                        well_id = index_to_row(row_idx) + str(col_idx + 1)
-                        x_mm = a1_x + col_idx * spacing
-                        y_mm = a1_y + row_idx * spacing
-                        well_coords[well_id] = (x_mm, y_mm)
-            else:
-                # Single well like A1
-                well_id = start_row.upper() + start_col
-                x_mm = a1_x + start_col_idx * spacing
-                y_mm = a1_y + start_row_idx * spacing
-                well_coords[well_id] = (x_mm, y_mm)
-
-        return well_coords
+        return parse_wells(wells, wellplate_format)
 
     @schema_method
     def _cmd_get_acquisition_status(self) -> Dict[str, Any]:
-        """Get the status of the current acquisition including progress information."""
+        """Get the status of the current acquisition. While one runs: the time point (of how many), the FOVs
+        done in it (of how many), and the images acquired so far."""
         if not self.multipoint_controller:
             raise RuntimeError("MultiPointController not available")
 
-        in_progress = self.multipoint_controller.acquisition_in_progress()
+        # Progress first: it is only there while a run is in progress, so a run that starts between the two
+        # questions cannot be reported as idle together with its progress.
+        progress = self.multipoint_controller.acquisition_progress()
+        in_progress = progress is not None or self.multipoint_controller.acquisition_in_progress()
 
         result = {
             "in_progress": in_progress,
             "status": "running" if in_progress else "idle",
         }
 
-        # Add worker progress if available
-        if self.multipoint_controller.multiPointWorker:
-            worker = self.multipoint_controller.multiPointWorker
-            # The worker may have progress attributes we can check
-            if hasattr(worker, "current_fov_index"):
-                result["current_fov"] = worker.current_fov_index
-            if hasattr(worker, "total_fovs"):
-                result["total_fovs"] = worker.total_fovs
+        # current_timepoint, total_timepoints, fovs_done, total_fovs, images_acquired
+        if progress is not None:
+            result.update(progress)
 
         # Add experiment info if available
         if self.multipoint_controller.experiment_ID:
@@ -942,12 +952,12 @@ class MicroscopeControlServer:
         return None
 
     def _update_gui_from_yaml(self, yaml_data, yaml_path: str) -> None:
-        """Update GUI widgets from YAML settings in a thread-safe manner.
+        """Refresh the acquisition tab's controls from the YAML and wait for it.
 
-        Uses QTimer.singleShot + threading.Event pattern. This pattern is acceptable here
-        because _load_acquisition_yaml only updates widget state and doesn't need to complete
-        before run_acquisition() is called (unlike _set_gui_acquisition_state which must
-        complete to avoid race conditions with napari layer initialization).
+        Blocking on purpose: the tab's _apply_yaml_settings rebuilds the shared ScanCoordinates from its
+        controls, so it must finish before apply_acquisition_settings() rebuilds them from the file - a
+        queued call would race it (QTimer.singleShot from a non-Qt thread never fires at all). The slot's
+        dialogs are unreachable here: the file parsed and validate_hardware() passed before this call.
         """
         if not QT_AVAILABLE:
             return
@@ -956,24 +966,18 @@ class MicroscopeControlServer:
         if not widget:
             self._log.warning(f"Cannot update GUI: No widget found for type '{yaml_data.widget_type}'")
             return
-        if not hasattr(widget, "_load_acquisition_yaml"):
-            self._log.warning(f"Widget {type(widget).__name__} lacks _load_acquisition_yaml method")
+        if not hasattr(widget, "load_acquisition_yaml_slot"):
+            self._log.warning(f"Widget {type(widget).__name__} lacks load_acquisition_yaml_slot")
             return
 
-        gui_update_complete = threading.Event()
-
-        def update_gui():
-            try:
-                widget._load_acquisition_yaml(yaml_path)
-            except Exception as e:
-                self._log.error(f"Failed to update GUI from YAML: {e}")
-            finally:
-                gui_update_complete.set()
-
-        QTimer.singleShot(0, update_gui)
-
-        if not gui_update_complete.wait(timeout=5.0):
-            self._log.warning("GUI update from YAML timed out after 5 seconds")
+        # PyQt's invokeMethod raises if it cannot make the call, and otherwise returns what the slot returned
+        # (None for these slots), so the return value says nothing about success.
+        try:
+            QMetaObject.invokeMethod(
+                widget, "load_acquisition_yaml_slot", Qt.BlockingQueuedConnection, Q_ARG(str, yaml_path)
+            )
+        except Exception as e:
+            self._log.error(f"Could not run the acquisition YAML load on {type(widget).__name__}: {e}")
 
     def _set_gui_acquisition_state(self, yaml_data, is_running: bool) -> None:
         """Update GUI widget state to reflect acquisition running/stopped.
@@ -1001,8 +1005,9 @@ class MicroscopeControlServer:
 
         # Use BlockingQueuedConnection to call method on main thread and wait for completion
         # This ensures GUI is fully updated before run_acquisition() is called
+        # As in _update_gui_from_yaml: a failed call raises, and the return value is the slot's (None).
         try:
-            success = QMetaObject.invokeMethod(
+            QMetaObject.invokeMethod(
                 widget,
                 "set_acquisition_running_state",
                 Qt.BlockingQueuedConnection,
@@ -1010,13 +1015,8 @@ class MicroscopeControlServer:
                 Q_ARG(int, yaml_data.nz),
                 Q_ARG(float, yaml_data.delta_z_um),
             )
-            if not success:
-                self._log.error(
-                    f"QMetaObject.invokeMethod failed to invoke set_acquisition_running_state "
-                    f"on {type(widget).__name__}"
-                )
         except Exception as e:
-            self._log.error(f"Failed to update GUI acquisition state: {e}")
+            self._log.error(f"Failed to update GUI acquisition state on {type(widget).__name__}: {e}")
 
     def _validate_channels(self, channel_names: List[str], current_objective: str) -> List[str]:
         """Validate that requested channels exist for the current objective.
@@ -1033,99 +1033,6 @@ class MicroscopeControlServer:
 
         return available_channel_names
 
-    def _get_z_from_center(self, center: list, default_z: float) -> float:
-        """Extract Z coordinate from center array, using default if not present."""
-        return center[2] if len(center) > 2 else default_z
-
-    def _configure_regions_from_yaml(self, yaml_data, raw_yaml: dict, wells: Optional[str]) -> None:
-        """Configure scan regions from YAML data or wells override.
-
-        Clears existing regions and adds new ones based on wells override,
-        wellplate regions from YAML, or flexible positions from YAML.
-        """
-        import control._def
-
-        self.scan_coordinates.clear_regions()
-        current_z = self.microscope.stage.get_pos().z_mm
-        scan_size_mm = yaml_data.scan_size_mm or 2.0
-        scan_shape = yaml_data.scan_shape or "Square"
-
-        if wells:
-            wellplate_format = raw_yaml.get("sample", {}).get("wellplate_format", "96 well plate")
-            wellplate_settings = control._def.get_wellplate_settings(wellplate_format)
-            well_coords = self._parse_wells(wells, wellplate_settings)
-
-            if not well_coords:
-                raise ValueError(f"Could not parse wells: {wells}")
-
-            for well_id, (well_x, well_y) in well_coords.items():
-                self.scan_coordinates.add_region(
-                    well_id=well_id,
-                    center_x=well_x,
-                    center_y=well_y,
-                    scan_size_mm=scan_size_mm,
-                    overlap_percent=yaml_data.overlap_percent,
-                    shape=scan_shape,
-                )
-                if well_id in self.scan_coordinates.region_centers:
-                    self.scan_coordinates.region_centers[well_id][2] = current_z
-
-        elif yaml_data.wellplate_regions:
-            for region in yaml_data.wellplate_regions:
-                name = region.get("name", "region")
-                center = region.get("center_mm", [0, 0, 0])
-                region_z = self._get_z_from_center(center, current_z)
-
-                self.scan_coordinates.add_region(
-                    well_id=name,
-                    center_x=center[0],
-                    center_y=center[1],
-                    scan_size_mm=scan_size_mm,
-                    overlap_percent=yaml_data.overlap_percent,
-                    shape=region.get("shape", scan_shape),
-                )
-                if name in self.scan_coordinates.region_centers:
-                    self.scan_coordinates.region_centers[name][2] = region_z
-
-        elif yaml_data.flexible_positions:
-            for pos in yaml_data.flexible_positions:
-                name = pos.get("name", "position")
-                center = pos.get("center_mm", [0, 0, 0])
-                self.scan_coordinates.add_flexible_region(
-                    region_id=name,
-                    center_x=center[0],
-                    center_y=center[1],
-                    center_z=self._get_z_from_center(center, current_z),
-                    Nx=yaml_data.nx,
-                    Ny=yaml_data.ny,
-                    overlap_percent=yaml_data.overlap_percent,
-                )
-        else:
-            raise ValueError("No wells or regions specified in YAML and no wells override provided")
-
-        self.scan_coordinates.sort_coordinates()
-
-    def _configure_controller_from_yaml(self, yaml_data) -> None:
-        """Configure the MultiPointController with settings from YAML data."""
-        # Set acquisition parameters on the controller
-        self.multipoint_controller.set_NX(1)  # Already handled by flexible regions
-        self.multipoint_controller.set_NY(1)
-        self.multipoint_controller.set_NZ(yaml_data.nz)
-        self.multipoint_controller.set_deltaZ(yaml_data.delta_z_um)
-        self.multipoint_controller.set_Nt(yaml_data.nt)
-        self.multipoint_controller.set_deltat(yaml_data.delta_t_s)
-
-        # Set autofocus flags
-        self.multipoint_controller.do_autofocus = yaml_data.contrast_af
-        self.multipoint_controller.do_reflection_af = yaml_data.laser_af
-
-        # Set piezo usage
-        if hasattr(self.multipoint_controller, "use_piezo"):
-            self.multipoint_controller.use_piezo = yaml_data.use_piezo
-
-        # Set the selected channels
-        self.multipoint_controller.set_selected_configurations(yaml_data.channel_names)
-
     @schema_method
     def _cmd_run_acquisition_from_yaml(
         self,
@@ -1140,22 +1047,16 @@ class MicroscopeControlServer:
 
         This command loads all acquisition parameters from a YAML file that was saved
         during a previous acquisition (including z-stack, timelapse, channels, autofocus,
-        and region coordinates), updates the GUI to reflect these settings, and starts
-        the acquisition.
+        and region coordinates - wellplate or flexible), updates the GUI to reflect these
+        settings, and starts the acquisition. Regions and every controller setting come from the
+        file through control.core.acquisition_settings (shared with the fluidics protocol runner).
         """
         import os
-
-        import yaml
 
         import control._def
         from control.acquisition_yaml_loader import parse_acquisition_yaml, validate_hardware
 
         self._log.info(f"Starting acquisition from YAML: {yaml_path}")
-
-        # Resolve FieldInfo objects to actual values
-        wells = resolve_field_value(wells, None)
-        experiment_id = resolve_field_value(experiment_id, None)
-        base_path = resolve_field_value(base_path, None)
 
         # Validate file exists
         if not os.path.exists(yaml_path):
@@ -1175,6 +1076,7 @@ class MicroscopeControlServer:
         # Check if acquisition already running
         if self.multipoint_controller.acquisition_in_progress():
             raise RuntimeError("Acquisition already in progress")
+        self._refuse_while_stage_held()
 
         # Parse YAML file
         try:
@@ -1182,19 +1084,7 @@ class MicroscopeControlServer:
         except Exception as e:
             raise ValueError(f"Failed to parse YAML file: {e}") from e
 
-        # FlexibleMultiPoint is not supported via TCP/MCP - only wellplate mode
-        if yaml_data.widget_type != "wellplate":
-            raise ValueError(
-                f"TCP command only supports wellplate mode acquisitions. "
-                f"Got widget_type='{yaml_data.widget_type}'. "
-                f"FlexibleMultiPoint acquisitions must be run from the GUI."
-            )
-
-        # Load raw YAML for fields that need direct access (wellplate_format)
-        with open(yaml_path, "r", encoding="utf-8") as f:
-            raw_yaml = yaml.safe_load(f)
-
-        # Validate hardware configuration (objective, binning)
+        # Validate hardware configuration (objective, binning, piezo)
         current_binning = None
         try:
             camera = getattr(self.microscope, "camera", None)
@@ -1208,7 +1098,13 @@ class MicroscopeControlServer:
             current_binning = (1, 1)  # Default for validation (will skip binning check)
 
         current_objective = self.microscope.objective_store.current_objective
-        validation = validate_hardware(yaml_data, current_objective, current_binning)
+        piezo = self.multipoint_controller.piezo
+        validation = validate_hardware(
+            yaml_data,
+            current_objective,
+            current_binning,
+            piezo_travel_um=piezo.range_um if piezo is not None else None,
+        )
 
         if not validation.is_valid:
             raise RuntimeError(f"Hardware configuration mismatch:\n{validation.message}")
@@ -1233,11 +1129,10 @@ class MicroscopeControlServer:
 
         # Configure the MultiPointController
         try:
-            # Configure regions from YAML or wells override
-            self._configure_regions_from_yaml(yaml_data, raw_yaml, wells)
-
-            # Configure controller settings from YAML
-            self._configure_controller_from_yaml(yaml_data)
+            # Regions + every controller field, shared with the fluidics protocol runner
+            apply_acquisition_settings(
+                self.multipoint_controller, self.scan_coordinates, self.microscope, yaml_data, wells=wells
+            )
 
             # Set the base path and start new experiment
             self.multipoint_controller.set_base_path(base_path)
@@ -1252,7 +1147,9 @@ class MicroscopeControlServer:
             self._set_gui_acquisition_state(yaml_data, is_running=True)
 
             # Run the acquisition (non-blocking - runs in worker thread)
-            self.multipoint_controller.run_acquisition()
+            if not self.multipoint_controller.run_acquisition():
+                self._set_gui_acquisition_state(yaml_data, is_running=False)
+                raise self._acquisition_not_started()
 
             self._log.info(
                 f"Acquisition started: {total_fovs} FOVs, {len(yaml_data.channel_names)} channels, "
@@ -1385,8 +1282,7 @@ class MicroscopeControlServer:
         """Set multiple view settings at once for RAM debugging (mosaic view: immediate; others: next acquisition)."""
         changes = []
 
-        # Note: Use isinstance(x, bool) instead of "x is not None" because Field(None, ...)
-        # returns a FieldInfo object (not None) when called directly without JSON parsing.
+        # isinstance, not "is not None": a value that is not a boolean leaves the setting as it is
         if isinstance(save_downsampled_overview, bool):
             control._def.SAVE_DOWNSAMPLED_OVERVIEW = save_downsampled_overview
             changes.append(f"save_downsampled_overview={'enabled' if save_downsampled_overview else 'disabled'}")
@@ -1558,22 +1454,28 @@ class MicroscopeControlServer:
         """Check if python_exec is currently enabled."""
         return {"enabled": self._python_exec_enabled}
 
-    def set_python_exec_enabled(self, enabled: bool):
+    def set_python_exec_enabled(self, enabled: bool, source: str = "GUI"):
         """
         Enable or disable python_exec command.
 
-        This method should be called from the GUI (e.g., checkbox toggle).
+        This method should be called from the GUI (e.g., checkbox toggle), or at start-up
+        when --enable-python-exec or keep_mcp_python_exec_enabled asks for it.
         python_exec is disabled by default for security - users must
         explicitly enable it.
 
         Args:
             enabled: True to enable python_exec, False to disable.
+            source: What turned it on or off, for the log.
         """
         self._python_exec_enabled = enabled
         if enabled:
-            self._log.warning("python_exec has been ENABLED via GUI")
+            self._log.warning(f"python_exec has been ENABLED via {source}")
         else:
-            self._log.info("python_exec has been disabled via GUI")
+            self._log.info(f"python_exec has been disabled via {source}")
+
+    def is_python_exec_enabled(self) -> bool:
+        """True while python_exec is enabled."""
+        return self._python_exec_enabled
 
 
 def send_command(

@@ -94,6 +94,7 @@ curl -X POST http://127.0.0.1:8060/v1/methods \
 
 # Run it, overriding wells and output path per run
 curl -X POST http://127.0.0.1:8060/v1/acquisitions \
+  -H "Content-Type: application/json" \
   -d '{"method": "spheroid_4ch_20x",
        "overrides": {"wells": "A1:D6", "output_path": "/data/exp42"}}'
 ```
@@ -117,6 +118,7 @@ Point at any `acquisition.yaml` a previous GUI session saved:
 
 ```bash
 curl -X POST http://127.0.0.1:8060/v1/acquisitions \
+  -H "Content-Type: application/json" \
   -d '{"yaml_path": "/path/to/acquisition.yaml", "overrides": {"wells": "A1:B2"}}'
 ```
 
@@ -171,7 +173,7 @@ curl -X POST http://127.0.0.1:8060/v1/jobs/5903a3e01d4f/abort   # graceful; fini
 `preflight` runs all checks (channels, format, wells, disk space) with **no hardware motion**:
 
 ```bash
-curl -X POST http://127.0.0.1:8060/v1/acquisitions/preflight -d '<same body as the run>'
+curl -X POST http://127.0.0.1:8060/v1/acquisitions/preflight -H "Content-Type: application/json" -d '<same body as the run>'
 # -> {"ok": true, "checks": [{"name": "channels", "ok": true}, ...]}
 ```
 
@@ -202,4 +204,4 @@ Every error is a structured fault you can branch on — never a bare string:
 
 Common ones: `CONFIG` (unknown channel/objective/format), `INVALID_PARAM` (out of range),
 `IO` (output path not writable / disk full), `HARDWARE_TRANSIENT` (retryable). Full catalogue
-in [core-service-api.md](core-service-api.md#faults).
+in [core-service-api.md](core-service-api.md#fault-model).

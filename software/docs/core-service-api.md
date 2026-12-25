@@ -13,7 +13,7 @@ is the API used by [`scripts/run_acquisition.py`](../scripts/run_acquisition.py)
 - **Base URL:** `http://127.0.0.1:8060` by default (see [Configuration](#configuration) to change host/port)
 - **Interactive docs:** `GET /docs` (Swagger UI) and `GET /openapi.json` are always available, unauthenticated-or-not per the auth setting
 - **Transport:** HTTP/1.1 + JSON only — there is no TLS termination built in; put a reverse proxy in front if you need it on a non-loopback network
-- **Versioning:** all routes are prefixed `/v1/...`, except `GET /healthz` (unversioned, always open)
+- **Versioning:** all routes are prefixed `/v1/...`, `GET /v1/healthz` (always open) included
 - **Two ways to serve it:** inside the GUI process (`main_hcs.py --start-server`, or the Settings toggle) or
   GUI-free via `python3 main_headless.py [--simulation]` — same API, same configuration. Headless mode stops on
   SIGINT/SIGTERM, aborting any in-flight acquisition before closing the hardware; there is no live view.
@@ -37,7 +37,7 @@ This implementation intentionally deviates from the abstract Core Service spec i
 
 ## Endpoint reference
 
-Every non-2xx response body is `{"error": <Fault>}` — see [Fault model](#fault-model).
+Every non-2xx response body is `{"error": <Fault>}` — see [Fault model](#fault-model). An address that does not exist (404) and a method an address does not take (405, `PROTOCOL_UNKNOWN_RESOURCE`) are answered in the same form.
 
 ### Meta
 
@@ -50,7 +50,7 @@ Every non-2xx response body is `{"error": <Fault>}` — see [Fault model](#fault
 
 | Method | Path | Body | Description |
 |--------|------|------|-------------|
-| POST | `/v1/system/initialize` | `{"home": bool}` (optional) | Initialize the instrument, optionally homing all axes |
+| POST | `/v1/system/initialize` | `{"home": bool, "objective_lowered": bool}` (optional) | Initialize the instrument, optionally homing all axes |
 | POST | `/v1/system/reset` | | Reset from an error/recovering state |
 | GET | `/v1/system/status` | | Instrument state, active job id, latest fault, last-acquisition summary |
 | GET | `/v1/system/heartbeat` | | `{"alive", "monotonic_ns", "state"}` — cheap, in-process, no MCU round-trip |
@@ -68,7 +68,7 @@ Every non-2xx response body is `{"error": <Fault>}` — see [Fault model](#fault
 |--------|------|------|-------------|
 | GET | `/v1/motion/position` | | Current XYZ stage position (mm) |
 | POST | `/v1/motion/move` | `MoveRequest{mode: absolute\|relative, x, y, z, block_until_complete}` | Move the stage |
-| POST | `/v1/motion/home` | | Home all axes |
+| POST | `/v1/motion/home` | `{"objective_lowered": bool}` (optional) | Home all axes |
 
 ### Imaging
 
@@ -203,7 +203,24 @@ it with `since=<last sequence you've seen>` to get only new faults.
 | `PROCESSING` | Acquisition imaging finished; post-processing/writers draining |
 | `ERROR` | An unrecoverable fault occurred; call `POST /v1/system/reset` after resolving it |
 | `RECOVERING` | Recovering from an error |
-| `SHUTTING_DOWN` | Instrument shutting down |
+| `SHUTTING_DOWN` | The program is ending (headless: Ctrl+C or SIGTERM). A run in progress was stopped first; every command that changes something is refused with `PROTOCOL_WRONG_STATE` (1002), `Refused: the service is shutting down` |
+
+### One thing drives the stage at a time
+
+The stage has one owner at a time, shared with the GUI and the legacy TCP control server: an acquisition, a
+homing, a move from another client, the loading position, an objective swap. While something else holds the
+stage, `POST /v1/motion/move`, `POST /v1/motion/home`, `POST /v1/system/initialize` with `"home": true`,
+`POST /v1/autofocus/run`, `POST /v1/autofocus/correct`, `POST /v1/imaging/objective` (on a system with an
+objective changer) and `POST /v1/acquisitions` answer 409 with a `PROTOCOL_WRONG_STATE` (1002) fault whose
+message says what holds it (`Refused: an acquisition is running`, `Home XYZ refused: ...`); nothing has moved.
+While the stage is homing, `POST /v1/imaging/objective` is refused in the same way on every system.
+The instrument `state` is not changed by such a refusal: it stays `INITIALIZED`. A move that fails part-way
+(a timeout) keeps the stage until the controller reports it stopped; moves are refused until then.
+
+On a piezo-only system (no Z stepper) the software cannot move the objective clear, so a home of X and Y needs
+the caller's word that it was lowered by hand: `"objective_lowered": true` in the body of `POST /v1/motion/home`,
+or of `initialize` together with `"home": true`. Without it both answer with a `CONFIG_CAPABILITY_MISSING` fault
+there, and nothing moves. Other systems ignore the field.
 
 ## Jobs lifecycle
 
@@ -232,13 +249,34 @@ Job `state` is one of `ACCEPTED`, `RUNNING`, `COMPLETED`. Once `COMPLETED`, `out
 `FAILURE`, `ABORTED`, `PARTIAL`. Only one acquisition may run at a time; starting a second while one is
 active fails with a `PROTOCOL_WRONG_STATE` (1002) fault.
 
+A start that passes the checks above and is then turned down by the acquisition controller (its own validation,
+or the stage taken by something else in that instant) is still answered 202: the job goes straight to
+`COMPLETED` with `outcome` `FAILURE` and an `ACQUISITION_START_FAILED` (6001) fault, whose message is
+`Refused: <what holds the stage>` when the start was refused. The instrument is `INITIALIZED` again.
+
+`result.image_count_written` is the number of images saved: `0` for a run that was told to save nothing
+(`skip_saving` in its YAML), however many it took (`progress.images_acquired`). `progress.af_failures` counts the
+laser autofocus failures of every time point of the run.
+
+Once a job reads `COMPLETED`, the next acquisition may be started at once. The run that just ended may still be
+closing its own log for a moment: the new start waits for that (up to 30 s) and then goes ahead.
+
 ### Starting an acquisition
 
 `AcquisitionRequest` requires exactly one of:
 
-- `yaml_path` — absolute path to a GUI-saved `acquisition.yaml` (wellplate mode only)
+- `yaml_path` — absolute path to a GUI-saved `acquisition.yaml` (wellplate mode only). Every acquisition setting
+  comes from the file, as when the legacy TCP control server runs it: a region's saved FOV positions (`fovs`,
+  or the `coordinates.csv` next to a file that has none) are imaged at their saved X and Y, and a region without
+  them is laid out again from its centre, scan size and overlap. Z never comes from the file: see `z_reference`.
 - `method` — name of a method registered under [Method registry](#method-registry)
-- `grid` — inline grid-scan spec: `{"wells": "A1:B3", "channels": [...], "nx", "ny", "overlap_percent", "wellplate_format"}`
+- `grid` — inline grid-scan spec: `{"wells": "A1:B3", "channels": [...], "nx", "ny", "overlap_percent", "wellplate_format"}`.
+  A single plane with no autofocus, of wells picked by name. Its images are always saved: nothing the request
+  does not name is kept from the run before (a "skip saving" from a YAML run or from the GUI's box, for one).
+  `overlap_percent` is -1000 to 99 (a negative value leaves a gap between the fields of view). A grid names its
+  own wells and plate: `overrides.wells` and `overrides.sample_format` are refused with it (422).
+
+A range of wells (`"A1:H12"`) may name at most 1536 wells, the largest plate.
 
 Optional fields: `experiment_id`, `operator`, `scheduler_job_id` (audit trail, written to
 `<output_dir>/api_request.json`), `autofocus: {"reflection": bool?, "contrast": bool?}` (override the
@@ -258,7 +296,7 @@ z-stack from). It is one of:
 
 `z_reference` applies to `method`, `yaml_path`, and `grid` runs identically. It replaces any Z
 that would otherwise come from the stage; for wells-by-name methods (which store no Z) it is the
-only Z source. `z_stacking_config` ("FROM BOTTOM"/"FROM CENTER"/"FROM TOP") in the method still
+only Z source. A Z saved in the file (a Z-range, a Z per FOV position) does not move the stage. `z_stacking_config` ("FROM BOTTOM"/"FROM CENTER"/"FROM TOP") in the method still
 governs how the stack is placed relative to that baseline.
 
 ## Method registry
@@ -270,8 +308,8 @@ named `<name>.yaml`.
 
 **Selecting wells by name.** A wellplate method may name its wells with `wellplate_scan.wells` — a range
 `"A1:B3"` or comma list `"A1,A2,B1"` (a YAML list of names is also accepted and normalized to the comma
-form). X/Y are derived from the plate definition (same machinery as the `overrides.wells` path), so no
-coordinates are stored and no Z is stored. A method specifies **either** `wells` **or** `regions` (explicit
+form). X/Y are derived from the plate definition and the plate's calibration, as the GUI's well selection
+(same machinery as the `overrides.wells` path), so no coordinates are stored and no Z is stored. A method specifies **either** `wells` **or** `regions` (explicit
 `center_mm` per region, needed for irregular/manual layouts) — providing both is rejected when the method is
 parsed. `GET /v1/methods` includes the method's `wells` in its summary.
 
@@ -280,7 +318,9 @@ curl -X POST http://127.0.0.1:8060/v1/methods \
   -H "Content-Type: application/json" \
   -d '{"name": "daily_scan", "config": {"acquisition": {"widget_type": "wellplate"}, ...}}'
 
-curl -X POST http://127.0.0.1:8060/v1/acquisitions -d '{"method": "daily_scan"}'
+curl -X POST http://127.0.0.1:8060/v1/acquisitions \
+  -H "Content-Type: application/json" \
+  -d '{"method": "daily_scan"}'
 ```
 
 `GET /v1/methods` returns a summary per method including `estimated_duration_s`, which is **always `null`
@@ -312,6 +352,12 @@ curl -N -H "Last-Event-Id: 0" http://127.0.0.1:8060/v1/events
 ```
 
 - The stream always opens with a `session_started` event (`session_id`, `current_state`, `last_event_id`).
+  For a client without a `Last-Event-Id` it carries the newest id as its own `id`: the client's starting point.
+  For a client that resumes, `session_started` and `resume_gap` carry no `id`, so the client's position stays
+  where it was until the events it missed arrive (a connection lost in between loses none of them).
+- A subscriber receives events in the order of their ids.
+- When the service stops (Squid is closed, the headless program ends) the stream sends what was published
+  until then, the `SHUTTING_DOWN` state change of the headless program included, and ends.
 - Sending `Last-Event-Id: <n>` replays events with id greater than `n` from the in-process buffer before
   tailing live; if the requested id has already fallen out of the buffer, a `resume_gap` event is emitted
   first so the client knows it missed events and should re-sync via `GET /v1/system/status` /
@@ -336,6 +382,22 @@ before making authenticated calls.
 The MCP bridge reads `SQUID_API_URL` (base URL) and `SQUID_API_TOKEN` (bearer token, optional) from the
 environment — see [MCP Integration](mcp_integration.md#environment-variables).
 
+### Programs only, not web pages
+
+The service's clients are programs: the MCP bridge, a scheduler, a script. A web page open in a browser on the
+microscope's computer can reach `127.0.0.1` as well, so two more checks apply to every request, the open paths
+included. Either refusal is `403` with a `PROTOCOL_FORBIDDEN` (1005) fault, and nothing is done.
+
+- **A request that names another site is refused.** A browser sends the site a request comes from in the
+  `Origin` header. Only the service's own origin (its `/docs` page) is served. Programs send no `Origin`.
+- **Without a token, the service answers only to a name of this computer.** The `Host` header must be
+  `127.0.0.1`, `localhost` or another loopback address, with any port (a tunnel or a forwarded port works). A page
+  whose own host name is pointed at this computer is refused by this. With a token required, the service may be
+  addressed by any name.
+
+A browser application on another origin cannot use the API directly: it needs a program on its own server that
+calls the service.
+
 ## Deferred endpoints (501)
 
 The following routes exist (for OpenAPI-schema completeness and forward compatibility) but currently return
@@ -355,11 +417,15 @@ remains GUI-only.
 
 ## Known limitations
 
-- **GUI/API acquisition race**: the API's 409 "already in progress" guard reads the controller state, but
-  acquisitions started from the **GUI** bypass the service's command lock. If a GUI-initiated and an
-  API-initiated start land in the same instant, they can race on the shared `MultiPointController`. Do not
-  operate the GUI while a scheduler is driving the instrument through the API. A follow-up will route GUI
-  starts through the service so a single lock serializes both paths.
+- **GUI and API starts in the same instant**: only one of the two runs (the stage has one owner, see
+  [One thing drives the stage at a time](#one-thing-drives-the-stage-at-a-time)), but an API start replaces the
+  shared regions and acquisition settings before it asks for the stage. If a GUI start takes the stage in that
+  instant, the API job ends as `FAILURE` (`Refused: an acquisition is running`) and the GUI's run may use regions
+  or settings of the API request. Do not start runs from the GUI while a scheduler is driving the instrument
+  through the API.
+- **Imaging commands while the GUI starts a run**: `acquire`, `live`, channel, exposure, intensity and
+  illumination commands are refused by the instrument `state`, which becomes `ACQUIRING` when a GUI-started
+  run's worker begins, not at the click on Start.
 
 ## Configuration
 
@@ -377,12 +443,17 @@ methods_dir = machine_configs/acquisition_methods
 
 | Key | Default | Notes |
 |-----|---------|-------|
-| `enabled` | `true` | Set `false` to disable the REST API entirely (the legacy TCP server is unaffected) |
+| `enabled` | `true` | Set `false` to disable the REST API entirely (the legacy TCP server is unaffected). `main_headless.py` then ends at once: it has nothing to serve |
 | `host` | `127.0.0.1` | Bind address. Non-loopback requires `auth_enabled=true` + `auth_token` (see [Authentication](#authentication)) |
 | `port` | `8060` | Bind port. Deliberately NOT 5060 (the original spec value): browsers block port 5060 (SIP) via their unsafe-port lists (`ERR_UNSAFE_PORT` in Chrome/Edge), which would make `/docs` unreachable |
 | `auth_enabled` | `false` | See [Authentication](#authentication) |
 | `auth_token` | `""` | Bearer token; required (non-empty) when `auth_enabled=true` |
 | `methods_dir` | `machine_configs/acquisition_methods` | Directory for the [method registry](#method-registry), relative to the `software/` working directory |
+
+A value that cannot be read (a `port` that is no number) means none of the section is in use and the service
+does not start: Squid's log says which value. It never starts on the part it could read, which could be a
+service without the token the file asks for. When the port is taken the service does not start either: the GUI
+logs it and runs on without the REST API, `main_headless.py` ends with an error.
 
 The server starts alongside the legacy TCP control server (port 5050) when the control server is enabled —
 via `python3 main_hcs.py --start-server`, or **Settings → Enable MCP Control Server** in the GUI. Both are

@@ -35,10 +35,14 @@ def service(sim_scope, tmp_path):
     )
 
 
+# How a client on this computer addresses the server (TestClient's own default is a made-up name, "testserver").
+LOCAL_URL = "http://127.0.0.1:8060"
+
+
 @pytest.fixture()
 def client(service):
     app = create_app(service, ServiceConfig())
-    return TestClient(app)
+    return TestClient(app, base_url=LOCAL_URL)
 
 
 def _first_channel(sim_scope):
@@ -114,7 +118,7 @@ def test_reserved_endpoints_501(client):
 
 def test_auth_enforced_when_enabled(service):
     app = create_app(service, ServiceConfig(auth_enabled=True, auth_token="s3cret"))
-    client = TestClient(app)
+    client = TestClient(app, base_url=LOCAL_URL)
     assert client.get("/v1/system/status").status_code == 401
     assert client.get("/v1/system/status").json()["error"]["category"] == "PROTOCOL"
     assert client.get("/v1/healthz").status_code == 200  # open path
@@ -155,7 +159,7 @@ def test_sse_replays_with_last_event_id(service):
             await gen.aclose()
         return received
 
-    received = asyncio.run(collect())
+    received = asyncio.run(asyncio.wait_for(collect(), timeout=30))
     assert received == ["session_started", "progress", "progress"]
     assert service.events._subscribers == []  # finally unsubscribed on close
 
@@ -180,7 +184,7 @@ def test_sse_live_tail_stops_on_disconnect(service):
             await gen.__anext__()
         return received
 
-    received = asyncio.run(collect())
+    received = asyncio.run(asyncio.wait_for(collect(), timeout=30))
     assert received[0]["event"] == "session_started"
     assert received[1]["event"] == "progress"
     assert json.loads(received[1]["data"])["n"] == 99
@@ -208,7 +212,7 @@ def test_sse_emits_resume_gap_on_evicted_history(service):
             await gen.aclose()
         return received
 
-    received = asyncio.run(collect())
+    received = asyncio.run(asyncio.wait_for(collect(), timeout=30))
     assert [e["event"] for e in received] == [
         "session_started",
         "resume_gap",
@@ -219,6 +223,80 @@ def test_sse_emits_resume_gap_on_evicted_history(service):
     replayed_ids = [int(e["id"]) for e in received[2:]]
     assert replayed_ids == [8, 9, 10]  # only the surviving buffered events, in id order
     assert service.events._subscribers == []  # finally unsubscribed
+
+
+def test_sse_first_message_does_not_move_a_resuming_client_past_what_it_has_received(service):
+    # A client keeps the id of the last message it received and sends it when it connects again. It had event 1;
+    # events 2 and 3 are waiting. If the first message carried the newest id (3) and the connection broke right
+    # after it, the client would come back saying "I have 3": events 2 and 3 would never be sent.
+    for n in (1, 2, 3):
+        service.events.publish("progress", {"n": n})
+
+    async def collect():
+        gen = sse_event_stream(service, "1", _never_disconnected)
+        try:
+            return [await asyncio.wait_for(gen.__anext__(), timeout=5) for _ in range(3)]
+        finally:
+            await gen.aclose()
+
+    first, second, third = asyncio.run(asyncio.wait_for(collect(), timeout=30))
+    assert first["event"] == "session_started" and "id" not in first
+    assert json.loads(first["data"])["last_event_id"] == 3  # still told, as data
+    assert [second["id"], third["id"]] == ["2", "3"]
+
+
+def test_sse_gap_message_does_not_move_a_resuming_client_either(service):
+    service.events = EventBus(buffer_size=2)
+    for n in range(1, 6):
+        service.events.publish("progress", {"n": n})
+
+    async def collect():
+        gen = sse_event_stream(service, "1", _never_disconnected)
+        try:
+            return [await asyncio.wait_for(gen.__anext__(), timeout=5) for _ in range(2)]
+        finally:
+            await gen.aclose()
+
+    _, gap = asyncio.run(asyncio.wait_for(collect(), timeout=30))
+    assert gap["event"] == "resume_gap" and "id" not in gap
+
+
+def test_sse_first_message_gives_a_new_client_its_starting_point(service):
+    # A client that connects for the first time has no id yet. The first message gives it one, so that after a
+    # broken connection it is sent what it missed.
+    service.events.publish("progress", {"n": 1})
+
+    async def collect():
+        gen = sse_event_stream(service, None, _never_disconnected)
+        try:
+            return await asyncio.wait_for(gen.__anext__(), timeout=5)
+        finally:
+            await gen.aclose()
+
+    assert asyncio.run(asyncio.wait_for(collect(), timeout=30))["id"] == "1"
+
+
+def test_sse_stream_sends_what_was_published_before_the_server_s_stop_and_then_ends(service):
+    # Seen with the headless program: a client's stream ended at the stop without the last state change
+    # (SHUTTING_DOWN), which was published just before.
+    import threading
+
+    server_stopping = threading.Event()
+
+    async def collect():
+        received = []
+        async for message in sse_event_stream(service, None, _never_disconnected, server_stopping.is_set):
+            received.append(message["event"])
+            if message["event"] == "session_started":
+                for n in range(5):
+                    service.events.publish("progress", {"n": n})
+                service.events.publish("state_changed", {"new": "SHUTTING_DOWN"})
+                server_stopping.set()
+        return received
+
+    received = asyncio.run(asyncio.wait_for(collect(), timeout=30))
+
+    assert received == ["session_started"] + ["progress"] * 5 + ["state_changed"]
 
 
 def test_sse_dedupes_replayed_events_from_live_queue(service):
@@ -243,7 +321,7 @@ def test_sse_dedupes_replayed_events_from_live_queue(service):
             await gen.aclose()
         return received
 
-    received = asyncio.run(collect())
+    received = asyncio.run(asyncio.wait_for(collect(), timeout=30))
     assert [e["event"] for e in received] == [
         "session_started",
         "progress",
@@ -251,9 +329,8 @@ def test_sse_dedupes_replayed_events_from_live_queue(service):
         "progress",
         "progress",
     ]
-    ids = [int(e["id"]) for e in received]
-    assert ids[1:] == [1, 2, 3, 4]
-    assert len(ids) == len(set(ids))  # no id delivered twice (replay vs. live queue)
+    ids = [int(e["id"]) for e in received[1:]]
+    assert ids == [1, 2, 3, 4]  # no id delivered twice (replay vs. live queue)
     assert service.events._subscribers == []  # finally unsubscribed
 
 
@@ -569,7 +646,7 @@ def test_internal_error_handler_is_canonical_and_sanitized(service, monkeypatch)
     # TestClient re-raises server exceptions by default; disable that so we can
     # observe the 500 response the ServerErrorMiddleware produces from our handler.
     app = create_app(service, ServiceConfig())
-    client = TestClient(app, raise_server_exceptions=False)
+    client = TestClient(app, base_url=LOCAL_URL, raise_server_exceptions=False)
 
     def boom():
         raise ValueError("SECRET internal detail that must not leak")
@@ -588,3 +665,107 @@ def test_unknown_route_is_canonical_404(client):
     r = client.get("/v1/no/such/route")
     assert r.status_code == 404
     assert r.json()["error"]["code"] == 1001  # PROTOCOL_UNKNOWN_RESOURCE
+
+
+# ---- a web page is not a client ---------------------------------------------
+# The server listens on this computer only and asks for no token there. A page open in a browser on the same
+# computer can send it requests too: a browser says which site a request comes from (Origin), and a page reaches the
+# server under a name of its own when that name is pointed at this computer (Host).
+
+
+def test_a_request_that_comes_from_another_site_is_refused_and_does_nothing(client, service, monkeypatch):
+    calls = []
+    monkeypatch.setattr(service, "live", lambda start: calls.append(start) or {"live": start})
+
+    r = client.post("/v1/imaging/live/start", headers={"Origin": "https://some-other-site.example"})
+
+    assert r.status_code == 403
+    error = r.json()["error"]
+    assert (error["category"], error["code"]) == ("PROTOCOL", 1005)  # PROTOCOL_FORBIDDEN
+    assert error["message"] == "Refused: the request comes from another site (https://some-other-site.example)"
+    assert calls == []
+
+
+def test_a_request_without_a_site_or_from_the_server_s_own_pages_is_served(client, service, monkeypatch):
+    """Programs (the MCP bridge, a scheduler, curl) name no site. The server's own pages (/docs) name the server."""
+    calls = []
+    monkeypatch.setattr(service, "live", lambda start: calls.append(start) or {"live": start})
+
+    assert client.post("/v1/imaging/live/start").status_code == 200
+    assert client.post("/v1/imaging/live/stop", headers={"Origin": LOCAL_URL}).status_code == 200
+    assert calls == [True, False]
+
+
+@pytest.mark.parametrize("origin", ["null", "http://127.0.0.1:9999", "http://localhost:8060", "https://127.0.0.1:8060"])
+def test_only_the_server_s_own_origin_counts_as_its_own_pages(client, origin):
+    """Another port, another name of this computer or another scheme is another site to a browser, and here."""
+    r = client.get("/v1/system/status", headers={"Origin": origin})
+    assert r.status_code == 403
+    assert r.json()["error"]["code"] == 1005
+
+
+@pytest.mark.parametrize(
+    "host", ["any-name-pointing-here.example:8060", "any-name-pointing-here.example", "10.0.0.7:8060"]
+)
+def test_a_server_addressed_by_a_name_that_is_not_this_computer_s_refuses(client, service, monkeypatch, host):
+    calls = []
+    monkeypatch.setattr(service, "move", lambda req: calls.append(req) or {"position": {}})
+
+    r = client.post("/v1/motion/move", json={"mode": "relative", "x": 0.1}, headers={"Host": host})
+
+    assert r.status_code == 403
+    error = r.json()["error"]
+    assert error["code"] == 1005
+    assert (
+        error["message"] == f"Refused: the server was addressed as {host.rsplit(':', 1)[0]}, which is not this computer"
+    )
+    assert calls == []
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1:8060", "localhost:8060", "localhost", "[::1]:8060", "127.0.0.1:12345"])
+def test_a_server_addressed_by_a_name_of_this_computer_serves(client, host):
+    """Any port: a tunnel or a forwarded port reaches the server under another one."""
+    assert client.get("/v1/healthz", headers={"Host": host}).status_code == 200
+
+
+def test_the_open_paths_are_not_open_to_another_site(client):
+    for path in ("/v1/healthz", "/v1/system/auth_status", "/openapi.json"):
+        assert client.get(path, headers={"Origin": "https://some-other-site.example"}).status_code == 403
+
+
+def test_with_a_token_required_the_server_may_be_addressed_by_any_name(service):
+    """A server that listens beyond this computer is addressed by names it cannot know, and requires the token: a
+    page under a name of its own does not have it."""
+    app = create_app(service, ServiceConfig(host="0.0.0.0", auth_enabled=True, auth_token="s3cret"))
+    client = TestClient(app, base_url="http://microscope-3.lab.example:8060")
+    token = {"Authorization": "Bearer s3cret"}
+
+    assert client.get("/v1/system/status", headers=token).status_code == 200
+    assert client.get("/v1/system/status").status_code == 401
+    # Another site is refused there too, token or not
+    assert (
+        client.get("/v1/system/status", headers={**token, "Origin": "https://some-other-site.example"}).status_code
+        == 403
+    )
+
+
+def test_home_and_initialize_take_the_confirmation_that_the_objective_is_lowered(client, monkeypatch):
+    import control._def
+
+    monkeypatch.setattr(control._def, "IS_PIEZO_ONLY", True)
+    monkeypatch.setattr(control._def, "HOMING_ENABLED_X", True)
+    monkeypatch.setattr(control._def, "HOMING_ENABLED_Y", True)
+
+    refused = client.post("/v1/motion/home")
+    assert refused.status_code == 422 and "objective_lowered" in refused.json()["error"]["message"]
+    assert client.post("/v1/motion/home", json={"objective_lowered": True}).json()["homed"] is True
+    initialized = client.post("/v1/system/initialize", json={"home": True, "objective_lowered": True})
+    assert initialized.status_code == 200 and initialized.json()["home_performed"] is True
+
+
+def test_a_request_with_a_method_the_address_does_not_take_gets_the_usual_error_form(client):
+    r = client.delete("/v1/system/status")
+    assert r.status_code == 405
+    assert r.json()["error"]["category"] == "PROTOCOL"
+    assert r.json()["error"]["detail"] == {"path": "/v1/system/status", "method": "DELETE"}
+    assert "GET" in r.headers["allow"]
