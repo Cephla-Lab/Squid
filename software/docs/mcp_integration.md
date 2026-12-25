@@ -141,6 +141,8 @@ stage until the stage reports it stopped.
 
 ### Channel & Illumination
 
+With live imaging off, selecting another channel turns off a light that `turn_on_illumination` left on, and no light is turned on for the new channel: send `turn_on_illumination` again. That is `set_channel`, and also `set_exposure` or `set_illumination_intensity` for a channel other than the selected one, because they select it. A new value for the selected channel leaves its light on.
+
 | Command | Parameters | Description |
 |---------|------------|-------------|
 | `get_channels` | - | List available channels for current objective (`channels`, the names), and in `settings` the exposure (ms) and illumination intensity (%) that each one is imaged with |

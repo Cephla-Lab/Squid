@@ -804,9 +804,16 @@ class LiveController(QObject):
         # of the channel that is selected then, and the controller lights the new channel's source as well when its
         # intensity is set while the light counts as on. It is not turned on for the new channel: nothing here can
         # tell a light that is to stay on from one that is on for a picture, whose owner turns it off. The selected
-        # channel selected again (a new exposure or intensity for it) keeps its light.
-        another_channel = self.currentConfiguration is not None and configuration.name != self.currentConfiguration.name
-        light_of_the_old_channel = not self.is_live and self.illumination_on and another_channel
+        # channel selected again (a new exposure or intensity for it) keeps its light. That is the same name on the
+        # same light source: a channel that was given another source since is another light, and so is whatever
+        # was turned on before any channel was selected.
+        selected = self.currentConfiguration
+        selected_again = (
+            selected is not None
+            and configuration.name == selected.name
+            and configuration.primary_illumination_channel == selected.primary_illumination_channel
+        )
+        light_of_the_old_channel = not self.is_live and self.illumination_on and not selected_again
 
         # temporarily stop live while changing mode
         if self.is_live is True:
