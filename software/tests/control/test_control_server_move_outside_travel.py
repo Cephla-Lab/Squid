@@ -6,6 +6,8 @@ and either way the command answered with success. Squid's own planning keeps ins
 control server was not held to them.
 """
 
+import math
+
 import pytest
 
 import control._def
@@ -238,18 +240,56 @@ def test_the_position_that_squid_reports_can_be_sent_back_from_outside_the_limit
     assert scope.stage_motion.holder is None
 
 
-def test_a_target_beside_where_the_stage_stands_outside_the_limits_is_refused(scope, monkeypatch):
-    """Only the reported position itself is no move. Half a micrometer from it, outside the limits, is a move there."""
+@pytest.mark.parametrize(
+    "beside",
+    [lambda mm: mm + 0.0005, lambda mm: math.nextafter(mm, math.inf)],
+    ids=["half a micrometer from it", "the next number after it"],
+)
+def test_a_target_beside_where_the_stage_stands_outside_the_limits_is_refused(scope, monkeypatch, beside):
+    """Only the reported position itself is no move. Any other number, outside the limits, is a move there."""
     _the_stage_never_reports_stopped(scope, monkeypatch)
     stands = _position(scope)
     assert stands["y_mm"] < LIMITS.Y_NEGATIVE
 
-    answer = _server(scope)._execute("move_to", {"y_mm": stands["y_mm"] + 0.0005})
+    answer = _server(scope)._execute("move_to", {"y_mm": beside(stands["y_mm"])})
 
     assert not answer["success"]
     assert "outside the stage's travel limits" in answer["error"]
     assert _position(scope) == stands
     assert scope.stage_motion.holder is None
+
+
+def test_a_relative_step_too_small_to_change_the_position_is_refused_outside_the_limits(scope, monkeypatch):
+    """Only move_to leaves an axis alone at its reported position. A relative step is a move, however small: sent
+    on, it reaches the controller as a move of no steps, which the controller answers by taking a stage that stands
+    outside its own limit to that limit."""
+    _the_stage_never_reports_stopped(scope, monkeypatch)
+    scope.stage.move_y_to(LIMITS.Y_NEGATIVE - 1)
+    stands = _position(scope)
+    step = 1e-17
+    assert stands["y_mm"] < LIMITS.Y_NEGATIVE and stands["y_mm"] + step == stands["y_mm"]
+    steps = []
+    monkeypatch.setattr(scope, "move_y", lambda *args, **kwargs: steps.append(args))
+
+    answer = _server(scope)._execute("move_relative", {"dy_mm": step})
+
+    assert not answer["success"], answer
+    assert "outside the stage's travel limits" in answer["error"]
+    assert steps == []
+    assert scope.stage_motion.holder is None
+
+
+def test_a_move_to_where_the_stage_stands_inside_the_limits_is_sent(scope, monkeypatch):
+    """Leaving an axis alone is for one that stands outside the limits. Inside them nothing changed: the stage is
+    sent the move, also to where it stands."""
+    inside = _inside(scope)
+    stands = _position(scope)
+    sent = _what_is_sent(scope, monkeypatch)
+
+    assert _server(scope)._execute("move_to", stands)["success"]
+
+    assert sent == {axis: (mm, True) for axis, mm in stands.items()}
+    assert set(stands) == set(inside)
 
 
 def test_a_target_two_micrometers_outside_a_limit_is_still_refused(scope):
