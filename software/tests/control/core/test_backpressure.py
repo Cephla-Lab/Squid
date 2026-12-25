@@ -713,6 +713,7 @@ class TestMultiPointControllerCloseMethod:
         controller.multiPointWorker = None
         controller.thread = None
         controller._memory_monitor = None
+        controller._prewarmed_lock = threading.Lock()
         controller._prewarmed_job_runner = None
         controller._prewarmed_bp_values = None
         controller._log = MagicMock()
