@@ -1,13 +1,16 @@
 """Well-name parsing and GUI-consistent well-center coordinates.
 
-The coordinate formula matches ScanCoordinates.get_selected_wells
-(control/core/scan_coordinates.py): a1 + index*spacing + WELLPLATE_OFFSET.
+A well's stage position comes from the one well -> stage transform
+(control/core/plate_transform.py), the same one ScanCoordinates and the control
+server use: per-axis pitch, the holder's rotation, and WELLPLATE_OFFSET unless
+the format's A1 was measured on this machine.
 """
 
 import re
 from typing import List, Tuple
 
-import control._def  # module import: offsets are runtime-modifiable
+import control._def  # module import: plate formats are runtime-modifiable
+from control.core.plate_transform import plate_transform_for
 
 _WELL_RE = re.compile(r"^([A-Za-z]+)(\d+)$")
 
@@ -57,20 +60,15 @@ def parse_well_names(wells: str) -> List[str]:
     return names
 
 
-def well_center_mm(well_name: str, wellplate_settings: dict) -> Tuple[float, float]:
+def well_center_mm(well_name: str, wellplate_format: str) -> Tuple[float, float]:
+    """Stage position (x_mm, y_mm) of the centre of a well of the named plate format.
+
+    Raises ValueError for a name that is not a well, a well outside the plate, or an unknown format.
+    """
     row_idx, col_idx = _parse_one(well_name)
-    rows = int(wellplate_settings.get("rows", 8))
-    cols = int(wellplate_settings.get("cols", 12))
+    settings = control._def.get_wellplate_settings(wellplate_format)
+    rows = int(settings["rows"])
+    cols = int(settings["cols"])
     if not (0 <= row_idx < rows and 0 <= col_idx < cols):
         raise ValueError(f"Well {well_name!r} outside {rows}x{cols} plate")
-    x = (
-        wellplate_settings["a1_x_mm"]
-        + col_idx * wellplate_settings["well_spacing_mm"]
-        + getattr(control._def, "WELLPLATE_OFFSET_X_mm", 0.0)
-    )
-    y = (
-        wellplate_settings["a1_y_mm"]
-        + row_idx * wellplate_settings["well_spacing_mm"]
-        + getattr(control._def, "WELLPLATE_OFFSET_Y_mm", 0.0)
-    )
-    return x, y
+    return plate_transform_for(wellplate_format).well_center_mm(row_idx, col_idx)

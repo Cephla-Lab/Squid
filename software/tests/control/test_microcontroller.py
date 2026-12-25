@@ -1,4 +1,5 @@
 import logging
+import threading
 import time
 
 import pytest
@@ -267,5 +268,312 @@ def test_abort_current_command_recoverable_logs_at_warning(caplog):
             fatal_records = [r for r in caplog.records if "test fatal" in r.message]
             assert fatal_records, "expected a log record for the default abort"
             assert all(r.levelno == logging.ERROR for r in fatal_records)
+    finally:
+        micro.close()
+
+
+def test_mcu_state_names_a_command_the_firmware_reports_as_still_in_progress():
+    """A firmware that never finishes a move keeps answering IN_PROGRESS for the current command id,
+    which matches none of the read loop's recovery branches; the timeout text must say so."""
+    micro = get_test_micro()
+    try:
+        micro.move_z_to_usteps(100)
+        micro.wait_till_operation_is_completed()
+        # The simulator always completes commands, so stage the stuck-firmware state by hand.
+        micro._cmd_id_mcu = micro._cmd_id
+        micro._cmd_execution_status = control._def.CMD_EXECUTION_STATUS.IN_PROGRESS
+        micro._last_successful_read_time = time.time()
+
+        state = micro._mcu_state()
+
+        assert f"Sent cmd {micro._cmd_id} (MOVETO_Z)" in state
+        assert f"mcu reports cmd {micro._cmd_id} status=IN_PROGRESS" in state
+        assert "Home the stage to clear it" in state
+        assert "gone quiet" not in state
+    finally:
+        micro.close()
+
+
+def test_mcu_state_reports_a_quiet_link_instead_of_a_stuck_command():
+    micro = get_test_micro()
+    try:
+        micro.move_z_to_usteps(100)
+        micro.wait_till_operation_is_completed()
+        micro._cmd_id_mcu = micro._cmd_id
+        micro._cmd_execution_status = control._def.CMD_EXECUTION_STATUS.IN_PROGRESS
+        micro._last_successful_read_time = time.time() - 5.0
+
+        state = micro._mcu_state()
+
+        assert "5.0 [s] since a valid packet" in state
+        assert "gone quiet - check the serial connection" in state
+        assert "Home the stage" not in state
+    finally:
+        micro.close()
+
+
+def test_wait_timeout_error_includes_mcu_state():
+    micro = get_test_micro()
+    try:
+        micro.move_z_to_usteps(100)
+        micro.wait_till_operation_is_completed()
+        micro.is_busy = lambda: True  # pin the wait in the busy state so it has to time out
+
+        with pytest.raises(TimeoutError, match=r"timed out after 0.05 \[s\].*Sent cmd \d+ \(MOVETO_Z\)"):
+            micro.wait_till_operation_is_completed(0.05)
+    finally:
+        micro.close()
+
+
+def _pause_whole_process(duration_s):
+    """Stop every thread of this process for duration_s, as a long garbage collection does: the calling thread
+    keeps the interpreter to itself for that long."""
+    import sys
+
+    switch_interval = sys.getswitchinterval()
+    sys.setswitchinterval(60)  # no other thread is given the interpreter until this one gives it up
+    try:
+        end = time.monotonic() + duration_s
+        while time.monotonic() < end:
+            pass
+    finally:
+        sys.setswitchinterval(switch_interval)
+
+
+def _connected_micro() -> Microcontroller:
+    """A simulated controller that is connected and not set up any further. The tests of the wait need no more, and
+    the set-up that get_test_micro() runs takes 1.5 s."""
+    return Microcontroller(
+        serial_device=control.microcontroller.get_microcontroller_serial_device(simulated=True),
+        reset_and_initialize=False,
+    )
+
+
+def test_wait_survives_a_pause_of_the_whole_process():
+    """On 2026-12-18 an 8-day acquisition was aborted by "Current mcu operation timed out after 3 [s] ... The mcu
+    has gone quiet", although the stage had finished its move. A garbage collection had stopped every thread of
+    the process for 4.2 s: the wait's time ran out meanwhile, and the wait woke before the reader thread had read
+    the packet that said the move was done. A wait whose time has run out now gives the reader time to catch up
+    before it decides."""
+    micro = _connected_micro()
+    try:
+        serial = micro._serial
+        serial.hold_in_progress = True  # the move is still under way when the pause starts
+        micro.move_x_to_usteps(1000)
+        timeout_s = 0.2
+
+        def pause_then_report_the_move_done():
+            time.sleep(0.05)  # the wait below has started
+            _pause_whole_process(timeout_s + 0.1)  # outlasts the wait
+            time.sleep(0.03)  # the controller's next status packet arrives just after the pause
+            serial.hold_in_progress = False
+            serial.send_status_packet()
+
+        pauser = threading.Thread(target=pause_then_report_the_move_done, daemon=True)
+        pauser.start()
+
+        micro.wait_till_operation_is_completed(timeout_s)
+
+        assert not micro.is_busy()
+        pauser.join()
+    finally:
+        micro.close()
+
+
+def _hold_up_reader(micro):
+    """Stop micro's reader thread from reading the serial port until the returned event is set, so that what the
+    simulated controller sends stays unread, as it does while this process is paused or badly behind."""
+    serial = micro._serial
+    reader_may_read = threading.Event()
+    real_read = serial.read
+
+    def held_up_read(*args, **kwargs):
+        reader_may_read.wait()
+        return real_read(*args, **kwargs)
+
+    serial.read = held_up_read
+    return reader_may_read
+
+
+def test_a_command_done_within_the_catch_up_time_is_not_a_timeout(caplog):
+    """The limit runs out on time while the reader thread is held up. It reads the packet that says the move is done
+    only afterwards, within the catch-up time: the wait returns, and a warning names the command."""
+    micro = _connected_micro()
+    reader_may_read = _hold_up_reader(micro)
+    try:
+        micro.move_x_to_usteps(1000)  # the simulator answers "done" at once, in a packet the reader cannot get to
+        threading.Timer(0.2, reader_may_read.set).start()  # after the 0.1 s limit, well inside the catch-up time
+
+        with caplog.at_level(logging.WARNING):
+            micro.wait_till_operation_is_completed(0.1)
+
+        assert not micro.is_busy()
+        warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+        assert any("limit ran out" in w and "MOVETO_X" in w for w in warnings), warnings
+    finally:
+        reader_may_read.set()
+        micro.close()
+
+
+def test_a_controller_that_does_not_answer_times_out_after_the_catch_up_time(monkeypatch):
+    """Nothing arrives at all (a pulled cable; the simulator sends nothing unprompted either). The wait cannot tell
+    that from this process being behind, so the reader gets its catch-up time, once, and then the same TimeoutError
+    is raised as before."""
+    monkeypatch.setattr(Microcontroller, "READER_CATCH_UP_S", 0.1)
+    micro = _connected_micro()
+    try:
+        micro._serial.drop_responses = True
+        micro.move_x_to_usteps(1000)
+
+        started = time.monotonic()
+        with pytest.raises(TimeoutError, match=r"timed out after 0.05 \[s\]"):
+            micro.wait_till_operation_is_completed(0.05)
+        waited_s = time.monotonic() - started
+
+        assert 0.15 <= waited_s < 1.0, waited_s  # the limit, then the catch-up time, and no longer
+    finally:
+        micro.close()
+
+
+def _keep_sending_status_packets(serial):
+    """Have the simulated controller send a status packet every 10 ms, as the real one does unprompted, until the
+    returned event is set."""
+    stop_sending = threading.Event()
+
+    def send_status_packets():
+        while not stop_sending.wait(0.01):
+            serial.send_status_packet()
+
+    threading.Thread(target=send_status_packets, daemon=True).start()
+    return stop_sending
+
+
+def test_a_command_the_reader_gives_up_on_in_the_catch_up_time_still_times_out(monkeypatch):
+    """The reader thread gives up on a command the controller never acknowledges: it resends it every
+    LAST_COMMAND_ACK_TIMEOUT and aborts it once MAX_RETRY_COUNT is passed, and a wait going on at that moment raises
+    CommandAborted, which is not a TimeoutError. In the catch-up time the command's limit has already run out, and
+    callers catch the TimeoutError raised for that (an acquisition ends in an orderly way on it). So the wait raises
+    TimeoutError there, as it would have without the extra time, however long that time is."""
+    micro = _connected_micro()
+    monkeypatch.setattr(Microcontroller, "LAST_COMMAND_ACK_TIMEOUT", 0.03)  # the reader gives up after about 0.25 s
+    monkeypatch.setattr(Microcontroller, "READER_CATCH_UP_S", 1.0)  # ... which is after the limit and inside this
+    stop_sending = _keep_sending_status_packets(micro._serial)  # they go on reporting the command before
+    try:
+        micro._serial.write = lambda data, reconnect_tries=0: len(data)  # commands no longer reach the controller
+        micro.move_x_to_usteps(1000)
+
+        with pytest.raises(TimeoutError, match=r"timed out after 0.1 \[s\]"):
+            micro.wait_till_operation_is_completed(0.1)
+        assert micro.last_command_aborted_error is not None  # the reader did give up meanwhile
+    finally:
+        stop_sending.set()
+        micro.close()
+
+
+def test_a_move_the_controller_never_finishes_still_times_out():
+    """Catching up on unread packets must not turn a stuck move into a finished one: here the controller keeps
+    sending packets, and every one of them says the move is still in progress."""
+    micro = _connected_micro()
+    stop_sending = _keep_sending_status_packets(micro._serial)
+    try:
+        micro._serial.hold_in_progress = True
+        micro.move_x_to_usteps(1000)
+
+        with pytest.raises(TimeoutError, match="reports this command as in progress"):
+            micro.wait_till_operation_is_completed(0.1)
+        assert micro.is_busy()
+    finally:
+        stop_sending.set()
+        micro.close()
+
+
+def test_set_completion_window_encoding():
+    """SET_COMPLETION_WINDOW (49, firmware >= 1.6): axis in byte 2, the window in 0.1 um big-endian in bytes 3-4.
+    For a wheel one "mm" is one revolution, so 5 degrees is 139 x 1e-4 rev."""
+    micro = get_test_micro()
+    micro.set_completion_window(control._def.AXIS.W, 5.0 / 360.0)
+    assert micro.last_command[1] == control._def.CMD_SET.SET_COMPLETION_WINDOW == 49
+    assert micro.last_command[2] == control._def.AXIS.W
+    assert (micro.last_command[3] << 8) + micro.last_command[4] == 139
+    micro.set_completion_window(control._def.AXIS.W2, 0.0)
+    assert micro.last_command[2] == control._def.AXIS.W2
+    assert (micro.last_command[3] << 8) + micro.last_command[4] == 0
+    for bad in (-0.001, 6.6):
+        with pytest.raises(ValueError):
+            micro.set_completion_window(control._def.AXIS.W, bad)
+
+
+def test_set_encoder_reporting_and_ramp_profile_encoding():
+    """SET_ENCODER_REPORTING (44) and SET_RAMP_PROFILE (47), firmware >= 1.6: axis in byte 2, mode in byte 3."""
+    micro = get_test_micro()
+    try:
+        micro.set_encoder_reporting(control._def.AXIS.W)
+        assert micro.last_command[1] == control._def.CMD_SET.SET_ENCODER_REPORTING == 44
+        assert micro.last_command[2] == control._def.AXIS.W
+        assert micro.last_command[3] == control._def.ENCODER_REPORTING.ENC_IN_THETA == 1
+        micro.set_encoder_reporting(control._def.AXIS.W, control._def.ENCODER_REPORTING.OFF)
+        assert micro.last_command[3] == 0
+
+        micro.set_ramp_profile(control._def.AXIS.W, control._def.RAMP_PROFILE.TRAPEZOID)
+        assert micro.last_command[1] == control._def.CMD_SET.SET_RAMP_PROFILE == 47
+        assert micro.last_command[2] == control._def.AXIS.W
+        assert micro.last_command[3] == 1
+        micro.set_ramp_profile(control._def.AXIS.W2, control._def.RAMP_PROFILE.SSHAPE)
+        assert (micro.last_command[2], micro.last_command[3]) == (control._def.AXIS.W2, 2)
+        with pytest.raises(ValueError):
+            micro.set_ramp_profile(control._def.AXIS.W, 3)
+        with pytest.raises(ValueError):
+            micro.set_encoder_reporting(control._def.AXIS.W, 3)  # validated like its sibling
+    finally:
+        micro.close()
+
+
+def _status_packet(theta, byte19, dev):
+    from crc import CrcCalculator, Crc8
+
+    msg = bytearray(control.microcontroller.SimSerial.response_bytes_for(0, 0, 0, 0, 0, theta, False, False))
+    msg[19] = byte19
+    msg[20:22] = int(dev).to_bytes(2, "big", signed=True)
+    msg[-1] = CrcCalculator(Crc8.CCITT, table_based=True).calculate_checksum(bytes(msg[:-1]))
+    return bytes(msg)
+
+
+def _wait_for(predicate, timeout_s=2.0):
+    t0 = time.time()
+    while time.time() - t0 < timeout_s:
+        if predicate():
+            return True
+        time.sleep(0.01)
+    return False
+
+
+def test_status_packet_with_encoder_reporting_is_decoded():
+    """Firmware >= 1.6 with reporting on: theta field = ENC_POS, byte 19 = flags (bit 0 reporting, bits 4-6 the
+    axis), bytes 20-21 = int16 ENC_POS - XACTUAL. A packet without the reporting bit clears the flags and
+    keeps the last reading."""
+    micro = get_test_micro()
+    try:
+        serial = micro._serial
+        flags = (1 << control._def.ENC_FLAG.REPORTING) | (control._def.AXIS.W << control._def.ENC_FLAG.AXIS_SHIFT)
+        with serial._update_lock:
+            serial.response_buffer.extend(_status_packet(-12345, flags, -7))
+            serial._in_waiting = len(serial.response_buffer)
+        assert _wait_for(lambda: micro.get_encoder_state()["reporting"])
+        assert micro.get_pos()[3] == 0  # the theta field carries the encoder: theta itself is unchanged
+        state = micro.get_encoder_state()
+        assert state == {
+            "reporting": True,
+            "pid_enabled": False,
+            "axis": control._def.AXIS.W,
+            "encoder_pos": -12345,
+            "deviation": -7,
+        }
+
+        with serial._update_lock:
+            serial.response_buffer.extend(_status_packet(0, 0, 0))
+            serial._in_waiting = len(serial.response_buffer)
+        assert _wait_for(lambda: not micro.get_encoder_state()["reporting"])
+        state = micro.get_encoder_state()
+        assert (state["encoder_pos"], state["deviation"]) == (-12345, -7)
     finally:
         micro.close()

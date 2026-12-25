@@ -457,16 +457,14 @@ def _wells_config(sim_scope, wells="A1", **overrides):
 
 def test_method_with_wells_e2e(service, sim_scope, tmp_path):
     """A method specifying wells by name (no regions) runs end-to-end, and the derived
-    region X/Y match the plate-definition coordinates from well_center_mm."""
-    import control._def
-    from squid_service.wells import well_center_mm
+    region X/Y are the well's centre from the one well -> stage transform (plate_transform_for)."""
+    from control.core.plate_transform import plate_transform_for
 
     service.create_method("wells_method", _wells_config(sim_scope, wells="A1"))
     req = AcquisitionRequest(method="wells_method", overrides={"output_path": str(tmp_path / "wells_out")})
     handle = service.start_acquisition(req)
     try:
-        settings = control._def.get_wellplate_settings("96 well plate")
-        exp_x, exp_y = well_center_mm("A1", settings)
+        exp_x, exp_y = plate_transform_for("96 well plate").well_center_mm(0, 0)
         centers = service._scan_coordinates.region_centers
         assert "A1" in centers
         assert centers["A1"][0] == pytest.approx(exp_x, abs=1e-6)
@@ -474,6 +472,24 @@ def test_method_with_wells_e2e(service, sim_scope, tmp_path):
     finally:
         assert service.jobs.wait(handle["job_id"], timeout_s=120.0)
     assert service.get_job(handle["job_id"])["outcome"] == "SUCCESS"
+
+
+def test_wells_by_name_are_regions_named_as_this_api_reads_them(service, sim_scope, tmp_path):
+    """overrides.wells with a zero-padded name and a range: the regions are A1, A2, B1, B2, at the plate's well
+    centres, whatever the form the wells were written in."""
+    from control.core.plate_transform import plate_transform_for
+
+    req = AcquisitionRequest(
+        yaml_path=_write_yaml(tmp_path, sim_scope),
+        overrides={"wells": "A01:B2", "output_path": str(tmp_path / "wells_named_out")},
+    )
+    handle = service.start_acquisition(req)
+    try:
+        centers = service._scan_coordinates.region_centers
+        assert sorted(centers) == ["A1", "A2", "B1", "B2"]
+        assert centers["B2"][:2] == pytest.approx(plate_transform_for("96 well plate").well_center_mm(1, 1))
+    finally:
+        assert service.jobs.wait(handle["job_id"], timeout_s=120.0)
 
 
 def test_z_reference_z_mm_sets_z_range_and_region_z(service, sim_scope, tmp_path):
@@ -493,6 +509,34 @@ def test_z_reference_z_mm_sets_z_range_and_region_z(service, sim_scope, tmp_path
         assert service._scan_coordinates.region_centers["A1"][2] == pytest.approx(z_mm, abs=1e-6)
     finally:
         assert service.jobs.wait(handle["job_id"], timeout_s=120.0)
+
+
+def test_a_saved_fov_list_is_imaged_at_its_x_and_y_and_at_the_request_s_z(service, sim_scope, tmp_path):
+    """A region's saved FOV list wins over its centre (the rule of control.core.acquisition_settings, which the
+    control server follows too), but Z is the request's: the Z a FOV was saved at does not move the stage."""
+    import csv
+
+    config = _config(sim_scope)
+    config["wellplate_scan"]["regions"][0]["fovs"] = [[14.0, 11.0, 1.2], [14.6, 11.7, 1.3]]
+    path = tmp_path / "acquisition.yaml"
+    path.write_text(yaml.safe_dump(config))
+    z_mm = 3.0
+    req = AcquisitionRequest(
+        yaml_path=str(path), z_reference={"z_mm": z_mm}, overrides={"output_path": str(tmp_path / "fovs_out")}
+    )
+
+    handle = service.start_acquisition(req)
+    try:
+        assert handle["expected_fov_count"] == 2
+        assert service._scan_coordinates.region_fov_coordinates["A1"] == [(14.0, 11.0), (14.6, 11.7)]
+        assert service._mpc.z_range == pytest.approx([z_mm, z_mm], abs=1e-6)
+    finally:
+        assert service.jobs.wait(handle["job_id"], timeout_s=120.0)
+    assert service.get_job(handle["job_id"])["outcome"] == "SUCCESS"
+
+    with open(f"{handle['output_dir']}/0/coordinates.csv", newline="") as f:  # where the stage was at each image
+        imaged = [(float(r["x (mm)"]), float(r["y (mm)"]), float(r["z (um)"]) / 1000) for r in csv.DictReader(f)]
+    assert imaged == [pytest.approx((14.0, 11.0, z_mm), abs=1e-3), pytest.approx((14.6, 11.7, z_mm), abs=1e-3)]
 
 
 def test_z_reference_z_mm_out_of_limits_faults_no_job(service, sim_scope, tmp_path):
@@ -578,3 +622,85 @@ def test_z_stacking_from_center_baseline(service, sim_scope, tmp_path):
         assert service._mpc.z_range[1] == pytest.approx(z_mm + 0.002 * (3 - 1), abs=1e-6)
     finally:
         assert service.jobs.wait(handle["job_id"], timeout_s=120.0)
+
+
+# ---- a start that is refused (one owner of the stage at a time) ----------
+
+
+def test_start_is_refused_while_something_else_holds_the_stage(service, sim_scope, tmp_path):
+    """The early answer: before a job exists and before the regions and the experiment are replaced."""
+    service._scan_coordinates.clear_regions()
+    req = AcquisitionRequest(
+        yaml_path=_write_yaml(tmp_path, sim_scope), overrides={"output_path": str(tmp_path / "refused_out")}
+    )
+    hold = sim_scope.stage_motion.take("the stage is homing")
+    try:
+        with pytest.raises(FaultError) as exc:
+            service.start_acquisition(req)
+    finally:
+        hold.release()
+
+    fault = exc.value.fault
+    assert (fault.category, fault.code) == (FaultCategory.PROTOCOL, 1002)  # PROTOCOL_WRONG_STATE
+    assert fault.message == "Refused: the stage is homing"
+    assert service.jobs.active is None
+    assert service.state == InstrumentState.INITIALIZED
+    assert service._scan_coordinates.region_centers == {}
+    assert not (tmp_path / "refused_out").exists()
+
+
+def test_a_start_the_controller_refuses_ends_the_job_as_failed_with_the_reason(service, sim_scope, tmp_path):
+    """The controller's own refusal (its start blocker here: the GUI's is the Z lift or a home in progress) comes
+    after the job was accepted: the job ends as FAILURE with the reason, and the instrument is ready again."""
+    req = AcquisitionRequest(
+        yaml_path=_write_yaml(tmp_path, sim_scope), overrides={"output_path": str(tmp_path / "blocked_out")}
+    )
+    service._mpc.start_blocker = lambda: "the Z lift is moving"
+    try:
+        handle = service.start_acquisition(req)
+    finally:
+        service._mpc.start_blocker = None
+
+    job = service.get_job(handle["job_id"])
+    assert (job["state"], job["outcome"]) == ("COMPLETED", "FAILURE")
+    assert job["fault"]["code"] == 6001  # ACQUISITION_START_FAILED
+    assert job["fault"]["message"] == "Refused: the Z lift is moving"
+    assert service.jobs.active is None
+    assert service.state == InstrumentState.INITIALIZED
+    assert sim_scope.stage_motion.holder is None
+
+    # Ready again: the same request runs.
+    handle = service.start_acquisition(req)
+    assert service.jobs.wait(handle["job_id"], timeout_s=120.0)
+    assert service.get_job(handle["job_id"])["outcome"] == "SUCCESS"
+
+
+def test_a_start_refused_because_another_acquisition_took_the_stage_is_closed_by_the_service(
+    service, sim_scope, tmp_path, monkeypatch
+):
+    """Another start (the GUI's) takes the stage between the early answer and run_acquisition(). The controller then
+    reports no end for the refused start (the other run reports its own), so the service closes the job itself."""
+    from control.core.multi_point_controller import ACQUISITION_RUNNING
+
+    holds = []
+    start_new_experiment = service._mpc.start_new_experiment
+
+    def start_then_the_gui_takes_the_stage(*args, **kwargs):
+        start_new_experiment(*args, **kwargs)
+        holds.append(sim_scope.stage_motion.take(ACQUISITION_RUNNING))
+
+    monkeypatch.setattr(service._mpc, "start_new_experiment", start_then_the_gui_takes_the_stage)
+    req = AcquisitionRequest(
+        yaml_path=_write_yaml(tmp_path, sim_scope), overrides={"output_path": str(tmp_path / "raced_out")}
+    )
+    try:
+        handle = service.start_acquisition(req)
+    finally:
+        for hold in holds:
+            hold.release()
+
+    job = service.get_job(handle["job_id"])
+    assert (job["state"], job["outcome"]) == ("COMPLETED", "FAILURE")
+    assert job["fault"]["message"] == f"Refused: {ACQUISITION_RUNNING}"
+    assert service.jobs.active is None
+    assert service.state == InstrumentState.INITIALIZED

@@ -109,7 +109,16 @@ The `python_exec` command is disabled by default for security. To enable it:
 
 1. In Squid GUI, go to **Settings → Enable MCP Python Exec**
 2. Read and accept the security warning
-3. The setting resets to disabled when the GUI restarts
+3. The setting resets to disabled when the GUI restarts, unless it is kept on (below)
+
+For unattended runs, where a script relaunches Squid after a crash and must not wait on the warning dialog, python_exec can be on from the start in two ways:
+
+- **Settings → Keep MCP Python Exec Enabled Across Restarts** (off by default). Saved as `keep_mcp_python_exec_enabled = True` in `[GENERAL]` of the machine `.ini`; every start then has python_exec on, with no dialog. Checking it also enables python_exec now (asking first if it is off). Unchecking **Enable MCP Python Exec** turns it off too; unchecking only **Keep...** leaves this session as it is.
+- `python3 main_hcs.py --start-server --enable-python-exec` for that one start (nothing is saved). `--enable-python-exec` needs `--start-server`. A restart from inside Squid keeps it, unless python_exec has been switched off since.
+
+Either way Squid logs a warning at startup and the **Enable MCP Python Exec** checkbox shows it as on. The server listens on `127.0.0.1` (this computer only) unless `control_server_host` in the machine `.ini` says otherwise: with another address, anyone who can reach it can run Python in Squid.
+
+Two other start-up dialogs still wait for an operator, before the server starts: the "lower the nosepiece" stop sign on piezo-only systems (when startup homes X and Y or moves an objective changer), and the simulated disk I/O warning.
 
 ## Available Commands
 
@@ -131,6 +140,12 @@ The `python_exec` command is disabled by default for security. To enable it:
 | `move_to` | `x_mm`, `y_mm`, `z_mm`, `blocking` | Move to absolute position |
 | `move_relative` | `dx_mm`, `dy_mm`, `dz_mm`, `blocking` | Move by relative amount |
 | `home` | - | Home all axes (X, Y, Z) |
+
+One thing drives the stage at a time. These commands, and the acquisition commands below, are refused while an
+acquisition is running, while a move to or from the loading position is running, while the stage is at the loading
+position, or while the stage is homing. The error says what holds the stage, e.g.
+`Refused: the stage is at the loading position (return from it first)`. A move sent with `blocking: false` holds the
+stage until the stage reports it stopped.
 
 ### Imaging
 
@@ -206,7 +221,7 @@ The `python_exec` command is disabled by default for security. To enable it:
 | `python_exec` | `code` | Execute Python with direct access to all microscope objects |
 | `get_python_exec_status` | - | Check if python_exec is enabled |
 
-> **Note:** `python_exec` is disabled by default. Enable it via **Settings → Enable MCP Python Exec** in the GUI.
+> **Note:** `python_exec` is disabled by default. Enable it via **Settings → Enable MCP Python Exec** in the GUI (or see [Enable Python Exec](#enable-python-exec-optional) for keeping it on across restarts).
 
 **Available objects in `python_exec`:**
 - `microscope` - Main Microscope instance

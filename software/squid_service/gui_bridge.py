@@ -25,36 +25,43 @@ class GuiBridge:
         if self._gui is None:
             return None
         if widget_type == "wellplate":
-            return getattr(self._gui, "wellplateMultiPointWidget", None)
+            return self._gui.wellplateMultiPointWidget
         if widget_type == "flexible":
-            return getattr(self._gui, "flexibleMultiPointWidget", None)
+            return self._gui.flexibleMultiPointWidget
         return None
 
     def sync_yaml_to_widgets(self, yaml_data, yaml_path: str) -> None:
-        """Fire-and-forget widget refresh; completion is not required before acquisition."""
+        """Refresh the acquisition tab's controls from the YAML and wait for it, as the control server does.
+
+        MUST complete before the regions are built from the file: loading the file into the tab rebuilds the shared
+        ScanCoordinates from the tab's controls, so a queued call would race the rebuild (and QTimer.singleShot from
+        a thread without a Qt event loop never fires at all). The slot's dialogs are unreachable from here: the
+        caller parsed the file and checked its widget type and the hardware before this call.
+        """
         if not QT_AVAILABLE or self._gui is None:
             return
         widget = self._widget_for_type(yaml_data.widget_type)
-        if widget is None or not hasattr(widget, "_load_acquisition_yaml"):
+        if widget is None:
             return
-
-        def update():
-            try:
-                widget._load_acquisition_yaml(yaml_path)
-            except Exception as e:
-                self._log.error(f"GUI YAML sync failed: {e}")
-
-        QTimer.singleShot(0, update)
+        # PyQt's invokeMethod raises if it cannot make the call, and otherwise returns what the slot returned (None
+        # for these slots), so the return value says nothing about success.
+        try:
+            QMetaObject.invokeMethod(
+                widget, "load_acquisition_yaml_slot", Qt.BlockingQueuedConnection, Q_ARG(str, yaml_path)
+            )
+        except Exception as e:
+            self._log.error(f"GUI YAML sync failed: {e}")
 
     def set_acquisition_state(self, yaml_data, running: bool) -> None:
         """MUST complete before run_acquisition() (napari layer scale race, PR #463)."""
         if not QT_AVAILABLE or self._gui is None:
             return
         widget = self._widget_for_type(yaml_data.widget_type)
-        if widget is None or not hasattr(widget, "set_acquisition_running_state"):
+        if widget is None:
             return
+        # As in sync_yaml_to_widgets: a failed call raises, and the return value is the slot's (None).
         try:
-            ok = QMetaObject.invokeMethod(
+            QMetaObject.invokeMethod(
                 widget,
                 "set_acquisition_running_state",
                 Qt.BlockingQueuedConnection,
@@ -62,8 +69,6 @@ class GuiBridge:
                 Q_ARG(int, yaml_data.nz),
                 Q_ARG(float, yaml_data.delta_z_um),
             )
-            if not ok:
-                self._log.error("invokeMethod(set_acquisition_running_state) failed")
         except Exception as e:
             self._log.error(f"GUI acquisition-state update failed: {e}")
 

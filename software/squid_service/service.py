@@ -14,6 +14,8 @@ from typing import Optional
 import yaml as _yaml
 
 import squid.logging
+from control.startup_homing import ObjectiveNotLoweredError, StageHomingInProgressError, StageHomingRefused
+from squid.stage.reservation import StageMotionRefused
 from squid_service import faults as F
 from squid_service.events import EventBus
 from squid_service.gui_bridge import GuiBridge
@@ -36,6 +38,12 @@ from squid_service.timeutil import utc_now_iso
 from squid_service.wells import parse_well_names, well_center_mm
 
 API_VERSION = "v1"
+
+# What the service holds the stage as while one of its commands moves it (Microscope.stage_motion): the words another
+# owner's refusal reads, as "a stage move from the control server is running" is for the TCP server.
+CORE_SERVICE_STAGE_MOVE = "a stage move from the core service is running"
+# Who keeps the selected channel's light path awake between illumination on and off (LiveController).
+CORE_SERVICE_CHANNEL_HOLDER = "core_service"
 
 
 class SquidCoreService:
@@ -123,6 +131,61 @@ class SquidCoreService:
             yield
         finally:
             self._command_lock.release()
+
+    def _stage_refused(self, refusal: StageMotionRefused, component: str) -> F.Fault:
+        """Something else drives the stage (an acquisition, a move to or from the loading position or the stay
+        there, a home, a control-server move): the command is refused with what holds it, nothing moved."""
+        return F.make_fault(
+            F.FaultCategory.PROTOCOL,
+            F.PROTOCOL_WRONG_STATE,
+            str(refusal),
+            component=component,
+            detail={"current_state": self.state.value, "stage_held_by": refusal.reason},
+        )
+
+    @contextmanager
+    def _holding_stage(self, component: str, blocking: bool = True):
+        """Hold the stage for one command that moves it, as the control server does (_holding_stage there): refused
+        while anything else holds it; given back when the command returns, or once the stage reports it stopped for
+        a move not waited for (blocking False) or one that raised with its command sent (a timeout leaves the
+        controller moving). What can be checked without moving anything is checked before the stage is taken."""
+        try:
+            hold = self._microscope.stage_motion.take(CORE_SERVICE_STAGE_MOVE)
+        except StageMotionRefused as refusal:
+            self._fail(self._stage_refused(refusal, component))
+        try:
+            yield
+        except BaseException:
+            self._microscope.release_stage_motion_when_stopped(hold, after_failed_move=True)
+            raise
+        if blocking:
+            hold.release()
+        else:
+            self._microscope.release_stage_motion_when_stopped(hold)
+
+    def _homing_refused(self, refusal: Exception) -> F.Fault:
+        """A home that was refused, or a command the Microscope refuses while the stage is homing."""
+        return F.make_fault(
+            F.FaultCategory.PROTOCOL,
+            F.PROTOCOL_WRONG_STATE,
+            str(refusal),
+            component="stage",
+            detail={"current_state": self.state.value},
+        )
+
+    def _home_xyz(self) -> None:
+        """Home X, Y and Z. The Microscope takes the stage for it (its homing claim) and refuses, with nothing moved,
+        while anything else drives the stage; on a piezo-only system it refuses every home that does not confirm
+        the objective was lowered, which this API has no parameter for. A refusal is a fault that says why, not a
+        hardware failure."""
+        try:
+            self._microscope.home_xyz()
+        except (StageHomingRefused, StageHomingInProgressError) as refusal:
+            raise F.FaultError(self._homing_refused(refusal))
+        except ObjectiveNotLoweredError as refusal:
+            raise F.FaultError(
+                F.make_fault(F.FaultCategory.CONFIG, F.CONFIG_CAPABILITY_MISSING, str(refusal), component="stage")
+            )
 
     # ---- system ----------------------------------------------------------
 
@@ -265,6 +328,7 @@ class SquidCoreService:
                         detail={"current_state": self.state.value},
                     )
                 )
+            state_before = self.state
             self._state.transition(InstrumentState.INITIALIZING)
 
             verified_components = []
@@ -292,7 +356,11 @@ class SquidCoreService:
             home_performed = False
             if home:
                 try:
-                    self._microscope.home_xyz()
+                    self._home_xyz()
+                except F.FaultError as refused:
+                    # Refused with nothing moved: not a failure of the hardware. The instrument is where it was.
+                    self._state.transition(state_before)
+                    raise F.FaultError(self._record_fault(refused.fault))
                 except Exception as e:
                     self._state.transition(InstrumentState.ERROR)
                     self._fail(
@@ -374,17 +442,21 @@ class SquidCoreService:
                 if target is not None:
                     self._check_limits(axis, target)
             blocking = req.block_until_complete
-            if targets["x"] is not None:
-                self._microscope.move_x_to(targets["x"], blocking=blocking)
-            if targets["y"] is not None:
-                self._microscope.move_y_to(targets["y"], blocking=blocking)
-            if targets["z"] is not None:
-                self._microscope.move_z_to(targets["z"], blocking=blocking)
+            with self._holding_stage("stage", blocking):
+                if targets["x"] is not None:
+                    self._microscope.move_x_to(targets["x"], blocking=blocking)
+                if targets["y"] is not None:
+                    self._microscope.move_y_to(targets["y"], blocking=blocking)
+                if targets["z"] is not None:
+                    self._microscope.move_z_to(targets["z"], blocking=blocking)
             return {"position": self.get_position()}
 
     def home(self) -> dict:
         with self._exclusive("stage"):
-            self._microscope.home_xyz()
+            try:
+                self._home_xyz()
+            except F.FaultError as refused:
+                raise F.FaultError(self._record_fault(refused.fault))
             return {"homed": True, "position": self.get_position()}
 
     # ---- imaging ----------------------------------------------------------
@@ -441,10 +513,14 @@ class SquidCoreService:
 
     def illumination(self, on: bool) -> dict:
         with self._exclusive("imaging"):
+            live_controller = self._microscope.live_controller
             if on:
-                self._microscope.live_controller.turn_on_illumination()
+                # As the control server does: wakes the line and opens a mechanical shutter, kept until off
+                live_controller.hold_current_channel(CORE_SERVICE_CHANNEL_HOLDER)
+                live_controller.turn_on_illumination()
             else:
-                self._microscope.live_controller.turn_off_illumination()
+                live_controller.turn_off_illumination()
+                live_controller.release_current_channel(CORE_SERVICE_CHANNEL_HOLDER)
             return {"illumination": "on" if on else "off"}
 
     def get_objectives(self) -> dict:
@@ -462,10 +538,17 @@ class SquidCoreService:
                         detail={"objective": name},
                     )
                 )
-            self._microscope.set_objective(name)
             changer = self._microscope.addons.objective_changer
-            if changer is not None:
-                changer.move_to_objective(name)
+            try:
+                if changer is None:
+                    self._microscope.set_objective(name)
+                else:
+                    # The changer retracts Z, turns and brings Z back: it drives the stage, so it holds it
+                    with self._holding_stage("imaging"):
+                        self._microscope.set_objective(name)
+                        changer.move_to_objective(name)
+            except StageHomingInProgressError as refusal:  # Microscope.set_objective, while the stage is homing
+                self._fail(self._homing_refused(refusal))
             return {"objective": name}
 
     def acquire(self, req: AcquireRequest) -> dict:
@@ -574,8 +657,12 @@ class SquidCoreService:
     def autofocus_run(self, req: AutofocusRunRequest) -> dict:
         with self._exclusive("autofocus"):
             self._require_af_hardware()
+            if self._microscope.laser_autofocus_controller is not None:
+                # Built already (perform_laser_af builds it otherwise): not ready is known before the stage is taken
+                self._af_controller_or_fail()
             try:
-                ok = self._microscope.perform_laser_af(req.target_um)
+                with self._holding_stage("autofocus"):  # the autofocus moves Z
+                    ok = self._microscope.perform_laser_af(req.target_um)
             except RuntimeError as e:
                 self._fail(
                     F.make_fault(
@@ -631,7 +718,8 @@ class SquidCoreService:
             # move_to_target refuses (returns False) when the correction would exceed
             # the laser-AF operating range; don't set a new reference off an unmoved
             # stage and don't report success.
-            moved = controller.move_to_target(0.0)
+            with self._holding_stage("autofocus"):
+                moved = controller.move_to_target(0.0)
             if not moved:
                 return {
                     "corrected": False,
@@ -849,8 +937,9 @@ class SquidCoreService:
         yaml_data = getattr(self, "_api_yaml_data", None)
         self._api_yaml_data = None
 
-        # A run_acquisition() validation failure fires finished WITHOUT start,
-        # so the job never reached RUNNING (started_at is None).
+        # A start that went nowhere (the controller's validation failed, the start was refused because something
+        # else holds the stage, or it failed before the worker ran) fires finished WITHOUT start, so the job never
+        # reached RUNNING (started_at is None).
         validation_failure = job is not None and job.started_at is None
         # See _derive_end_reason: without a Slack notifier, `stats` stays None
         # even for real runs, so fall back to asking the worker directly. Skip
@@ -881,11 +970,18 @@ class SquidCoreService:
             return
 
         if validation_failure:
+            # The controller says why only when it refused the start (what holds the stage, or its start blocker)
+            refusal = self._mpc.last_start_refusal
             fault = self._record_fault(
                 F.make_fault(
                     F.FaultCategory.ACQUISITION,
                     F.ACQUISITION_START_FAILED,
-                    "Acquisition failed controller validation before starting",
+                    (
+                        f"Refused: {refusal}"
+                        if refusal
+                        else "The acquisition did not start: the controller's validation failed, or the start itself "
+                        "did (see the log)"
+                    ),
                     terminal=True,
                     component="acquisition",
                 )
@@ -1052,8 +1148,12 @@ class SquidCoreService:
                 binning = tuple(self._microscope.camera.get_binning())
             except Exception:
                 binning = (1, 1)
+            piezo = self._microscope.addons.piezo_stage
             validation = validate_hardware(
-                ctx["yaml_data"], self._microscope.objective_store.current_objective, binning
+                ctx["yaml_data"],
+                self._microscope.objective_store.current_objective,
+                binning,
+                piezo_travel_um=piezo.range_um if piezo is not None else None,
             )
             if not validation.is_valid:
                 raise F.FaultError(
@@ -1097,9 +1197,8 @@ class SquidCoreService:
                     "wellplate_format", "96 well plate"
                 )
                 try:
-                    settings = control._def.get_wellplate_settings(fmt)
                     for name in parse_well_names(effective_wells):
-                        well_center_mm(name, settings)
+                        well_center_mm(name, fmt)
                 except ValueError as e:
                     raise F.FaultError(F.make_fault(F.FaultCategory.INVALID_PARAM, F.INVALID_PARAM_BAD_VALUE, str(e)))
             elif not ctx["yaml_data"].wellplate_regions:
@@ -1150,15 +1249,14 @@ class SquidCoreService:
 
         def check_wellplate_format():
             try:
-                ctx["settings"] = control._def.get_wellplate_settings(grid.wellplate_format)
+                control._def.get_wellplate_settings(grid.wellplate_format)
             except ValueError as e:
                 raise F.FaultError(F.make_fault(F.FaultCategory.INVALID_PARAM, F.INVALID_PARAM_BAD_VALUE, str(e)))
 
         def check_regions():
-            settings = ctx.get("settings") or control._def.get_wellplate_settings(grid.wellplate_format)
             try:
                 for name in parse_well_names(grid.wells):
-                    well_center_mm(name, settings)
+                    well_center_mm(name, grid.wellplate_format)
             except ValueError as e:
                 raise F.FaultError(F.make_fault(F.FaultCategory.INVALID_PARAM, F.INVALID_PARAM_BAD_VALUE, str(e)))
 
@@ -1292,54 +1390,56 @@ class SquidCoreService:
 
     # -- controller configuration --
 
-    def _configure_regions(self, yaml_data, raw: dict, wells_override, sample_format_override, z0: float) -> None:
-        import control._def
+    def _apply_yaml_settings(self, yaml_data, wells_override, sample_format_override, z0: float) -> None:
+        """Regions and every controller field from the parsed YAML, then the API's own rules on top.
 
-        sc = self._scan_coordinates
-        sc.clear_regions()
-        scan_size = yaml_data.scan_size_mm or 2.0
-        shape = yaml_data.scan_shape or "Square"
-        # Region precedence: overrides.wells -> yaml wells -> explicit yaml regions.
+        The regions and the controller are set by control.core.acquisition_settings, the one function the control
+        server and the fluidics protocol runner use too: a region's saved FOV list wins over its centre, and every
+        field a previous run may have left behind is set (z-stack order, piezo range, skip saving, scan mode ...).
+
+        The API's own rules:
+        - regions: overrides.wells -> the YAML's wells by name -> the YAML's regions. Wells are placed on
+          overrides.sample_format when given, else on the YAML's plate format.
+        - Z is the request's (z_reference), never the file's: the run starts from the baseline z0 whatever Z-range
+          the YAML was saved with, a saved FOV list keeps its X and Y only (with a Z of its own the worker would
+          move each FOV to the Z the file was saved at), and a region with no Z of its own is recorded at z0.
+        """
+        from control.core.acquisition_settings import apply_acquisition_settings
+
         effective_wells = wells_override or yaml_data.wells
+        regions = yaml_data.wellplate_regions or []
+        data = dataclasses.replace(
+            yaml_data,
+            wellplate_regions=[
+                {**region, "fovs": [list(fov[:2]) for fov in region["fovs"]]} if region.get("fovs") else region
+                for region in regions
+            ],
+        )
+        if sample_format_override:
+            data = dataclasses.replace(data, wellplate_format=sample_format_override)
+        try:
+            # The wells as single names, in the form this API reads them ("A01" is A1): the regions are named so.
+            wells = ",".join(parse_well_names(effective_wells)) if effective_wells else None
+            apply_acquisition_settings(self._mpc, self._scan_coordinates, self._microscope, data, wells=wells)
+        except ValueError as e:
+            self._fail(F.make_fault(F.FaultCategory.INVALID_PARAM, F.INVALID_PARAM_BAD_VALUE, str(e)))
+
+        centers = self._scan_coordinates.region_centers
         if effective_wells:
-            fmt = sample_format_override or raw.get("sample", {}).get("wellplate_format", "96 well plate")
-            settings = control._def.get_wellplate_settings(fmt)
-            for name in parse_well_names(effective_wells):
-                x, y = well_center_mm(name, settings)
-                sc.add_region(
-                    well_id=name,
-                    center_x=x,
-                    center_y=y,
-                    scan_size_mm=scan_size,
-                    overlap_percent=yaml_data.overlap_percent,
-                    shape=shape,
-                )
-                if name in sc.region_centers:
-                    sc.region_centers[name][2] = z0
+            for center in centers.values():
+                center[2] = z0
         else:
-            for region in yaml_data.wellplate_regions:
-                name = region.get("name", "region")
-                center = region.get("center_mm", [0, 0, 0])
-                sc.add_region(
-                    well_id=name,
-                    center_x=center[0],
-                    center_y=center[1],
-                    scan_size_mm=scan_size,
-                    overlap_percent=yaml_data.overlap_percent,
-                    shape=region.get("shape", shape),
-                )
-                if name in sc.region_centers:
-                    sc.region_centers[name][2] = center[2] if len(center) > 2 else z0
-        sc.sort_coordinates()
+            for region in regions:
+                center = region.get("center_mm")
+                if not region.get("fovs") and (center is None or len(center) < 3):
+                    centers[region.get("name", "region")][2] = z0
+        self._reset_z_range_and_focus_map(z0, yaml_data.nz, yaml_data.delta_z_um)
 
     def _configure_grid_regions(self, grid, z0: float) -> None:
-        import control._def
-
         sc = self._scan_coordinates
         sc.clear_regions()
-        settings = control._def.get_wellplate_settings(grid.wellplate_format)
         for name in parse_well_names(grid.wells):
-            x, y = well_center_mm(name, settings)
+            x, y = well_center_mm(name, grid.wellplate_format)
             sc.add_flexible_region(
                 region_id=name,
                 center_x=x,
@@ -1375,22 +1475,6 @@ class SquidCoreService:
         self._mpc.gen_focus_map = False
         self._mpc.use_manual_focus_map = False
 
-    def _configure_controller(self, yaml_data, z0: float) -> None:
-        self._mpc.set_NX(1)
-        self._mpc.set_NY(1)
-        self._mpc.set_NZ(yaml_data.nz)
-        self._mpc.set_deltaZ(yaml_data.delta_z_um)
-        self._mpc.set_Nt(yaml_data.nt)
-        self._mpc.set_deltat(yaml_data.delta_t_s)
-        self._mpc.do_autofocus = yaml_data.contrast_af
-        self._mpc.do_reflection_af = yaml_data.laser_af
-        self._mpc.use_piezo = yaml_data.use_piezo
-        # Honor the method's z_stacking_config so the worker applies FROM CENTER / FROM
-        # TOP shifts (the API path previously left this at the controller default).
-        self._mpc.z_stacking_config = yaml_data.z_stacking_config
-        self._mpc.set_selected_configurations(yaml_data.channel_names)
-        self._reset_z_range_and_focus_map(z0, yaml_data.nz, yaml_data.delta_z_um)
-
     def _configure_grid_controller(self, grid, z0: float) -> None:
         import control._def
 
@@ -1400,10 +1484,15 @@ class SquidCoreService:
         self._mpc.set_deltaZ(1.0)
         self._mpc.set_Nt(1)
         self._mpc.set_deltat(0.0)
-        self._mpc.do_autofocus = False
-        self._mpc.do_reflection_af = False
-        self._mpc.use_piezo = False
-        self._mpc.z_stacking_config = control._def.Z_STACKING_CONFIG  # single plane; reset any stale value
+        # A single plane with no autofocus: reset what a previous run may have left behind
+        self._mpc.set_af_flag(False)
+        self._mpc.set_reflection_af_flag(False)
+        self._mpc.set_laser_af_per_stack(False)
+        self._mpc.set_use_piezo(False)
+        self._mpc.set_piezo_z_range_um(None)
+        self._mpc.set_z_stacking_config(control._def.Z_STACKING_CONFIG)
+        self._mpc.set_z_stack_order(control._def.Z_STACK_ORDER)
+        self._mpc.set_region_laser_af_offsets({})
         self._mpc.set_selected_configurations(grid.channels)
         self._reset_z_range_and_focus_map(z0, 1, 0.0)  # grid mode: single z plane -> (z0, z0)
 
@@ -1411,9 +1500,9 @@ class SquidCoreService:
         """URS API-ACQ-003: request overrides beat both YAML and grid defaults."""
         if req.autofocus:
             if req.autofocus.reflection is not None:
-                self._mpc.do_reflection_af = req.autofocus.reflection
+                self._mpc.set_reflection_af_flag(req.autofocus.reflection)
             if req.autofocus.contrast is not None:
-                self._mpc.do_autofocus = req.autofocus.contrast
+                self._mpc.set_af_flag(req.autofocus.contrast)
 
     def _write_api_request_json(self, req: AcquisitionRequest, output_dir: str, source: str) -> None:
         """URS ERR-OBS-003/005: persist the originating request alongside the data.
@@ -1456,6 +1545,11 @@ class SquidCoreService:
                         detail={"current_state": self.state.value},
                     )
                 )
+            # The early answer, before the regions, the controller's settings and the experiment are replaced:
+            # refused while anything holds the stage. run_acquisition() takes the stage itself, in one step.
+            holder = self._microscope.stage_motion.holder
+            if holder:
+                self._fail(self._stage_refused(StageMotionRefused(holder), "acquisition"))
             checks, ctx = self._acquisition_checks(req)
             try:
                 for _, fn in checks:
@@ -1476,9 +1570,11 @@ class SquidCoreService:
                 source = "grid"
                 yaml_data = None
             else:
-                yaml_data, raw = ctx["yaml_data"], ctx["raw"]
-                self._configure_regions(yaml_data, raw, req.overrides.wells, req.overrides.sample_format, z0)
-                self._configure_controller(yaml_data, z0)
+                yaml_data = ctx["yaml_data"]
+                # The tab's controls first, and waited for: loading the file there rebuilds the shared regions from
+                # the controls, so it must have ended before the regions are built from the file here.
+                self._gui_bridge.sync_yaml_to_widgets(yaml_data, ctx["yaml_path"])
+                self._apply_yaml_settings(yaml_data, req.overrides.wells, req.overrides.sample_format, z0)
                 channel_count = len(yaml_data.channel_names)
                 nz, nt = yaml_data.nz, yaml_data.nt
                 source = req.method if req.method is not None else req.yaml_path
@@ -1502,14 +1598,12 @@ class SquidCoreService:
             )
             self._api_yaml_data = yaml_data
             if yaml_data is not None:
-                self._gui_bridge.sync_yaml_to_widgets(yaml_data, ctx.get("yaml_path"))
                 self._gui_bridge.set_acquisition_state(yaml_data, running=True)
             self._state.transition(InstrumentState.ACQUIRING)
             try:
-                self._mpc.run_acquisition()
+                started = self._mpc.run_acquisition()
             except Exception as e:
-                if self.state == InstrumentState.ACQUIRING:
-                    self._state.transition(InstrumentState.INITIALIZED)
+                self._close_unstarted_job(job.job_id)
                 fault = self._record_fault(
                     F.make_fault(
                         F.FaultCategory.ACQUISITION,
@@ -1521,6 +1615,10 @@ class SquidCoreService:
                 )
                 self.jobs.complete(job.job_id, JobOutcome.FAILURE, JobResult(end_reason="error"), fault=fault)
                 raise F.FaultError(fault)
+            if not started:
+                # Refused, or not valid for the controller: the job is accepted and ends as FAILURE with the
+                # fault that says why, as a start that failed the controller's validation always has here.
+                self._close_unstarted_job(job.job_id)
             return {
                 "job_id": job.job_id,
                 "kind": "acquisition",
@@ -1530,6 +1628,14 @@ class SquidCoreService:
                 "output_dir": output_dir,
                 "accepted_at": job.accepted_at,
             }
+
+    def _close_unstarted_job(self, job_id: str) -> None:
+        """After a start that went nowhere. The controller reports the end of such a start itself
+        (_on_acq_finished: the job closed as failed, the state and the GUI put back), but not while another
+        acquisition holds the stage (that one reports its own end) and not when the start raised before it prepared
+        anything. Then nothing has closed the job, and it is closed here in the same way."""
+        if self.jobs.get(job_id).state != JobState.COMPLETED:
+            self._on_acq_finished()
 
     def get_job(self, job_id: str) -> dict:
         job = self.jobs.get(job_id)

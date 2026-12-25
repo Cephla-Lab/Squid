@@ -205,6 +205,22 @@ it with `since=<last sequence you've seen>` to get only new faults.
 | `RECOVERING` | Recovering from an error |
 | `SHUTTING_DOWN` | Instrument shutting down |
 
+### One thing drives the stage at a time
+
+The stage has one owner at a time, shared with the GUI and the legacy TCP control server: an acquisition, a
+homing, a move from another client, the loading position, an objective swap. While something else holds the
+stage, `POST /v1/motion/move`, `POST /v1/motion/home`, `POST /v1/system/initialize` with `"home": true`,
+`POST /v1/autofocus/run`, `POST /v1/autofocus/correct`, `POST /v1/imaging/objective` (on a system with an
+objective changer) and `POST /v1/acquisitions` answer 409 with a `PROTOCOL_WRONG_STATE` (1002) fault whose
+message says what holds it (`Refused: an acquisition is running`, `Home XYZ refused: ...`); nothing has moved.
+While the stage is homing, `POST /v1/imaging/objective` is refused in the same way on every system.
+The instrument `state` is not changed by such a refusal: it stays `INITIALIZED`. A move that fails part-way
+(a timeout) keeps the stage until the controller reports it stopped; moves are refused until then.
+
+On a piezo-only system (no Z stepper) a home of X and Y needs an operator's confirmation that the objective was
+lowered. This API has no parameter for it, so `POST /v1/motion/home` and `initialize` with `"home": true`
+answer with a `CONFIG_CAPABILITY_MISSING` fault there, and nothing moves.
+
 ## Jobs lifecycle
 
 Acquisitions are asynchronous jobs:
@@ -232,11 +248,19 @@ Job `state` is one of `ACCEPTED`, `RUNNING`, `COMPLETED`. Once `COMPLETED`, `out
 `FAILURE`, `ABORTED`, `PARTIAL`. Only one acquisition may run at a time; starting a second while one is
 active fails with a `PROTOCOL_WRONG_STATE` (1002) fault.
 
+A start that passes the checks above and is then turned down by the acquisition controller (its own validation,
+or the stage taken by something else in that instant) is still answered 202: the job goes straight to
+`COMPLETED` with `outcome` `FAILURE` and an `ACQUISITION_START_FAILED` (6001) fault, whose message is
+`Refused: <what holds the stage>` when the start was refused. The instrument is `INITIALIZED` again.
+
 ### Starting an acquisition
 
 `AcquisitionRequest` requires exactly one of:
 
-- `yaml_path` — absolute path to a GUI-saved `acquisition.yaml` (wellplate mode only)
+- `yaml_path` — absolute path to a GUI-saved `acquisition.yaml` (wellplate mode only). Every acquisition setting
+  comes from the file, as when the legacy TCP control server runs it: a region's saved FOV positions (`fovs`,
+  or the `coordinates.csv` next to a file that has none) are imaged at their saved X and Y, and a region without
+  them is laid out again from its centre, scan size and overlap. Z never comes from the file: see `z_reference`.
 - `method` — name of a method registered under [Method registry](#method-registry)
 - `grid` — inline grid-scan spec: `{"wells": "A1:B3", "channels": [...], "nx", "ny", "overlap_percent", "wellplate_format"}`
 
@@ -258,7 +282,7 @@ z-stack from). It is one of:
 
 `z_reference` applies to `method`, `yaml_path`, and `grid` runs identically. It replaces any Z
 that would otherwise come from the stage; for wells-by-name methods (which store no Z) it is the
-only Z source. `z_stacking_config` ("FROM BOTTOM"/"FROM CENTER"/"FROM TOP") in the method still
+only Z source. A Z saved in the file (a Z-range, a Z per FOV position) does not move the stage. `z_stacking_config` ("FROM BOTTOM"/"FROM CENTER"/"FROM TOP") in the method still
 governs how the stack is placed relative to that baseline.
 
 ## Method registry
@@ -270,8 +294,8 @@ named `<name>.yaml`.
 
 **Selecting wells by name.** A wellplate method may name its wells with `wellplate_scan.wells` — a range
 `"A1:B3"` or comma list `"A1,A2,B1"` (a YAML list of names is also accepted and normalized to the comma
-form). X/Y are derived from the plate definition (same machinery as the `overrides.wells` path), so no
-coordinates are stored and no Z is stored. A method specifies **either** `wells` **or** `regions` (explicit
+form). X/Y are derived from the plate definition and the plate's calibration, as the GUI's well selection
+(same machinery as the `overrides.wells` path), so no coordinates are stored and no Z is stored. A method specifies **either** `wells` **or** `regions` (explicit
 `center_mm` per region, needed for irregular/manual layouts) — providing both is rejected when the method is
 parsed. `GET /v1/methods` includes the method's `wells` in its summary.
 
@@ -355,11 +379,15 @@ remains GUI-only.
 
 ## Known limitations
 
-- **GUI/API acquisition race**: the API's 409 "already in progress" guard reads the controller state, but
-  acquisitions started from the **GUI** bypass the service's command lock. If a GUI-initiated and an
-  API-initiated start land in the same instant, they can race on the shared `MultiPointController`. Do not
-  operate the GUI while a scheduler is driving the instrument through the API. A follow-up will route GUI
-  starts through the service so a single lock serializes both paths.
+- **GUI and API starts in the same instant**: only one of the two runs (the stage has one owner, see
+  [One thing drives the stage at a time](#one-thing-drives-the-stage-at-a-time)), but an API start replaces the
+  shared regions and acquisition settings before it asks for the stage. If a GUI start takes the stage in that
+  instant, the API job ends as `FAILURE` (`Refused: an acquisition is running`) and the GUI's run may use regions
+  or settings of the API request. Do not start runs from the GUI while a scheduler is driving the instrument
+  through the API.
+- **Imaging commands while the GUI starts a run**: `acquire`, `live`, channel, exposure, intensity and
+  illumination commands are refused by the instrument `state`, which becomes `ACQUIRING` when a GUI-started
+  run's worker begins, not at the click on Start.
 
 ## Configuration
 

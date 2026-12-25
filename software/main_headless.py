@@ -61,7 +61,8 @@ def main() -> int:
         return 1
 
     # Same hardware-exclusivity lock as the GUI (QLockFile needs no QApplication).
-    lock_result = acquire_single_instance_lock()
+    # --skip-init: a restart, and the old process may still be on its way out.
+    lock_result = acquire_single_instance_lock(wait_s=10.0 if args.skip_init else 0.0)
     if lock_result.lock is None:
         if lock_result.busy:
             log.error("Another instance of Squid is already running on this computer.")
