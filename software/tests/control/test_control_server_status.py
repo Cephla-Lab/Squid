@@ -117,8 +117,29 @@ def test_the_status_never_says_off_while_a_light_is_on(scope):
     assert _light(scope) == {"on": False}
 
 
-def test_a_light_that_may_be_on_after_a_failed_turn_on_is_reported_as_on(scope, monkeypatch):
-    """The command may have reached the light before the failure. "Off" would be a guess on the unsafe side."""
+def test_after_a_failed_turn_on_the_light_is_asked_off_and_reported_as_off(scope, monkeypatch):
+    """The command may have reached the light before the failure (here it did: only the acknowledgement is lost).
+    Squid then asks for the light off, so that "off" is what it did and not a guess."""
+    server = _server(scope)
+    assert server._execute("set_channel", {"channel_name": _lasers(scope)[0]})["success"]
+    controller = scope.illumination_controller
+    turn_on = controller.turn_on_illumination
+
+    def turn_on_and_lose_the_acknowledgement(channel=None):
+        turn_on(channel)
+        raise TimeoutError("no acknowledgement")
+
+    monkeypatch.setattr(controller, "turn_on_illumination", turn_on_and_lose_the_acknowledgement)
+
+    assert not server._execute("turn_on_illumination", {})["success"]
+
+    assert _lit(scope) == []
+    assert _light(scope) == {"on": False}
+
+
+def test_live_has_its_light_after_a_turn_on_that_failed(scope, monkeypatch):
+    """Live turns the light on only when Squid's record says off: a record that said on after a failed turn-on
+    left live dark."""
     server = _server(scope)
     assert server._execute("set_channel", {"channel_name": _lasers(scope)[0]})["success"]
 
@@ -128,7 +149,11 @@ def test_a_light_that_may_be_on_after_a_failed_turn_on_is_reported_as_on(scope, 
     with monkeypatch.context() as patched:
         patched.setattr(scope.low_level_drivers.microcontroller, "wait_till_operation_is_completed", no_acknowledgement)
         assert not server._execute("turn_on_illumination", {})["success"]
+    assert _light(scope) == {"on": False}
 
+    assert server._execute("turn_on_illumination", {})["success"]
+
+    assert len(_lit(scope)) == 1
     assert _light(scope) == {"on": True}
     assert server._execute("turn_off_illumination", {})["success"]
     assert _light(scope) == {"on": False}
@@ -140,6 +165,7 @@ def test_a_client_reads_what_the_light_status_leaves_out():
     text = " ".join(MicroscopeControlServer._cmd_get_status.__doc__.split())
 
     assert "autofocus laser" in text and "calibration" in text, text
+    assert "turn-on that failed" in text and "not known" in text, text
 
 
 def test_the_light_of_a_picture_is_on_for_the_picture_and_off_after_it(scope):

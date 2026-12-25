@@ -684,10 +684,11 @@ class MicroscopeControlServer:
 
         "illumination" has "on": whether Squid holds the selected channel's light on (turn_on_illumination, live
         imaging, a picture that is being taken). It is Squid's own record of what it last told the light, not a
-        reading from the hardware. A light that is on moves with the channel when the channel is changed, and a
-        turn-on that failed counts as on, because the light may have come on all the same. Not counted: a light
-        that the controller pulses for each frame (live imaging or an acquisition with the hardware trigger), the
-        autofocus laser, and the lights that an illumination power calibration turns on."""
+        reading from the hardware. A light held on with turn_on_illumination moves with the channel when the
+        channel is changed. After a turn-on that failed, Squid asks for the light off again and says off; when
+        that fails as well (the light does not answer), the light's true state is not known. Not counted: a
+        light that the controller pulses for each frame (live imaging or an acquisition with the hardware
+        trigger), the autofocus laser, and the lights that an illumination power calibration turns on."""
         pos = self.microscope.stage.get_pos()
         objective = self.microscope.objective_store.current_objective
         selected = self.microscope.live_controller.currentConfiguration
