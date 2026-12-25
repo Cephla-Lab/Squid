@@ -468,11 +468,12 @@ class MicroscopeControlServer:
         z_mm: Optional[float] = Field(None, description="Target Z position in millimeters"),
         blocking: bool = Field(True, description="Wait for move to complete before returning"),
     ) -> Dict[str, Any]:
-        """Move stage to absolute XYZ position in millimeters.
+        """Move stage to absolute XYZ position in millimeters. Refused for a position outside the travel limits.
 
-        Refused while anything else drives the stage: an acquisition, a move to or from the loading position or the
-        stay there, a home."""
-        with self._holding_stage(blocking):
+        The travel limits are those of get_stage_limits; with one axis outside them, no axis moves. Also refused
+        while anything else drives the stage: an acquisition, a move to or from the loading position or the stay
+        there, a home."""
+        with self._holding_stage(blocking, lambda: {"x_mm": x_mm, "y_mm": y_mm, "z_mm": z_mm}):
             if x_mm is not None:
                 self.microscope.move_x_to(x_mm, blocking=blocking)
             if y_mm is not None:
@@ -491,10 +492,19 @@ class MicroscopeControlServer:
         dz_mm: float = Field(0, description="Relative Z movement in millimeters"),
         blocking: bool = Field(True, description="Wait for move to complete before returning"),
     ) -> Dict[str, Any]:
-        """Move stage by relative amount in millimeters.
+        """Move stage by relative amount in millimeters. Refused when it would end outside the travel limits.
 
-        Refused as move_to is."""
-        with self._holding_stage(blocking):
+        Refused as move_to is. An axis that is not moved is not checked."""
+
+        def targets_mm() -> Dict[str, Optional[float]]:
+            pos = self.microscope.stage.get_pos()
+            return {
+                "x_mm": pos.x_mm + dx_mm if dx_mm != 0 else None,
+                "y_mm": pos.y_mm + dy_mm if dy_mm != 0 else None,
+                "z_mm": pos.z_mm + dz_mm if dz_mm != 0 else None,
+            }
+
+        with self._holding_stage(blocking, targets_mm):
             if dx_mm != 0:
                 self.microscope.move_x(dx_mm, blocking=blocking)
             if dy_mm != 0:
@@ -506,11 +516,20 @@ class MicroscopeControlServer:
         return {"new_position": {"x_mm": pos.x_mm, "y_mm": pos.y_mm, "z_mm": pos.z_mm}}
 
     @contextlib.contextmanager
-    def _holding_stage(self, blocking: bool):
+    def _holding_stage(self, blocking: bool, targets_mm: Callable[[], Dict[str, Optional[float]]]):
         """Hold the stage for one move: refused (StageMotionRefused) while anything else holds it; given back when the
         move returns, or once the stage reports it stopped for a move not waited for (blocking False) or one that raised
-        with its command sent (a timeout leaves the controller moving)."""
+        with its command sent (a timeout leaves the controller moving).
+
+        targets_mm says where the move ends (None for an axis it leaves). It is asked once the stage is held, so
+        that a relative move starts from where the stage stays. A target outside the travel limits is refused
+        (ValueError) with the stage given back at once: nothing was sent to it."""
         hold = self.microscope.stage_motion.take(TCP_STAGE_MOVE)
+        try:
+            self._refuse_outside_travel(targets_mm())
+        except BaseException:
+            hold.release()
+            raise
         try:
             yield
         except BaseException:
@@ -520,6 +539,22 @@ class MicroscopeControlServer:
             hold.release()
         else:
             self.microscope.release_stage_motion_when_stopped(hold)
+
+    def _refuse_outside_travel(self, targets_mm: Dict[str, Optional[float]]) -> None:
+        """Raise ValueError for a target outside the stage's travel limits (those of get_stage_limits).
+
+        Nothing below this refuses one. The controller's own limit cuts an XY move short without a word (see
+        control.utils.within_travel), and the simulated stage goes all the way: either way the command answered
+        with success."""
+        limits = self._cmd_get_stage_limits()
+        for axis, target in targets_mm.items():
+            if target is None:
+                continue
+            low, high = limits[axis]["min"], limits[axis]["max"]
+            if not low <= target <= high:  # also refuses a target that is not a number (NaN)
+                raise ValueError(
+                    f"Refused: {axis} = {target:g} is outside the stage's travel limits ({low:g} to {high:g} mm)"
+                )
 
     def _refuse_while_stage_held(self) -> None:
         """An acquisition command, before it replaces the GUI's regions and experiment: refused while anything holds

@@ -121,9 +121,13 @@ Two other start-up dialogs still wait for an operator, before the server starts:
 
 | Command | Parameters | Description |
 |---------|------------|-------------|
-| `move_to` | `x_mm`, `y_mm`, `z_mm`, `blocking` | Move to absolute position |
-| `move_relative` | `dx_mm`, `dy_mm`, `dz_mm`, `blocking` | Move by relative amount |
+| `move_to` | `x_mm`, `y_mm`, `z_mm`, `blocking` | Move to absolute position. Refused for a position outside the travel limits |
+| `move_relative` | `dx_mm`, `dy_mm`, `dz_mm`, `blocking` | Move by relative amount. Refused when it would end outside the travel limits |
 | `home` | - | Home all axes (X, Y, Z) |
+
+The travel limits are those of `get_stage_limits`. A move whose target is outside them gets
+`Refused: x_mm = 165 is outside the stage's travel limits (5 to 115 mm)` and no axis moves. Only the axes that a
+command moves are checked, so a stage that stands outside the limits can be moved back inside.
 
 One thing drives the stage at a time. These commands, and the acquisition commands below, are refused while an
 acquisition is running, while a move to or from the loading position is running, while the stage is at the loading
