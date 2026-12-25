@@ -217,21 +217,20 @@ def test_well_center_mm_matches_plate_definition():
     off_y = getattr(control._def, "WELLPLATE_OFFSET_Y_mm", 0.0)
     spacing = settings["well_spacing_mm"]
 
-    a1 = well_center_mm("A1", settings)
+    a1 = well_center_mm("A1", _PLATE_96)
     assert a1 == (settings["a1_x_mm"] + off_x, settings["a1_y_mm"] + off_y)
 
-    b2 = well_center_mm("B2", settings)
+    b2 = well_center_mm("B2", _PLATE_96)
     assert b2[0] == pytest.approx(a1[0] + spacing, abs=1e-9)
     assert b2[1] == pytest.approx(a1[1] + spacing, abs=1e-9)
 
 
 def test_well_center_mm_out_of_plate_rejected():
     # Pins: wells outside the plate's row/col extent raise (col overflow and row overflow).
-    settings = control._def.get_wellplate_settings(_PLATE_96)
     with pytest.raises(ValueError):
-        well_center_mm("H13", settings)  # 96-plate has 12 columns -> col 13 invalid
+        well_center_mm("H13", _PLATE_96)  # 96-plate has 12 columns -> col 13 invalid
     with pytest.raises(ValueError):
-        well_center_mm("I1", settings)  # 96-plate has 8 rows (A-H) -> row I invalid
+        well_center_mm("I1", _PLATE_96)  # 96-plate has 8 rows (A-H) -> row I invalid
 
 
 # =====================================================================
@@ -370,8 +369,7 @@ def saved_acquisition(contract_scope, tmp_path_factory):
     mpc.set_base_path(str(tmp))
     mpc.start_new_experiment("contract_rt")
 
-    settings = control._def.get_wellplate_settings(_PLATE_96)
-    cx, cy = well_center_mm("A1", settings)
+    cx, cy = well_center_mm("A1", _PLATE_96)
 
     mpc.scanCoordinates.clear_regions()
     mpc.scanCoordinates.add_region(
@@ -438,6 +436,8 @@ def test_roundtrip_is_deterministic(saved_acquisition):
 
 def test_roundtrip_raw_toplevel_key_set(saved_acquisition):
     # Pins: the EXACT top-level key set the writer emits (observed on this branch).
+    # Since the merge with master (2026-12): no "fluidics" section any more. A run inside a fluidics protocol
+    # gets a "protocol" section instead; a run without one, as here, gets neither.
     assert set(saved_acquisition["raw"].keys()) == {
         "acquisition",
         "objective",
@@ -449,7 +449,6 @@ def test_roundtrip_raw_toplevel_key_set(saved_acquisition):
         "wellplate_scan",
         "mosaic_view",
         "plate",
-        "fluidics",
     }
 
 

@@ -41,7 +41,9 @@ def service(sim_scope, tmp_path):
 @pytest.fixture()
 def client(service):
     app = create_app(service, ServiceConfig())
-    return TestClient(app)
+    # By this computer's own address, as a real client: a service without a token refuses any other Host
+    # (TestClient's default, "testserver", included).
+    return TestClient(app, base_url="http://127.0.0.1:8060")
 
 
 @pytest.fixture()
