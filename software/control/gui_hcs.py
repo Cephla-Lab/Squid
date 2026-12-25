@@ -761,6 +761,7 @@ class HighContentScreeningGui(QMainWindow):
         self.workflowRunnerDialog = None
         self.workflowRunner = None
         self.control_server = None  # the MCP control server, set by main_hcs.py
+        self.web_server = None  # the web workflows' server, set by control.web.squid_host.install_web_workflows
 
         # Load Slack settings from cache
         load_slack_settings_from_cache()
@@ -3981,6 +3982,14 @@ class HighContentScreeningGui(QMainWindow):
                         restart skips this block (turret re-inits cleanly from any position).
         """
         context = "restart" if for_restart else "shutdown"
+
+        # The web workflows first, while the microscope is still there: no new request is taken, and what a page
+        # has under way on the microscope (a look at a FOV, which puts z back when it is done) is waited for.
+        if self.web_server is not None:
+            try:
+                self.web_server.close()
+            except Exception:
+                self.log.exception(f"Error closing the web workflows during {context}")
 
         # A Z lift system closed at the loading position: unlock the control panel first, before any step below
         # can fail and abort the rest (Microscope.close() unlocks it too), so the joystick works without Squid.

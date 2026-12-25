@@ -153,6 +153,10 @@ Heights of FOVs where laser AF failed are not used to predict other FOVs.
 
 `acquisition.yaml` records the settings under `autofocus.sample_plane_search`, and loading it (drag and drop, or a
 fluidics protocol) sets them again.
+Beside them, `autofocus.sample_plane_run` says how that acquisition ran the search:
+`survey_only` (its survey alone, nothing imaged) and `started_from` (the `sample_plane_search.csv` of the earlier
+acquisition whose heights it started from, in place of a survey of its own). It is a record of that run: loading
+the file repeats neither.
 
 ## Watching a run
 

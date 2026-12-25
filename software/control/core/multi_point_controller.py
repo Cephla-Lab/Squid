@@ -114,6 +114,17 @@ def _save_acquisition_yaml(
             "laser_af_per_stack": params.laser_af_per_stack,
             # The settings of the search for the sample above the reference plane, in um; null: off.
             "sample_plane_search": params.sample_plane_search.as_dict() if params.sample_plane_search else None,
+            # How this acquisition ran the search: its survey alone (nothing imaged), or from the heights of an
+            # earlier acquisition's record in place of a survey of its own. A record of this run: loading the
+            # file does not repeat either. null without the search.
+            "sample_plane_run": (
+                {
+                    "survey_only": bool(params.sample_plane_survey_only),
+                    "started_from": params.sample_plane_map_path or None,
+                }
+                if params.sample_plane_search
+                else None
+            ),
         },
         "channels": [_serialize_for_yaml(ch) for ch in params.selected_configurations],
     }

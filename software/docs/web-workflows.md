@@ -37,6 +37,9 @@ The **Use Workflow** switch in the acquisition tab is the handoff:
   switch on also sets what the workflow needs of the tab, where the tab can: Laser AF on (when it has a
   reference) and the z-stack From Center. The page checks both, and does not start without them. The switch
   cannot be changed while an acquisition runs.
+  A start from the page is checked once more in Squid, in the step that starts it: when the switch has been
+  turned off by then, or Squid shows another acquisition tab than the page was set up from, nothing is
+  started and the page says why.
 - **Off:** the tab is as always, Start Acquisition is an acquisition that does not look for the cells, and the
   page starts nothing and says to turn the switch on.
 
@@ -126,7 +129,13 @@ While it runs:
 - **A FOV**, clicked on the map, shows the frame it focused on, its height, and the sharpness of every frame of
   its search, with the span of its z-stack shaded over it. Its address (`#A1:412`) can be sent to someone else
   looking at the same page; `#A1` is well A1 enlarged.
-- **Stop** aborts the acquisition.
+- **Stop** aborts the acquisition the page shows running. A Stop that arrives after that one has ended (a page
+  that had lost its connection, say) does not stop one that was started since: the page says so.
+
+What a page has on show is that page's own. An earlier acquisition opened in one browser is not opened in
+another, which goes on showing the latest; **Back to the latest acquisition** leaves it again. *Image from
+the heights on the map* starts from the survey that page shows, and is refused when another survey has been
+made since the page last drew its map.
 
 *Look at an earlier acquisition* opens the record of any acquisition made with the sample plane search, and an
 acquisition can be started from its heights when the sample has not moved since.

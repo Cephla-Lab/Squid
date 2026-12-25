@@ -1772,6 +1772,23 @@ def test_the_cells_on_gel_page_starts_a_survey_through_the_acquisition_tab(qtbot
     assert tab._sample_plane_search_params.channel == search_channel
     assert from_a_server_thread(host.setup)["problems"] == []
 
+    # A start is checked again in the step that starts, on the window's thread: the page checked the setup in an
+    # earlier call, and the window has gone on since. With another tab on show than the page was set up from, or
+    # with Use Workflow turned off by then, nothing is started.
+    params = tab._sample_plane_search_params
+    assert from_a_server_thread(host.setup)["problems"] == []
+    refused = from_a_server_thread(lambda: _error_of(lambda: host.start(params, True, None, tab="Flexible Multipoint")))
+    assert "was set up from the Flexible Multipoint tab" in str(refused) and refused.status == 409
+    tab.switch_useWorkflow.setChecked(False)
+    refused = from_a_server_thread(
+        lambda: _error_of(lambda: host.start(params, True, None, tab="Wellplate Multipoint"))
+    )
+    assert "Turn on Use Workflow" in str(refused)
+    assert not mpc.acquisition_in_progress() and tab.sample_plane_search_to_start() is None
+    assert not tab.btn_startAcquisition.isChecked()
+    tab.switch_useWorkflow.setChecked(True)
+    assert from_a_server_thread(host.setup)["problems"] == []
+
     started = from_a_server_thread(lambda: workflow.start("survey"))
     assert started["started"] == "survey" and os.path.isdir(started["folder"])
     assert tab.sample_plane_search_to_start() is not None and tab.btn_startAcquisition.isChecked()
@@ -1824,6 +1841,58 @@ def test_the_cells_on_gel_page_starts_a_survey_through_the_acquisition_tab(qtbot
     tab._open_workflow_page = None
     # the tab remembers its settings for the next start of Squid: as they were
     tab.set_sample_plane_search_settings(settings_before)
+
+
+def test_closing_squid_waits_for_a_look_at_a_fov_and_begins_nothing_after_it(qtbot):
+    """Squid closes the web workflows before it lets the microscope go: a look at a FOV that is under way ends first
+    (it puts z back), a call still waiting for the window's thread is refused instead of run, and nothing new begins."""
+    import types
+
+    from control.web.server import WebServer, WorkflowError
+    from control.web.squid_host import GuiCalls, SquidGelHost
+
+    calls = GuiCalls()
+    host = SquidGelHost(None, types.SimpleNamespace(), None, None, calls)
+    looking, let_go, events = threading.Event(), threading.Event(), []
+
+    def a_look(*args):
+        looking.set()
+        let_go.wait(10)
+        events.append("z is back")
+        return "frame"
+
+    host._look = a_look
+    look = threading.Thread(target=lambda: events.append(host.look(1.0, 2.0, 3.0, "405")))
+    look.start()
+    assert looking.wait(5)
+    with pytest.raises(WorkflowError, match="Another FOV"):  # one look at a time
+        host.look(1.0, 2.0, 3.0, "405")
+
+    # a call a page sent just before the close, still waiting for the window's thread
+    waiting = {}
+    queued = threading.Thread(
+        target=lambda: waiting.update(error=_error_of(lambda: calls.run(lambda: events.append("ran"))))
+    )
+    queued.start()
+
+    server = WebServer([])
+    server.on_close(calls.close)
+    server.on_close(lambda: events.append("closed" if host.close(timeout_s=10) else "gave up"))
+    threading.Timer(0.3, let_go.set).start()
+    server.close()  # as the window does first when it closes, on its thread
+    look.join(5)
+    assert events[:3] == ["z is back", "closed", "frame"] or events[:3] == ["z is back", "frame", "closed"]
+
+    qtbot.waitUntil(lambda: not queued.is_alive(), timeout=5000)  # the window's thread gets to the call: refused
+    assert "Squid is closing" in str(waiting["error"]) and "ran" not in events
+    for begin in (lambda: host.look(1.0, 2.0, 3.0, "405"), lambda: calls.run(lambda: events.append("ran"))):
+        assert "Squid is closing" in str(_error_of(begin))
+    assert "ran" not in events
+
+    # a look that does not end is not waited for without end
+    slow = SquidGelHost(None, types.SimpleNamespace(), None, None, GuiCalls())
+    slow._microscope_in_use.acquire()
+    assert slow.close(timeout_s=0.05) is False
 
 
 def test_the_settings_menu_turns_the_web_workflows_on_and_off(qtbot, confirm_exit_yes, monkeypatch):

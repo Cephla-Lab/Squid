@@ -27,8 +27,14 @@ class GuiCalls(QObject):
 
     def __init__(self):
         super().__init__()
+        self._closed = False
         self._call.connect(self._run, Qt.QueuedConnection)
-        self._later.connect(lambda function: function(), Qt.QueuedConnection)
+        self._later.connect(lambda function: None if self._closed else function(), Qt.QueuedConnection)
+
+    def close(self) -> None:
+        """Squid is closing: what is still waiting for the window's thread is refused, not run. A call a page
+        sent just before must not press a button of a window whose microscope is being let go."""
+        self._closed = True
 
     def later(self, function: Callable) -> None:
         """Run function() on this object's thread soon, without waiting for it."""
@@ -39,6 +45,8 @@ class GuiCalls(QObject):
         if not claim.acquire(blocking=False):
             return  # the caller gave up waiting: what it asked for must not happen later, unannounced
         try:
+            if self._closed:
+                raise WorkflowError("Squid is closing.", 503)
             out["value"] = function()
         except BaseException as e:  # handed to the caller, on its own thread
             out["error"] = e
@@ -48,6 +56,8 @@ class GuiCalls(QObject):
     def run(self, function: Callable, timeout_s: float = 30.0):
         """function()'s result. Raises WorkflowError when the window's thread does not get to it in timeout_s
         (a dialog is open, say); the function is then never run. Once it has begun, it is waited for."""
+        if self._closed:
+            raise WorkflowError("Squid is closing.", 503)
         if QThread.currentThread() is self.thread():
             return function()
         # Whoever takes the claim first decides: the window's thread runs the function, or the caller withdraws it.
@@ -78,6 +88,10 @@ class SquidGelHost:
         # The tab whose search this page turned on for the run it started: off again when the run ends, so that
         # Start Acquisition in Squid stays an acquisition without the search.
         self._search_on_in = None
+        # Held while this page moves the microscope outside an acquisition (a look at a FOV); taken for good
+        # when Squid closes (close()), after which nothing more is begun.
+        self._microscope_in_use = threading.Lock()
+        self._closing = False
         finished = getattr(controller, "acquisition_finished", None)
         if hasattr(finished, "connect"):
             finished.connect(lambda: self._calls.later(self._search_off))
@@ -150,8 +164,21 @@ class SquidGelHost:
             return {**self._last_setup, "notes": [*self._last_setup["notes"], busy]}
         return self._last_setup
 
-    def start(self, params: SamplePlaneSearchParams, survey_only: bool, map_path: Optional[str]) -> None:
-        self._calls.run(lambda: self._start(params, survey_only, map_path), timeout_s=60.0)
+    def start(
+        self, params: SamplePlaneSearchParams, survey_only: bool, map_path: Optional[str], tab: Optional[str] = None
+    ) -> None:
+        """Start the acquisition of the tab on show. tab: the tab the page read its setup from (setup()["tab"]);
+        when Squid shows another one by now, nothing is started. Whether the tab is still handed over to the page
+        and can start is checked in the same step on the window's thread, not before it."""
+        self._calls.run(lambda: self._start(params, survey_only, map_path, tab), timeout_s=60.0)
+
+    def close(self, timeout_s: float = 15.0) -> bool:
+        """Squid is closing: the pages begin nothing more, and a look at a FOV that is under way is waited for
+        (it puts z back where it took it from), so that the microscope is let go only after it. False when the
+        look was still going after timeout_s. Called on the window's thread, before anything is closed."""
+        self._closing = True
+        self._calls.close()
+        return self._microscope_in_use.acquire(timeout=timeout_s)  # kept: nothing comes after it
 
     def look(self, x_mm: float, y_mm: float, height_um: float, channel: str):
         """One frame of the place (x, y), in a channel, height_um above the plane laser AF puts z on there (above
@@ -159,6 +186,16 @@ class SquidGelHost:
         acquisition, a homing or another move has it. z is back on the reference plane afterwards.
 
         On the caller's thread, not the window's: it takes seconds, and Squid's window stays free."""
+        if not self._microscope_in_use.acquire(blocking=False):
+            raise WorkflowError("Squid is closing." if self._closing else "Another FOV is being looked at.", 409)
+        try:
+            if self._closing:
+                raise WorkflowError("Squid is closing.", 503)
+            return self._look(x_mm, y_mm, height_um, channel)
+        finally:
+            self._microscope_in_use.release()
+
+    def _look(self, x_mm: float, y_mm: float, height_um: float, channel: str):
         import squid.stage.utils
         from squid.stage.reservation import StageMotionRefused
 
@@ -322,12 +359,25 @@ class SquidGelHost:
         if tab is not None and not self.in_progress():
             tab.set_sample_plane_search_on(None)
 
-    def _start(self, params: SamplePlaneSearchParams, survey_only: bool, map_path: Optional[str]) -> None:
+    def _start(
+        self, params: SamplePlaneSearchParams, survey_only: bool, map_path: Optional[str], expected_tab: Optional[str]
+    ) -> None:
         tab = self._tab()
         if tab is None:
             raise WorkflowError("Open the Wellplate Multipoint or the Flexible Multipoint tab in Squid.")
         if self.in_progress():
             raise WorkflowError("An acquisition is running.", 409)
+        # The page checked the setup in an earlier call, and the window has gone on since: the tab on show, its
+        # Use Workflow switch and what it is set up to image are checked again here, in the step that starts.
+        setup = self._setup()
+        if expected_tab and setup["tab"] != expected_tab:
+            raise WorkflowError(
+                f"Squid now shows its {setup['tab']} tab, and this page was set up from the {expected_tab} tab: "
+                "nothing was started. Check the setup here, then start again.",
+                409,
+            )
+        if setup["problems"]:
+            raise WorkflowError(setup["problems"][0], 409)
         tab.set_sample_plane_search_on(params)
         self._search_on_in = tab
         problem = tab.configure_controller_from_ui()
@@ -353,10 +403,15 @@ class SquidGelHost:
 def build_web_server(gui, microscope, host: str, port: int) -> WebServer:
     """The web server of a running Squid, with every workflow it offers. Call it on the window's thread."""
     calls = GuiCalls()
-    gel = GelWorkflow(
-        SquidGelHost(gui, gui.multipointController, gui.scanCoordinates, microscope.objective_store, calls)
-    )
-    server = WebServer([gel], host=host, port=port)
+    gel_host = SquidGelHost(gui, gui.multipointController, gui.scanCoordinates, microscope.objective_store, calls)
+    server = WebServer([GelWorkflow(gel_host)], host=host, port=port)
+    server.on_close(calls.close)
+
+    def close_gel():
+        if not gel_host.close():
+            squid.logging.get_logger("web workflows").warning("A look at a FOV was still going when Squid closed")
+
+    server.on_close(close_gel)
     server._gui_calls = calls  # keeps the QObject alive as long as the server
     return server
 

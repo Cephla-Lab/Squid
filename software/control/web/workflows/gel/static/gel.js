@@ -14,6 +14,8 @@ const RAMP = ["#cce3fd", "#b6d5f8", "#9dc8f7", "#84b9f3", "#6aabf1", "#519ced", 
 const view = {
   rows: [],          // every row of the record on show
   recordId: "",
+  opened: "",        // the earlier acquisition this page opened (its id); "": the latest one. This page's alone
+  wasRunning: false,
   plan: null,        // {version, regions: {name: [[x, y], ...]}, survey: {name: [fov, ...]}, plate, fov_mm}
   plate: null,       // the plan's plate, when what is on show lies on it
   planVersion: "",
@@ -79,7 +81,9 @@ let pollTimer = null;
 async function poll() {
   clearTimeout(pollTimer);
   try {
-    const state = await ask(`state?rows=${view.rows.length}&record=${encodeURIComponent(view.recordId)}&page=${PAGE_ID}`);
+    const state = await ask(`state?rows=${view.rows.length}&record=${encodeURIComponent(view.recordId)}&page=${PAGE_ID}&show=${view.opened}`);
+    // Squid no longer keeps the acquisition this page opened: it has answered with the latest one.
+    if (view.opened && state.shown.id !== view.opened) view.opened = "";
     if (state.shown.id !== view.recordId || state.shown.from === 0) {
       view.rows = [];
       if (state.shown.id !== view.recordId) view.selected = null;
@@ -94,11 +98,19 @@ async function poll() {
     // asked for again when the record or the plan changed, at most every 3 s while an acquisition adds to it.
     const surfaceKey = [state.shown.id, state.shown.n_rows, state.map.length, state.plan.version, state.params.survey_spacing_mm].join(":");
     if (surfaceKey !== view.surfaceKey && (!state.acquisition.running || Date.now() - view.surfaceAt > 3000)) {
-      view.surface = state.shown.n_rows || state.map.length ? await ask("surface") : null;
+      view.surface = state.shown.n_rows || state.map.length ? await ask(`surface?show=${view.opened}`) : null;
       view.surfaceKey = surfaceKey;
       view.surfaceAt = Date.now();
     }
     view.state = state;
+    // An acquisition has started, from here or from Squid: show it, from the next answer on.
+    const started = state.acquisition.running && !view.wasRunning && view.opened;
+    view.wasRunning = state.acquisition.running;
+    if (started) {
+      view.opened = "";
+      pollTimer = setTimeout(poll, 0);
+      return;
+    }
     view.looks = new Map(state.look.looks.map((look) => [`${look.region}|${look.fov}`, look]));
     rebuildPlaces();
     render();
@@ -321,7 +333,7 @@ function renderSteps() {
   $("step-survey").className = !ready ? "" : haveMap ? "done" : "now";
   $("step-image").className = !ready || !haveMap ? "" : hasRun && !acquisition.running ? "done" : "now";
 
-  $("follow").hidden = !shown.folder || shown.live || !acquisition.running;
+  $("follow").hidden = !view.opened;
 }
 
 // What the regions are called: the wells of a plate, or regions.
@@ -471,6 +483,7 @@ function renderMap() {
   const { shown } = view.state;
   $("shown").textContent = shown.folder ? shown.folder : "No acquisition yet: this is the plan set up in Squid.";
   $("csv").hidden = !shown.folder;
+  $("csv").href = `api/csv?show=${view.opened}`;
   $("map-empty").hidden = places.length > 0;
   view.tiles = [];
   view.wells = [];
@@ -822,7 +835,7 @@ function pictureOf(place) {
     return {
       low: row.lo ?? null,
       high: row.hi ?? null,
-      src: `api/thumbnail?name=${encodeURIComponent(row.thumb)}`,
+      src: `api/thumbnail?name=${encodeURIComponent(row.thumb)}&show=${view.opened}`,
       title: `${place.region}, FOV ${row.fov}`,
       facts: `${OUTCOME[row.outcome] || row.outcome}, ${fmt(row.h)} µm above the coverslip plane${row.ch ? `, ${row.ch}` : ""}`,
     };
@@ -832,7 +845,7 @@ function pictureOf(place) {
   return {
     low: look.lo ?? null,
     high: look.hi ?? null,
-    src: `api/look?region=${encodeURIComponent(look.region)}&fov=${look.fov}&v=${look.v}`,
+    src: `api/look?region=${encodeURIComponent(look.region)}&fov=${look.fov}&v=${look.v}&show=${view.opened}`,
     title: `${place.region}, FOV ${look.fov}`,
     facts: `Not searched: taken at ${fmt(look.h)} µm, the height the map gives here${look.ch ? `, ${look.ch}` : ""}`,
   };
@@ -984,7 +997,7 @@ async function lookAt(place) {
   looking.errors.delete(k);
   renderFov();
   try {
-    view.looks.set(k, await command("look", { region: place.region, fov: place.fov }));
+    view.looks.set(k, await command("look", { region: place.region, fov: place.fov, show: view.opened }));
   } catch (error) {
     looking.errors.set(k, error.message);
   }
@@ -1276,21 +1289,39 @@ function fail(id, error) {
 }
 async function act(name, body) {
   fail("action-error", null);
+  let answer = null;
   try {
-    await command(name, body);
+    answer = await command(name, body);
   } catch (error) {
     fail("action-error", error);
   }
+  return answer;
+}
+// A start says which acquisition tab this page read its setup from, and a start from the map which survey it
+// has on show: Squid starts that tab's acquisition from that survey, or nothing. The window may have gone on
+// since this page last asked.
+async function start(name, body = {}) {
+  const answer = await act(name, { ...body, tab: view.state.setup.tab });
+  if (answer) view.opened = "";  // the acquisition just started is the one to show
   poll();
 }
-$("survey").addEventListener("click", () => act("survey"));
-$("image-map").addEventListener("click", () => act("image", { use_map: true }));
-$("image-all").addEventListener("click", () => act("image", { use_map: false }));
-$("stop").addEventListener("click", () => act("abort"));
-$("follow").addEventListener("click", () => act("follow"));
-$("open").addEventListener("submit", (event) => {
+$("survey").addEventListener("click", () => start("survey"));
+$("image-map").addEventListener("click", () => start("image", { map: view.state.shown.id }));
+$("image-all").addEventListener("click", () => start("image"));
+// Stop names the acquisition this page shows running: one that started after it ended is not stopped.
+$("stop").addEventListener("click", async () => {
+  await act("abort", { run: view.state.acquisition.run });
+  poll();
+});
+$("follow").addEventListener("click", () => {
+  view.opened = "";
+  poll();
+});
+$("open").addEventListener("submit", async (event) => {
   event.preventDefault();
-  act("open", { folder: event.target.elements.folder.value });
+  const answer = await act("open", { folder: event.target.elements.folder.value });
+  if (answer) view.opened = answer.id;
+  poll();
 });
 
 $("params").addEventListener("focusin", () => { view.editing = true; });

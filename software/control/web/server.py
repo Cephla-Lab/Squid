@@ -20,7 +20,7 @@ import secrets
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, List, Optional, Sequence
 from urllib.parse import parse_qs, urlsplit
 
 import squid.logging
@@ -102,6 +102,7 @@ class WebServer:
         self._httpd: Optional[ThreadingHTTPServer] = None
         self._thread: Optional[threading.Thread] = None
         self._pages: Dict[tuple, float] = {}  # (workflow, the id a page gave itself): when it last asked
+        self._before_close: List[Callable[[], Any]] = []
         self._pages_lock = threading.Lock()
 
     @property
@@ -130,6 +131,22 @@ class WebServer:
         self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True, name="SquidWebServer")
         self._thread.start()
         self._log.info(f"Web workflows at {self.url}" + ("" if self.local_only else " (open to the network)"))
+
+    def on_close(self, function: Callable[[], Any]) -> None:
+        """Call function() when Squid closes (close()), before its microscope is let go: for a workflow to
+        refuse what comes after and to wait for what it has under way on the microscope."""
+        self._before_close.append(function)
+
+    def close(self) -> None:
+        """Squid is closing. Call it before anything of the microscope is closed: no new request is taken,
+        then every workflow ends what it has under way (on_close). stop() alone leaves a request that is being
+        answered to go on, which is right when only the pages are turned off."""
+        self.stop()
+        for function in self._before_close:
+            try:
+                function()
+            except Exception:
+                self._log.exception("A web workflow could not end what it was doing")
 
     def stop(self) -> None:
         httpd, self._httpd = self._httpd, None

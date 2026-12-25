@@ -1171,6 +1171,7 @@ def test_multi_point_with_sample_plane_search(tmp_path, search_channel):
     with open(os.path.join(experiment_path, "acquisition.yaml")) as f:
         saved = yaml.safe_load(f)
     assert saved["autofocus"]["sample_plane_search"] == params.as_dict()
+    assert saved["autofocus"]["sample_plane_run"] == {"survey_only": False, "started_from": None}
 
 
 @pytest.mark.parametrize("z_stacking_config", ["FROM CENTER", "FROM BOTTOM"])
@@ -1231,6 +1232,44 @@ def test_a_survey_only_acquisition_images_nothing_and_the_option_is_for_that_acq
     with open(os.path.join(mpc.base_path, mpc.experiment_ID, sample_plane_search.CSV_NAME), newline="") as f:
         rows = list(csv.DictReader(f))
     assert rows and {r["phase"] for r in rows} == {"survey"}
+
+    import yaml
+
+    from control.acquisition_yaml_loader import parse_acquisition_yaml
+
+    # The acquisition's own file says how it ran the search: this one its survey alone, the next one from this one's
+    # heights. Loading such a file does not repeat either: they are a record of that run.
+    def saved_run():
+        with open(os.path.join(mpc.base_path, mpc.experiment_ID, "acquisition.yaml")) as f:
+            saved = yaml.safe_load(f)
+        loaded = parse_acquisition_yaml(os.path.join(mpc.base_path, mpc.experiment_ID, "acquisition.yaml"))
+        assert loaded.sample_plane_search == mpc.sample_plane_search
+        return saved["autofocus"]["sample_plane_run"]
+
+    assert saved_run() == {"survey_only": True, "started_from": None}
+    survey_csv = os.path.join(mpc.base_path, mpc.experiment_ID, sample_plane_search.CSV_NAME)
+    tt.started_event.clear()
+    tt.finished_event.clear()
+    mpc.start_new_experiment("from the survey")
+    mpc.set_sample_plane_run(map_path=survey_csv)
+    mpc.run_acquisition()
+    assert tt.started_event.wait(5) and tt.finished_event.wait(60)
+    assert saved_run() == {"survey_only": False, "started_from": survey_csv}
+
+
+def test_an_acquisition_without_the_search_records_no_run_of_it(tmp_path):
+    import yaml
+
+    from control.core.multi_point_controller import _save_acquisition_yaml
+
+    mpc = _controller_with_sample_plane_search()
+    mpc.set_sample_plane_search(None)
+    mpc.set_sample_plane_run(survey_only=True)  # asked for, but there is no search to run it with
+    positions = ScanPositionInformation(scan_region_coords_mm=[], scan_region_names=[], scan_region_fov_coords_mm={})
+    mpc.timestamp_acquisition_started = time.time()
+    _save_acquisition_yaml(mpc.build_params(positions), str(tmp_path))
+    with open(tmp_path / "acquisition.yaml") as f:
+        assert yaml.safe_load(f)["autofocus"]["sample_plane_run"] is None
 
 
 def test_a_map_to_start_from_that_is_not_there_refuses_the_start(tmp_path):

@@ -20,6 +20,7 @@ class _Host:
         self.tmp_path = tmp_path
         self.problems, self.running, self.started, self.aborted = [], False, [], False
         self.looked, self.look_fails = [], None
+        self.tabs = []  # the acquisition tab each start was told the page read its setup from
         self.n = 0
         self.record = None
 
@@ -27,7 +28,8 @@ class _Host:
         return {"objective": "20x", "channels": ["405"], "laser_af": True, "nz": 1, "dz_um": 1.0, "nt": 1,
                 "save_to": str(self.tmp_path), "tab": "Wellplate Multipoint", "problems": list(self.problems), "notes": []}  # fmt: skip
 
-    def start(self, params, survey_only, map_path):
+    def start(self, params, survey_only, map_path, tab=None):
+        self.tabs.append(tab)
         self.n += 1
         os.makedirs(self.folder())
         self.record = SamplePlaneSearchRecord(self.folder())
@@ -79,7 +81,7 @@ def test_before_anything_ran_the_page_shows_the_setup_and_the_plan(gel):
     workflow, _ = gel
     state = workflow.state()
     assert state["setup"]["channels"] == ["405"] and state["acquisition"] == {
-        "running": False, "mode": None, "progress": None, "last_finished": None}  # fmt: skip
+        "running": False, "run": None, "mode": None, "progress": None, "last_finished": None}  # fmt: skip
     assert state["plan"]["n_fovs"] == 9 and state["plan"]["regions"] == {"A1": 9} and state["plan"]["n_survey"] == 4
     assert state["shown"]["folder"] is None and state["rows"] == [] and state["health"]["issues"] == []
     plan = workflow.get("plan", {})
@@ -185,26 +187,27 @@ def test_a_fov_of_an_earlier_acquisition_is_not_looked_at(gel, tmp_path):
     earlier = tmp_path / "earlier"
     earlier.mkdir()
     (earlier / sps.CSV_NAME).write_bytes((tmp_path / "acq1" / sps.CSV_NAME).read_bytes())
-    workflow.post("open", {"folder": str(earlier)})
-    assert "earlier acquisition" in workflow.state()["look"]["refusal"]
+    show = workflow.post("open", {"folder": str(earlier)})["id"]
+    assert "earlier acquisition" in workflow.state(show=show)["look"]["refusal"]
     with pytest.raises(WorkflowError, match="earlier acquisition"):
-        workflow.post("look", {"region": "A1", "fov": 1})
+        workflow.post("look", {"region": "A1", "fov": 1, "show": show})
     assert host.looked == []
 
 
 def test_imaging_can_start_from_the_survey_on_show(gel):
     workflow, host = gel
-    with pytest.raises(WorkflowError, match="survey first"):
-        workflow.post("image", {"use_map": True})
-    workflow.post("survey", {})
-    host.write(0, sps.SURVEY)
-    workflow.state()
+    workflow.post("survey", {"tab": "Wellplate Multipoint"})
+    assert host.tabs == ["Wellplate Multipoint"]  # the host starts the tab the page read its setup from, or none
+    survey = workflow.state()["shown"]["id"]
     host.running = False
+    with pytest.raises(WorkflowError, match="survey first"):  # nothing was found in it
+        workflow.post("image", {"map": survey})
+    host.write(0, sps.SURVEY)
     state = workflow.state()
     assert state["acquisition"]["last_finished"] == "survey" and state["shown"]["n_found"] == 1
 
     survey_csv = os.path.join(host.folder(), sps.CSV_NAME)
-    workflow.post("image", {"use_map": True})
+    workflow.post("image", {"map": survey})
     assert host.started[1][1:] == (False, survey_csv)
     state = workflow.state()  # the survey's FOVs stay on the map under the acquisition started from them
     assert [r["fov"] for r in state["map"]] == [0] and state["rows"] == []
@@ -226,12 +229,53 @@ def test_nothing_starts_while_an_acquisition_runs_or_the_setup_has_a_problem(gel
     assert refused.value.status == 409 and host.started == []
 
 
+def test_imaging_starts_from_the_survey_the_page_names_or_not_at_all(gel):
+    """The page says which survey it has on show. When another acquisition has been made since the person looked at
+    the map, the start is refused: it does not go from whatever is the latest by then."""
+    workflow, host = gel
+    workflow.post("survey", {})
+    host.write(0, sps.SURVEY)
+    host.running = False
+    first = workflow.state()["shown"]["id"]
+
+    host.start(None, True, None)  # another survey, started in Squid, before any page has asked again
+    host.write(4, sps.SURVEY)
+    host.running = False
+    with pytest.raises(WorkflowError, match="not the one on show any more") as refused:
+        workflow.post("image", {"map": first})
+    assert refused.value.status == 409 and len(host.started) == 2
+    assert workflow.state()["shown"]["id"] != first
+
+    second_csv = os.path.join(host.folder(), sps.CSV_NAME)
+    workflow.post("image", {"map": workflow.state()["shown"]["id"]})
+    assert host.started[2][1:] == (False, second_csv)
+
+
+def test_stop_stops_the_acquisition_the_page_saw_and_no_later_one(gel):
+    workflow, host = gel
+    workflow.post("survey", {})
+    first = workflow.state()["acquisition"]["run"]
+    assert first
+    host.running = False
+    assert workflow.state()["acquisition"]["run"] is None
+    host.start(None, False, None)  # another acquisition, started in Squid after the first ended
+    second = workflow.state()["acquisition"]["run"]
+    assert second and second != first
+
+    for stale in (first, ""):  # a Stop sent again for the first one, and one that names none
+        with pytest.raises(WorkflowError, match="was not stopped") as refused:
+            workflow.post("abort", {"run": stale})
+        assert refused.value.status == 409 and not host.aborted
+    assert workflow.post("abort", {"run": second}) == {"stopping": True} and host.aborted
+
+
 def test_stop_asks_the_microscope_to_abort(gel):
     workflow, host = gel
     with pytest.raises(WorkflowError, match="No acquisition"):
-        workflow.post("abort", {})
-    host.running = True
-    assert workflow.post("abort", {}) == {"stopping": True} and host.aborted
+        workflow.post("abort", {"run": "anything"})
+    workflow.post("survey", {})
+    assert workflow.post("abort", {"run": workflow.state()["acquisition"]["run"]}) == {"stopping": True}
+    assert host.aborted
 
 
 def test_the_pages_settings_are_checked(gel):
@@ -273,13 +317,36 @@ def test_an_earlier_acquisition_can_be_opened_and_left_again(gel, tmp_path):
     host.write(1)
     assert workflow.state()["shown"]["folder"] == host.folder()
 
-    workflow.post("open", {"folder": f'"{first}"'})  # pasted with its quotes
-    state = workflow.state()
+    opened = workflow.post("open", {"folder": f'"{first}"'})  # pasted with its quotes
+    assert opened["folder"] == os.path.normpath(first)
+    state = workflow.state(show=opened["id"])
     assert state["shown"]["folder"] == os.path.normpath(first) and not state["shown"]["live"]
+    assert state["shown"]["id"] == opened["id"] and [r["fov"] for r in state["rows"]] == [0]
+    assert workflow.get("csv", {"show": opened["id"]}).body.count(b"\n") == 2  # its record, not the latest's
     with pytest.raises(WorkflowError, match="no acquisition with the sample plane search"):
         workflow.post("open", {"folder": str(tmp_path / "nowhere")})
-    workflow.post("follow", {})
+    # What a page has on show is that page's: a second browser, which opened nothing, still sees the latest.
     assert workflow.state()["shown"]["folder"] == host.folder()
+    assert workflow.get("csv", {}).body != workflow.get("csv", {"show": opened["id"]}).body
+    # back to the latest: the page stops naming the one it opened. One that Squid no longer keeps is the latest too.
+    assert workflow.state(show="")["shown"]["folder"] == host.folder()
+    assert workflow.state(show="gone")["shown"]["folder"] == host.folder()
+
+
+def test_only_a_few_opened_acquisitions_are_kept(gel, tmp_path):
+    from control.web.workflows import gel as gel_module
+
+    workflow, host = gel
+    workflow.post("survey", {})
+    host.write(0, sps.SURVEY)
+    ids = []
+    for i in range(gel_module.OPENED_KEPT + 1):
+        folder = tmp_path / f"earlier{i}"
+        folder.mkdir()
+        (folder / sps.CSV_NAME).write_bytes((tmp_path / "acq1" / sps.CSV_NAME).read_bytes())
+        ids.append(workflow.post("open", {"folder": str(folder)})["id"])
+    assert workflow.state(show=ids[-1])["shown"]["id"] == ids[-1]
+    assert workflow.state(show=ids[0])["shown"]["folder"] == host.folder()  # the oldest: no longer kept
 
 
 def test_thumbnails_and_the_record_are_served_from_the_acquisition_on_show(gel):
@@ -400,7 +467,7 @@ def test_a_fov_of_the_survey_an_acquisition_started_from_keeps_its_picture(tmp_p
     workflow.state()
     host.running = False
     workflow.state()
-    workflow.post("image", {"use_map": True})  # another folder: the survey's rows stay on the map
+    workflow.post("image", {"map": workflow.state()["shown"]["id"]})  # another folder: its rows stay on the map
     state = workflow.state()
     assert [r["thumb"] for r in state["map"]] == ["A1_1_t0_survey.jpg"]
     assert workflow.get("thumbnail", {"name": "A1_1_t0_survey.jpg"}).body == b"survey picture"
