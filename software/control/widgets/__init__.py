@@ -3129,7 +3129,10 @@ class PreferencesDialog(QDialog):
                 # shown as 112.35): that is the same limit and nobody made it wider, one step of the box past it
                 # is. Two values of the box are whole steps apart, so half a step tells them apart whatever the
                 # last bits of the numbers are; the limit itself can be half a step from what the box shows.
-                shown = spinbox.valueFromText(spinbox.textFromValue(given))
+                # A limit outside the box's range is shown as the box's nearest end, as setValue() does it
+                # (valueFromText() reads a text outside the range as the box's minimum).
+                held = min(max(given, spinbox.minimum()), spinbox.maximum())
+                shown = spinbox.valueFromText(spinbox.textFromValue(held))
                 wider = outwards * (new_val - shown) > 10 ** -spinbox.decimals() / 2
                 changes.append((row, f"{old_val} mm", f"{new_val} mm", wider))
 
