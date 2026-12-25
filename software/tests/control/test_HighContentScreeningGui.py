@@ -1646,3 +1646,49 @@ def test_performance_mode_keeps_mosaic_fed_and_shows_it_at_completion(qtbot, mon
     win.toggleAcquisitionStart(False)
     assert win.imageDisplayTabs.isTabEnabled(mosaic_idx)
     assert win.imageDisplayTabs.currentWidget() is mosaic
+
+
+def test_a_yaml_with_a_channel_this_microscope_lacks_is_refused_by_name(qtbot, confirm_exit_yes, monkeypatch, tmp_path):
+    """Dropped on a tab, an acquisition file whose channel the objective does not have used to load with that channel
+    left out, without a word: the acquisition then ran without it. It is refused with the channel's name, like an
+    objective or a binning that does not match, and the tab stays as it was."""
+    import yaml
+
+    import control.widgets
+
+    gui = _gui(qtbot)
+    shown = []
+
+    class _Dialog:
+        def __init__(self, validation, parent=None):
+            shown.append(validation)
+
+        def exec_(self):
+            return 0
+
+    monkeypatch.setattr(control.widgets, "AcquisitionYAMLMismatchDialog", _Dialog)
+    stranger = "A channel of another microscope"
+    for tab, widget_type in ((gui.wellplateMultiPointWidget, "wellplate"), (gui.flexibleMultiPointWidget, "flexible")):
+        names = list(tab.channel_sequence.available_names())
+        assert len(names) >= 2 and stranger not in names
+        tab.channel_sequence.set_included_order(names[:1])
+        path = tmp_path / f"{widget_type}.yaml"
+
+        def write(channels):
+            saved = {
+                "acquisition": {"widget_type": widget_type},
+                "objective": {"name": gui.objectiveStore.current_objective},
+                "channels": [{"name": name} for name in channels],
+            }
+            path.write_text(yaml.safe_dump(saved), encoding="utf-8")
+
+        write([names[1], stranger])
+        assert tab._load_acquisition_yaml(str(path)) is False
+        assert shown[-1].channel_mismatch and shown[-1].missing_channels == [stranger]
+        assert f"'{stranger}'" in shown[-1].message and names[1] not in shown[-1].message
+        assert tab.channel_sequence.ordered_selected_names() == names[:1]  # nothing of the file was applied
+
+        write([names[1], names[0]])
+        refusals = len(shown)
+        assert tab._load_acquisition_yaml(str(path)) is True and len(shown) == refusals
+        assert tab.channel_sequence.ordered_selected_names() == [names[1], names[0]]

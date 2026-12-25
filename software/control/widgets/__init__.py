@@ -1021,7 +1021,7 @@ class AcquisitionYAMLDropMixin:
 
     Widgets using this mixin must:
     1. Call `self.setAcceptDrops(True)` in __init__
-    2. Have `self._log`, `self.multipointController`, `self.objectiveStore` attributes
+    2. Have `self._log`, `self.multipointController`, `self.objectiveStore` and `self.channel_sequence` attributes
     3. Implement `_get_expected_widget_type()` returning "wellplate" or "flexible"
     4. Implement `_apply_yaml_settings(yaml_data)` to apply settings to the widget
     """
@@ -1134,6 +1134,9 @@ class AcquisitionYAMLDropMixin:
             self.objectiveStore.current_objective,
             current_binning,
             piezo_travel_um=piezo.range_um if piezo is not None else None,
+            # A channel of the file that this tab does not offer would be left out of the selection without a
+            # word, and the acquisition would run without it: refused here, with its name.
+            available_channels=list(self.channel_sequence.available_names()),
         )
 
         if not validation.is_valid:
@@ -1322,6 +1325,12 @@ class AcquisitionYAMLMismatchDialog(QDialog):
         # Instructions
         instruction_label = QLabel(
             "Please update your hardware settings to match the YAML file, then drag and drop again."
+            + (
+                "\n\nA channel that this microscope does not have cannot be loaded: add it to the channel "
+                "configuration, or remove it from the YAML file."
+                if validation_result.channel_mismatch
+                else ""
+            )
         )
         instruction_label.setWordWrap(True)
         theme.set_role(instruction_label, "note")

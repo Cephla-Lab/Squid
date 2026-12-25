@@ -240,6 +240,10 @@ class ChannelSequenceController(QObject):
     def _config_order(self):
         return list(self._get_names())
 
+    def available_names(self):
+        """Every channel the list offers, selected or not, in configuration order."""
+        return self._config_order()
+
     def ordered_selected_names(self):
         # Pure read: `_included_order` is updated synchronously on selection, so
         # this is always correct even while a visual rebuild is still pending.
