@@ -66,7 +66,7 @@ from squid.stage.utils import (
     move_z_axis_to_safety_position,
     objective_is_retracted,
 )
-from squid.config import CameraPixelFormat
+from squid.config import CameraPixelFormat, get_stage_config
 from squid.intensity_calibration import CALIBRATIONS_DIR_NAME, calibration_status, intensity_tooltip
 
 # set QT_API environment variable
@@ -1916,6 +1916,14 @@ class PreferencesDialog(QDialog):
         self.limit_z_neg.setSuffix(" mm")
         limits_layout.addRow("Z Negative:", self.limit_z_neg)
 
+        limits_note = QLabel(
+            "A limit made narrower is used at once. One made wider than the limit Squid started with is used "
+            "after a restart: the stage keeps the limits it was given at the start."
+        )
+        theme.set_role(limits_note, "hint")
+        limits_note.setWordWrap(True)
+        limits_layout.addRow(limits_note)
+
         limits_group.content.addLayout(limits_layout)
         layout.addWidget(limits_group)
 
@@ -2747,13 +2755,13 @@ class PreferencesDialog(QDialog):
         control._def.ACQUISITION_MAX_PENDING_MB = self.max_pending_mb_spinbox.value()
         control._def.ACQUISITION_THROTTLE_TIMEOUT_S = self.throttle_timeout_spinbox.value()
 
-        # Software position limits
-        control._def.SOFTWARE_POS_LIMIT.X_POSITIVE = self.limit_x_pos.value()
-        control._def.SOFTWARE_POS_LIMIT.X_NEGATIVE = self.limit_x_neg.value()
-        control._def.SOFTWARE_POS_LIMIT.Y_POSITIVE = self.limit_y_pos.value()
-        control._def.SOFTWARE_POS_LIMIT.Y_NEGATIVE = self.limit_y_neg.value()
-        control._def.SOFTWARE_POS_LIMIT.Z_POSITIVE = self.limit_z_pos.value()
-        control._def.SOFTWARE_POS_LIMIT.Z_NEGATIVE = self.limit_z_neg.value()
+        # Software position limits. The stage was given its limits when Squid started, and they are not sent to it
+        # again. So a limit made wider than that is only saved, for the next start: used at once, Squid would plan
+        # positions that the stage stops short of without a word. A limit made narrower is used at once.
+        for _, name, spinbox, given, outwards, _ in self._position_limits():
+            value = spinbox.value()
+            wider = outwards * (value - given) > 0  # by any amount, the box's rounding too: never past the stage's
+            setattr(control._def.SOFTWARE_POS_LIMIT, name, given if wider else value)
 
         # Tracking settings (hidden but still updated)
         control._def.ENABLE_TRACKING = self.enable_tracking_checkbox.isChecked()
@@ -2834,6 +2842,20 @@ class PreferencesDialog(QDialog):
                     self._log.exception(f"Could not put the Prior stage back to {name} {running}")
                     put_back = False
         return put_back
+
+    def _position_limits(self):
+        """Each software position limit: (its row in the list of changes, its name in control._def and, in lower
+        case, in the ini, its spin box, the limit the stage was given when Squid started, +1 for an upper limit or
+        -1 for a lower one, the ini default)."""
+        given = get_stage_config()
+        return [
+            ("X Positive Limit", "X_POSITIVE", self.limit_x_pos, given.X_AXIS.MAX_POSITION, +1, 115),
+            ("X Negative Limit", "X_NEGATIVE", self.limit_x_neg, given.X_AXIS.MIN_POSITION, -1, 5),
+            ("Y Positive Limit", "Y_POSITIVE", self.limit_y_pos, given.Y_AXIS.MAX_POSITION, +1, 76),
+            ("Y Negative Limit", "Y_NEGATIVE", self.limit_y_neg, given.Y_AXIS.MIN_POSITION, -1, 4),
+            ("Z Positive Limit", "Z_POSITIVE", self.limit_z_pos, given.Z_AXIS.MAX_POSITION, +1, 6),
+            ("Z Negative Limit", "Z_NEGATIVE", self.limit_z_neg, given.Z_AXIS.MIN_POSITION, -1, 0.05),
+        ]
 
     def _get_changes(self):
         """Get list of settings that have changed from current config.
@@ -3098,36 +3120,21 @@ class PreferencesDialog(QDialog):
         if not self._floats_equal(old_val, new_val):
             changes.append(("Throttle Timeout", f"{old_val} s", f"{new_val} s", False))
 
-        # Advanced - Position Limits (live update)
-        old_val = self._get_config_float("SOFTWARE_POS_LIMIT", "x_positive", 115)
-        new_val = self.limit_x_pos.value()
-        if not self._floats_equal(old_val, new_val):
-            changes.append(("X Positive Limit", f"{old_val} mm", f"{new_val} mm", False))
-
-        old_val = self._get_config_float("SOFTWARE_POS_LIMIT", "x_negative", 5)
-        new_val = self.limit_x_neg.value()
-        if not self._floats_equal(old_val, new_val):
-            changes.append(("X Negative Limit", f"{old_val} mm", f"{new_val} mm", False))
-
-        old_val = self._get_config_float("SOFTWARE_POS_LIMIT", "y_positive", 76)
-        new_val = self.limit_y_pos.value()
-        if not self._floats_equal(old_val, new_val):
-            changes.append(("Y Positive Limit", f"{old_val} mm", f"{new_val} mm", False))
-
-        old_val = self._get_config_float("SOFTWARE_POS_LIMIT", "y_negative", 4)
-        new_val = self.limit_y_neg.value()
-        if not self._floats_equal(old_val, new_val):
-            changes.append(("Y Negative Limit", f"{old_val} mm", f"{new_val} mm", False))
-
-        old_val = self._get_config_float("SOFTWARE_POS_LIMIT", "z_positive", 6)
-        new_val = self.limit_z_pos.value()
-        if not self._floats_equal(old_val, new_val):
-            changes.append(("Z Positive Limit", f"{old_val} mm", f"{new_val} mm", False))
-
-        old_val = self._get_config_float("SOFTWARE_POS_LIMIT", "z_negative", 0.05)
-        new_val = self.limit_z_neg.value()
-        if not self._floats_equal(old_val, new_val):
-            changes.append(("Z Negative Limit", f"{old_val} mm", f"{new_val} mm", False))
+        # Advanced - Position Limits: used at once, but one made wider than the stage has only after a restart
+        for row, name, spinbox, given, outwards, default in self._position_limits():
+            old_val = self._get_config_float("SOFTWARE_POS_LIMIT", name.lower(), default)
+            new_val = spinbox.value()
+            if not self._floats_equal(old_val, new_val):
+                # Wider than the stage has it? Asked of what the box shows for the stage's limit (112.346 mm is
+                # shown as 112.35): that is the same limit and nobody made it wider, one step of the box past it
+                # is. Two values of the box are whole steps apart, so half a step tells them apart whatever the
+                # last bits of the numbers are; the limit itself can be half a step from what the box shows.
+                # A limit outside the box's range is shown as the box's nearest end, as setValue() does it
+                # (valueFromText() reads a text outside the range as the box's minimum).
+                held = min(max(given, spinbox.minimum()), spinbox.maximum())
+                shown = spinbox.valueFromText(spinbox.textFromValue(held))
+                wider = outwards * (new_val - shown) > 10 ** -spinbox.decimals() / 2
+                changes.append((row, f"{old_val} mm", f"{new_val} mm", wider))
 
         # Advanced - Tracking (hidden but still tracked)
         old_val = self._get_config_bool("GENERAL", "enable_tracking", False)
