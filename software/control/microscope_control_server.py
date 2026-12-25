@@ -896,10 +896,14 @@ class MicroscopeControlServer:
         current_timepoint is 0. While one runs: the time point (of how many), the FOVs done in it (of how many),
         and the images acquired so far.
 
-        last_run is the acquisition that ended last, or the start that was refused last: its end_reason
-        ("completed", "completed_with_errors" when images failed to save, "user_abort", "error" or
-        "failed_to_start") and its images_acquired. It is null before any has ended, and while one is in progress:
-        the end of the one before would be read as this one's."""
+        last_run is the last start that reached the acquisition: the acquisition that ended last, or a start
+        that failed after it. It has the end_reason ("completed", "completed_with_errors" when images failed to
+        save, "user_abort", "error" or "failed_to_start"), the images_acquired, and the experiment_id it was
+        started under: compare that with the experiment_id that run_acquisition answered, because a Snap in the
+        window or another client's run replaces last_run. A start that this server refused before the acquisition
+        was asked (the stage was held, a well or a channel was wrong) is not counted: its caller has the refusal
+        as the answer. last_run is null before any has ended, and while one is in progress: the end of the one
+        before would be read as this one's."""
         if not self.multipoint_controller:
             raise RuntimeError("MultiPointController not available")
 
@@ -928,12 +932,17 @@ class MicroscopeControlServer:
         return result
 
     def _last_run(self) -> Optional[Dict[str, Any]]:
-        """How the last acquisition ended (MultiPointController.last_end_reason, in the controller's own words) and
-        its image count. None before any has ended: a start clears the reason of the run before it."""
-        end_reason = self.multipoint_controller.last_end_reason
-        if end_reason is None:
+        """How the last acquisition ended (MultiPointController.last_outcome: the reason in the controller's own
+        words, the image count, the experiment). None before any has ended: a start drops the outcome of the run
+        before it."""
+        outcome = self.multipoint_controller.last_outcome  # read once: the three belong to one run
+        if outcome is None:
             return None
-        return {"end_reason": end_reason, "images_acquired": self.multipoint_controller.last_image_count}
+        return {
+            "end_reason": outcome.end_reason,
+            "images_acquired": outcome.image_count,
+            "experiment_id": outcome.experiment_id,
+        }
 
     @schema_method
     def _cmd_abort_acquisition(self) -> Dict[str, Any]:

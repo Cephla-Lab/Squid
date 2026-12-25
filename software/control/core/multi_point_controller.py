@@ -42,6 +42,17 @@ from control.acquisition_history_recorder import NullAcquisitionHistoryRecorder
 # What a running acquisition holds the stage-motion reservation as (Microscope.stage_motion)
 ACQUISITION_RUNNING = "an acquisition is running"
 
+
+@dataclasses.dataclass(frozen=True)
+class RunOutcome:
+    """How the last run_acquisition() ended: an acquisition's end, or a start that failed. One object, so that a
+    reader in another thread (the control server) never has the reason of one run with the count of another."""
+
+    end_reason: str
+    image_count: int
+    experiment_id: Optional[str]  # the experiment it was started under (start_new_experiment)
+
+
 NoOpCallbacks = MultiPointControllerFunctions(
     signal_acquisition_start=lambda *a, **kw: None,
     signal_acquisition_finished=lambda *a, **kw: None,
@@ -250,6 +261,9 @@ class MultiPointController:
         # run never launched a worker. Read by finished-callback consumers (no payload on the signal).
         self.last_end_reason: Optional[str] = None
         self.last_image_count: int = 0
+        # The same two with the experiment they belong to, set together (_record_outcome). None before any
+        # run_acquisition() ended and from the moment one counts as starting until it ends.
+        self.last_outcome: Optional[RunOutcome] = None
         self.protocol_info: Optional[dict] = None  # fluidics protocol context for the next run's acquisition.yaml
         # Acquisition history (the Gallery): the GUI installs a real recorder; the id is the running run's entry.
         self.history_recorder = NullAcquisitionHistoryRecorder()
@@ -352,10 +366,19 @@ class MultiPointController:
         self, acquire_current_fov: bool, run_protocol_info: Optional[dict], another_run_holds_the_stage: bool = False
     ) -> None:
         """Close out a start refused before anything was prepared: record it and tell the callers."""
-        self.last_end_reason = "failed_to_start"
-        self.last_image_count = 0  # the refused start's, not the count of the run before it
-        self._record_failed_start(self.last_end_reason, acquire_current_fov, run_protocol_info, own_entry_id=None)
+        if not (another_run_holds_the_stage or self._another_acquisition_in_progress()):
+            # Under another run that run's outcome is the one to keep: it may have recorded it already and still
+            # hold the stage for the way back.
+            self._record_outcome("failed_to_start", 0, self.experiment_ID)
+        self._record_failed_start("failed_to_start", acquire_current_fov, run_protocol_info, own_entry_id=None)
         self._signal_failed_start(another_run_holds_the_stage)
+
+    def _record_outcome(self, end_reason: str, image_count: int, experiment_id: Optional[str]) -> None:
+        self.last_end_reason, self.last_image_count = end_reason, image_count
+        self.last_outcome = RunOutcome(end_reason, image_count, experiment_id)
+
+    def _forget_outcome(self) -> None:
+        self.last_end_reason, self.last_image_count, self.last_outcome = None, 0, None
 
     def _start_prewarmed_job_runner(self):
         """Start a job runner subprocess that warms up in the background.
@@ -828,8 +851,6 @@ class MultiPointController:
         # Same one-run consumption for the protocol context: an early return must not leak it into a later run.
         run_protocol_info = self.protocol_info
         self.protocol_info = None
-        self.last_end_reason = None
-        self.last_image_count = 0
         self.last_start_refusal = None
         if not self.validate_acquisition_settings():
             self._end_refused_start(acquire_current_fov, run_protocol_info)  # tells the callers, to re-enable the UI
@@ -857,6 +878,7 @@ class MultiPointController:
                 log_memory("ACQUISITION START", include_children=True)
         except BaseException:
             self._release_stage_after_run()  # before the protected region: nothing below runs to give it back
+            self._record_outcome("failed_to_start", 0, self.experiment_ID)
             raise
 
         thread_started = False
@@ -873,6 +895,9 @@ class MultiPointController:
         self.abort_acqusition_requested = False
         starting_here = not self._starting
         self._starting = True
+        # The outcome of the run before is dropped here and not earlier: until this start counts as starting, a
+        # status that says idle still has it. (A start refused above recorded its own, or left another run's.)
+        self._forget_outcome()
         try:
             # First in the try: from here every failed start reaches the finally below and reports finished.
             self.callbacks.signal_acquisition_preparing()
@@ -1167,6 +1192,9 @@ class MultiPointController:
             stage_may_be_moving = True
             raise
         finally:
+            if not thread_started:
+                # Before the start stops counting as starting: whoever reads idle from here on has the outcome.
+                self._record_outcome("failed_to_start", 0, self.experiment_ID)
             if starting_here:
                 self._starting = False
             if not thread_started:
@@ -1192,9 +1220,8 @@ class MultiPointController:
                             self.liveController.start_live()
                     except Exception:
                         self._log.exception("Failed to restore camera/live state after a failed acquisition start")
-                self.last_end_reason = "failed_to_start"
                 self._record_failed_start(
-                    self.last_end_reason, acquire_current_fov, run_protocol_info, own_entry_id=own_history_entry_id
+                    "failed_to_start", acquire_current_fov, run_protocol_info, own_entry_id=own_history_entry_id
                 )
                 self._signal_failed_start()
         return thread_started
@@ -1253,8 +1280,13 @@ class MultiPointController:
     def _on_acquisition_completed(self):
         self._log.debug("MultiPointController._on_acquisition_completed called")
         worker = self.multiPointWorker
-        self.last_end_reason = getattr(worker, "end_reason", None) or "completed"
-        self.last_image_count = int(getattr(worker, "image_count", 0) or 0)
+        self._record_outcome(
+            getattr(worker, "end_reason", None) or "completed",
+            int(getattr(worker, "image_count", 0) or 0),
+            # the worker's, fixed at its start: the controller's is replaced by an experiment begun meanwhile
+            # (Snap Images begins one before its start is refused)
+            getattr(worker, "experiment_ID", None),
+        )
         try:
             self.history_recorder.finished(
                 self._history_entry_id,

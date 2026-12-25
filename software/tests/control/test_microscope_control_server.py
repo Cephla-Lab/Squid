@@ -650,8 +650,7 @@ def _server_with_a_real_shaped_controller():
     controller.multiPointWorker = create_autospec(MultiPointWorker, instance=True)
     controller.experiment_ID = "plate_7"
     controller.base_path = "/data"
-    controller.last_end_reason = None  # no acquisition has ended yet
-    controller.last_image_count = 0
+    controller.last_outcome = None  # no acquisition has ended yet
     controller.acquisition_starting.return_value = False
     server.multipoint_controller = controller
     return server, controller

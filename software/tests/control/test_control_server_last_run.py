@@ -6,6 +6,8 @@ not tell an acquisition that completed from one that was aborted, failed, or nev
 
 import dataclasses
 
+import pytest
+
 from tests.control.test_stage_motion_exclusion import (  # noqa: F401
     LOADING_MOVE,
     _acquisition,
@@ -22,6 +24,27 @@ def _server_and_run(scope):
 
 def _status(server):
     return server._execute("get_acquisition_status", {})["result"]
+
+
+def _ended(server):
+    """(end_reason, images_acquired) of last_run, or None."""
+    last_run = _status(server)["last_run"]
+    return last_run and (last_run["end_reason"], last_run["images_acquired"])
+
+
+def _look_before(mpc, method, server, seen):
+    """Ask for the status each time the controller reaches mpc.<method>, just before it runs."""
+    original = getattr(mpc, method)
+
+    def look_then_go_on(*args, **kwargs):
+        seen.append((_status(server)["status"], _ended(server)))
+        return original(*args, **kwargs)
+
+    setattr(mpc, method, look_then_go_on)
+
+
+def _fail(*_args, **_kwargs):
+    raise RuntimeError("the start fails here")
 
 
 def _run_to_its_end(mpc, finished):
@@ -46,7 +69,7 @@ def test_a_completed_acquisition_is_reported_with_its_images(scope):
 
     status = _status(server)
     assert (status["in_progress"], status["status"]) == (False, "idle")
-    assert status["last_run"] == {"end_reason": "completed", "images_acquired": 1}
+    assert _ended(server) == ("completed", 1)
 
 
 def test_an_aborted_acquisition_is_reported_as_aborted(scope):
@@ -58,7 +81,7 @@ def test_an_aborted_acquisition_is_reported_as_aborted(scope):
 
     _run_to_its_end(mpc, finished)
 
-    assert _status(server)["last_run"] == {"end_reason": "user_abort", "images_acquired": 0}
+    assert _ended(server) == ("user_abort", 0)
 
 
 def test_while_an_acquisition_starts_or_runs_the_one_before_is_not_reported(scope):
@@ -81,7 +104,7 @@ def test_while_an_acquisition_starts_or_runs_the_one_before_is_not_reported(scop
 
     assert ("starting", None) in seen and ("running", None) in seen, seen
     assert all(last_run is None for _, last_run in seen), seen
-    assert _status(server)["last_run"] == {"end_reason": "completed", "images_acquired": 1}
+    assert _ended(server) == ("completed", 1)
 
 
 def test_a_start_that_was_refused_is_reported_with_no_images(scope):
@@ -96,7 +119,127 @@ def test_a_start_that_was_refused_is_reported_with_no_images(scope):
     finally:
         loading.release()
 
-    assert _status(server)["last_run"] == {"end_reason": "failed_to_start", "images_acquired": 0}
+    assert _ended(server) == ("failed_to_start", 0)
+
+
+def test_the_last_run_names_its_experiment(scope):
+    """A client compares it with the experiment_id that run_acquisition answered. An outcome that a Snap or
+    someone else's run left afterwards is then not taken for the end of the client's own run."""
+    server, mpc, finished = _server_and_run(scope)
+    mpc.start_new_experiment("first")
+    first = mpc.experiment_ID
+    _run_to_its_end(mpc, finished)
+    assert _status(server)["last_run"]["experiment_id"] == first
+
+    mpc.start_new_experiment("second")
+    second = mpc.experiment_ID
+    _run_to_its_end(mpc, finished)
+
+    assert second != first
+    assert _status(server)["last_run"]["experiment_id"] == second
+
+
+def test_an_experiment_begun_during_a_run_does_not_rename_that_run(scope):
+    """Snap Images begins an experiment of its own before its start is refused: the controller's experiment is then
+    the snap's, while the run that ends is still the one that was started."""
+    server, mpc, finished = _server_and_run(scope)
+    mpc.start_new_experiment("the run")
+    the_run = mpc.experiment_ID
+    mpc.callbacks = dataclasses.replace(
+        mpc.callbacks, signal_new_image=lambda *_args, **_kwargs: mpc.start_new_experiment("a snap")
+    )
+
+    _run_to_its_end(mpc, finished)
+
+    assert mpc.experiment_ID != the_run
+    assert _status(server)["last_run"]["experiment_id"] == the_run
+
+
+def test_a_start_refused_while_a_run_restores_leaves_that_runs_outcome(scope):
+    """The run has recorded its end and still holds the stage for the way back. A second start is refused then (Snap
+    Images, another client): it is not the last run, and the outcome stays the run's."""
+    server, mpc, finished = _server_and_run(scope)
+    restore = mpc._restore_hardware_after_acquisition
+    second_start = []
+
+    def a_second_start_then_restore():
+        second_start.append(mpc.run_acquisition())
+        restore()
+
+    mpc._restore_hardware_after_acquisition = a_second_start_then_restore
+
+    _run_to_its_end(mpc, finished)
+
+    assert second_start == [False]
+    assert _ended(server) == ("completed", 1)
+
+
+def test_a_start_that_fails_is_not_idle_without_an_outcome(scope):
+    """Between the moment a failed start stops counting as starting and the end of its clean-up, a client that
+    asks must not read "idle" with no outcome: it would take the acquisition for never asked."""
+    server, mpc, _ = _server_and_run(scope)
+    mpc.callbacks = dataclasses.replace(mpc.callbacks, signal_acquisition_preparing=_fail)
+    seen = []
+    _look_before(mpc, "_stop_per_acquisition_log", server, seen)
+
+    with pytest.raises(RuntimeError, match="the start fails here"):
+        mpc.run_acquisition()
+
+    assert seen and ("idle", None) not in seen, seen
+    assert _ended(server) == ("failed_to_start", 0)
+
+
+def test_a_new_start_keeps_the_last_outcome_until_it_counts_as_starting(scope):
+    """A start drops the outcome of the run before it. Dropped earlier than the start counts as starting, a client
+    reads "idle" with no outcome in between, as if no acquisition had ever ended."""
+    server, mpc, finished = _server_and_run(scope)
+    _run_to_its_end(mpc, finished)
+    seen = []
+    _look_before(mpc, "_start_per_acquisition_log", server, seen)
+
+    _run_to_its_end(mpc, finished)
+
+    assert seen == [("idle", ("completed", 1))], seen
+
+
+def test_a_start_that_raises_before_it_counts_as_starting_is_reported_as_failed(scope):
+    server, mpc, finished = _server_and_run(scope)
+    _run_to_its_end(mpc, finished)
+    mpc._start_per_acquisition_log = _fail
+
+    with pytest.raises(RuntimeError, match="the start fails here"):
+        mpc.run_acquisition()
+
+    assert _ended(server) == ("failed_to_start", 0)
+    assert scope.stage_motion.holder is None
+
+
+def test_a_start_that_the_server_refuses_itself_leaves_the_last_run(scope):
+    """run_acquisition is refused by the server before the acquisition is asked (here: the stage is held). The
+    caller has the refusal as its answer; last_run stays the run before, under that run's experiment."""
+    server, mpc, finished = _server_and_run(scope)
+    mpc.start_new_experiment("the run before")
+    before = mpc.experiment_ID
+    _run_to_its_end(mpc, finished)
+
+    loading = scope.stage_motion.take(LOADING_MOVE)
+    try:
+        answer = server._execute("run_acquisition", {"wells": "A1", "channels": ["any"]})
+    finally:
+        loading.release()
+
+    assert not answer["success"] and answer["error"].startswith("Refused: "), answer
+    assert _ended(server) == ("completed", 1)
+    assert _status(server)["last_run"]["experiment_id"] == before
+
+
+def test_a_client_reads_what_last_run_counts(scope):
+    from control.microscope_control_server import MicroscopeControlServer
+
+    text = " ".join(MicroscopeControlServer._cmd_get_acquisition_status.__doc__.split())
+
+    assert "experiment_id" in text
+    assert "refused before" in text and "not counted" in text, text
 
 
 def test_a_client_reads_a_whole_sentence_as_the_commands_description():
