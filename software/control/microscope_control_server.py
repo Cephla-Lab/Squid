@@ -900,11 +900,13 @@ class MicroscopeControlServer:
         that failed after it. It has the end_reason ("completed", "completed_with_errors" when images failed to
         save, "user_abort", "error" or "failed_to_start"), the images_acquired, and the experiment_id it was
         started under: compare that with the experiment_id that run_acquisition answered, because a Snap in the
-        window or another client's run replaces last_run. A start that this server refused before the acquisition
-        was asked (the stage was held, a well or a channel was wrong) is not counted: its caller has the refusal
-        as the answer. Nor is a start that is refused while another acquisition is in progress: that
-        acquisition's end is the last run. last_run is null before any has ended, and while one is in progress:
-        the end of the one before would be read as this one's."""
+        window or another client's run replaces last_run. (Not covered: Snap Images pressed in the window at the
+        moment a run starts can give that run the snap's experiment; the two ids can then differ for a run that
+        did run. The start reads the controller's experiment more than once.) A start that this server refused
+        before the acquisition was asked (the stage was held, a well or a channel was wrong) is not counted: its
+        caller has the refusal as the answer. Nor is a start that is refused while another acquisition is in
+        progress: that acquisition's end is the last run. last_run is null before any has ended, and while one is
+        in progress: the end of the one before would be read as this one's."""
         if not self.multipoint_controller:
             raise RuntimeError("MultiPointController not available")
         controller = self.multipoint_controller

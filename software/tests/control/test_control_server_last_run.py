@@ -249,6 +249,91 @@ def test_a_failed_start_is_reported_under_the_experiment_it_was_started_for(scop
     assert _status(server)["last_run"]["experiment_id"] == the_run
 
 
+@pytest.mark.parametrize(
+    "check, refusal", [("validate_acquisition_settings", False), ("_hold_stage_for_run", "something holds the stage")]
+)
+def test_a_refused_start_is_reported_under_the_experiment_it_was_started_for(scope, check, refusal):
+    server, mpc, _ = _server_and_run(scope)
+    mpc.start_new_experiment("the run")
+    the_run = mpc.experiment_ID
+
+    def a_snap_begins_then_the_start_is_refused():
+        mpc.start_new_experiment("a snap")
+        return refusal
+
+    setattr(mpc, check, a_snap_begins_then_the_start_is_refused)
+
+    assert mpc.run_acquisition() is False
+
+    assert mpc.experiment_ID != the_run
+    assert _status(server)["last_run"]["experiment_id"] == the_run
+
+
+def test_a_start_that_fails_at_its_log_is_reported_under_the_experiment_it_was_started_for(scope):
+    server, mpc, _ = _server_and_run(scope)
+    mpc.start_new_experiment("the run")
+    the_run = mpc.experiment_ID
+
+    def a_snap_begins_then_the_log_fails():
+        mpc.start_new_experiment("a snap")
+        _fail()
+
+    mpc._start_per_acquisition_log = a_snap_begins_then_the_log_fails
+
+    with pytest.raises(RuntimeError, match="the start fails here"):
+        mpc.run_acquisition()
+
+    assert mpc.experiment_ID != the_run
+    assert _status(server)["last_run"]["experiment_id"] == the_run
+    assert scope.stage_motion.holder is None
+
+
+def test_a_start_whose_check_raises_while_a_run_restores_leaves_that_runs_outcome(scope):
+    server, mpc, finished = _server_and_run(scope)
+    restore = mpc._restore_hardware_after_acquisition
+    validate = mpc.validate_acquisition_settings
+    raised = []
+
+    def a_second_start_then_restore():
+        mpc.validate_acquisition_settings = _fail
+        with pytest.raises(RuntimeError, match="the start fails here"):
+            mpc.run_acquisition()
+        mpc.validate_acquisition_settings = validate
+        raised.append(True)
+        restore()
+
+    mpc._restore_hardware_after_acquisition = a_second_start_then_restore
+
+    _run_to_its_end(mpc, finished)
+
+    assert raised == [True]
+    assert _ended(server) == ("completed", 1)
+
+
+def test_a_start_that_fails_between_the_servers_questions_is_the_one_reported(scope):
+    """The outcome can also change to another one while the server asks: a start that failed meanwhile. The answer
+    must not pair "idle" with the outcome of the run before it."""
+    server, mpc, finished = _server_and_run(scope)
+    _run_to_its_end(mpc, finished)
+    in_progress = mpc.acquisition_in_progress
+    failed = []
+
+    def a_start_fails_and_then_the_answer():
+        if not failed:
+            failed.append(True)
+            mpc._record_outcome("failed_to_start", 0, "the start that failed meanwhile")
+        return in_progress()
+
+    mpc.acquisition_in_progress = a_start_fails_and_then_the_answer
+
+    status = _status(server)
+
+    assert failed
+    assert status["status"] == "idle"
+    assert status["last_run"]["experiment_id"] == "the start that failed meanwhile"
+    assert status["last_run"]["end_reason"] == "failed_to_start"
+
+
 def test_a_start_that_fails_its_check_while_a_run_restores_leaves_that_runs_outcome(scope):
     """As the start that finds the stage held: any start refused under another run is not the last run."""
     server, mpc, finished = _server_and_run(scope)
