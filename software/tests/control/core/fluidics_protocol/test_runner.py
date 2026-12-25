@@ -10,7 +10,7 @@ from control.core.fluidics_protocol.events import HoldAction, RunnerState
 from control.core.fluidics_protocol.resolve import resolve_protocol
 from control.core.fluidics_protocol.runner import ProtocolRunner
 from control.models.fluidics_protocol import ProtocolFile, expand_rounds
-from control.models.fluidics_run import TecState
+from control.models.fluidics_run import RunCursor, TecState
 from tests.control.core.fluidics_protocol.fakes import FakeFluidicsPort, FakeImagingPort, wait_until
 
 SETTINGS = {"channels": ["A"], "z_stack": {"nz": 1}}
@@ -318,6 +318,53 @@ def test_crash_recovery_starts_held_at_the_cursor_and_resumes_the_tail(tmp_path)
     assert man.status == "finished" and man.steps[0].attempts[0].outcome == "finished"  # untouched history
     assert man.steps[1].attempts[0].outcome == "error" and man.steps[1].attempts[1].outcome == "finished"
     assert len(imaging2.requests) == 1 and len(fluidics2.starts) == 2
+
+
+def test_a_run_that_stopped_after_its_last_step_is_closed_not_run_again(tmp_path):
+    # The GUI stopped after the last step was passed (the cursor points past the end) and before the end of the
+    # run was written. Nothing is left to do: reopening it must start nothing and close the run as finished.
+    runner, fluidics, imaging, run_dir = _runner(tmp_path)
+    runner.start()
+    assert runner.wait(10)
+    crashed = manifest_io.read_manifest(run_dir)
+    # What the last step's own write leaves on disk (_advance_cursor past the end), before the end is written.
+    crashed.cursor = RunCursor(step=None, attempt=0, sequence=None)
+    crashed.status = "running"
+    crashed.ended_at = None
+    crashed.pid = 2**22 - 7
+    manifest_io.write_manifest(run_dir, crashed)
+    assert [os.path.basename(x.run_dir) for x in manifest_io.find_unfinished_runs(tmp_path)] == [run_dir.name]
+
+    fluidics2, imaging2 = FakeFluidicsPort(), FakeImagingPort()
+    resolved = resolve_protocol(_protocol(), tmp_path, fluidics=fluidics2)
+    recovered = ProtocolRunner(resolved, run_dir, imaging2, fluidics2, run_name="liver", manifest=crashed, poll_s=0.01)
+    recovered.start()
+    assert recovered.wait(10)
+
+    assert recovered.outcome == "finished"
+    assert fluidics2.starts == [] and imaging2.requests == []
+    man = manifest_io.read_manifest(run_dir)
+    assert man.status == "finished"
+    assert [len(s.attempts) for s in man.steps] == [1, 1, 1, 1]  # the history is as the first process left it
+    assert manifest_io.find_unfinished_runs(tmp_path) == []
+
+
+def test_a_run_that_stopped_before_its_first_step_starts_from_the_beginning(tmp_path):
+    # The cursor of a run that never began a step says nothing either: that run has everything left to do.
+    runner, fluidics, imaging, run_dir = _runner(tmp_path)
+    runner._open_run()  # the folder, protocol.yaml and the first manifest, as a run that stopped right there
+    crashed = manifest_io.read_manifest(run_dir)
+    assert crashed.cursor.step is None and not any(s.attempts for s in crashed.steps)
+    crashed.pid = 2**22 - 7
+
+    fluidics2, imaging2 = FakeFluidicsPort(), FakeImagingPort()
+    resolved = resolve_protocol(_protocol(), tmp_path, fluidics=fluidics2)
+    recovered = ProtocolRunner(resolved, run_dir, imaging2, fluidics2, run_name="liver", manifest=crashed, poll_s=0.01)
+    recovered.start()
+    assert recovered.wait(10)
+
+    assert recovered.outcome == "finished"
+    assert len(fluidics2.starts) == 3 and len(imaging2.requests) == 1
 
 
 def test_held_at_is_recorded_once_in_the_manifest_and_survives_a_crash_while_held(tmp_path):

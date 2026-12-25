@@ -172,6 +172,32 @@ def test_recovery_reopens_a_crashed_run_held(qtbot, widget):
     assert wait_until(lambda: w.runner.outcome == "stopped", timeout=15)
 
 
+def test_recovery_of_a_run_past_its_last_step_closes_it_and_starts_nothing(qtbot, widget):
+    # The GUI stopped after the last step was passed and before the run's end was written. "Open recovery" on
+    # that run must not start the protocol from its first step.
+    w, fluidics, imaging, save_to = widget
+    w.start_run()
+    assert wait_until(lambda: w.runner.outcome is not None, timeout=15)
+    run_dir = next(save_to.glob("liver_*"))
+    crashed = manifest_io.read_manifest(run_dir)
+    crashed.status = "running"
+    crashed.ended_at = None
+    crashed.pid = 2**22 - 7
+    crashed.cursor.step, crashed.cursor.attempt, crashed.cursor.sequence = None, 0, None
+    manifest_io.write_manifest(run_dir, crashed)
+    first_runner = w.runner
+    fluidics_starts, imaging_requests = len(fluidics.starts), len(imaging.requests)
+
+    w.offer_recovery()
+    assert w.runner is not first_runner
+    assert wait_until(lambda: w.runner.outcome is not None, timeout=15)
+
+    assert w.runner.outcome == "finished"
+    assert len(fluidics.starts) == fluidics_starts and len(imaging.requests) == imaging_requests
+    assert manifest_io.read_manifest(run_dir).status == "finished"
+    assert manifest_io.find_unfinished_runs(save_to) == []
+
+
 def test_display_tab_initializes_and_builds_the_port(qtbot, tmp_path, monkeypatch):
     pytest.importorskip("fluidics")
     from control.fluidics_system import FluidicsService

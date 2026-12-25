@@ -202,13 +202,19 @@ class RecoveryDialog(QDialog):
             step_line = f"step {cursor.step + 1}/{len(manifest.steps)} ({record.kind} {record.label})"
         heartbeat = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(manifest.heartbeat_at))
         layout = QVBoxLayout()
-        layout.addWidget(QLabel(f"Run '{manifest.run_name}' was {manifest.status.upper()} at {step_line}."))
+        if manifest.passed_last_step:
+            # Every step was done and only the end was not written: opening it runs nothing (ProtocolRunner._loop).
+            headline = f"Run '{manifest.run_name}' stopped after its last step, before its end was written."
+            note = QLabel("Nothing is left to run. Closing it records the run as finished.")
+        else:
+            headline = f"Run '{manifest.run_name}' was {manifest.status.upper()} at {step_line}."
+            note = QLabel("Pump and valve state is unknown — check before continuing.")
+            theme.set_role(note, "alert")
+        layout.addWidget(QLabel(headline))
         layout.addWidget(QLabel(f"Last written {heartbeat} · {os.path.basename(manifest.run_dir)}"))
-        warning = QLabel("Pump and valve state is unknown — check before continuing.")
-        theme.set_role(warning, "alert")
-        layout.addWidget(warning)
+        layout.addWidget(note)
         self.buttons = QDialogButtonBox()
-        open_button = QPushButton("Open recovery")
+        open_button = QPushButton("Close as finished" if manifest.passed_last_step else "Open recovery")
         self.buttons.addButton(open_button, QDialogButtonBox.AcceptRole)
         not_now = QPushButton("Not now")
         self.buttons.addButton(not_now, QDialogButtonBox.RejectRole)

@@ -3,7 +3,7 @@ import os
 import pytest
 
 from control.models.fluidics_protocol import ProtocolFile
-from control.models.fluidics_run import RunCursor, RunManifest, StepRecord
+from control.models.fluidics_run import AttemptRecord, RunCursor, RunManifest, StepRecord
 from control.widgets_fluidics.dialogs import AddRoundsDialog, PreflightDialog, RecoveryDialog
 
 
@@ -118,6 +118,38 @@ def test_recovery_dialog_names_the_cursor_step(qtbot):
     qtbot.addWidget(dialog)
     texts = " ".join(label.text() for label in dialog.findChildren(type(dialog.layout().itemAt(0).widget())))
     assert "step 2/2" in texts and "liver" in texts
+    assert "Open recovery" in [button.text() for button in dialog.buttons.buttons()]
+
+
+def test_recovery_dialog_says_when_nothing_is_left_to_run(qtbot):
+    # The run stopped after its last step and before its end was written: reopening it closes it, and runs nothing.
+    manifest = RunManifest(
+        run_name="liver",
+        run_dir="/data/liver_x",
+        status="running",
+        cursor=RunCursor(step=None, attempt=0, sequence=None),
+        steps=[
+            StepRecord(
+                index=0,
+                kind="fluidics",
+                round="setup",
+                label="setup",
+                row_indices=[0],
+                attempts=[AttemptRecord(attempt=1, started_at=1725090000.0, outcome="finished")],
+            ),
+            StepRecord(index=1, kind="fluidics", round="R01", label="R01", row_indices=[1], skipped=True),
+        ],
+        pid=os.getpid(),
+        heartbeat_at=1725100000.0,
+        started_at=1725090000.0,
+    )
+    dialog = RecoveryDialog(manifest)
+    qtbot.addWidget(dialog)
+    texts = " ".join(label.text() for label in dialog.findChildren(type(dialog.layout().itemAt(0).widget())))
+    assert "after its last step" in texts and "Nothing is left to run" in texts
+    assert "Pump and valve state is unknown" not in texts  # no step was running: nothing to check before closing
+    buttons = [button.text() for button in dialog.buttons.buttons()]
+    assert "Close as finished" in buttons and "Open recovery" not in buttons  # the button says what it does
 
 
 def test_quick_op_calls_priming_or_clean_up_with_use_ports(qtbot, fluidics_config_path):

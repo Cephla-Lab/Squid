@@ -266,9 +266,15 @@ class ProtocolRunner:
         index = 0
         resume_position: Optional[int] = None
         pending_hold: Optional[Hold] = None
-        if self._recovering and self._manifest.cursor.step is not None and not self._manifest.is_terminal:
-            index = self._manifest.cursor.step
-            pending_hold = self._recovery_hold(index)
+        if self._recovering and not self._manifest.is_terminal:
+            if self._manifest.passed_last_step:
+                # The process that ran it stopped between the last step's write and the end's: every step is done.
+                # Starting at the first step would run the whole protocol on the sample a second time.
+                self._log.info("The run had passed its last step when it stopped: nothing is left to run")
+                return "finished"
+            if self._manifest.cursor.step is not None:
+                index = self._manifest.cursor.step
+                pending_hold = self._recovery_hold(index)
 
         while index < len(self._steps):
             step = self._steps[index]

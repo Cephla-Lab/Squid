@@ -67,5 +67,13 @@ class RunManifest(BaseModel):
     def is_terminal(self) -> bool:
         return self.status in TERMINAL_STATUSES
 
+    @property
+    def passed_last_step(self) -> bool:
+        """True when every step is behind the run: the cursor names no step, and a step is on record.
+
+        The cursor names no step at two moments: before the first step begins, when nothing is on record yet,
+        and after the last step was passed. A run that stopped in the second has nothing left to run."""
+        return self.cursor.step is None and any(step.attempts or step.skipped for step in self.steps)
+
     def step(self, index: int) -> StepRecord:
         return self.steps[index]
