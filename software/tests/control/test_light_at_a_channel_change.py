@@ -140,22 +140,37 @@ def test_another_channel_on_the_same_light_source_turns_the_light_off_too(scope,
 
 @pytest.fixture
 def board(scope):  # noqa: F811
-    """The on/off commands that reach the controller board without a wavelength: an LED matrix channel's, and
-    those of a microscope on which no channel was selected yet."""
+    """What reaches the controller board, in order: "on" and "off", and ("source", its code) when a light source
+    is set with its intensity. The board's on and off name no source: they go to the one that was set last. So a
+    turn-off must reach the board before the next channel's source does, or it turns off the wrong light."""
     controller = scope.low_level_drivers.microcontroller
-    turn_on, turn_off = controller.turn_on_illumination, controller.turn_off_illumination
     sent = []
 
-    def on():
-        sent.append("on")
-        turn_on()
+    def noting(what, command):
+        def note_and_send(*args, **kwargs):
+            sent.append(what(*args))
+            return command(*args, **kwargs)
 
-    def off():
-        sent.append("off")
-        turn_off()
+        return note_and_send
 
-    controller.turn_on_illumination, controller.turn_off_illumination = on, off
+    controller.turn_on_illumination = noting(lambda: "on", controller.turn_on_illumination)
+    controller.turn_off_illumination = noting(lambda: "off", controller.turn_off_illumination)
+    for name in ("set_illumination", "set_illumination_led_matrix"):
+        setattr(controller, name, noting(lambda source, *_: ("source", source), getattr(controller, name)))
     return sent
+
+
+def test_the_old_light_is_turned_off_before_the_new_channels_source_reaches_the_board(
+    scope, light, board  # noqa: F811
+):
+    live, (first, second), _ = light
+    _select(live, first)
+    _leave_the_light_on(live)
+    del board[:]
+
+    _select(live, second)
+
+    assert board == ["off", ("source", live._get_illumination_source())]
 
 
 def test_a_light_that_was_on_before_any_channel_was_selected_is_off_after_the_first_selection(
@@ -170,7 +185,7 @@ def test_a_light_that_was_on_before_any_channel_was_selected_is_off_after_the_fi
 
     _select(live, first)
 
-    assert board == ["on", "off"]
+    assert board == ["on", "off", ("source", live._get_illumination_source())]
     assert sent == []
     assert live.illumination_on is False
 
@@ -181,11 +196,12 @@ def test_an_led_matrix_light_is_turned_off_when_a_laser_channel_is_selected(scop
     _select(live, next(channel for channel in channels if "LED matrix" in channel.name))
     assert live._is_led_matrix()
     _leave_the_light_on(live)
-    assert board == ["on"]
+    assert board[-1] == "on"
+    del board[:]
 
     _select(live, laser)
 
-    assert board == ["on", "off"]
+    assert board == ["off", ("source", live._get_illumination_source())]
     assert sent == []  # and no laser turned on for the new channel
     assert live.illumination_on is False
 
