@@ -3015,7 +3015,7 @@ class HighContentScreeningGui(QMainWindow):
         widget.setEnabled(True)
         if not widget.btn_startAcquisition.isChecked():
             widget.btn_startAcquisition.setChecked(True)
-            widget.toggle_acquisition(True)
+            widget.toggle_acquisition(True, ask_about_restart=False)
 
     def _handle_acquisition_tab_error(self):
         """Handle error when current tab does not support acquisition."""

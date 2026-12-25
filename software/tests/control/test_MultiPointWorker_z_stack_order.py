@@ -122,6 +122,10 @@ def _worker(
     # Like the real worker, z_piezo_um only exists once a piezo stack sets it.
     w.liveController = MagicMock()
     w.liveController.trigger_mode = TriggerMode.SOFTWARE
+    w.camera = MagicMock()
+    w.camera.get_strobe_time.return_value = 0.0  # hardware trigger mode: the light-on delay the settle nets out
+    w.microscope = MagicMock()
+    w.microscope.addons.nl5 = None  # no confocal scan unit
     w.do_reflection_af = bool(offsets)
     w.do_autofocus = False
     w.apply_channel_offset = True
@@ -622,6 +626,57 @@ def test_a_restore_settles_in_hardware_trigger_mode_too(tmp_path):
 
     between = sleeps[sleeps_at_af_call[1] : sleeps_at_frame[3]]
     assert squid.stage.utils.z_stabilization_time_s() in between
+
+
+def test_the_move_back_to_the_stack_start_before_a_re_anchor_waits_the_whole_piezo_delay(tmp_path):
+    """Review finding: in hardware trigger mode the piezo settle is netted against the main camera's strobe, but
+    the light after this move is the AF laser on the focus camera, which comes on at once."""
+    import control._def
+
+    piezo = _FakePiezo()
+    af = _FakeLaserAF(piezo, references=[100.0, 104.0])
+    w = _worker("Z FIRST", use_piezo=True, laser_af_per_stack=True, laser_af=af, tmp_path=tmp_path)
+    w.piezo = piezo
+    w.liveController.trigger_mode = TriggerMode.HARDWARE
+    w.camera.get_strobe_time.return_value = 62.0  # a long readout: the exposures net the piezo settle to nothing
+    sleeps = _sleep_recorder(w)
+    sleeps_at_af_call = []
+    real_move_to_target = af.move_to_target
+    af.move_to_target = lambda um: (sleeps_at_af_call.append(len(sleeps)), real_move_to_target(um))[1]
+
+    w.acquire_at_position("A1", "/tmp", 0)
+
+    assert len(sleeps_at_af_call) == 2  # per FOV, then before the second channel's stack
+    assert sleeps[sleeps_at_af_call[1] - 1] == pytest.approx(control._def.MULTIPOINT_PIEZO_DELAY_MS / 1000)
+
+
+def test_a_channel_offset_before_the_first_characterization_capture_waits_the_whole_piezo_delay(tmp_path):
+    """Codex finding on #885: in Z FIRST the first channel's offset move comes right before _begin_z_level, which in
+    characterization mode saves a frame of the laser AF camera; the main camera's strobe cannot cover that move."""
+    import control._def
+
+    piezo = _FakePiezo()
+    af = _FakeLaserAF(piezo, references=[100.0])
+    af.characterization_mode = True
+    w = _worker("Z FIRST", use_piezo=True, offsets={"A": 2.0}, laser_af=af, tmp_path=tmp_path)
+    w.piezo = piezo
+    w.liveController.trigger_mode = TriggerMode.HARDWARE
+    w.camera.get_strobe_time.return_value = 62.0  # a long readout: an exposure would net the piezo settle to nothing
+    sleeps = _sleep_recorder(w)
+    sleeps_at_capture, piezo_at_capture = [], []
+
+    def capture():
+        sleeps_at_capture.append(len(sleeps))
+        piezo_at_capture.append(piezo.position)
+        return np.zeros((4, 4), dtype=np.uint8)
+
+    af.get_image = capture
+
+    w.acquire_at_position("A1", str(tmp_path), 0)
+
+    assert len(sleeps_at_capture) == 3  # one capture per z level, on the first channel's pass
+    assert piezo_at_capture[0] == pytest.approx(102.0)  # the anchor (100), then the channel offset, then the capture
+    assert sleeps[sleeps_at_capture[0] - 1] == pytest.approx(control._def.MULTIPOINT_PIEZO_DELAY_MS / 1000)
 
 
 def test_a_successful_re_anchor_lands_at_reference_plus_region_and_channel_offsets(tmp_path):
