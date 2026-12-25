@@ -364,6 +364,33 @@ def test_nothing_is_done_when_the_recorded_folder_has_become_another_folder(
     assert manifest_io.read_manifest(backup / run_dir.name).model_dump() == as_it_was
 
 
+@pytest.mark.parametrize("past_the_end", [True, False], ids=["a close", "a resume"])
+def test_a_run_found_through_a_link_with_another_name_is_recovered(
+    qtbot, widget, quiet_dialogs, monkeypatch, tmp_path, past_the_end
+):
+    # A folder of links to runs, each under a name of the lab's own: the run is found under a name that is not
+    # the last part of the path its record names. It is the same folder, and it is recovered as on master.
+    w, fluidics, imaging, save_to = widget
+    make = _a_run_that_stopped_after_its_last_step if past_the_end else _a_run_that_stopped_in_its_first_step
+    run_dir, crashed = make(w, save_to)
+    by_slide = tmp_path / "by slide"
+    by_slide.mkdir()
+    (by_slide / "slide 42").symlink_to(run_dir, target_is_directory=True)
+    w.save_to_edit.setText(str(by_slide))
+    first_runner = w.runner
+
+    w.offer_recovery()
+
+    assert not [text for _, text in quiet_dialogs if "changed while this dialog was open" in text]
+    if past_the_end:
+        assert manifest_io.read_manifest(run_dir).status == "finished"
+    else:
+        assert w.runner is not first_runner and w.runner.manifest.run_name == crashed.run_name
+        assert wait_until(lambda: w.runner.state == protocol_widget_module.RunnerState.HELD, timeout=15)
+        w.runner.hold_action(protocol_widget_module.HoldAction.END)
+        assert w.runner.wait(15)
+
+
 def test_a_close_that_cannot_be_written_is_said_and_the_run_stays_unfinished(qtbot, widget, quiet_dialogs, monkeypatch):
     w, fluidics, imaging, save_to = widget
     run_dir, crashed = _a_run_that_stopped_after_its_last_step(w, save_to)

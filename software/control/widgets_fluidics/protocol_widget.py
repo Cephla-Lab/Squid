@@ -336,13 +336,12 @@ class FluidicsProtocolWidget(QFrame):
                 QMessageBox.information(self, "Nothing to resume", "No unfinished runs under the Save to directory.")
             return
         manifest = runs[0]
-        folder = os.path.join(save_to, os.path.basename(os.path.normpath(manifest.run_dir)))
-        found_in = manifest_io.folder_identity(folder)
+        found_in = manifest_io.folder_identity(manifest.run_dir)
         if RecoveryDialog(manifest, self).exec_() != QDialog.Accepted:
             return
         run_dir = manifest.run_dir
         if manifest.passed_last_step:
-            if self._still_offered(folder, found_in, manifest):
+            if self._still_offered(manifest, found_in):
                 self._close_run_past_its_last_step(manifest)
             return
         try:
@@ -361,27 +360,26 @@ class FluidicsProtocolWidget(QFrame):
             return
         if not confirm_despite_windows_restart(self):
             return
-        if not self._still_offered(
-            folder, found_in, manifest
-        ):  # the last thing before the start: no dialog comes after it
+        if not self._still_offered(manifest, found_in):  # the last thing before the start: no dialog after it
             return
         # The editor must show the protocol the run is riding: highlights and the
         # run-lock apply to it, not to whatever protocol happened to be open.
         self.protocol_tab.set_protocol(protocol, os.path.join(run_dir, manifest_io.PROTOCOL_COPY_NAME))
         self._launch(runner, resolved)
 
-    def _still_offered(self, folder: str, found_in, manifest) -> bool:
+    def _still_offered(self, manifest, found_in) -> bool:
         """True when the run the recovery dialog showed would be offered again, unchanged, from the same folder.
 
-        `folder` is where the search found the run and `found_in` which folder on the disk that was. The search's
-        own question is asked of that one folder again: one question for everything that can have changed since.
-        The record (a runner writes the record it was given over the one on disk), the folder the record is in,
-        its end, and whether its writer lives. What is done must be what the dialog said: a run that is no longer
-        offered as it was shown is not acted on."""
+        Everything done for a run is done in the folder its record names (`manifest.run_dir`), so that path is
+        what is asked: does it still lead to the folder on the disk it led to when the run was found
+        (`found_in`), and does the search's own question, asked of it, still give the record that was shown? One
+        question for everything that can have changed since: the record (a runner writes the record it was given
+        over the one on disk), the folder, the run's end, and whether its writer lives. What is done must be
+        what the dialog said: a run that is no longer offered as it was shown is not acted on."""
         still = (
             found_in is not None
-            and manifest_io.folder_identity(folder) == found_in
-            and manifest_io.unfinished_run_in(folder) == manifest
+            and manifest_io.folder_identity(manifest.run_dir) == found_in
+            and manifest_io.unfinished_run_in(manifest.run_dir) == manifest
         )
         if not still:
             QMessageBox.warning(
