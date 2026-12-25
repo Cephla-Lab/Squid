@@ -231,7 +231,7 @@ stage until the stage reports it stopped.
 - `objective_store` - microscope.objective_store
 - `multipoint_controller` - MultiPointController
 - `scan_coordinates` - ScanCoordinates
-- `gui` - GUI reference
+- `gui` - the Squid window (`None` when Squid runs headless)
 - `np` - numpy module
 
 **Special variables:**

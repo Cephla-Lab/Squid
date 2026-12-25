@@ -16,6 +16,7 @@ from squid_service.models import (
     ChannelSelectRequest,
     DebugSettingsRequest,
     ExposureRequest,
+    HomeRequest,
     InitializeRequest,
     IntensityRequest,
     LaserAfImageRequest,
@@ -56,8 +57,8 @@ def build_routers():
 
     @system.post("/initialize")
     def initialize(request: Request, body: Optional[InitializeRequest] = None):
-        home = body.home if body is not None else False
-        return _svc(request).initialize(home=home)
+        body = body or InitializeRequest()
+        return _svc(request).initialize(home=body.home, objective_lowered=body.objective_lowered)
 
     @system.post("/reset")
     def reset(request: Request):
@@ -111,8 +112,8 @@ def build_routers():
         return _svc(request).move(body)
 
     @motion.post("/home")
-    def home(request: Request):
-        return _svc(request).home()
+    def home(request: Request, body: Optional[HomeRequest] = None):
+        return _svc(request).home(objective_lowered=(body or HomeRequest()).objective_lowered)
 
     imaging = APIRouter(prefix="/v1/imaging", tags=["imaging"])
 

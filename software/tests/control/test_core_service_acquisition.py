@@ -147,7 +147,8 @@ def test_abort_acquisition(service, sim_scope, tmp_path):
     # _on_acq_finished must fall back to _derive_end_reason() to report ABORTED correctly.
     req = AcquisitionRequest(
         yaml_path=_write_yaml(tmp_path, sim_scope),
-        overrides={"output_path": str(tmp_path / "out3"), "wells": "A1:D6"},  # enough work to abort mid-run
+        # A whole plate: the run cannot end by itself before the stop is asked for
+        overrides={"output_path": str(tmp_path / "out3"), "wells": "A1:H12"},
     )
     q = service.events.subscribe()
     handle = service.start_acquisition(req)
@@ -174,11 +175,7 @@ def test_abort_acquisition(service, sim_scope, tmp_path):
     assert result["timed_out"] is False
     job = result["job"]
     assert job["state"] == "COMPLETED"
-    if job["outcome"] == "SUCCESS":
-        pytest.skip(
-            "sim raced to completion before the abort landed (job finished before ABORTED "
-            "could be observed) even though ACQUIRING was seen first; not a fix regression"
-        )
+    # Never skipped: a stopped run reported as SUCCESS is the fault this test is here for
     assert job["outcome"] == "ABORTED"
     assert result["clean"] is True
     assert service.state == InstrumentState.INITIALIZED
@@ -207,6 +204,7 @@ def test_derive_end_reason_used_when_stats_missing(sim_scope, tmp_path):
         _compute_end_reason=lambda: "error",
         _acquisition_error_count=3,
         _laser_af_failures=2,
+        _timepoint_number=1,
     )
     svc._mpc = types.SimpleNamespace(
         multiPointWorker=fake_worker,
@@ -215,7 +213,7 @@ def test_derive_end_reason_used_when_stats_missing(sim_scope, tmp_path):
         experiment_ID="stub_exp",
     )
 
-    svc._on_acq_start(types.SimpleNamespace(experiment_ID="stub_exp"))
+    svc._on_acq_start(types.SimpleNamespace(experiment_ID="stub_exp", skip_saving=False))
     job_id = svc.jobs.active.job_id
     assert svc._acq_stats is None  # no signal_slack_acquisition_finished ever fired
 
@@ -246,7 +244,7 @@ def test_derive_end_reason_falls_back_without_worker(sim_scope, tmp_path):
         experiment_ID="stub_exp2",
     )
 
-    svc._on_acq_start(types.SimpleNamespace(experiment_ID="stub_exp2"))
+    svc._on_acq_start(types.SimpleNamespace(experiment_ID="stub_exp2", skip_saving=False))
     job_id = svc.jobs.active.job_id
 
     svc._on_acq_finished()
@@ -749,6 +747,9 @@ def test_a_grid_run_saves_its_images_after_a_run_that_did_not(service, sim_scope
     )
     assert service.jobs.wait(handle["job_id"], timeout_s=120.0)
     assert service._mpc.skip_saving is True, "the test is void: the plan did not switch saving off"
+    not_saved = service.get_job(handle["job_id"])
+    assert not_saved["outcome"] == "SUCCESS" and not_saved["progress"]["images_acquired"] == 1
+    assert not_saved["result"]["image_count_written"] == 0, "a run that saves nothing reported an image as written"
 
     handle = service.start_acquisition(
         AcquisitionRequest(
@@ -794,3 +795,184 @@ def test_a_grid_run_is_a_run_of_wells_whatever_the_run_before_was(service, sim_s
         15.0,
         0.0,
     )
+
+
+def _service_with_a_stand_in_run(sim_scope, tmp_path, worker):
+    """A service whose controller is a stand-in with only what the service reads at the end of a run."""
+    svc = SquidCoreService(microscope=sim_scope, simulation=True, job_persist_path=tmp_path / "last_job.json")
+    svc._mpc = types.SimpleNamespace(
+        multiPointWorker=worker, abort_acqusition_requested=False, base_path=str(tmp_path), experiment_ID="run"
+    )
+    svc._on_acq_start(types.SimpleNamespace(experiment_ID="run", skip_saving=False))
+    return svc, svc.jobs.active.job_id
+
+
+def test_autofocus_failures_of_every_time_point_are_counted(sim_scope, tmp_path):
+    # The worker counts a time point's failures and starts again from 0 at the next. Three in time point 1 and
+    # none in time point 2 used to be reported as none (with no Slack set up).
+    worker = types.SimpleNamespace(
+        _compute_end_reason=lambda: "completed", _acquisition_error_count=0, _laser_af_failures=3, _timepoint_number=1
+    )
+    svc, job_id = _service_with_a_stand_in_run(sim_scope, tmp_path, worker)
+
+    svc._on_timepoint_finished(0)
+    worker._laser_af_failures, worker._timepoint_number = 0, 2
+    svc._on_timepoint_finished(1)
+    svc._on_acq_finished()
+
+    assert svc.get_job(job_id)["progress"]["af_failures"] == 3
+
+
+def test_autofocus_failures_of_a_time_point_that_was_cut_short_are_counted_too(sim_scope, tmp_path):
+    worker = types.SimpleNamespace(
+        _compute_end_reason=lambda: "user_abort", _acquisition_error_count=0, _laser_af_failures=1, _timepoint_number=1
+    )
+    svc, job_id = _service_with_a_stand_in_run(sim_scope, tmp_path, worker)
+
+    svc._on_timepoint_finished(0)
+    worker._laser_af_failures, worker._timepoint_number = 2, 2  # stopped inside time point 2
+    svc._on_acq_finished()
+
+    assert svc.get_job(job_id)["progress"]["af_failures"] == 3
+
+
+def test_the_end_of_a_time_point_reaches_the_service_from_the_controller(service):
+    worker = types.SimpleNamespace(_laser_af_failures=4, _timepoint_number=1)
+    service._mpc.multiPointWorker = worker
+    service._on_acq_start(types.SimpleNamespace(experiment_ID="run", skip_saving=False))
+    try:
+        service._mpc.callbacks.signal_timepoint_finished(0)
+        assert service.jobs.active.progress.af_failures == 4
+    finally:
+        service._mpc.multiPointWorker = None
+        service._on_acq_finished()
+
+
+def test_a_stop_request_and_a_start_take_turns(service, sim_scope, tmp_path):
+    # A stop request names a job. Between "that job is still running" and the stop itself, the job could end and
+    # the next run start: the stop would then end a run nobody asked to stop. A start holds the command lock, so
+    # the stop request does both steps under it.
+    import threading
+
+    service._mpc.multiPointWorker = types.SimpleNamespace(
+        _compute_end_reason=lambda: "user_abort", _acquisition_error_count=0, _laser_af_failures=0, _timepoint_number=1
+    )
+    service._mpc.abort_acqusition_requested = False
+    service._on_acq_start(types.SimpleNamespace(experiment_ID="run", skip_saving=False))
+    job_id = service.jobs.active.job_id
+    stopping = threading.Thread(target=service.abort_job, args=(job_id,), kwargs={"timeout_s": 5.0}, daemon=True)
+    service._command_lock.acquire()  # a start is in flight
+    try:
+        stopping.start()
+        stopping.join(timeout=0.3)
+        asked_during_the_start = service._mpc.abort_acqusition_requested
+    finally:
+        service._command_lock.release()  # the start returns
+    try:
+        deadline = time.monotonic() + 5
+        while not service._mpc.abort_acqusition_requested and time.monotonic() < deadline:
+            time.sleep(0.01)
+        asked_after_it = service._mpc.abort_acqusition_requested
+    finally:
+        service._on_acq_finished()  # the run ends; the stop request returns
+        stopping.join(timeout=10)
+        service._mpc.multiPointWorker = None
+        service._mpc.abort_acqusition_requested = False
+
+    assert not asked_during_the_start and asked_after_it
+
+
+def test_shutting_down_stops_the_run_in_progress(service, sim_scope, tmp_path):
+    req = AcquisitionRequest(
+        yaml_path=_write_yaml(tmp_path, sim_scope),
+        overrides={"output_path": str(tmp_path / "out_shutdown"), "wells": "A1:D6"},
+    )
+    handle = service.start_acquisition(req)
+
+    assert service.shut_down(abort_timeout_s=120.0) is True
+
+    job = service.get_job(handle["job_id"])
+    assert job["state"] == "COMPLETED" and job["outcome"] in ("ABORTED", "SUCCESS")
+    assert service.state == InstrumentState.SHUTTING_DOWN
+    with pytest.raises(FaultError) as refused:
+        service.start_acquisition(req)
+    assert "shutting down" in refused.value.fault.message
+    service._let_the_ended_run_leave()
+    assert sim_scope.stage_motion.holder is None
+
+
+def test_a_folder_named_without_a_path_is_looked_for_where_squid_runs(service, sim_scope, tmp_path, monkeypatch):
+    # "new_output" has no folder part to climb to: the check used to call it not writable
+    monkeypatch.chdir(tmp_path)
+    req = AcquisitionRequest(yaml_path=_write_yaml(tmp_path, sim_scope), overrides={"output_path": "new_output"})
+    checks = {c["name"]: c for c in service.preflight(req)["checks"]}
+    assert checks["output_path"]["ok"] is True
+
+
+def _order_of_a_start(service, monkeypatch):
+    """Records the hold of the regions, their replacement and the controller's start, in the order they happen."""
+    from contextlib import contextmanager
+
+    order = []
+
+    @contextmanager
+    def held():
+        order.append("regions held")
+        try:
+            yield
+        finally:
+            order.append("regions let go")
+
+    monkeypatch.setattr(service._gui_bridge, "scan_regions_held", held)
+    clear_regions = service._scan_coordinates.clear_regions
+    run_acquisition = service._mpc.run_acquisition
+
+    def clear_and_note():
+        order.append("regions replaced")
+        clear_regions()
+
+    def run_and_note(*args, **kwargs):
+        order.append("start")
+        return run_acquisition(*args, **kwargs)
+
+    monkeypatch.setattr(service._scan_coordinates, "clear_regions", clear_and_note)
+    monkeypatch.setattr(service._mpc, "run_acquisition", run_and_note)
+    return order
+
+
+def test_a_grid_s_regions_are_held_from_before_they_are_built_until_the_run_has_started(
+    service, sim_scope, tmp_path, monkeypatch
+):
+    """The window's tab that follows the stage replaces the shared regions with its own one-field grid whenever the
+    stage comes to rest and no run is in progress. Seen in the simulated window: a grid started right after a move
+    imaged that one field at the stage's position instead of its wells, and the job was a success."""
+    order = _order_of_a_start(service, monkeypatch)
+
+    handle = service.start_acquisition(
+        AcquisitionRequest(
+            grid={"wells": "A1", "channels": [_first_channel(sim_scope)], "nx": 1, "ny": 1},
+            overrides={"output_path": str(tmp_path / "held_grid")},
+        )
+    )
+    assert service.jobs.wait(handle["job_id"], timeout_s=120.0)
+
+    assert order[0] == "regions held"
+    assert order[-1] == "regions let go"
+    assert "regions replaced" in order and order.index("regions replaced") < order.index("start")
+
+
+def test_a_file_s_regions_are_held_from_before_they_are_built_until_the_run_has_started(
+    service, sim_scope, tmp_path, monkeypatch
+):
+    order = _order_of_a_start(service, monkeypatch)
+
+    handle = service.start_acquisition(
+        AcquisitionRequest(
+            yaml_path=_write_yaml(tmp_path, sim_scope), overrides={"output_path": str(tmp_path / "held_file")}
+        )
+    )
+    assert service.jobs.wait(handle["job_id"], timeout_s=120.0)
+
+    assert order[0] == "regions held"
+    assert order[-1] == "regions let go"
+    assert "regions replaced" in order and order.index("regions replaced") < order.index("start")

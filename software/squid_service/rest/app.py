@@ -1,6 +1,7 @@
 """FastAPI app factory for the Squid Core Service."""
 
 import secrets
+import threading
 from typing import Optional
 
 from fastapi import FastAPI, Request
@@ -52,6 +53,8 @@ def create_app(service, config: ServiceConfig) -> FastAPI:
     app = FastAPI(title="Squid Core Service", version="1.0.0")
     app.state.service = service
     app.state.config = config
+    # Set while the server that runs this app stops (CoreServiceServer): the open event streams end themselves
+    app.state.server_stopping = threading.Event()
 
     @app.exception_handler(F.FaultError)
     async def fault_handler(request: Request, exc: F.FaultError):
@@ -79,7 +82,15 @@ def create_app(service, config: ServiceConfig) -> FastAPI:
                 detail={"path": request.url.path},
             )
             return JSONResponse(status_code=404, content={"error": fault.model_dump()})
-        # Other HTTP errors (405, etc.) fall back to FastAPI's default handler.
+        if exc.status_code == 405:
+            fault = F.make_fault(
+                F.FaultCategory.PROTOCOL,
+                F.PROTOCOL_UNKNOWN_RESOURCE,
+                "Method not allowed",
+                detail={"path": request.url.path, "method": request.method},
+            )
+            return JSONResponse(status_code=405, content={"error": fault.model_dump()}, headers=exc.headers)
+        # Any other HTTP error falls back to FastAPI's default handler.
         return await default_http_exception_handler(request, exc)
 
     @app.exception_handler(Exception)

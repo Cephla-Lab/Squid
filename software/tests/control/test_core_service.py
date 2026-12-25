@@ -393,3 +393,62 @@ def test_illumination_holds_the_channel_from_on_to_off(service, sim_scope, monke
         ("turn_off_illumination",),
         ("release_current_channel", "core_service"),
     ]
+
+
+@pytest.fixture()
+def piezo_only(monkeypatch):
+    """A system whose objective only a person can lower: an XY home needs the caller's word that it was."""
+    import control._def
+
+    monkeypatch.setattr(control._def, "IS_PIEZO_ONLY", True)
+    monkeypatch.setattr(control._def, "HOMING_ENABLED_X", True)
+    monkeypatch.setattr(control._def, "HOMING_ENABLED_Y", True)
+
+
+def test_a_piezo_only_system_is_homed_when_the_request_confirms_the_objective_is_lowered(service, piezo_only):
+    with pytest.raises(FaultError) as refused:
+        service.home()
+    assert "objective_lowered" in refused.value.fault.message
+
+    assert service.home(objective_lowered=True)["homed"] is True
+    assert service.initialize(home=True, objective_lowered=True)["home_performed"] is True
+
+
+def test_nothing_is_accepted_once_the_service_shuts_down(service, sim_scope):
+    assert service.shut_down() is True
+
+    assert service.state == InstrumentState.SHUTTING_DOWN
+    for command in (
+        lambda: service.move(MoveRequest(mode="relative", x=0.1)),
+        lambda: service.home(),
+        lambda: service.initialize(home=True),
+        lambda: service.acquire(AcquireRequest()),
+    ):
+        with pytest.raises(FaultError) as refused:
+            command()
+        assert "shutting down" in refused.value.fault.message
+    assert sim_scope.stage_motion.holder is None
+
+
+def test_shutting_down_waits_for_the_command_in_flight(service):
+    import threading
+
+    service._command_lock.acquire()  # a command is in flight
+    shutting_down = threading.Thread(target=service.shut_down)
+    shutting_down.start()
+    shutting_down.join(timeout=0.3)
+    still_waiting = shutting_down.is_alive()
+    service._command_lock.release()  # the command returns
+    shutting_down.join(timeout=5)
+
+    assert still_waiting, "the service said it was shut down while a command was still using the hardware"
+    assert not shutting_down.is_alive() and service.state == InstrumentState.SHUTTING_DOWN
+
+
+def test_python_exec_names_the_window_as_the_control_server_s_does(service):
+    # Code written for the control server's python_exec may read `gui`. Without a window it is None, not a NameError.
+    service.set_python_exec_enabled(True)
+    try:
+        assert service.python_exec("result = gui is None")["result"] is True
+    finally:
+        service.set_python_exec_enabled(False)

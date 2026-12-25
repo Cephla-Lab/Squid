@@ -253,7 +253,11 @@ if __name__ == "__main__":
         def start_control_server_if_needed():
             """Start the control server if not already running."""
             if core_rest_server is not None and not core_rest_server.is_running():
-                core_rest_server.start()
+                try:
+                    core_rest_server.start()
+                except RuntimeError as e:
+                    # The window and the control server work without it (its port is taken, say)
+                    log.error(f"{e} The REST API is not available.")
             if not control_server.is_running():
                 control_server.start()
                 log.info(f"MCP control server started on {CONTROL_SERVER_HOST}:{CONTROL_SERVER_PORT}")

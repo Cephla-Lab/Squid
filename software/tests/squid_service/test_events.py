@@ -47,3 +47,25 @@ def test_session_id_stable():
     bus = EventBus()
     assert bus.session_id == bus.session_id
     assert len(bus.session_id) >= 8
+
+
+def test_events_reach_a_subscriber_in_the_order_of_their_ids():
+    # Two threads publish at the same moment. The first has its id (1) and is about to hand the event to the
+    # subscriber when the second publishes: the subscriber must still receive 1 before 2.
+    import threading
+
+    bus = EventBus()
+    q = bus.subscribe()
+    put = q.put
+    second = threading.Thread(target=bus.publish, args=("progress", {"n": 2}))
+
+    def put_with_a_second_publisher_arriving(event):
+        if event.id == 1:
+            second.start()
+            second.join(timeout=0.5)
+        put(event)
+
+    q.put = put_with_a_second_publisher_arriving
+    bus.publish("progress", {"n": 1})
+    second.join(timeout=5)
+    assert [q.get(timeout=1).id, q.get(timeout=1).id] == [1, 2]

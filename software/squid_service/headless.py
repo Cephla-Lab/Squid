@@ -17,6 +17,9 @@ from control.microscope import Microscope
 
 from squid_service.service import SquidCoreService
 
+# What the window's autofocus panel starts with (AutoFocusWidget)
+WINDOW_CONTRAST_AF_STEP_UM = 1.524
+
 
 def create_headless_service(
     microscope: Microscope,
@@ -33,6 +36,9 @@ def create_headless_service(
         image_to_display_fn=lambda image: None,
         nl5=microscope.addons.nl5,
     )
+    # The controller's own deltaZ, 1.524, is in millimetres until this is called (ten autofocus steps would sweep
+    # 15 mm). The window's autofocus panel calls it when it is built, with the step it shows.
+    autofocus_controller.set_deltaZ(WINDOW_CONTRAST_AF_STEP_UM)
     scan_coordinates = ScanCoordinates(
         objectiveStore=microscope.objective_store,
         stage=microscope.stage,

@@ -49,3 +49,23 @@ def test_estimated_remaining_computed():
     store.update_progress(job.job_id, images_acquired=25, elapsed_s=50.0)
     est = store.get(job.job_id).progress.estimated_remaining_s
     assert est is not None and 149.0 < est < 151.0
+
+
+def test_a_failed_save_of_the_last_job_keeps_the_one_saved_before(tmp_path: Path, monkeypatch):
+    from squid_service.jobs import JobRecord
+
+    path = tmp_path / "last_job.json"
+    store = JobStore(persist_path=path)
+    first = store.create(experiment_id="first")
+    store.complete(first.job_id, JobOutcome.SUCCESS, JobResult(image_count_written=4))
+    saved = path.read_text()
+
+    # Text that cannot be written to a file: the save fails after the file was opened, as with a full disk
+    monkeypatch.setattr(JobRecord, "model_dump_json", lambda self, **kwargs: "\ud800 cannot be written")
+    second = store.create(experiment_id="second")
+    store.complete(second.job_id, JobOutcome.SUCCESS, JobResult(image_count_written=1))
+    monkeypatch.undo()
+
+    assert path.read_text() == saved
+    assert JobStore(persist_path=path).last.job_id == first.job_id
+    assert [p.name for p in tmp_path.iterdir()] == ["last_job.json"]

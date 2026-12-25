@@ -1,11 +1,12 @@
 """Qt-thread bridge for GUI side effects. Headless-safe: no-ops without a GUI."""
 
+from contextlib import contextmanager
 from typing import Optional
 
 import squid.logging
 
 try:
-    from qtpy.QtCore import Q_ARG, QMetaObject, Qt, QTimer
+    from qtpy.QtCore import Q_ARG, QMetaObject, Qt
 
     QT_AVAILABLE = True
 except ImportError:
@@ -20,6 +21,11 @@ class GuiBridge:
     @property
     def has_gui(self) -> bool:
         return self._gui is not None
+
+    @property
+    def gui(self):
+        """The window, None when there is none (headless)."""
+        return self._gui
 
     def _widget_for_type(self, widget_type: str):
         if self._gui is None:
@@ -72,6 +78,32 @@ class GuiBridge:
         except Exception as e:
             self._log.error(f"GUI acquisition-state update failed: {e}")
 
+    @contextmanager
+    def scan_regions_held(self):
+        """The shared regions are the caller's for the length of the block: a run's regions are built and started.
+
+        The window's wellplate tab follows the stage and replaces the shared regions with its own grid whenever the
+        stage comes to rest and no run is in progress, which a run is only once its thread is alive. The hold is
+        made on the window's thread and waited for: when the block begins no replacement is under way, and none
+        follows before the block ends. A hold that cannot be made raises: the run would image whatever the tab
+        put there. Without a window nothing follows the stage.
+        """
+        if not QT_AVAILABLE or self._gui is None:
+            yield
+            return
+        tab = self._gui.wellplateMultiPointWidget
+        QMetaObject.invokeMethod(tab, "hold_scan_regions_for_a_start", Qt.BlockingQueuedConnection, Q_ARG(bool, True))
+        try:
+            yield
+        finally:
+            # The run may have started by now: a failure here must not turn it into a failed start
+            try:
+                QMetaObject.invokeMethod(
+                    tab, "hold_scan_regions_for_a_start", Qt.BlockingQueuedConnection, Q_ARG(bool, False)
+                )
+            except Exception as e:
+                self._log.error(f"The window's tab was not told that the start is over: {e}")
+
     def get_performance_mode(self) -> Optional[bool]:
         """None when headless (no GUI attached) -- callers surface this as null."""
         if self._gui is None:
@@ -79,19 +111,14 @@ class GuiBridge:
         return bool(getattr(self._gui, "performance_mode", False))
 
     def set_performance_mode(self, enabled: bool) -> None:
-        """Mirrors the legacy TCP `_cmd_set_performance_mode`. Fire-and-forget
-        (CLAUDE.md-approved pattern here: no caller needs to wait for completion) --
-        schedules the toggle on the Qt main thread and returns immediately."""
+        """Switch the window's performance mode, and wait for it: the window's own slot does what a click on the
+        button does, on the window's thread. (QTimer.singleShot from this thread, which has no Qt event loop, never
+        fires; and the button's setChecked() alone does not switch the mode.)"""
         if not QT_AVAILABLE or self._gui is None:
             return
-        if not hasattr(self._gui, "performanceModeToggle"):
-            self._log.error("performanceModeToggle not available on GUI")
-            return
-
-        def update():
-            try:
-                self._gui.performanceModeToggle.setChecked(enabled)
-            except Exception as e:
-                self._log.error(f"GUI performance-mode toggle failed: {e}")
-
-        QTimer.singleShot(0, update)
+        try:
+            QMetaObject.invokeMethod(
+                self._gui, "set_performance_mode", Qt.BlockingQueuedConnection, Q_ARG(bool, enabled)
+            )
+        except Exception as e:
+            self._log.error(f"GUI performance-mode switch failed: {e}")

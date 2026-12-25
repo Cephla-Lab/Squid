@@ -1984,6 +1984,40 @@ CORE_SERVICE_PORT = 8060
 CORE_SERVICE_AUTH_ENABLED = False
 CORE_SERVICE_AUTH_TOKEN = ""
 CORE_SERVICE_METHODS_DIR = "machine_configs/acquisition_methods"
+# Why the [CORE_SERVICE] section could not be read, when it could not. None of its settings is in use then, and the
+# service does not start: half of a section in use (a port that is no number, and the token below it never read)
+# would be a service without the protection the file asks for.
+CORE_SERVICE_CONFIG_ERROR = None
+
+
+def read_core_service_settings(config: ConfigParser) -> dict:
+    """The [CORE_SERVICE] section's settings, by the name of the variable each one sets (only those in the file).
+
+    Raises ValueError, naming the setting, for a value that cannot be read.
+    """
+
+    def flag(option: str) -> bool:
+        return config.get("CORE_SERVICE", option).lower() in ("true", "1", "yes")
+
+    def whole_number(option: str) -> int:
+        try:
+            return config.getint("CORE_SERVICE", option)
+        except ValueError as e:
+            raise ValueError(f"{option}: {e}") from e
+
+    readers = {
+        "enabled": ("CORE_SERVICE_ENABLED", flag),
+        "host": ("CORE_SERVICE_HOST", lambda option: config.get("CORE_SERVICE", option)),
+        "port": ("CORE_SERVICE_PORT", whole_number),
+        "auth_enabled": ("CORE_SERVICE_AUTH_ENABLED", flag),
+        "auth_token": ("CORE_SERVICE_AUTH_TOKEN", lambda option: config.get("CORE_SERVICE", option)),
+        "methods_dir": ("CORE_SERVICE_METHODS_DIR", lambda option: config.get("CORE_SERVICE", option)),
+    }
+    return {
+        variable: read(option)
+        for option, (variable, read) in readers.items()
+        if config.has_option("CORE_SERVICE", option)
+    }
 
 
 # Slack Notifications - send real-time notifications during acquisition
@@ -2269,28 +2303,10 @@ if CACHED_CONFIG_FILE_PATH and os.path.exists(CACHED_CONFIG_FILE_PATH):
         _core_service_config = ConfigParser()
         _core_service_config.read(CACHED_CONFIG_FILE_PATH)
         if _core_service_config.has_section("CORE_SERVICE"):
-            if _core_service_config.has_option("CORE_SERVICE", "enabled"):
-                CORE_SERVICE_ENABLED = _core_service_config.get("CORE_SERVICE", "enabled").lower() in (
-                    "true",
-                    "1",
-                    "yes",
-                )
-            if _core_service_config.has_option("CORE_SERVICE", "host"):
-                CORE_SERVICE_HOST = _core_service_config.get("CORE_SERVICE", "host")
-            if _core_service_config.has_option("CORE_SERVICE", "port"):
-                CORE_SERVICE_PORT = _core_service_config.getint("CORE_SERVICE", "port")
-            if _core_service_config.has_option("CORE_SERVICE", "auth_enabled"):
-                CORE_SERVICE_AUTH_ENABLED = _core_service_config.get("CORE_SERVICE", "auth_enabled").lower() in (
-                    "true",
-                    "1",
-                    "yes",
-                )
-            if _core_service_config.has_option("CORE_SERVICE", "auth_token"):
-                CORE_SERVICE_AUTH_TOKEN = _core_service_config.get("CORE_SERVICE", "auth_token")
-            if _core_service_config.has_option("CORE_SERVICE", "methods_dir"):
-                CORE_SERVICE_METHODS_DIR = _core_service_config.get("CORE_SERVICE", "methods_dir")
+            globals().update(read_core_service_settings(_core_service_config))
     except Exception as e:
-        log.warning(f"Failed to load Core Service settings from config: {e}")
+        CORE_SERVICE_CONFIG_ERROR = str(e)
+        log.error(f"The [CORE_SERVICE] settings could not be read ({e}): the Core Service will not start")
 
     # Load GENERAL settings from config file
     try:

@@ -38,6 +38,27 @@ def api(host: str, port: int) -> str:
     return f"http://{host}:{port}"
 
 
+def service_url(args) -> str:
+    """The service's address: --url when given (a service behind an HTTPS proxy), else --host and --port."""
+    return args.url.rstrip("/") if args.url else api(args.host, args.port)
+
+
+def unencrypted_token_warning(base: str):
+    """What to tell the user when the token would cross a network unencrypted, else None.
+
+    The service itself speaks plain HTTP. On this computer that stays inside it; to another computer, anyone on the
+    network between can read the token and use it.
+    """
+    address = httpx.URL(base)
+    on_this_computer = address.host in ("localhost", "127.0.0.1", "::1")
+    if not os.environ.get("SQUID_API_TOKEN") or address.scheme == "https" or on_this_computer:
+        return None
+    return (
+        f"WARNING: SQUID_API_TOKEN is sent to {address.host} over plain HTTP: anyone on the network between can "
+        "read it. Use --url with an https:// address (a proxy in front of the service), or an encrypted tunnel."
+    )
+
+
 def auth_headers() -> dict:
     """Bearer auth header built from SQUID_API_TOKEN, if set.
 
@@ -49,8 +70,7 @@ def auth_headers() -> dict:
 
 
 def wait_for_server(
-    host: str = DEFAULT_HOST,
-    port: int = DEFAULT_PORT,
+    base: str,
     timeout_s: float = CONNECTION_TIMEOUT,
     retry_interval: float = CONNECTION_RETRY_INTERVAL,
     verbose: bool = False,
@@ -63,7 +83,7 @@ def wait_for_server(
     while time.monotonic() < deadline:
         attempt += 1
         try:
-            if httpx.get(f"{api(host, port)}/v1/healthz", headers=auth_headers(), timeout=2.0).status_code == 200:
+            if httpx.get(f"{base}/v1/healthz", headers=auth_headers(), timeout=2.0).status_code == 200:
                 elapsed = time.monotonic() - start_time
                 print(f"Server ready after {attempt} attempts ({elapsed:.1f}s)")
                 return True
@@ -134,7 +154,7 @@ def run_preflight(args) -> int:
     print("\n=== DRY RUN (server-side preflight) ===")
     try:
         r = httpx.post(
-            f"{api(args.host, args.port)}/v1/acquisitions/preflight",
+            f"{service_url(args)}/v1/acquisitions/preflight",
             json=build_body(args),
             headers=auth_headers(),
             timeout=30.0,
@@ -175,7 +195,7 @@ def start_and_wait(args) -> int:
     Returns 0 iff the acquisition was accepted (and, with --wait, completed with
     outcome SUCCESS); 1 otherwise.
     """
-    base = api(args.host, args.port)
+    base = service_url(args)
     try:
         r = httpx.post(f"{base}/v1/acquisitions", json=build_body(args), headers=auth_headers(), timeout=60.0)
     except httpx.TransportError as e:
@@ -201,9 +221,16 @@ def start_and_wait(args) -> int:
     start_time = time.time()
     while True:
         try:
-            job = httpx.get(f"{base}/v1/jobs/{job_id}", headers=auth_headers(), timeout=10.0).json()
+            response = httpx.get(f"{base}/v1/jobs/{job_id}", headers=auth_headers(), timeout=10.0)
+            job = response.json()
+            if response.status_code == 404:
+                # The service does not know the job: Squid was restarted since it was accepted. It never will.
+                print(f"\nThe service no longer knows job {job_id}: {_error_message(job)}")
+                return 1
+            if response.status_code != 200:
+                raise httpx.TransportError(f"HTTP {response.status_code}: {_error_message(job)}")
             consecutive_errors = 0
-        except httpx.TransportError as e:
+        except (httpx.TransportError, ValueError) as e:
             consecutive_errors += 1
             print(f"\nWarning: Connection error polling job: {e}")
             if consecutive_errors >= MAX_CONSECUTIVE_POLL_ERRORS:
@@ -319,6 +346,12 @@ Examples:
         help=f"REST API port (default: {DEFAULT_PORT})",
     )
     parser.add_argument(
+        "--url",
+        default=None,
+        help="Whole address of the REST API, in place of --host and --port: for a service behind an HTTPS proxy "
+        "(https://squid.lab.example). Use it whenever SQUID_API_TOKEN goes to another computer.",
+    )
+    parser.add_argument(
         "--verbose",
         "-v",
         action="store_true",
@@ -351,9 +384,7 @@ Examples:
         """
         if gui_process:
             try:
-                status = httpx.get(
-                    f"{api(args.host, args.port)}/v1/system/status", headers=auth_headers(), timeout=2.0
-                ).json()
+                status = httpx.get(f"{service_url(args)}/v1/system/status", headers=auth_headers(), timeout=2.0).json()
                 if status.get("current_job_id"):
                     print("\nWARNING: Acquisition is still in progress!")
                     print("Terminating GUI will abort the acquisition and may result in data loss.")
@@ -382,9 +413,13 @@ Examples:
             gui_process = launch_gui(simulation=args.simulation, verbose=args.verbose)
             print(f"GUI started (PID: {gui_process.pid})")
 
+        warning = unencrypted_token_warning(service_url(args))
+        if warning:
+            print(warning)
+
         # Wait for server
         print("Waiting for control server...")
-        if not wait_for_server(host=args.host, port=args.port, verbose=args.verbose):
+        if not wait_for_server(service_url(args), verbose=args.verbose):
             print("Error: Control server did not become available within timeout")
             print("Make sure the GUI is running with the REST API enabled (--start-server flag or " "Settings)")
             exit_code = 1
@@ -399,7 +434,9 @@ Examples:
         print("Starting acquisition...")
         exit_code = start_and_wait(args)
 
-        if not args.wait and gui_process:
+        # Stay with the window only for a run that was accepted: after a refused start there is nothing to stay
+        # for, and whoever called this script needs its failure.
+        if exit_code == 0 and not args.wait and gui_process:
             print("\nAcquisition running in background. GUI will remain open.")
             print("Press Ctrl+C to exit (this will close the GUI)")
             gui_process.wait()
