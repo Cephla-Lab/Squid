@@ -115,7 +115,9 @@ pip3 install opencv-python-headless opencv-contrib-python-headless
 # xarray: control/ndviewer_light holds every dataset as an xr.DataArray; nothing else here pulls it in
 # (master got it through aicsimageio, which this stack no longer installs).
 # mcp<2: mcp 2.0 dropped the decorator API that the MCP bridge (mcp_microscope_server.py) is written against
-pip3 install "napari[pyqt6]==0.7.1" "PyQt6==6.11.0" "PyQt6-Qt6==6.11.2" "PyQt6-sip==13.12.0" scikit-image dask_image ome_zarr tensorstore pytest pytest-qt pytest-xvfb gitpython matplotlib pydantic_xml pyvisa pyvisa-py pyusb hidapi filelock lxml_html_clean psutil "mcp<2" ndv xarray
+# fastapi uvicorn sse-starlette httpx: the core service (squid_service/, REST + SSE API) and its clients.
+# Named here, not left to come in with mcp: without them the app starts with "Core service setup failed".
+pip3 install "napari[pyqt6]==0.7.1" "PyQt6==6.11.0" "PyQt6-Qt6==6.11.2" "PyQt6-sip==13.12.0" scikit-image dask_image ome_zarr tensorstore pytest pytest-qt pytest-xvfb gitpython matplotlib pydantic_xml pyvisa pyvisa-py pyusb hidapi filelock lxml_html_clean psutil "mcp<2" ndv xarray fastapi uvicorn sse-starlette httpx
 
 # Optional: PI V-308 / C-414 focus stage (USE_PI_FOCUS_STAGE). Safe to skip if unused;
 # squid.stage.pi imports it lazily and only needs it to connect to real hardware, so
