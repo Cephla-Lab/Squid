@@ -86,6 +86,21 @@ def test_the_limits_are_never_wider_than_what_the_stage_was_given(scope):
         assert axis.MIN_POSITION <= limits[name]["min"] < limits[name]["max"] <= axis.MAX_POSITION
 
 
+@pytest.mark.parametrize("end", list(ENDS))
+def test_the_limits_are_those_that_this_microscopes_stage_was_given(scope, monkeypatch, end):
+    """A stage's own configuration is what its controller was sent. The configuration file read again can be
+    another one by then."""
+    axis, which, _, outwards = ENDS[end]
+    given = scope.stage.get_config()
+    name = axis[0].upper() + "_AXIS"
+    side = "MAX_POSITION" if which == "max" else "MIN_POSITION"
+    narrower = getattr(getattr(given, name), side) - outwards * 0.25
+    of_this_stage = given.model_copy(update={name: getattr(given, name).model_copy(update={side: narrower})})
+    monkeypatch.setattr(scope.stage, "get_config", lambda: of_this_stage)
+
+    assert _limits(scope)[axis][which] == narrower
+
+
 def test_a_client_reads_a_whole_sentence_as_the_commands_description():
     """get_schemas gives the first line of the docstring: it has to stand alone."""
     from control.microscope_control_server import MicroscopeControlServer
