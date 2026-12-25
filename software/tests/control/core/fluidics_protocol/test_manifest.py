@@ -85,6 +85,36 @@ def test_a_copied_run_folder_is_not_offered_for_the_folder_it_was_copied_from(tm
     assert [x.run_dir for x in m.find_unfinished_runs(tmp_path)] == [str(original)]
 
 
+def test_a_record_that_names_no_path_does_not_end_the_search(tmp_path):
+    # What a damaged record names as its folder need not be a path at all. It is not offered, and the search goes on.
+    damaged = tmp_path / "liver_1"
+    damaged.mkdir()
+    m.write_manifest(damaged, _manifest("/data/\x00liver_1", pid=2**22 - 7))
+    good = tmp_path / "liver_2"
+    good.mkdir()
+    m.write_manifest(good, _manifest(good, pid=2**22 - 7))
+
+    assert [x.run_dir for x in m.find_unfinished_runs(tmp_path)] == [str(good)]
+    assert m.folder_identity("/data/\x00liver_1") is None
+
+
+@pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0, reason="needs a folder its user cannot enter")
+def test_a_run_folder_that_cannot_be_looked_into_is_not_offered(tmp_path):
+    locked = tmp_path / "liver_1"
+    locked.mkdir()
+    m.write_manifest(locked, _manifest(locked, pid=2**22 - 7))
+    good = tmp_path / "liver_2"
+    good.mkdir()
+    m.write_manifest(good, _manifest(good, pid=2**22 - 7))
+    assert m.unfinished_run_in(locked) is not None
+    os.chmod(locked, 0)
+    try:
+        assert m.unfinished_run_in(locked) is None
+        assert [x.run_dir for x in m.find_unfinished_runs(tmp_path)] == [str(good)]
+    finally:
+        os.chmod(locked, 0o700)
+
+
 def _past_the_last_step(run_dir):
     return RunManifest(
         run_name="liver",

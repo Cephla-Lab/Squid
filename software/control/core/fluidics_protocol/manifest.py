@@ -124,7 +124,7 @@ def folder_identity(folder: PathLike) -> Optional[Tuple[int, int]]:
     a link on the way was pointed elsewhere or the folder was replaced, gives another answer."""
     try:
         found = os.stat(folder)
-    except OSError:
+    except (OSError, ValueError):  # nothing there; or what was given is no path (a damaged record)
         return None
     return (found.st_dev, found.st_ino)
 
@@ -132,7 +132,7 @@ def folder_identity(folder: PathLike) -> Optional[Tuple[int, int]]:
 def _is_this_folder(recorded: str, folder: Path) -> bool:
     try:
         return os.path.samefile(recorded, folder)
-    except OSError:  # the recorded folder is not there
+    except (OSError, ValueError):  # the recorded folder is not there; or what is recorded is no path
         return False
 
 
@@ -143,11 +143,11 @@ def unfinished_run_in(folder: PathLike) -> Optional[RunManifest]:
     names this folder. A run folder that was copied or moved still names the folder it was written in, and
     everything done for a run is done in the folder its record names: such a record is about another folder."""
     folder = Path(folder)
-    if not (folder / MANIFEST_NAME).is_file():
-        return None
     try:
+        if not (folder / MANIFEST_NAME).is_file():
+            return None
         manifest = read_manifest(folder)
-    except Exception:
+    except Exception:  # a folder that cannot be looked into, a record that cannot be read
         return None
     if manifest.is_terminal or pid_alive(manifest.pid):
         return None
