@@ -9,7 +9,7 @@ import yaml
 
 import squid.logging
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 
 @dataclass
@@ -281,6 +281,8 @@ class ValidationResult:
     objective_mismatch: bool = False
     binning_mismatch: bool = False
     piezo_mismatch: bool = False
+    channel_mismatch: bool = False
+    missing_channels: List[str] = field(default_factory=list)  # in the file, not on this microscope
     current_objective: str = ""
     yaml_objective: str = ""
     current_binning: Tuple[int, int] = (1, 1)
@@ -293,6 +295,7 @@ def validate_hardware(
     current_objective: str,
     current_binning: Tuple[int, int],
     piezo_travel_um: Optional[float] = None,
+    available_channels: Optional[Sequence[str]] = None,
 ) -> ValidationResult:
     """Validate that YAML settings match current hardware configuration.
 
@@ -301,6 +304,9 @@ def validate_hardware(
         current_objective: Currently selected objective name
         current_binning: Current camera binning as (x, y) tuple
         piezo_travel_um: This microscope's piezo travel, or None when it has no piezo
+        available_channels: The names of the channels the current objective has, or None not to check the
+            file's channels against them. A channel of the file that is not among them is a mismatch: loaded
+            all the same, the acquisition would run without it.
 
     Returns:
         ValidationResult indicating whether hardware matches
@@ -308,6 +314,7 @@ def validate_hardware(
     objective_mismatch = False
     binning_mismatch = False
     piezo_mismatch = False
+    missing_channels: List[str] = []
     messages = []
 
     if yaml_data.objective_name and yaml_data.objective_name != current_objective:
@@ -338,11 +345,26 @@ def validate_hardware(
                 f"  Current: piezo travel 0 to {piezo_travel_um:.0f} µm"
             )
 
+    # The channels are those of an objective: with another objective in place, that mismatch is the one to
+    # settle first, and the channels are checked when the file is dropped again.
+    if available_channels is not None and not objective_mismatch:
+        available = set(available_channels)
+        missing_channels = [name for name in yaml_data.channel_names if name not in available]
+        if missing_channels:
+            messages.append(
+                "Channel mismatch:\n  YAML: "
+                + ", ".join(f"'{name}'" for name in missing_channels)
+                + f"\n  Current: not {'a channel' if len(missing_channels) == 1 else 'channels'} of this microscope"
+                + (f" for objective '{current_objective}'" if current_objective else "")
+            )
+
     return ValidationResult(
-        is_valid=not (objective_mismatch or binning_mismatch or piezo_mismatch),
+        is_valid=not (objective_mismatch or binning_mismatch or piezo_mismatch or missing_channels),
         objective_mismatch=objective_mismatch,
         binning_mismatch=binning_mismatch,
         piezo_mismatch=piezo_mismatch,
+        channel_mismatch=bool(missing_channels),
+        missing_channels=missing_channels,
         current_objective=current_objective,
         yaml_objective=yaml_data.objective_name or "",
         current_binning=current_binning,

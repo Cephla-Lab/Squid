@@ -484,6 +484,64 @@ class TestAcquisitionYAMLDataclass:
         assert data2.channel_names == []
 
 
+class TestValidateChannels:
+    """A channel of the file that the current objective does not have is a mismatch, named in the message."""
+
+    AVAILABLE = ["BF LED matrix full", "Fluorescence 405 nm Ex", "Fluorescence 488 nm Ex"]
+
+    def _data(self, *channels, objective="20x"):
+        return AcquisitionYAMLData(widget_type="wellplate", objective_name=objective, channel_names=list(channels))
+
+    def test_a_channel_this_microscope_does_not_have_is_a_mismatch(self):
+        data = self._data("Fluorescence 488 nm Ex", "Fluorescence 730 nm Ex")
+        result = validate_hardware(data, "20x", (1, 1), available_channels=self.AVAILABLE)
+
+        assert result.is_valid is False and result.channel_mismatch is True
+        assert result.missing_channels == ["Fluorescence 730 nm Ex"]
+        assert "Channel mismatch" in result.message and "'Fluorescence 730 nm Ex'" in result.message
+        assert "not a channel of this microscope for objective '20x'" in result.message
+        assert "488" not in result.message  # the channels it has are not listed as missing
+        assert result.objective_mismatch is False and result.binning_mismatch is False
+
+    def test_every_missing_channel_is_named_in_the_files_order(self):
+        data = self._data("Cy7", "Fluorescence 405 nm Ex", "Cy5")
+        result = validate_hardware(data, "20x", (1, 1), available_channels=self.AVAILABLE)
+
+        assert result.missing_channels == ["Cy7", "Cy5"]
+        assert "'Cy7', 'Cy5'" in result.message and "not channels of this microscope" in result.message
+
+    def test_channels_this_microscope_has_are_valid_in_any_order(self):
+        data = self._data("Fluorescence 488 nm Ex", "BF LED matrix full")
+        result = validate_hardware(data, "20x", (1, 1), available_channels=self.AVAILABLE)
+
+        assert result.is_valid is True and result.channel_mismatch is False
+        assert result.missing_channels == [] and result.message == ""
+
+    def test_a_file_without_channels_is_valid(self):
+        assert validate_hardware(self._data(), "20x", (1, 1), available_channels=self.AVAILABLE).is_valid is True
+
+    def test_channels_are_not_checked_when_the_caller_names_none(self):
+        """Callers that do not pass the channels of the objective get the check they had."""
+        result = validate_hardware(self._data("Cy7"), "20x", (1, 1))
+        assert result.is_valid is True and result.channel_mismatch is False
+
+    def test_with_another_objective_in_place_only_the_objective_is_reported(self):
+        """Channels belong to an objective: the list of the wrong objective says nothing about the file."""
+        result = validate_hardware(self._data("Cy7", objective="40x"), "20x", (1, 1), available_channels=self.AVAILABLE)
+
+        assert result.is_valid is False and result.objective_mismatch is True
+        assert result.channel_mismatch is False and result.missing_channels == []
+        assert "Channel mismatch" not in result.message
+
+    def test_a_missing_channel_is_reported_beside_a_binning_mismatch(self):
+        data = self._data("Cy7")
+        data.camera_binning = (2, 2)
+        result = validate_hardware(data, "20x", (1, 1), available_channels=self.AVAILABLE)
+
+        assert result.binning_mismatch is True and result.channel_mismatch is True
+        assert "Camera binning mismatch" in result.message and "Channel mismatch" in result.message
+
+
 class TestValidationResultDataclass:
     """Tests for ValidationResult dataclass."""
 
@@ -494,6 +552,8 @@ class TestValidationResultDataclass:
         assert result.is_valid is True
         assert result.objective_mismatch is False
         assert result.binning_mismatch is False
+        assert result.channel_mismatch is False
+        assert result.missing_channels == []
         assert result.current_objective == ""
         assert result.yaml_objective == ""
         assert result.current_binning == (1, 1)
