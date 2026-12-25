@@ -2760,7 +2760,7 @@ class PreferencesDialog(QDialog):
         # positions that the stage stops short of without a word. A limit made narrower is used at once.
         for _, name, spinbox, given, outwards, _ in self._position_limits():
             value = spinbox.value()
-            wider = outwards * (value - given) > 0
+            wider = outwards * (value - given) > 0  # by any amount, the box's rounding too: never past the stage's
             setattr(control._def.SOFTWARE_POS_LIMIT, name, given if wider else value)
 
         # Tracking settings (hidden but still updated)
@@ -3125,7 +3125,10 @@ class PreferencesDialog(QDialog):
             old_val = self._get_config_float("SOFTWARE_POS_LIMIT", name.lower(), default)
             new_val = spinbox.value()
             if not self._floats_equal(old_val, new_val):
-                changes.append((row, f"{old_val} mm", f"{new_val} mm", outwards * (new_val - given) > 0))
+                # Wider than the stage has it, by more than the box's rounding of that limit (112.346 mm is shown
+                # as 112.35): half a step of the box is the same limit, and nobody made it wider.
+                wider = outwards * (new_val - given) > 10 ** -spinbox.decimals() / 2
+                changes.append((row, f"{old_val} mm", f"{new_val} mm", wider))
 
         # Advanced - Tracking (hidden but still tracked)
         old_val = self._get_config_bool("GENERAL", "enable_tracking", False)

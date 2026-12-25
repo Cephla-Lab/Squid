@@ -109,3 +109,38 @@ def test_a_limit_put_back_to_what_the_stage_has_is_used_at_once(preferences_dial
     assert _change(preferences_dialog, "X Positive Limit")[3] is False
     assert preferences_dialog._apply_settings()
     assert getattr(limits, name) == given
+
+
+def _stage_given(monkeypatch, x_max):
+    """The stage was given this upper X limit when Squid started."""
+    given = GIVEN.model_copy(update={"X_AXIS": GIVEN.X_AXIS.model_copy(update={"MAX_POSITION": x_max})})
+    monkeypatch.setattr("control.widgets.get_stage_config", lambda: given)
+
+
+def test_a_limit_that_its_box_shows_rounded_is_not_a_wider_limit(preferences_dialog, limits, monkeypatch):
+    """The box has two decimals. A limit of 112.346 mm in the configuration is 112.35 in the box: the limit the
+    stage has, as near as the box can show it, and not one that somebody made wider."""
+    _stage_given(monkeypatch, 112.346)
+
+    preferences_dialog.limit_x_pos.setValue(112.35)
+
+    assert _change(preferences_dialog, "X Positive Limit")[3] is False
+
+
+def test_a_limit_that_its_box_shows_rounded_is_never_used_wider_than_the_stage_has_it(
+    preferences_dialog, limits, monkeypatch
+):
+    _stage_given(monkeypatch, 112.346)
+    preferences_dialog.limit_x_pos.setValue(112.35)
+
+    assert preferences_dialog._apply_settings()
+
+    assert limits.X_POSITIVE == 112.346
+
+
+def test_one_step_of_the_box_past_the_stages_limit_is_a_wider_limit(preferences_dialog, limits, monkeypatch):
+    _stage_given(monkeypatch, 112.346)
+
+    preferences_dialog.limit_x_pos.setValue(112.36)
+
+    assert _change(preferences_dialog, "X Positive Limit")[3] is True
