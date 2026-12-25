@@ -44,6 +44,8 @@ API_VERSION = "v1"
 CORE_SERVICE_STAGE_MOVE = "a stage move from the core service is running"
 # Who keeps the selected channel's light path awake between illumination on and off (LiveController).
 CORE_SERVICE_CHANNEL_HOLDER = "core_service"
+# How long a start waits for the thread of a run that has reported its end (see _let_the_ended_run_leave).
+RUN_THREAD_LEAVE_TIMEOUT_S = 30.0
 
 
 class SquidCoreService:
@@ -1493,6 +1495,14 @@ class SquidCoreService:
         self._mpc.set_z_stacking_config(control._def.Z_STACKING_CONFIG)
         self._mpc.set_z_stack_order(control._def.Z_STACK_ORDER)
         self._mpc.set_region_laser_af_offsets({})
+        # What a grid request does not name is not kept from the run before either: a grid run saves its images
+        # (with "skip saving" kept it reports them written with none on the disk), and it is a run of wells picked
+        # by name, as the wellplate tab's Select Wells is.
+        self._mpc.set_skip_saving(False)
+        self._mpc.set_widget_type("wellplate")
+        self._mpc.set_xy_mode("Select Wells")
+        self._mpc.set_scan_size(0.0)
+        self._mpc.set_overlap_percent(float(grid.overlap_percent))
         self._mpc.set_selected_configurations(grid.channels)
         self._reset_z_range_and_focus_map(z0, 1, 0.0)  # grid mode: single z plane -> (z0, z0)
 
@@ -1536,6 +1546,7 @@ class SquidCoreService:
                 )
             )
         with self._exclusive("acquisition"):
+            self._let_the_ended_run_leave()
             if self._mpc.acquisition_in_progress():
                 self._fail(
                     F.make_fault(
@@ -1628,6 +1639,19 @@ class SquidCoreService:
                 "output_dir": output_dir,
                 "accepted_at": job.accepted_at,
             }
+
+    def _let_the_ended_run_leave(self) -> None:
+        """Wait for the thread of a run that has reported its end.
+
+        A run gives the stage back and reports its end (its job reads COMPLETED, the state INITIALIZED) a moment
+        before its thread has told the GUI and closed the run's own log. A client that starts the next run in that
+        moment is not answered "Acquisition already in progress": the start waits for the thread, which must be gone
+        before the next run opens its log. A run that has not reported its end holds the stage: it is not waited
+        for, and the start is refused as before.
+        """
+        thread = self._mpc.thread
+        if thread is not None and self._microscope.stage_motion.holder is None:
+            thread.join(timeout=RUN_THREAD_LEAVE_TIMEOUT_S)
 
     def _close_unstarted_job(self, job_id: str) -> None:
         """After a start that went nowhere. The controller reports the end of such a start itself

@@ -253,6 +253,9 @@ or the stage taken by something else in that instant) is still answered 202: the
 `COMPLETED` with `outcome` `FAILURE` and an `ACQUISITION_START_FAILED` (6001) fault, whose message is
 `Refused: <what holds the stage>` when the start was refused. The instrument is `INITIALIZED` again.
 
+Once a job reads `COMPLETED`, the next acquisition may be started at once. The run that just ended may still be
+closing its own log for a moment: the new start waits for that (up to 30 s) and then goes ahead.
+
 ### Starting an acquisition
 
 `AcquisitionRequest` requires exactly one of:
@@ -262,7 +265,9 @@ or the stage taken by something else in that instant) is still answered 202: the
   or the `coordinates.csv` next to a file that has none) are imaged at their saved X and Y, and a region without
   them is laid out again from its centre, scan size and overlap. Z never comes from the file: see `z_reference`.
 - `method` — name of a method registered under [Method registry](#method-registry)
-- `grid` — inline grid-scan spec: `{"wells": "A1:B3", "channels": [...], "nx", "ny", "overlap_percent", "wellplate_format"}`
+- `grid` — inline grid-scan spec: `{"wells": "A1:B3", "channels": [...], "nx", "ny", "overlap_percent", "wellplate_format"}`.
+  A single plane with no autofocus, of wells picked by name. Its images are always saved: nothing the request
+  does not name is kept from the run before (a "skip saving" from a YAML run or from the GUI's box, for one).
 
 Optional fields: `experiment_id`, `operator`, `scheduler_job_id` (audit trail, written to
 `<output_dir>/api_request.json`), `autofocus: {"reflection": bool?, "contrast": bool?}` (override the

@@ -704,3 +704,93 @@ def test_a_start_refused_because_another_acquisition_took_the_stage_is_closed_by
     assert job["fault"]["message"] == f"Refused: {ACQUISITION_RUNNING}"
     assert service.jobs.active is None
     assert service.state == InstrumentState.INITIALIZED
+
+
+# ---- one run after another ------------------------------------------------
+
+
+def test_the_next_start_is_accepted_as_soon_as_a_job_reads_completed(service, sim_scope, tmp_path, monkeypatch):
+    """A run reports its end, and its job reads COMPLETED, a moment before its thread has closed the run's own log
+    and gone. A client that starts the next run in that moment is not told that an acquisition is in progress."""
+    close_the_log = service._mpc._stop_per_acquisition_log
+    thread_is_leaving = []
+
+    def close_the_log_slowly():
+        thread_is_leaving.append(True)
+        time.sleep(1.0)
+        close_the_log()
+
+    monkeypatch.setattr(service._mpc, "_stop_per_acquisition_log", close_the_log_slowly)
+    req = AcquisitionRequest(
+        yaml_path=_write_yaml(tmp_path, sim_scope), overrides={"output_path": str(tmp_path / "back_to_back")}
+    )
+    first = service.start_acquisition(req)
+    assert service.jobs.wait(first["job_id"], timeout_s=120.0)
+    assert service.get_job(first["job_id"])["outcome"] == "SUCCESS"
+    assert service._mpc.acquisition_in_progress(), "the test is void: the first run's thread is gone already"
+
+    second = service.start_acquisition(req)
+
+    assert thread_is_leaving == [True], "the second run started under the first run's thread"
+    assert service.jobs.wait(second["job_id"], timeout_s=120.0)
+    assert service.get_job(second["job_id"])["outcome"] == "SUCCESS"
+    assert second["job_id"] != first["job_id"]
+
+
+def test_a_grid_run_saves_its_images_after_a_run_that_did_not(service, sim_scope, tmp_path):
+    """A grid request says nothing about saving, so it saves: it does not keep "skip saving" from the run before,
+    which would report its images as written with none on the disk."""
+    config = _config(sim_scope)
+    config["acquisition"]["skip_saving"] = True
+    plan = tmp_path / "no_saving.yaml"
+    plan.write_text(yaml.safe_dump(config))
+    handle = service.start_acquisition(
+        AcquisitionRequest(yaml_path=str(plan), overrides={"output_path": str(tmp_path / "not_saved")})
+    )
+    assert service.jobs.wait(handle["job_id"], timeout_s=120.0)
+    assert service._mpc.skip_saving is True, "the test is void: the plan did not switch saving off"
+
+    handle = service.start_acquisition(
+        AcquisitionRequest(
+            grid={"wells": "A1", "channels": [_first_channel(sim_scope)], "nx": 1, "ny": 1},
+            overrides={"output_path": str(tmp_path / "grid_saved")},
+        )
+    )
+    assert service.jobs.wait(handle["job_id"], timeout_s=120.0)
+
+    job = service.get_job(handle["job_id"])
+    assert job["outcome"] == "SUCCESS"
+    run_folder = tmp_path / "grid_saved" / handle["experiment_id"]
+    images = [p for p in run_folder.rglob("*") if p.is_file() and p.suffix in (".tiff", ".tif", ".bmp")]
+    assert len(images) == job["result"]["image_count_written"] == 1
+
+
+def test_a_grid_run_is_a_run_of_wells_whatever_the_run_before_was(service, sim_scope, tmp_path):
+    """What a saved plan sets and a grid request does not name is set by the grid run itself: wells picked by name
+    on the wellplate tab, with the request's overlap."""
+    config = _config(sim_scope)
+    config["acquisition"]["xy_mode"] = "Current Position"
+    config["wellplate_scan"]["overlap_percent"] = 33
+    plan = tmp_path / "current_position.yaml"
+    plan.write_text(yaml.safe_dump(config))
+    handle = service.start_acquisition(
+        AcquisitionRequest(yaml_path=str(plan), overrides={"output_path": str(tmp_path / "plan_out")})
+    )
+    assert service.jobs.wait(handle["job_id"], timeout_s=120.0)
+    assert (service._mpc.xy_mode, service._mpc.overlap_percent) == ("Current Position", 33.0)
+
+    handle = service.start_acquisition(
+        AcquisitionRequest(
+            grid={"wells": "A1", "channels": [_first_channel(sim_scope)], "nx": 1, "ny": 1, "overlap_percent": 15},
+            overrides={"output_path": str(tmp_path / "grid_out")},
+        )
+    )
+    assert service.jobs.wait(handle["job_id"], timeout_s=120.0)
+
+    mpc = service._mpc
+    assert (mpc.xy_mode, mpc.widget_type, mpc.overlap_percent, mpc.scan_size_mm) == (
+        "Select Wells",
+        "wellplate",
+        15.0,
+        0.0,
+    )
