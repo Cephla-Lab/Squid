@@ -81,31 +81,33 @@ class QtImagingPort(QObject):
         controller = self._controller
         # The multipoint controller is shared with the manual UI: its base path must
         # come back to whatever the operator had once the protocol acquisition ends.
-        previous_base_path = controller.base_path
+        replaced_base_path = _NO_RESTORE  # read where this request sets its own, and not before
         try:
             if controller.acquisition_in_progress() or self._microscope.stage_motion.holder == ACQUISITION_RUNNING:
                 # The second question: a start holds the stage before its thread exists (the control server's
-                # commands start on their own thread). It has not read its regions, its channels and its
-                # experiment yet, and this request would replace all three.
+                # commands start on their own thread), and until it has read the regions, the channels and
+                # the experiment that this request would replace.
                 raise ImagingStartError("another acquisition is already in progress")
             data = acquisition_data_from_blocks(request.settings.model_dump(), request.coordinates.model_dump())
             applied = apply_acquisition_settings(controller, self._scan_coordinates, self._microscope, data)
+            replaced_base_path = controller.base_path
             controller.set_base_path(request.run_dir)
             controller.start_new_experiment(request.folder, add_timestamp=False)
             controller.protocol_info = dict(request.protocol)
             self._current = QtImagingHandle(controller, request.folder)
-            self._restore_base_path = previous_base_path
+            self._restore_base_path = replaced_base_path
             self.signal_acquisition_channels.emit(list(applied.channels))
             self.signal_acquisition_shape.emit(int(applied.nz), float(data.delta_z_um))
             started = controller.run_acquisition()
             if not started and not self._current._finished.is_set():
-                # A failed start reports its own end at once, on this thread, unless another acquisition is
-                # being started or is running (one that took the stage since the look above): then the
-                # controller reports none, because the end that will come is that run's. Nothing of this
-                # request runs, so nothing may wait for an end and take the other run's result for its own.
+                # A failed start normally reports its own end at once, on this thread. Without one (another
+                # acquisition took the stage since the look above), this request has no worker and must not
+                # wait for another acquisition's result.
                 raise ImagingStartError("another acquisition is already in progress")
         except Exception as e:
-            controller.set_base_path(previous_base_path)
+            if replaced_base_path is not _NO_RESTORE and controller.base_path == request.run_dir:
+                # Put back only what is still this request's: another starter may have set its own since.
+                controller.set_base_path(replaced_base_path)
             self._current = None
             self._restore_base_path = _NO_RESTORE
             if isinstance(e, ImagingStartError):

@@ -190,13 +190,83 @@ def test_a_start_refused_without_an_end_of_its_own_is_an_error_and_not_a_wait(
     assert result.end_reason == "completed" and result.folder == "R06_image_attempt2" and result.image_count > 0
 
 
-def test_a_start_that_failed_by_itself_still_reports_its_own_end(qtbot, qt_controller, tmp_path, monkeypatch):
-    # The other kind of refused start (nothing else holds the stage) reports its end itself, and the round gets
-    # that as its result, as before.
+def test_a_base_path_that_another_start_has_set_since_is_not_put_back(qtbot, qt_controller, tmp_path, monkeypatch):
+    # The other starter sets up its own run AFTER the round has set up its own, and takes the stage before the
+    # round's start does. The round is refused. What it put on the controller is no longer there: the base path it
+    # saved to put back is not the controller's any more, and writing it would send the other run's files to a
+    # folder that was never its own.
     scope, controller = qt_controller
     port = QtImagingPort(controller, controller.scanCoordinates, scope)
-    monkeypatch.setattr(controller, "validate_acquisition_settings", lambda: False)
+    controller.set_base_path(str(tmp_path / "manual"))
+    other = _request(scope, controller, tmp_path)
+    other.coordinates.regions[0].name = "B2"
+    other_data = acquisition_data_from_blocks(other.settings.model_dump(), other.coordinates.model_dump())
+    answer = {}
+    starter = threading.Thread(target=lambda: answer.update(started=controller.run_acquisition()), daemon=True)
+    the_real_question = controller.validate_acquisition_settings
 
-    result = _wait_result(qtbot, port.start(_request(scope, controller, tmp_path, folder="R07_image")))
+    def the_other_start_arrives():  # the round's run_acquisition() asks this first, before it takes the stage
+        monkeypatch.undo()  # the other start asks the real question
+        apply_acquisition_settings(controller, controller.scanCoordinates, scope, other_data)
+        controller.set_base_path(str(tmp_path / "server"))
+        controller.start_new_experiment("the_other_run", add_timestamp=False)
+        starter.start()
+        deadline = time.time() + 10
+        while scope.stage_motion.holder != ACQUISITION_RUNNING and time.time() < deadline:
+            time.sleep(0.01)  # no Qt events here: the other start stays where it waits for this thread
+        return the_real_question()
+
+    monkeypatch.setattr(controller, "validate_acquisition_settings", the_other_start_arrives)
+
+    with pytest.raises(ImagingStartError, match="another acquisition"):
+        port.start(_request(scope, controller, tmp_path, folder="R06_image"))
+
+    assert controller.base_path == str(tmp_path / "server") and controller.experiment_ID == "the_other_run"
+    qtbot.waitUntil(lambda: (tmp_path / "server" / "the_other_run" / ".done").exists(), timeout=30000)
+    qtbot.waitUntil(lambda: not controller.acquisition_in_progress(), timeout=10000)
+    starter.join(10)
+    assert answer == {"started": True} and controller.last_end_reason == "completed"
+    assert "B2" in (tmp_path / "server" / "the_other_run" / "coordinates.csv").read_text()
+    assert not (tmp_path / "manual").exists()
+
+
+def test_an_early_refusal_writes_no_base_path(qtbot, qt_controller, tmp_path):
+    # Refused before it changed anything, the round has nothing to put back: the base path is whatever it is now.
+    scope, controller = qt_controller
+    port = QtImagingPort(controller, controller.scanCoordinates, scope)
+    written = []
+    controller.set_base_path(str(tmp_path / "manual"))
+    controller.set_base_path = written.append
+    other_start = scope.stage_motion.take(ACQUISITION_RUNNING)
+    try:
+        with pytest.raises(ImagingStartError, match="another acquisition"):
+            port.start(_request(scope, controller, tmp_path, folder="R06_image"))
+    finally:
+        other_start.release()
+        del controller.set_base_path
+
+    assert written == []
+
+
+@pytest.mark.parametrize("refused_by", ["its settings", "a stage held for something else"])
+def test_a_start_that_failed_by_itself_still_reports_its_own_end(
+    qtbot, qt_controller, tmp_path, monkeypatch, refused_by
+):
+    # The other kind of refused start (no other acquisition is being started or runs) reports its end itself, and
+    # the round gets that as its result, as before: a refusal with a reason is not by itself "another acquisition".
+    scope, controller = qt_controller
+    port = QtImagingPort(controller, controller.scanCoordinates, scope)
+    held = []
+    if refused_by == "its settings":
+        monkeypatch.setattr(controller, "validate_acquisition_settings", lambda: False)
+    else:
+        held.append(scope.stage_motion.take("the stage is at the loading position"))
+
+    try:
+        result = _wait_result(qtbot, port.start(_request(scope, controller, tmp_path, folder="R07_image")))
+    finally:
+        for hold in held:
+            hold.release()
 
     assert result.end_reason == "failed_to_start" and result.image_count == 0
+    assert (controller.last_start_refusal is None) == (refused_by == "its settings")
