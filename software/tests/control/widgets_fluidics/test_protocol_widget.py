@@ -172,12 +172,11 @@ def test_recovery_reopens_a_crashed_run_held(qtbot, widget):
     assert wait_until(lambda: w.runner.outcome == "stopped", timeout=15)
 
 
-def test_recovery_of_a_run_past_its_last_step_closes_it_and_starts_nothing(qtbot, widget):
-    # The GUI stopped after the last step was passed and before the run's end was written. "Open recovery" on
-    # that run must not start the protocol from its first step.
-    w, fluidics, imaging, save_to = widget
+def _a_run_that_stopped_after_its_last_step(w, save_to):
+    """Run the protocol to its end, then put its record back to what the last step's own write leaves on disk
+    before the end of the run is written."""
     w.start_run()
-    assert wait_until(lambda: w.runner.outcome is not None, timeout=15)
+    assert w.runner.wait(15)  # the end is on disk: a later write of this runner cannot replace the record below
     run_dir = next(save_to.glob("liver_*"))
     crashed = manifest_io.read_manifest(run_dir)
     crashed.status = "running"
@@ -185,17 +184,78 @@ def test_recovery_of_a_run_past_its_last_step_closes_it_and_starts_nothing(qtbot
     crashed.pid = 2**22 - 7
     crashed.cursor.step, crashed.cursor.attempt, crashed.cursor.sequence = None, 0, None
     manifest_io.write_manifest(run_dir, crashed)
+    return run_dir, crashed
+
+
+def test_recovery_of_a_run_past_its_last_step_closes_it_and_starts_nothing(qtbot, widget):
+    # The GUI stopped after the last step was passed and before the run's end was written. Accepting the offer
+    # must not start the protocol from its first step: the end is written, and nothing else happens.
+    w, fluidics, imaging, save_to = widget
+    run_dir, crashed = _a_run_that_stopped_after_its_last_step(w, save_to)
+    first_runner = w.runner
+    fluidics_starts, imaging_requests = len(fluidics.starts), len(imaging.requests)
+    used_before = dict(w._since_init_ul)
+    w.protocol_tab.set_protocol(ProtocolFile(name="being edited"))
+    w.protocol_tab._dirty = True
+    ends = []
+    w.signal_run_finished.connect(lambda folder, outcome: ends.append((folder, outcome)))
+
+    w.offer_recovery()
+
+    assert w.runner is first_runner and not w.is_run_active()  # no runner was made for it
+    assert len(fluidics.starts) == fluidics_starts and len(imaging.requests) == imaging_requests
+    closed = manifest_io.read_manifest(run_dir)
+    assert closed.status == "finished" and closed.ended_at == crashed.heartbeat_at
+    assert manifest_io.find_unfinished_runs(save_to) == []
+    assert ends == [(str(run_dir), "finished")]  # the acquisition history learns the end
+    # What a person was doing is left alone: the protocol in the editor with its unsaved changes, and the
+    # reagent count since Initialize (the run used its reagents before this start of Squid).
+    assert w.protocol_tab.protocol.name == "being edited" and w.protocol_tab._dirty
+    assert w._since_init_ul == used_before
+
+
+def test_a_record_that_changed_under_the_recovery_dialog_starts_nothing(qtbot, widget, quiet_dialogs, monkeypatch):
+    # The dialog said "nothing is left to run". While it was open the record became that of a run that has not
+    # begun (an older copy put back). What is done must be what the dialog said: nothing is started.
+    w, fluidics, imaging, save_to = widget
+    run_dir, crashed = _a_run_that_stopped_after_its_last_step(w, save_to)
     first_runner = w.runner
     fluidics_starts, imaging_requests = len(fluidics.starts), len(imaging.requests)
 
-    w.offer_recovery()
-    assert w.runner is not first_runner
-    assert wait_until(lambda: w.runner.outcome is not None, timeout=15)
+    def accept_after_the_record_changed(dialog):
+        not_begun = crashed.model_copy(deep=True)
+        for step in not_begun.steps:
+            step.attempts, step.skipped = [], False
+        assert not not_begun.passed_last_step
+        manifest_io.write_manifest(run_dir, not_begun)
+        return QDialog.Accepted
 
-    assert w.runner.outcome == "finished"
+    monkeypatch.setattr(protocol_widget_module.RecoveryDialog, "exec_", accept_after_the_record_changed)
+    w.offer_recovery()
+
+    assert w.runner is first_runner and not w.is_run_active()
     assert len(fluidics.starts) == fluidics_starts and len(imaging.requests) == imaging_requests
-    assert manifest_io.read_manifest(run_dir).status == "finished"
-    assert manifest_io.find_unfinished_runs(save_to) == []
+    assert quiet_dialogs and "changed while this dialog was open" in quiet_dialogs[-1][1]
+    assert manifest_io.read_manifest(run_dir).status == "running"  # and nothing was written
+
+
+def test_a_close_that_cannot_be_written_is_said_and_the_run_stays_unfinished(qtbot, widget, quiet_dialogs, monkeypatch):
+    w, fluidics, imaging, save_to = widget
+    run_dir, crashed = _a_run_that_stopped_after_its_last_step(w, save_to)
+    ends = []
+    w.signal_run_finished.connect(lambda folder, outcome: ends.append((folder, outcome)))
+
+    def full_disk(path, data):
+        raise OSError("No space left on device")
+
+    monkeypatch.setattr(manifest_io, "atomic_write_json", full_disk)
+    w.offer_recovery()
+
+    assert quiet_dialogs and quiet_dialogs[-1][0] == "Cannot close the run"
+    assert "No space left on device" in quiet_dialogs[-1][1] and "offered again" in quiet_dialogs[-1][1]
+    assert ends == []
+    monkeypatch.undo()
+    assert [m.run_dir for m in manifest_io.find_unfinished_runs(save_to)] == [str(run_dir)]
 
 
 def test_display_tab_initializes_and_builds_the_port(qtbot, tmp_path, monkeypatch):

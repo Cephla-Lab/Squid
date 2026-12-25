@@ -70,6 +70,17 @@ def write_manifest(run_dir: PathLike, manifest: RunManifest) -> Path:
     return path
 
 
+def close_run_past_last_step(manifest: RunManifest) -> None:
+    """Write the end of a run whose process stopped after its last step and before the end was written.
+
+    Nothing is run for it. The end is dated at the record's last write, which is when the last step was passed.
+    An OSError means the end is not on disk: the run is still unfinished, and is offered again."""
+    if manifest.is_terminal or not manifest.passed_last_step:
+        raise ValueError(f"Run '{manifest.run_name}' is not a run that stopped after its last step")
+    closed = manifest.model_copy(update={"status": "finished", "ended_at": manifest.heartbeat_at})
+    write_manifest(manifest.run_dir, closed)
+
+
 def read_manifest(run_dir: PathLike) -> RunManifest:
     with open(Path(run_dir) / MANIFEST_NAME, "r", encoding="utf-8") as f:
         return RunManifest.model_validate_json(f.read())

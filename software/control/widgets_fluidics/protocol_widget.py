@@ -338,9 +338,18 @@ class FluidicsProtocolWidget(QFrame):
             return
         run_dir = manifest.run_dir
         try:
+            fresh = manifest_io.read_manifest(run_dir)
+            if fresh != manifest:
+                # What is done must be what the dialog said. A record that differs is shown again first.
+                raise ValueError(
+                    "The run's record changed while this dialog was open. Nothing was started.\n"
+                    'Press "Resume unfinished run…" to see the run as it is now.'
+                )
+            if fresh.passed_last_step:
+                self._close_run_past_its_last_step(fresh)
+                return
             protocol = load_protocol(os.path.join(run_dir, manifest_io.PROTOCOL_COPY_NAME))
             resolved = resolve_protocol(protocol, run_dir, fluidics=self.fluidics_port)
-            fresh = manifest_io.read_manifest(run_dir)
             runner = self._new_runner(
                 resolved,
                 run_dir,
@@ -358,6 +367,24 @@ class FluidicsProtocolWidget(QFrame):
         # run-lock apply to it, not to whatever protocol happened to be open.
         self.protocol_tab.set_protocol(protocol, os.path.join(run_dir, manifest_io.PROTOCOL_COPY_NAME))
         self._launch(runner, resolved)
+
+    def _close_run_past_its_last_step(self, manifest) -> None:
+        """Write the end of a run that has nothing left to run.
+
+        No runner is made for it: nothing can start, the editor keeps the protocol it has, and the reagents the
+        run used before this start of Squid are not counted as used since it."""
+        try:
+            manifest_io.close_run_past_last_step(manifest)
+        except OSError as e:
+            QMessageBox.warning(
+                self,
+                "Cannot close the run",
+                f"The end of run '{manifest.run_name}' could not be written:\n{e}\n\n"
+                "The run is still unfinished and will be offered again.",
+            )
+            return
+        self._log.info(f"Run '{manifest.run_name}' had passed its last step when it stopped: closed as finished")
+        self.signal_run_finished.emit(manifest.run_dir, "finished")
 
     def _new_runner(self, *args, **kwargs) -> ProtocolRunner:
         """A runner whose events arrive together with the runner that sent them.

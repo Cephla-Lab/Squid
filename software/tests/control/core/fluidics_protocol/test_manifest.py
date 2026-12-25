@@ -5,7 +5,7 @@ from datetime import datetime
 import pytest
 
 from control.core.fluidics_protocol import manifest as m
-from control.models.fluidics_run import RunCursor, RunManifest
+from control.models.fluidics_run import AttemptRecord, RunCursor, RunManifest, StepRecord
 
 
 def _manifest(run_dir, status="running", pid=None):
@@ -67,6 +67,62 @@ def test_find_unfinished_runs_reports_dead_non_terminal_runs_newest_first(tmp_pa
 
     assert [os.path.basename(x.run_dir) for x in found] == ["c", "a"]
     assert m.pid_alive(os.getpid()) is True and m.pid_alive(dead_pid) is False
+
+
+def _past_the_last_step(run_dir):
+    return RunManifest(
+        run_name="liver",
+        run_dir=str(run_dir),
+        status="running",
+        cursor=RunCursor(step=None, attempt=0, sequence=None),
+        steps=[
+            StepRecord(
+                index=0,
+                kind="fluidics",
+                round="R01",
+                label="R01",
+                row_indices=[0],
+                attempts=[AttemptRecord(attempt=1, started_at=2.0, ended_at=3.0, outcome="finished")],
+            )
+        ],
+        pid=2**22 - 7,
+        heartbeat_at=3.5,
+        started_at=1.0,
+    )
+
+
+def test_only_a_run_that_stopped_after_its_last_step_is_closed_as_finished(tmp_path):
+    past = _past_the_last_step(tmp_path)
+    in_a_step = past.model_copy(update={"cursor": RunCursor(step=0, attempt=1, sequence=0)})
+    not_begun = past.model_copy(update={"steps": [past.steps[0].model_copy(update={"attempts": []})]})
+    ended = past.model_copy(update={"status": "stopped", "ended_at": 9.0})
+    for other in (in_a_step, not_begun, ended):
+        m.write_manifest(tmp_path, other)
+        with pytest.raises(ValueError, match="not a run that stopped after its last step"):
+            m.close_run_past_last_step(other)
+        assert m.read_manifest(tmp_path) == other  # nothing was written
+
+    m.write_manifest(tmp_path, past)
+    m.close_run_past_last_step(past)
+    closed = m.read_manifest(tmp_path)
+    assert closed.status == "finished" and closed.ended_at == 3.5
+    assert closed.model_copy(update={"status": "running", "ended_at": None}) == past  # nothing else changed
+
+
+def test_a_close_that_cannot_be_written_leaves_the_run_unfinished(tmp_path, monkeypatch):
+    run_dir = tmp_path / "liver_x"
+    run_dir.mkdir()
+    past = _past_the_last_step(run_dir)
+    m.write_manifest(run_dir, past)
+
+    def full_disk(path, data):
+        raise OSError("No space left on device")
+
+    monkeypatch.setattr(m, "atomic_write_json", full_disk)
+    with pytest.raises(OSError, match="No space left"):
+        m.close_run_past_last_step(past)
+    assert m.read_manifest(run_dir) == past
+    assert [x.run_dir for x in m.find_unfinished_runs(tmp_path)] == [str(run_dir)]
 
 
 def test_run_names_must_be_a_single_filesystem_safe_component(tmp_path):
