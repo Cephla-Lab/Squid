@@ -85,18 +85,31 @@ def _lasers(scope):
     return [name for name in _channels(scope) if "luorescence" in name][:2]
 
 
-def test_the_status_follows_the_light_through_a_channel_change(scope):
-    """The light that is on moves to the new channel, and "on" stays true for it."""
+def test_the_status_says_off_once_another_channel_is_selected(scope):
+    """With live off, another channel turns the light off, and none is turned on for the new channel."""
     server = _server(scope)
     first, second = _lasers(scope)
     assert server._execute("set_channel", {"channel_name": first})["success"]
     assert server._execute("turn_on_illumination", {})["success"]
-    lit_first = _lit(scope)
+    assert len(_lit(scope)) == 1
 
     assert server._execute("set_channel", {"channel_name": second})["success"]
 
+    assert _light(scope) == {"on": False}
+    assert _lit(scope) == []
+
+
+def test_the_status_stays_on_through_a_new_setting_of_the_selected_channel(scope):
+    server = _server(scope)
+    first = _lasers(scope)[0]
+    assert server._execute("set_channel", {"channel_name": first})["success"]
+    assert server._execute("turn_on_illumination", {})["success"]
+    lit = _lit(scope)
+
+    assert server._execute("set_illumination_intensity", {"channel": first, "intensity": 20})["success"]
+
     assert _light(scope) == {"on": True}
-    assert len(_lit(scope)) == 1 and _lit(scope) != lit_first
+    assert _lit(scope) == lit and len(lit) == 1
 
 
 def test_the_status_never_says_off_while_a_light_is_on(scope):
@@ -166,6 +179,7 @@ def test_a_client_reads_what_the_light_status_leaves_out():
 
     assert "autofocus laser" in text and "calibration" in text, text
     assert "turn-on that failed" in text and "not known" in text, text
+    assert "selecting another channel turns the light off" in text, text
 
 
 def test_the_light_of_a_picture_is_on_for_the_picture_and_off_after_it(scope):

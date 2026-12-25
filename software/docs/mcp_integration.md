@@ -113,7 +113,7 @@ Two other start-up dialogs still wait for an operator, before the server starts:
 | Command | Description |
 |---------|-------------|
 | `ping` | Check if server is running |
-| `get_status` | Get comprehensive microscope status: position, objective, the selected channel (`channel`, null before one is selected), the camera's exposure, whether live is on, and whether Squid holds the selected channel's light on (`illumination.on`: Squid's own record of what it last told the light, not a reading from the hardware. A light held on with `turn_on_illumination` moves with the channel when the channel is changed. After a turn-on that failed, Squid asks for the light off again and says off; when that fails as well, the light's true state is not known. Not counted: a light that the controller pulses for each frame, the autofocus laser, and the lights of an illumination power calibration) |
+| `get_status` | Get comprehensive microscope status: position, objective, the selected channel (`channel`, null before one is selected), the camera's exposure, whether live is on, and whether Squid holds the selected channel's light on (`illumination.on`: Squid's own record of what it last told the light, not a reading from the hardware. With live off, selecting another channel turns the light off: it is not turned on for the new channel. After a turn-on that failed, Squid asks for the light off again and says off; when that fails as well, the light's true state is not known. Not counted: a light that the controller pulses for each frame, the autofocus laser, and the lights of an illumination power calibration) |
 | `get_position` | Get current XYZ stage position (mm) |
 
 ### Stage Movement
