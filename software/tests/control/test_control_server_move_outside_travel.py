@@ -301,9 +301,13 @@ def test_a_target_two_micrometers_outside_a_limit_is_still_refused(scope):
     assert f"{LIMITS.X_POSITIVE + 0.002:.3f}" in answer["error"], answer  # not "115 is outside ... (5 to 115 mm)"
 
 
-def test_a_relative_moves_start_is_read_while_the_stage_is_held(scope, monkeypatch):
-    """Read before the stage is taken, the start could be the position before another client's move ended."""
-    _inside(scope)
+@pytest.mark.parametrize("command, step", [("move_relative", "dx_mm"), ("move_to", "x_mm")])
+def test_where_the_stage_stands_is_read_while_the_stage_is_held(scope, monkeypatch, command, step):
+    """A relative move's start, and for move_to the position an axis may be left at. Read before the stage is
+    taken, it could be the position before another client's move ended."""
+    inside = _inside(scope)
+    parameters = {"dx_mm": 0.5} if command == "move_relative" else {"x_mm": inside["x_mm"] + 0.5}
+    assert step in parameters
     holders = []
     get_pos = scope.stage.get_pos
 
@@ -313,7 +317,7 @@ def test_a_relative_moves_start_is_read_while_the_stage_is_held(scope, monkeypat
 
     monkeypatch.setattr(scope.stage, "get_pos", get_pos_and_note_the_holder)
 
-    assert _server(scope)._execute("move_relative", {"dx_mm": 0.5})["success"]
+    assert _server(scope)._execute(command, parameters)["success"]
 
     assert holders and holders[0] is not None, holders
 

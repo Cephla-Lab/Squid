@@ -575,8 +575,9 @@ class MicroscopeControlServer:
         last digit at the next reading; its axis is then refused, and the client leaves that axis out.
 
         For an absolute move only. A relative step is a move, however small: one too small to change the
-        number would reach the controller as a move of no steps, and the controller takes a stage that stands
-        outside its own limit to that limit."""
+        number would reach the controller as a move of no steps, and by the firmware's code the controller
+        answers that, for a stage that stands below the lower limit of its own counting, with a move to that
+        limit."""
         limits = self._cmd_get_stage_limits()
         position = self.microscope.stage.get_pos()
         targets = {"x_mm": x_mm, "y_mm": y_mm, "z_mm": z_mm}
