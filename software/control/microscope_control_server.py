@@ -889,12 +889,17 @@ class MicroscopeControlServer:
 
     @schema_method
     def _cmd_get_acquisition_status(self) -> Dict[str, Any]:
-        """Get the status of the current acquisition ("starting", "running" or "idle") and its progress.
+        """Get an acquisition's status ("starting", "running" or "idle"), its progress, and how the last one ended.
 
         "starting" is from an accepted start until the acquisition's thread runs; in_progress is true already.
         Then "running", as before: also in the time before the first time point begins, in which
         current_timepoint is 0. While one runs: the time point (of how many), the FOVs done in it (of how many),
-        and the images acquired so far."""
+        and the images acquired so far.
+
+        last_run is the acquisition that ended last, or the start that was refused last: its end_reason
+        ("completed", "completed_with_errors" when images failed to save, "user_abort", "error" or
+        "failed_to_start") and its images_acquired. It is null before any has ended, and while one is in progress:
+        the end of the one before would be read as this one's."""
         if not self.multipoint_controller:
             raise RuntimeError("MultiPointController not available")
 
@@ -907,6 +912,7 @@ class MicroscopeControlServer:
         result = {
             "in_progress": starting or running,
             "status": "running" if running else "starting" if starting else "idle",
+            "last_run": None if starting or running else self._last_run(),
         }
 
         # current_timepoint, total_timepoints, fovs_done, total_fovs, images_acquired
@@ -920,6 +926,14 @@ class MicroscopeControlServer:
             result["base_path"] = self.multipoint_controller.base_path
 
         return result
+
+    def _last_run(self) -> Optional[Dict[str, Any]]:
+        """How the last acquisition ended (MultiPointController.last_end_reason, in the controller's own words) and
+        its image count. None before any has ended: a start clears the reason of the run before it."""
+        end_reason = self.multipoint_controller.last_end_reason
+        if end_reason is None:
+            return None
+        return {"end_reason": end_reason, "images_acquired": self.multipoint_controller.last_image_count}
 
     @schema_method
     def _cmd_abort_acquisition(self) -> Dict[str, Any]:

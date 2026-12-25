@@ -353,6 +353,7 @@ class MultiPointController:
     ) -> None:
         """Close out a start refused before anything was prepared: record it and tell the callers."""
         self.last_end_reason = "failed_to_start"
+        self.last_image_count = 0  # the refused start's, not the count of the run before it
         self._record_failed_start(self.last_end_reason, acquire_current_fov, run_protocol_info, own_entry_id=None)
         self._signal_failed_start(another_run_holds_the_stage)
 
