@@ -28,7 +28,7 @@ import control.utils
 
 # Qt imports for thread-safe GUI operations
 try:
-    from qtpy.QtCore import Q_ARG, QMetaObject, Qt, QTimer
+    from qtpy.QtCore import Q_ARG, QMetaObject, Qt
 
     QT_AVAILABLE = True
 except ImportError:
@@ -1183,16 +1183,12 @@ class MicroscopeControlServer:
         if not hasattr(self.gui, "performanceModeToggle"):
             raise RuntimeError("Performance mode toggle not available in GUI")
 
-        # Use QTimer.singleShot to safely modify Qt widgets from the socket thread.
-        # This schedules the call to run on the Qt main thread event loop.
-        if QT_AVAILABLE:
-            # Thread-safe: schedule toggle on main Qt thread
-            QTimer.singleShot(0, lambda: self.gui.performanceModeToggle.setChecked(enabled))
-            # Give Qt event loop time to process
-            time.sleep(0.1)
-        else:
-            # Fallback: direct call (may cause issues if called from non-Qt thread)
-            self.gui.performanceModeToggle.setChecked(enabled)
+        # On the window's thread, and waited for: the window's slot does what a click on the button does.
+        # (QTimer.singleShot from this thread, which has no Qt event loop, never fires; and the button's
+        # setChecked() alone does not switch the mode.)
+        QMetaObject.invokeMethod(self.gui, "set_performance_mode", Qt.BlockingQueuedConnection, Q_ARG(bool, enabled))
+        if self.gui.performance_mode != enabled:
+            raise RuntimeError("Performance mode was not set: see Squid's log")
 
         return {
             "performance_mode": self.gui.performance_mode,

@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
-from qtpy.QtCore import QObject, Slot
+from qtpy.QtCore import QObject, QThread, Slot
 
 from squid.stage.reservation import StageMotionReservation
 
@@ -441,6 +441,57 @@ class TestGuiInvocation:
         load_error, state_error = [c.args[0] for c in server._log.error.call_args_list]
         assert "Could not run the acquisition YAML load on NotASlot" in load_error
         assert "Failed to update GUI acquisition state on NotASlot" in state_error
+
+    @staticmethod
+    def _window(switches: bool):
+        class Window(QObject):
+            """The window's part in the command: its mode, its button, and the slot that switches."""
+
+            def __init__(self):
+                super().__init__()
+                self.performance_mode = False
+                self.performanceModeToggle = SimpleNamespace(setChecked=lambda checked: None)
+                self.slot_ran_on_own_thread = None
+
+            @Slot(bool)
+            def set_performance_mode(self, enabled):
+                self.slot_ran_on_own_thread = QThread.currentThread() is self.thread()
+                if switches:
+                    self.performance_mode = enabled
+
+        return Window()
+
+    def test_performance_mode_is_switched_on_the_window_s_thread_and_the_answer_is_the_new_state(self, qtbot):
+        """The command handed the button's setChecked() to QTimer.singleShot from the server's thread, which has no
+        Qt event loop: it never ran (and setChecked() alone does not switch the mode: the window acts on the
+        click). Seen in the simulated window: the answer said "Performance mode enabled" and nothing changed."""
+        from control.microscope_control_server import MicroscopeControlServer
+
+        window = self._window(switches=True)
+        server = MicroscopeControlServer(MagicMock(), gui=window)
+        answers = []
+
+        self._call_from_server_thread(qtbot, lambda: answers.append(server._cmd_set_performance_mode(enabled=True)))
+
+        assert window.slot_ran_on_own_thread is True
+        assert answers == [{"performance_mode": True, "message": "Performance mode enabled"}]
+
+    def test_performance_mode_that_did_not_switch_is_an_error_not_a_success(self, qtbot):
+        from control.microscope_control_server import MicroscopeControlServer
+
+        window = self._window(switches=False)
+        server = MicroscopeControlServer(MagicMock(), gui=window)
+        outcome = []
+
+        def call():
+            try:
+                outcome.append(server._cmd_set_performance_mode(enabled=True))
+            except RuntimeError as e:
+                outcome.append(str(e))
+
+        self._call_from_server_thread(qtbot, call)
+
+        assert outcome == ["Performance mode was not set: see Squid's log"]
 
 
 class TestHelperMethods:
