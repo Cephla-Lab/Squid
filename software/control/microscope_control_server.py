@@ -889,24 +889,45 @@ class MicroscopeControlServer:
 
     @schema_method
     def _cmd_get_acquisition_status(self) -> Dict[str, Any]:
-        """Get the status of the current acquisition ("starting", "running" or "idle") and its progress.
+        """Get an acquisition's status ("starting", "running" or "idle"), its progress, and how the last one ended.
 
         "starting" is from an accepted start until the acquisition's thread runs; in_progress is true already.
         Then "running", as before: also in the time before the first time point begins, in which
         current_timepoint is 0. While one runs: the time point (of how many), the FOVs done in it (of how many),
-        and the images acquired so far."""
+        and the images acquired so far.
+
+        last_run is the last start that reached the acquisition: the acquisition that ended last, or a start
+        that failed after it. It has the end_reason ("completed", "completed_with_errors" when images failed to
+        save, "user_abort", "error" or "failed_to_start"), the images_acquired, and the experiment_id it was
+        started under: compare that with the experiment_id that run_acquisition answered, because a Snap in the
+        window or another client's run replaces last_run. (Not covered: Snap Images pressed in the window at the
+        moment a run starts can give that run the snap's experiment; the two ids can then differ for a run that
+        did run. The start reads the controller's experiment more than once.) A start that this server refused
+        before the acquisition was asked (the stage was held, a well or a channel was wrong) is not counted: its
+        caller has the refusal as the answer. Nor is a start that is refused while another acquisition is in
+        progress: that acquisition's end is the last run. last_run is null before any has ended, and while one is
+        in progress: the end of the one before would be read as this one's."""
         if not self.multipoint_controller:
             raise RuntimeError("MultiPointController not available")
+        controller = self.multipoint_controller
 
-        # Starting first, then progress: a run that goes on to the next state between the questions is then
-        # still reported, and never as idle together with its progress.
-        starting = self.multipoint_controller.acquisition_starting()
-        progress = self.multipoint_controller.acquisition_progress()
-        running = progress is not None or self.multipoint_controller.acquisition_in_progress()
+        while True:
+            outcome = controller.last_outcome
+            # Starting first, then progress: a run that goes on to the next state between the questions is then
+            # still reported, and never as idle together with its progress.
+            starting = controller.acquisition_starting()
+            progress = controller.acquisition_progress()
+            running = progress is not None or controller.acquisition_in_progress()
+            # "Idle" is answered only with an outcome that stood before and after the questions. A start that
+            # began to count between them has dropped it: the answers together would say "idle, no last run",
+            # which was true at no moment. Then all are asked again.
+            if starting or running or controller.last_outcome is outcome:
+                break
 
         result = {
             "in_progress": starting or running,
             "status": "running" if running else "starting" if starting else "idle",
+            "last_run": None if starting or running else self._last_run(outcome),
         }
 
         # current_timepoint, total_timepoints, fovs_done, total_fovs, images_acquired
@@ -914,12 +935,25 @@ class MicroscopeControlServer:
             result.update(progress)
 
         # Add experiment info if available
-        if self.multipoint_controller.experiment_ID:
-            result["experiment_id"] = self.multipoint_controller.experiment_ID
-        if self.multipoint_controller.base_path:
-            result["base_path"] = self.multipoint_controller.base_path
+        if controller.experiment_ID:
+            result["experiment_id"] = controller.experiment_ID
+        if controller.base_path:
+            result["base_path"] = controller.base_path
 
         return result
+
+    @staticmethod
+    def _last_run(outcome) -> Optional[Dict[str, Any]]:
+        """How the last acquisition ended, from MultiPointController.last_outcome (one object: the reason in the
+        controller's own words, the image count and the experiment belong to one run). None before any has ended:
+        a start drops the outcome of the run before it."""
+        if outcome is None:
+            return None
+        return {
+            "end_reason": outcome.end_reason,
+            "images_acquired": outcome.image_count,
+            "experiment_id": outcome.experiment_id,
+        }
 
     @schema_method
     def _cmd_abort_acquisition(self) -> Dict[str, Any]:

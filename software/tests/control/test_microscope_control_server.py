@@ -650,6 +650,7 @@ def _server_with_a_real_shaped_controller():
     controller.multiPointWorker = create_autospec(MultiPointWorker, instance=True)
     controller.experiment_ID = "plate_7"
     controller.base_path = "/data"
+    controller.last_outcome = None  # no acquisition has ended yet
     controller.acquisition_starting.return_value = False
     server.multipoint_controller = controller
     return server, controller
@@ -670,6 +671,7 @@ def test_acquisition_status_reports_progress_while_a_run_is_in_progress():
     assert server._cmd_get_acquisition_status() == {
         "in_progress": True,
         "status": "running",
+        "last_run": None,
         **progress,
         "experiment_id": "plate_7",
         "base_path": "/data",
@@ -684,6 +686,7 @@ def test_acquisition_status_has_no_progress_when_nothing_runs():
     assert server._cmd_get_acquisition_status() == {
         "in_progress": False,
         "status": "idle",
+        "last_run": None,
         "experiment_id": "plate_7",
         "base_path": "/data",
     }
