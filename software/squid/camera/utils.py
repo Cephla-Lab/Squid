@@ -144,6 +144,8 @@ class SimulatedCamera(AbstractCamera):
         super().__init__(*args, **kwargs)
         self._frame_id = 0
         self._current_raw_frame = None
+        # What the camera sees: (height, width) -> brightness from 0 to 1. None: noise with a square in the middle.
+        self.frame_source: Optional[Callable[[int, int], np.ndarray]] = None
         self._current_frame = None
 
         self._exposure_time_ms = None
@@ -397,12 +399,25 @@ class SimulatedCamera(AbstractCamera):
         time.sleep(total_frame_time_s)
         self._next_frame()
 
+    def _raw_from_source(self, height: int, width: int) -> np.ndarray:
+        full_scale = {
+            CameraPixelFormat.MONO8: (255, 0, np.uint8),
+            CameraPixelFormat.MONO12: (4095, 4, np.uint16),
+            CameraPixelFormat.MONO16: (65535, 0, np.uint16),
+        }.get(self.get_pixel_format())
+        if full_scale is None:
+            raise NotImplementedError(f"Simulated camera does not support pixel_format={self.get_pixel_format()}")
+        top, shift, dtype = full_scale
+        return np.clip(self.frame_source(height, width) * top, 0, top).astype(dtype) << shift
+
     @debug_log
     def _next_frame(self):
         (binning_x, binning_y) = self.get_binning()
         width, height = self.get_resolution()
 
-        if self._current_raw_frame is None:
+        if self.frame_source is not None:
+            self._current_raw_frame = self._raw_from_source(height, width)
+        elif self._current_raw_frame is None:
             if self.get_pixel_format() == CameraPixelFormat.MONO8:
                 self._current_raw_frame = np.random.randint(255, size=(height, width), dtype=np.uint8)
                 self._current_raw_frame[height // 2 - 99 : height // 2 + 100, width // 2 - 99 : width // 2 + 100] = 200
