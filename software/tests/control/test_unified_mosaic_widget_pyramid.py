@@ -1753,6 +1753,47 @@ class TestWhatCanChangeWhileAnAcquisitionRuns:
         widget.forget_timepoint_save(str(run / "0"))
 
 
+def test_saves_do_not_pile_up_behind_a_slow_drive(widget, monkeypatch, tmp_path):
+    """Each unfinished one holds the mosaic of its time point in memory. Beyond the limit a time point's view
+    is not saved, its folder's .done does not wait for one, and the Save View button still works."""
+    import threading
+
+    monkeypatch.setattr(control._def, "SAVE_DOWNSAMPLED_OVERVIEW", True)
+    limit = widgets_mosaic.MAX_UNFINISHED_TIMEPOINT_SAVES
+    release, write = threading.Event(), widget._write_tiff_strips
+
+    def slow(*args, **kwargs):
+        release.wait(60)
+        return write(*args, **kwargs)
+
+    monkeypatch.setattr(widget, "_write_tiff_strips", slow)
+    widget.updateTile(_update(_tile(100), 10.0, 10.0))
+    run = tmp_path / "run"
+    for t in range(limit + 3):
+        (run / str(t)).mkdir(parents=True)
+    widget.set_acquisition_save_target(str(run))
+
+    def end_of(t):
+        future = widget.expect_timepoint_save(str(run / str(t)), 3600.0)
+        widget.save_for_timepoint(t)
+        return future
+
+    try:
+        futures = [end_of(t) for t in range(limit + 2)]
+        assert widget._dispatch_save(str(tmp_path / "by_hand"), manual=True)
+    finally:
+        release.set()
+    for future in futures:
+        future.result(timeout=20)
+    widget._save_executor.submit(lambda: None).result(timeout=20)
+    saved = [(run / str(t) / "mosaic_view").exists() for t in range(limit + 2)]
+    assert saved == [True] * limit + [False, False]
+    assert (tmp_path / "by_hand" / "mosaic_mosaic_2um.ome.tiff").exists()
+
+    end_of(limit + 2).result(timeout=20)  # the drive has caught up: saved again
+    assert (run / str(limit + 2) / "mosaic_view" / "mosaic_mosaic_2um.ome.tiff").exists()
+
+
 class TestClosingWithASaveUnderWay:
     def _held_save(self, widget, monkeypatch, tmp_path):
         """Two time points' saves: the first is stuck in a write, the second waits behind it."""

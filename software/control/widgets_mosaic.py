@@ -76,6 +76,10 @@ SAVE_STRIP_BYTES = 16 * 1024**2
 # As the window closes a save under way is waited for as long as it gets on. One that has not written a strip in
 # this time is on a drive that does not answer.
 SAVE_STALLED_AFTER_S = 10.0
+# Time points' saves that may be unfinished at once, the one being written included. Each holds the mosaic as it was
+# when its time point ended, and what later tiles overwrite is kept in memory as a copy for it: on a drive slower
+# than the acquisition they would pile up without end. The view of a time point beyond this is not saved.
+MAX_UNFINISHED_TIMEPOINT_SAVES = 3
 # Same cache/ YAML pattern other widget state uses (see e.g. cache/multipoint_widget_config.yaml).
 LAST_VIEW_MODE_CACHE = "cache/last_view_mode.yaml"
 
@@ -310,6 +314,7 @@ class UnifiedMosaicWidget(QWidget):
         # never block the GUI. Acquisition path is set at acquisition start.
         self._save_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="UnifiedMosaicSave")
         self._saves_queued: List[Future] = []  # the executor's, those that may not be done
+        self._timepoint_saves: List[Future] = []  # of those, the automatic saves of time points
         self._save_steps = 0  # counts up while a save gets on (see _wait_for_saves)
         self._acquisition_save_dir: Optional[str] = None
         # The saves that time-point folders' .done files wait for (expect_timepoint_save), by folder.
@@ -1267,10 +1272,15 @@ class UnifiedMosaicWidget(QWidget):
             del self._pending_saves[key]
         pending.finish()
 
-    def _submit_save(self, function, *args) -> None:
+    def _submit_save(self, function, *args) -> Future:
         """Hand something to the save thread. RuntimeError when the widget is shut down."""
         future = self._save_executor.submit(function, *args)
         self._saves_queued = [f for f in self._saves_queued if not f.done()] + [future]
+        return future
+
+    def _too_many_timepoint_saves(self) -> bool:
+        self._timepoint_saves = [f for f in self._timepoint_saves if not f.done()]
+        return len(self._timepoint_saves) >= MAX_UNFINISHED_TIMEPOINT_SAVES
 
     def _wait_for_saves(self) -> bool:
         """Wait until the saves are done, for as long as they get on. False when one is stuck."""
@@ -1334,6 +1344,13 @@ class UnifiedMosaicWidget(QWidget):
             if not save_dir:
                 self._log.warning("Per-timepoint save requested but no acquisition save dir is set; skipping.")
                 return
+            if self._too_many_timepoint_saves():
+                self._log.warning(
+                    f"The view is not saved in {timepoint_dir}: {MAX_UNFINISHED_TIMEPOINT_SAVES} earlier time points' "
+                    f"views are still being saved, the drive is slower than the acquisition. The images themselves "
+                    f"are not affected."
+                )
+                return
             # Laid out as the plate only if this acquisition's tiles go in well slots. With Plate View left up
             # for another kind of scan, the plate on screen is an earlier run's: this one is saved as Full View.
             # And as the view was when the acquisition started, whichever is shown now.
@@ -1347,6 +1364,7 @@ class UnifiedMosaicWidget(QWidget):
                 # The pixel size the acquisition's overviews were given when it started.
                 overview_um=state.run_overview_um,
                 pending=pending,
+                timepoint=True,
             )
         finally:
             if not dispatched:
@@ -1375,6 +1393,7 @@ class UnifiedMosaicWidget(QWidget):
         within: Optional[str] = None,
         overview_um=None,
         pending: Optional[PendingSave] = None,
+        timepoint: bool = False,
     ) -> bool:
         """Bundle a state of the mosaic (the one shown, unless given) + metadata on the GUI thread, then
         hand off the actual disk writes to the save executor. ``plate``: laid out as the plate (True) or as
@@ -1383,7 +1402,8 @@ class UnifiedMosaicWidget(QWidget):
         user, so the overview is written whatever the automatic save is set to. ``overview_um``: the pixel
         size to write the overview at, by how it is laid out ({"full": um, "plate": um}); without one it is
         written at the mosaic's. ``pending``: the folder's .done waits for this save, which says when it is
-        done. True when the save was handed off."""
+        done. ``timepoint``: the automatic save of a time point, of which only so many may be unfinished
+        (MAX_UNFINISHED_TIMEPOINT_SAVES). True when the save was handed off."""
         snapshot = self._snapshot_for_save(plate=plate, state=state, run_only=run_only)
         if snapshot is not None and manual:
             snapshot["save_overview"] = True
@@ -1396,10 +1416,12 @@ class UnifiedMosaicWidget(QWidget):
         snapshot["within"] = within
         snapshot["pending"] = pending
         try:
-            self._submit_save(self._write_save_snapshot, target_dir, snapshot)
+            future = self._submit_save(self._write_save_snapshot, target_dir, snapshot)
         except RuntimeError:  # shut down
             self._log.warning(f"The view is not saved in {target_dir}: the widget is closed.")
             return False
+        if timepoint:
+            self._timepoint_saves.append(future)
         return True
 
     def _snapshot_for_save(
