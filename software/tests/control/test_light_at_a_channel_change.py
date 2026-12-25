@@ -1,12 +1,13 @@
-"""A light that the control server holds on moves with the channel, and a turn-on that failed is undone.
+"""With live off, selecting another channel turns off a light that is on, and a turn-on that failed is undone.
 
-The control server's turn_on_illumination holds the selected channel (hold_current_channel) and turns its light on;
+The control server's turn_on_illumination turns the selected channel's light on and leaves it on;
 turn_off_illumination turns off the light of the channel that is selected when it is called. A channel change in
 between turned the old light off only during live, so with live off the old light stayed on with nothing left that
 would turn it off, and the controller lit the new channel's light as well.
 
-A light that is on for one picture (snap(), an acquisition, Microscope.acquire_image) is not held: whoever turned it
-on turns it off, and a channel change leaves it alone, as before.
+The light is not turned on for the new channel. Nothing can tell a light that is to stay on from one that is on for
+a picture (snap(), an acquisition, Microscope.acquire_image), and a picture's light that a channel change turned on
+again would stay on after its owner's turn-off.
 """
 
 import pytest
@@ -36,18 +37,10 @@ def light(scope):  # noqa: F811
     return live, lasers, sent
 
 
-def _hold_the_light_on(live):
+def _leave_the_light_on(live):
     """As the control server's turn_on_illumination does."""
     live.hold_current_channel("tcp")
     live.turn_on_illumination()
-
-
-def _lit_ports(scope):  # noqa: F811
-    """The illumination ports that the simulated controller has on."""
-    microcontroller = scope.low_level_drivers.microcontroller
-    return [
-        port for port in range(len(microcontroller._serial.port_is_on)) if microcontroller.simulated_port_is_on(port)
-    ]
 
 
 def _lit(scope):  # noqa: F811
@@ -60,67 +53,36 @@ def _select(live, channel):
     return live._get_illumination_wavelength()
 
 
-def test_a_channel_change_moves_a_light_that_is_held_on(scope, light):  # noqa: F811
+def test_another_channel_turns_off_a_light_that_is_on(scope, light):  # noqa: F811
     live, (first, second), sent = light
     a = _select(live, first)
-    _hold_the_light_on(live)
+    _leave_the_light_on(live)
     assert _lit(scope) == [a]
 
     b = _select(live, second)
 
     assert a != b
+    assert sent == [("on", a), ("off", a)]  # the old channel's light, and none turned on for the new one
+    assert _lit(scope) == []
+    assert live.illumination_on is False
+
+
+def test_the_light_can_be_turned_on_for_the_new_channel(scope, light):  # noqa: F811
+    live, (first, second), _ = light
+    _select(live, first)
+    _leave_the_light_on(live)
+    b = _select(live, second)
+
+    live.turn_on_illumination()
+
     assert _lit(scope) == [b]
     assert live.illumination_on is True
-    assert sent == [("on", a), ("off", a), ("on", b)]
 
 
-def test_the_light_is_turned_on_again_once_the_new_channels_source_is_set(scope, light):  # noqa: F811
-    """The controller lights the source that was set last. Turned on before the new channel's source is sent, the
-    light that comes on is the old channel's again."""
-    live, (first, second), _ = light
-    _select(live, second)
-    _hold_the_light_on(live)
-    lit_for_the_second = _lit_ports(scope)
-    live.turn_off_illumination()
-    live.release_current_channel("tcp")
-    _select(live, first)
-    _hold_the_light_on(live)
-    lit_for_the_first = _lit_ports(scope)
-
-    _select(live, second)
-
-    assert len(lit_for_the_first) == 1 and len(lit_for_the_second) == 1 and lit_for_the_first != lit_for_the_second
-    assert _lit_ports(scope) == lit_for_the_second
-
-
-def test_a_light_that_is_on_for_a_picture_is_not_moved(scope, light):  # noqa: F811
-    """Nobody holds it: its owner (a snap, an acquisition, a picture) turns it off itself. A channel selected from
-    another thread meanwhile must not turn it off and on again, which would leave it on after its owner's turn-off."""
-    live, (first, second), sent = light
-    a = _select(live, first)
-    live.turn_on_illumination()  # as a picture does, with no hold
-
-    _select(live, second)
-
-    assert sent == [("on", a)]
-
-
-def test_a_light_left_on_by_a_failed_run_is_not_turned_on_for_the_next_channel(scope, light):  # noqa: F811
-    live, (first, second), sent = light
-    a = _select(live, first)
-    live.turn_on_illumination()  # the run's, and the run ended before its turn-off
-    sent.clear()
-
-    _select(live, second)
-
-    assert ("on", live._get_illumination_wavelength()) not in sent
-    assert a != live._get_illumination_wavelength()
-
-
-def test_turning_the_light_off_after_a_channel_change_leaves_none_on(scope, light):  # noqa: F811
+def test_turning_the_light_off_after_another_channel_was_selected_leaves_none_on(scope, light):  # noqa: F811
     live, (first, second), _ = light
     _select(live, first)
-    _hold_the_light_on(live)
+    _leave_the_light_on(live)
     _select(live, second)
 
     live.turn_off_illumination()
@@ -129,27 +91,37 @@ def test_turning_the_light_off_after_a_channel_change_leaves_none_on(scope, ligh
     assert live.illumination_on is False
 
 
-def test_a_held_light_that_was_turned_off_meanwhile_is_not_turned_on_again(scope, light, monkeypatch):  # noqa: F811
-    """Two clients: one selects a channel while the other turns the light off and gives up its hold. The channel
-    change looks again before it turns the light on."""
+def test_a_change_to_the_selected_channels_settings_leaves_its_light_on(scope, light):  # noqa: F811
+    """Microscope.set_illumination_intensity and set_exposure_time select the channel again with the new value."""
+    live, (first, _), sent = light
+    a = _select(live, first)
+    _leave_the_light_on(live)
+
+    scope.set_illumination_intensity(first.name, 20.0)
+    scope.set_exposure_time(first.name, 30.0)
+
+    assert sent == [("on", a)]
+    assert _lit(scope) == [a]
+    assert live.illumination_on is True
+
+
+def test_a_pictures_light_is_off_after_another_channel_and_its_owners_clean_up(scope, light):  # noqa: F811
+    """A channel selected from another thread while a picture's light is on. Whatever becomes of that picture, no
+    light is on after its owner has cleaned up."""
     live, (first, second), sent = light
     a = _select(live, first)
-    _hold_the_light_on(live)
-    set_exposure = live.camera.set_exposure_time
-
-    def the_other_client_turns_the_light_off(*args, **kwargs):  # in the middle of the channel change
-        live.release_current_channel("tcp")
-        return set_exposure(*args, **kwargs)
-
-    monkeypatch.setattr(live.camera, "set_exposure_time", the_other_client_turns_the_light_off)
+    live.turn_on_illumination()  # as a picture does
 
     _select(live, second)
+    if live.illumination_on:  # the question snap() and Microscope.acquire_image ask before their turn-off
+        live.turn_off_illumination()
 
     assert sent == [("on", a), ("off", a)]
     assert _lit(scope) == []
+    assert live.illumination_on is False
 
 
-def test_a_channel_change_with_the_light_off_turns_none_on(scope, light):  # noqa: F811
+def test_a_channel_change_with_the_light_off_sends_no_light_command(scope, light):  # noqa: F811
     live, (first, second), sent = light
 
     _select(live, first)
@@ -160,16 +132,31 @@ def test_a_channel_change_with_the_light_off_turns_none_on(scope, light):  # noq
     assert live.illumination_on is False
 
 
-def test_the_control_servers_light_follows_its_set_channel(scope, light):  # noqa: F811
-    _, (first, second), _ = light
+def test_a_controller_that_does_not_drive_the_lights_sends_no_light_command(scope, light):  # noqa: F811
+    """The laser autofocus camera has a live controller of its own, with control_illumination off."""
+    live, (first, second), sent = light
+    a = _select(live, first)
+    live.turn_on_illumination()
+    live.control_illumination = False
+
+    _select(live, second)
+
+    assert sent == [("on", a)]
+
+
+def test_the_control_servers_set_channel_turns_its_light_off(scope, light):  # noqa: F811
+    live, (first, second), _ = light
     ask = _server(scope)._execute
     assert ask("set_channel", {"channel_name": first.name})["success"]
     assert ask("turn_on_illumination", {})["success"]
 
     assert ask("set_channel", {"channel_name": second.name})["success"]
-    assert len(_lit(scope)) == 1  # the new channel's, and not the old one's with it
-    assert ask("turn_off_illumination", {})["success"]
 
+    assert _lit(scope) == []
+    assert live.illumination_on is False
+    assert ask("turn_on_illumination", {})["success"]
+    assert _lit(scope) == [live._get_illumination_wavelength()]
+    assert ask("turn_off_illumination", {})["success"]
     assert _lit(scope) == []
 
 
@@ -177,22 +164,23 @@ def _no_acknowledgement(*_args, **_kwargs):
     raise TimeoutError("no acknowledgement")
 
 
-def test_a_turn_on_that_failed_is_followed_by_a_turn_off(scope, light, monkeypatch):  # noqa: F811
-    """The command may have reached the light before the failure (an acknowledgement that was lost). The record says
-    off after a failed turn-on, so Squid asks for the light off again: then the record is true whenever the light
-    controller still answers."""
+@pytest.mark.parametrize("failure", [TimeoutError, OSError, RuntimeError])
+def test_a_turn_on_that_failed_is_followed_by_a_turn_off(scope, light, monkeypatch, failure):  # noqa: F811
+    """The command may have reached the light before the failure (an acknowledgement that was lost, a serial port
+    that failed after the write). The record says off after a failed turn-on, so Squid asks for the light off again:
+    then the record is true whenever the light controller still answers."""
     live, (first, _), sent = light
     a = _select(live, first)
     controller = scope.illumination_controller
     turn_on = controller.turn_on_illumination
 
-    def turn_on_and_lose_the_acknowledgement(channel=None):
+    def turn_on_and_fail(channel=None):
         turn_on(channel)
-        raise TimeoutError("no acknowledgement")
+        raise failure("the turn-on failed")
 
-    monkeypatch.setattr(controller, "turn_on_illumination", turn_on_and_lose_the_acknowledgement)
+    monkeypatch.setattr(controller, "turn_on_illumination", turn_on_and_fail)
 
-    with pytest.raises(TimeoutError, match="no acknowledgement"):
+    with pytest.raises(failure, match="the turn-on failed"):
         live.turn_on_illumination()
 
     assert sent == [("on", a), ("off", a)]
@@ -220,9 +208,7 @@ def test_a_turn_on_that_failed_does_not_keep_the_next_one_from_being_sent(scope,
     assert _lit(scope) == [a]
 
 
-def test_the_first_failure_is_the_one_reported_when_the_turn_off_fails_too(scope, light, monkeypatch):  # noqa: F811
-    live, (first, _), _ = light
-    _select(live, first)
+def _the_light_answers_nothing(scope, monkeypatch):  # noqa: F811
     controller = scope.illumination_controller
 
     def on_fails(channel=None):
@@ -233,6 +219,28 @@ def test_the_first_failure_is_the_one_reported_when_the_turn_off_fails_too(scope
 
     monkeypatch.setattr(controller, "turn_on_illumination", on_fails)
     monkeypatch.setattr(controller, "turn_off_illumination", off_fails)
+
+
+def test_the_first_failure_is_the_one_reported_when_the_turn_off_fails_too(scope, light, monkeypatch):  # noqa: F811
+    live, (first, _), _ = light
+    _select(live, first)
+    _the_light_answers_nothing(scope, monkeypatch)
+
+    with pytest.raises(TimeoutError, match="the turn-on failed"):
+        live.turn_on_illumination()
+
+    assert live.illumination_on is False
+
+
+def test_the_record_says_off_after_a_failed_turn_on_whatever_it_said_before(scope, light, monkeypatch):  # noqa: F811
+    """A second turn-on of a light that is on, and neither it nor the turn-off after it is answered. The light's
+    true state is not known then. The record says off, as after every failed turn-on, so that the next turn-on is
+    sent: live and Snap skip theirs while the record says on."""
+    live, (first, _), _ = light
+    _select(live, first)
+    live.turn_on_illumination()
+    assert live.illumination_on is True
+    _the_light_answers_nothing(scope, monkeypatch)
 
     with pytest.raises(TimeoutError, match="the turn-on failed"):
         live.turn_on_illumination()

@@ -21,9 +21,6 @@ if TYPE_CHECKING:
     from control.models import AcquisitionChannel, IlluminationChannelConfig
 
 
-LIVE_HOLD = "live"  # the name of live's hold on the current channel (hold_current_channel)
-
-
 class LiveController(QObject):
     # Emitted when live start encounters a non-fatal condition the user should see
     # (e.g. the Squid laser engine is not yet ready for the requested wavelength).
@@ -268,23 +265,6 @@ class LiveController(QObject):
             if hold is not None:
                 hold.release()
 
-    def _channel_is_held_by_a_command(self) -> bool:
-        """Does anything but live hold the current channel? That is a caller that turned the light on and leaves it
-        on until it says otherwise (the control server: hold_current_channel, then turn_on_illumination)."""
-        with self._channel_holds_lock:
-            return any(name != LIVE_HOLD for name in self._channel_holds)
-
-    def _light_is_held_on(self) -> bool:
-        """With live off: is the light on because a command holds it on? A light that is on for one picture (snap(),
-        an acquisition, Microscope.acquire_image) is not: its owner turns it off, and a channel change that turned it
-        off and on again would leave it on after that."""
-        return (
-            self.control_illumination
-            and not self.is_live
-            and self.illumination_on
-            and self._channel_is_held_by_a_command()
-        )
-
     # ─────────────────────────────────────────────────────────────────────────────
     # Confocal mode
     # ─────────────────────────────────────────────────────────────────────────────
@@ -392,14 +372,15 @@ class LiveController(QObject):
             else:
                 self.microscope.low_level_drivers.microcontroller.turn_on_illumination()
         except Exception as turn_on_error:
-            # The command may have reached the light before the failure (an acknowledgement that was lost), and the
-            # record says off: every later turn-off is skipped for a light that counts as off. Ask for it off
-            # again, so that the record is true whenever the light still answers. The record must not say on
-            # here: live and Snap turn the light on only when it says off.
+            # The command may have reached the light before the failure (an acknowledgement that was lost). Ask
+            # for it off again, so that the record is true whenever the light still answers. The record says off
+            # after every failed turn-on, also when the turn-off fails too and the light's state is not known:
+            # live and Snap turn the light on only when it says off, and every later turn-on must be sent.
             try:
                 self.turn_off_illumination()
             except Exception as turn_off_error:
                 self._log.error(f"Turning the light off after a failed turn-on failed too: {turn_off_error}")
+                self.illumination_on = False
             raise turn_on_error
         self.illumination_on = True
 
@@ -552,7 +533,7 @@ class LiveController(QObject):
 
     def start_live(self):
         self._check_laser_engine_warn_only()
-        self.hold_current_channel(LIVE_HOLD)
+        self.hold_current_channel("live")
         self.is_live = True
         self.camera.start_streaming()
         if self.trigger_mode == TriggerMode.SOFTWARE or (
@@ -584,7 +565,7 @@ class LiveController(QObject):
                 self._stop_triggerred_acquisition()
             if self.control_illumination:
                 self.turn_off_illumination()
-            self.release_current_channel(LIVE_HOLD)
+            self.release_current_channel("live")
             # if controlling the laser displacement measurement camera
             if self.for_displacement_measurement:
                 self.microscope.low_level_drivers.microcontroller.set_pin_level(MCU_PINS.AF_LASER, 0)
@@ -818,16 +799,19 @@ class LiveController(QObject):
             return
         self._log.info("setting microscope mode to " + configuration.name)
 
-        # A light that a command holds on with live off (the control server's turn_on_illumination) moves to the new
-        # channel, as it does during live. Left on, nothing would turn it off again: turn_off_illumination() turns
-        # off the light of the channel that is selected then, and the controller lights the new channel's source
-        # as well when its intensity is set while the light counts as on.
-        light_held_on = self._light_is_held_on()
+        # With live off, a light that is on (the control server's turn_on_illumination) is turned off before another
+        # channel is selected. Left on, nothing would turn it off again: turn_off_illumination() turns off the light
+        # of the channel that is selected then, and the controller lights the new channel's source as well when its
+        # intensity is set while the light counts as on. It is not turned on for the new channel: nothing here can
+        # tell a light that is to stay on from one that is on for a picture, whose owner turns it off. The selected
+        # channel selected again (a new exposure or intensity for it) keeps its light.
+        another_channel = self.currentConfiguration is not None and configuration.name != self.currentConfiguration.name
+        light_of_the_old_channel = not self.is_live and self.illumination_on and another_channel
 
         # temporarily stop live while changing mode
         if self.is_live is True:
             self._stop_existing_timer()
-        if self.control_illumination and (self.is_live is True or light_held_on):
+        if self.control_illumination and (self.is_live is True or light_of_the_old_channel):
             # Turn off illumination BEFORE switching self.currentConfiguration.
             # turn_off_illumination() reads self.currentConfiguration to determine which
             # laser wavelength to turn off. If we switch first, we'd turn off the NEW
@@ -851,9 +835,6 @@ class LiveController(QObject):
         with self._channel_holds_lock:
             for hold in self._channel_holds.values():
                 hold.update(self._current_wavelengths())
-
-        if light_held_on and self._channel_is_held_by_a_command():  # asked again: turned off meanwhile, it stays off
-            self.turn_on_illumination()
 
         # restart live
         if self.is_live is True:
