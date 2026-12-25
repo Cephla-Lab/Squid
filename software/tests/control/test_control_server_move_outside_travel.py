@@ -134,6 +134,39 @@ def test_the_position_that_squid_reports_at_a_limit_can_be_sent_back(scope, at_a
     assert not_moved["success"], (reported, not_moved)
 
 
+ENDS = {
+    "x max": ("x_mm", lambda: LIMITS.X_POSITIVE, +1),
+    "x min": ("x_mm", lambda: LIMITS.X_NEGATIVE, -1),
+    "y max": ("y_mm", lambda: LIMITS.Y_POSITIVE, +1),
+    "y min": ("y_mm", lambda: LIMITS.Y_NEGATIVE, -1),
+    "z max": ("z_mm", lambda: LIMITS.Z_POSITIVE, +1),
+    "z min": ("z_mm", lambda: LIMITS.Z_NEGATIVE, -1),
+}
+
+
+@pytest.mark.parametrize("end", list(ENDS))
+def test_a_target_within_the_tolerance_is_sent_to_the_stage_as_the_limit(scope, monkeypatch, end):
+    """The controller does not hold the target of an absolute move inside its limits: it stops the motor at the
+    limit, and the move then never reports its end. So a target that is taken as "at the limit" goes to the stage
+    as the limit itself, never as a position past it."""
+    axis, limit, outwards = ENDS[end]
+    _inside(scope)
+    sent = {}
+    for name in ("x", "y", "z"):
+        move = getattr(scope, f"move_{name}_to")
+
+        def note_and_move(mm, blocking=True, name=name, move=move):
+            sent[f"{name}_mm"] = mm
+            return move(mm, blocking=blocking)
+
+        monkeypatch.setattr(scope, f"move_{name}_to", note_and_move)
+
+    answer = _server(scope)._execute("move_to", {axis: limit() + outwards * 0.0005})
+
+    assert answer["success"], answer
+    assert sent == {axis: limit()}
+
+
 def test_a_target_two_micrometers_outside_a_limit_is_still_refused(scope):
     _inside(scope)
 

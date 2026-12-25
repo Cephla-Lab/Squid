@@ -238,7 +238,8 @@ def schema_method(func: Callable) -> Callable:
 # What a control-server move holds the stage-motion reservation as (Microscope.stage_motion)
 TCP_STAGE_MOVE = "a stage move from the control server is running"
 # How far outside a travel limit a move's target may be. The stage moves in whole steps: sent to a limit, it
-# reports a position a fraction of a micrometer away from it, and a client may send that position back.
+# reports a position a fraction of a micrometer away from it, and a client may send that position back. move_to
+# sends such a target to the stage as the limit itself.
 TRAVEL_LIMIT_TOLERANCE_MM = 0.001
 
 _ACQUISITION_NOT_STARTED = (
@@ -483,13 +484,13 @@ class MicroscopeControlServer:
         The travel limits are those of get_stage_limits; with one axis outside them, no axis moves. Also refused
         while anything else drives the stage: an acquisition, a move to or from the loading position or the stay
         there, a home."""
-        with self._holding_stage(blocking, lambda: {"x_mm": x_mm, "y_mm": y_mm, "z_mm": z_mm}):
-            if x_mm is not None:
-                self.microscope.move_x_to(x_mm, blocking=blocking)
-            if y_mm is not None:
-                self.microscope.move_y_to(y_mm, blocking=blocking)
-            if z_mm is not None:
-                self.microscope.move_z_to(z_mm, blocking=blocking)
+        with self._holding_stage(blocking, lambda: {"x_mm": x_mm, "y_mm": y_mm, "z_mm": z_mm}) as to_mm:
+            if to_mm["x_mm"] is not None:
+                self.microscope.move_x_to(to_mm["x_mm"], blocking=blocking)
+            if to_mm["y_mm"] is not None:
+                self.microscope.move_y_to(to_mm["y_mm"], blocking=blocking)
+            if to_mm["z_mm"] is not None:
+                self.microscope.move_z_to(to_mm["z_mm"], blocking=blocking)
 
         pos = self.microscope.stage.get_pos()
         return {"moved_to": {"x_mm": pos.x_mm, "y_mm": pos.y_mm, "z_mm": pos.z_mm}}
@@ -533,15 +534,16 @@ class MicroscopeControlServer:
 
         targets_mm says where the move ends (None for an axis it leaves). It is asked once the stage is held, so
         that a relative move starts from where the stage stays. A target outside the travel limits is refused
-        (ValueError) with the stage given back at once: nothing was sent to it."""
+        (ValueError) with the stage given back at once: nothing was sent to it. The `with` gives the targets as
+        an absolute move sends them (_within_travel)."""
         hold = self.microscope.stage_motion.take(TCP_STAGE_MOVE)
         try:
-            self._refuse_outside_travel(targets_mm())
+            to_mm = self._within_travel(targets_mm())
         except BaseException:
             hold.release()
             raise
         try:
-            yield
+            yield to_mm
         except BaseException:
             self.microscope.release_stage_motion_when_stopped(hold, after_failed_move=True)
             raise
@@ -550,15 +552,22 @@ class MicroscopeControlServer:
         else:
             self.microscope.release_stage_motion_when_stopped(hold)
 
-    def _refuse_outside_travel(self, targets_mm: Dict[str, Optional[float]]) -> None:
-        """Raise ValueError for a target outside the stage's travel limits (those of get_stage_limits).
+    def _within_travel(self, targets_mm: Dict[str, Optional[float]]) -> Dict[str, Optional[float]]:
+        """The targets as a move may send them; ValueError for one outside the stage's travel limits (those of
+        get_stage_limits).
 
-        Nothing below this refuses one. The controller's own limit cuts an XY move short without a word (see
-        control.utils.within_travel), and the simulated stage goes all the way: either way the command answered
-        with success. A target within TRAVEL_LIMIT_TOLERANCE_MM of a limit counts as at it."""
+        Nothing below this refuses one. The simulated stage goes all the way. The controller stops the motor at
+        its own limit without a word: a relative move then ends there and answers with success; an absolute one,
+        by the firmware's code, never reports its end, and the command fails after its timeout.
+
+        A target within TRAVEL_LIMIT_TOLERANCE_MM of a limit counts as at it, and is returned as the limit
+        itself: sent as it is, an absolute target past the controller's limit would be the move that never
+        reports its end."""
         limits = self._cmd_get_stage_limits()
+        within: Dict[str, Optional[float]] = {}
         for axis, target in targets_mm.items():
             if target is None:
+                within[axis] = None
                 continue
             low, high = limits[axis]["min"], limits[axis]["max"]
             # written so that a target that is not a number (NaN) is refused too
@@ -566,6 +575,8 @@ class MicroscopeControlServer:
                 raise ValueError(
                     f"Refused: {axis} = {target:g} is outside the stage's travel limits ({low:g} to {high:g} mm)"
                 )
+            within[axis] = min(max(target, low), high)
+        return within
 
     def _refuse_while_stage_held(self) -> None:
         """An acquisition command, before it replaces the GUI's regions and experiment: refused while anything holds
