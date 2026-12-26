@@ -2,12 +2,13 @@
 
 A client that lost an answer (a timeout, a dropped connection) cannot tell whether its request ran. It sends the
 request again under the key it used the first time; within KEPT_FOR_S of the first answer it gets that answer back
-and nothing runs again. The answers are kept in memory only: a restart forgets them.
+and nothing runs again. The answers are kept in memory only: a restart of Squid forgets them.
 
 Kept is the answer of every request that ran, a failure too: a request that failed may have done part of its work,
-and the client that lost the answer does not know that it failed. Not kept is a refusal made before anything ran
-(a fault of the PROTOCOL category: busy, not reserved, a body the API cannot read): its repeat runs, because the
-stored "no" would only be repeated after its reason is gone.
+and the client that lost the answer does not know that it failed. A request that was cut off (it broke, or the
+server stopped) may have run as well: its key answers "not known" and is never given back as new. A key is given
+back only when the answer itself says that nothing ran (_ran): its repeat then runs, because the stored "no" would
+only be repeated after its reason is gone.
 """
 
 import hashlib
@@ -119,21 +120,36 @@ def _what_a_key_names(scope, body: bytes) -> str:
     return digest.hexdigest()
 
 
-def _refused_before_anything_ran(answer: "_AnswerOnItsWay") -> bool:
-    """A fault of the PROTOCOL category: the request was turned away as it came in."""
+def _ran(answer: "_AnswerOnItsWay") -> bool:
+    """Whether a whole answer says that its request ran, in whole or in part.
+
+    Yes for a success, and for a fault of every category but PROTOCOL. A PROTOCOL fault turns a request away as it
+    comes in (busy, not reserved, the wrong state, a body that does not fit the schema), before anything is done.
+    No as well for what is neither: the redirect from a path with a slash at its end, and the web framework's own
+    "no" to a body it could not read. A client that follows the redirect sends the same request, key and all, to
+    the other path: a kept redirect made that one "another request under this key".
+    """
     if 200 <= answer.status < 300:
-        return False
+        return True
     try:
-        return json.loads(b"".join(answer.body))["error"]["category"] == F.FaultCategory.PROTOCOL.value
+        category = json.loads(b"".join(answer.body))["error"]["category"]
     except (ValueError, KeyError, TypeError):
         return False
+    return category != F.FaultCategory.PROTOCOL.value
 
 
-def _internal_error() -> Answer:
-    """What a repeat gets for a request that broke: the server's answer to it was made outside this middleware."""
-    response = fault_response(
-        F.make_fault(F.FaultCategory.HARDWARE_FAULT, F.HARDWARE_FAULT_INTERNAL, "Internal server error")
-    )
+_BROKE = "Internal server error"
+_CUT_OFF = (
+    "This request was being answered when the server stopped: whether it finished is not known. Read the state "
+    "before sending it again under a new key."
+)
+
+
+def _no_answer_to_give(message: str) -> Answer:
+    """What a repeat gets for a request that ran and has no answer of its own to hand out: one that broke (the
+    client's answer was made outside this middleware, by the server's handler for errors nobody foresaw), or one
+    that was cut off."""
+    response = fault_response(F.make_fault(F.FaultCategory.HARDWARE_FAULT, F.HARDWARE_FAULT_INTERNAL, message))
     return Answer(response.status_code, list(response.raw_headers), response.body)
 
 
@@ -197,12 +213,20 @@ class RepeatedRequests:
             await self.app(scope, the_body_again(body, receive), answer.send)
         except Exception:
             # It ran until it broke. The answer the client gets is made further out (the server's "internal error").
-            self.answers.keep(owner, key, answer.kept() if answer.complete else _internal_error())
+            self._settle(owner, key, answer, otherwise=_BROKE)
             raise
-        except BaseException:  # cancelled: the server stops
-            self.answers.drop(owner, key)
+        except BaseException:
+            # Cancelled: the server stops (switching the service off and on in the window keeps the answers). A
+            # handler's thread cannot be stopped and may go on moving hardware.
+            self._settle(owner, key, answer, otherwise=_CUT_OFF)
             raise
-        if answer.complete and not _refused_before_anything_ran(answer):
+        self._settle(owner, key, answer, otherwise=_CUT_OFF)
+
+    def _settle(self, owner: str, key: str, answer: "_AnswerOnItsWay", otherwise: str) -> None:
+        """The key gets the answer it gives from now on, or is given back because nothing ran under it."""
+        if not answer.complete:
+            self.answers.keep(owner, key, _no_answer_to_give(otherwise))
+        elif _ran(answer):
             self.answers.keep(owner, key, answer.kept())
         else:
             self.answers.drop(owner, key)

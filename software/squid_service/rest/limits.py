@@ -1,5 +1,8 @@
 """Per-request limits (spec §2.2): the size of a body, the time a body has to arrive, and how many requests are
-answered at one time. They hold for every request, with or without a token.
+answered at one time.
+
+They stand inside the token check. Where a token is required the server may be reached from other computers, and
+a caller without the token is answered from its headers alone: nothing of its request is read or waited for.
 
 Not here: a limit on how long an answer may take. A request that moves hardware is answered when the hardware is
 done, and that time is the hardware's. Nor a bound on open connections: uvicorn's limit_concurrency refuses every
@@ -18,7 +21,11 @@ from squid_service.rest.asgi import BodyTooLarge, fault_response, the_body_again
 MEGABYTE = 1024 * 1024
 
 
-# A command that stops something is answered whatever else is going on: it needs no place and is never refused.
+# A command that stops something has a place of its own kind: open event streams and long commands never keep it
+# out. A bounded number all the same. An abort waits for its run to stop, for minutes if it must, and a client that
+# asks again every second would otherwise use up every thread the server has for handlers (40: Starlette's pool),
+# after which no request gets an answer. The others' places and these together stay within those threads.
+STOP_PLACES = 8
 _STOPS = re.compile(r"^/v1/(jobs/[^/]+/(abort|emergency_stop)|imaging/illumination/off|imaging/live/stop)$")
 
 
@@ -30,16 +37,39 @@ def _size(n_bytes: int) -> str:
     return f"{n_bytes // MEGABYTE} MB" if n_bytes % MEGABYTE == 0 else f"{n_bytes} bytes"
 
 
+class _Places:
+    """A bounded number of requests that are answered at one time."""
+
+    def __init__(self, most: int, of_what: str):
+        self.most = most
+        self.of_what = of_what
+        self._taken = 0
+        self._lock = threading.Lock()
+
+    def take(self) -> bool:
+        with self._lock:
+            if self._taken >= self.most:
+                return False
+            self._taken += 1
+            return True
+
+    def give_back(self) -> None:
+        with self._lock:
+            self._taken -= 1
+
+
 class RequestLimits:
-    """ASGI middleware, the outermost one."""
+    """ASGI middleware. It holds a request back until its body is there, which is what bounds the body's size and
+    the time it may take to arrive."""
 
     def __init__(self, app, config: ServiceConfig):
         self.app = app
         self.most_body_bytes = config.max_body_bytes
         self.arrive_within_s = config.request_timeout_s
-        self.most_at_one_time = config.max_connections
-        self._lock = threading.Lock()
-        self._being_answered = 0
+        self._places = _Places(
+            config.max_connections, "requests are being answered already (open event streams among them)"
+        )
+        self._stop_places = _Places(STOP_PLACES, "commands that stop something are being answered already")
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
@@ -68,27 +98,19 @@ class RequestLimits:
             return await fault_response(fault, headers={"Connection": "close"})(scope, receive, send)
         if body is None:
             return  # the client went away in the middle of its request: nothing to run, nobody to answer
-        receive = the_body_again(body, receive)
 
-        # A place is taken only now: a request that is still arriving is not being answered, whoever sends it.
-        if _stops_something(scope):
-            return await self.app(scope, receive, send)
-        with self._lock:
-            has_a_place = self._being_answered < self.most_at_one_time
-            if has_a_place:
-                self._being_answered += 1
-        if not has_a_place:
+        # A place is taken only now: a request that is still arriving is not being answered.
+        places = self._stop_places if _stops_something(scope) else self._places
+        if not places.take():
             fault = F.make_fault(
                 F.FaultCategory.PROTOCOL,
                 F.PROTOCOL_TOO_MANY_CONNECTIONS,
-                f"Refused: {self.most_at_one_time} requests are being answered already (open event streams among "
-                "them). Send the request again later.",
+                f"Refused: {places.most} {places.of_what}. Send the request again later.",
                 recoverable=True,
                 scheduler_action=F.SchedulerAction.RETRY,
             )
             return await fault_response(fault, headers={"Retry-After": "1"})(scope, receive, send)
         try:
-            await self.app(scope, receive, send)
+            await self.app(scope, the_body_again(body, receive), send)
         finally:
-            with self._lock:
-                self._being_answered -= 1
+            places.give_back()

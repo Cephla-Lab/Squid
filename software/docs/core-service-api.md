@@ -394,14 +394,22 @@ curl -s -X POST http://127.0.0.1:8060/v1/acquisitions \
   status, the same headers (`Location` too), the same body. Nothing runs again. The answer carries
   `Idempotent-Replayed: true`.
 - After 60 s the key is forgotten, and a request under it is a new request. The answers are kept in memory: a
-  restart of Squid forgets them. Over a longer gap or a restart, read `GET /v1/jobs/last` and `GET /v1/jobs/{id}`
-  and decide then.
+  restart of Squid forgets them (switching the service off and on in the window does not). Over a longer gap or
+  a restart, read `GET /v1/jobs/last` and `GET /v1/jobs/{id}` and decide then.
 - The answer of every request that ran is kept, a failure too. A request that failed may have done part of its
   work (a move in X and Y whose Y failed), and the client that lost the answer does not know that it failed: its
-  repeat gets the same failure back and nothing runs again. To try on purpose, send a new key.
-- A refusal made before anything ran is not kept: a fault of the `PROTOCOL` category, such as "not reserved", a
-  state that takes no commands, or a body the API cannot read. Its repeat runs, so a client can wait and send the
-  same request under the same key until it is taken.
+  repeat gets the same failure back and nothing runs again.
+- A request that broke with an error nobody foresaw, or that was being answered when the service was switched
+  off, is not run again either: its repeat gets a `500` with a `HARDWARE_FAULT_INTERNAL` fault (for the first,
+  the same status and code as the first answer, not the same bytes). What it did is not known: read the state,
+  then send a new key.
+- Not kept is an answer that says nothing ran: a fault of the `PROTOCOL` category (a command in flight, "not
+  reserved", a state that takes no commands, a body that does not fit the schema), and the redirect from a path
+  with a slash at its end. The repeat runs, so a client can wait and send the same request under the same key
+  until it is taken.
+- A refusal of any other category is kept like a failure, also where nothing had run yet (`AUTOFOCUS_NOT_READY`,
+  a file that is not found, a channel the objective does not have). Under the same key it comes back for 60 s,
+  also after its cause is cured: after curing it, send the request under a new key.
 - A repeat that arrives while the first request is still being answered runs nothing: `409` with a
   `PROTOCOL_REQUEST_IN_PROGRESS` (1008) fault, `scheduler_action` `RETRY`, and `Retry-After: 1`.
 - A key names one request. The same key with another path or another body is refused, and nothing runs: `422`
@@ -415,7 +423,9 @@ curl -s -X POST http://127.0.0.1:8060/v1/acquisitions \
 
 ## Limits
 
-They hold for every request, with or without a token.
+They hold for every request that may be answered. Where a token is required, a request without it is answered
+`401` from its headers alone: nothing of its body is read or waited for. (The paths that need no token need none
+to be read, with `GET`; a `POST` to one of them needs the token.)
 
 | Limit | Value | Over it |
 |-------|-------|---------|
@@ -427,9 +437,11 @@ They hold for every request, with or without a token.
   must close the old one.
 - A place is taken when a request has arrived whole, and given back with its answer. A connection that is open
   and sends nothing holds none.
-- A command that stops something needs no place and is never refused for want of one: `POST
-  /v1/jobs/{job_id}/abort`, `POST /v1/jobs/{job_id}/emergency_stop`, `POST /v1/imaging/illumination/off` and
-  `POST /v1/imaging/live/stop`.
+- A command that stops something uses none of those places, so open streams and long commands never keep it
+  out: `POST /v1/jobs/{job_id}/abort`, `POST /v1/jobs/{job_id}/emergency_stop`, `POST
+  /v1/imaging/illumination/off` and `POST /v1/imaging/live/stop`. They have 8 places of their own; a ninth at one
+  time gets the same `503`. An `abort` holds its place until the run has stopped or its `timeout_s` is over: a
+  client that gave up waiting should ask `GET /v1/jobs/{job_id}` before it sends another.
 - There is no limit on how long an answer may take. A request that moves hardware (`home`, `initialize` with
   homing, a move that is waited for, `abort` with its own `timeout_s`) is answered when the hardware is done. Set
   the client's own timeout for those accordingly, and send an `Idempotency-Key` so that the request can be sent
@@ -468,7 +480,7 @@ Bearer token auth, off by default:
 - **Non-loopback bind**: auth is **mandatory** — the service refuses to start (`ServiceConfig` validation
   error) unless `auth_enabled=true` and `auth_token` is a non-empty string.
 
-When enabled, send `Authorization: Bearer <token>` on every request except the open paths: `/v1/healthz`,
+When enabled, send `Authorization: Bearer <token>` on every request except a `GET` of the open paths: `/v1/healthz`,
 `/v1/system/auth_status`, `/openapi.json`, `/docs`, `/redoc`. A missing/invalid token yields `401` with a
 `PROTOCOL_AUTH` (1004) fault. `GET /v1/system/auth_status` lets a client check whether it needs a token
 before making authenticated calls.

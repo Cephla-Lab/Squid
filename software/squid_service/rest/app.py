@@ -118,9 +118,16 @@ def create_app(service, config: ServiceConfig) -> FastAPI:
     # Added first, so it is asked last: only a request that passed the checks below is looked up or stored.
     app.add_middleware(RepeatedRequests, answers=app.state.stored_answers, owned_by_token=config.auth_enabled)
 
+    # Added second, so they are asked after the token check and before the lookup above: a body is read, and a
+    # place taken, only for a request that may be answered.
+    app.add_middleware(RequestLimits, config=config)
+
     @app.middleware("http")
     async def bearer_auth(request: Request, call_next):
-        if config.auth_enabled and request.url.path not in OPEN_PATHS:
+        # The open paths are open to be read. Sending to them needs the token like everything else: a request
+        # that passes here has its body waited for.
+        open_to_all = request.method in ("GET", "HEAD") and request.url.path in OPEN_PATHS
+        if config.auth_enabled and not open_to_all:
             header = request.headers.get("authorization", "")
             token = header[7:] if header.startswith("Bearer ") else ""
             if not (token and secrets.compare_digest(token, config.auth_token)):
@@ -128,7 +135,7 @@ def create_app(service, config: ServiceConfig) -> FastAPI:
                 return JSONResponse(status_code=401, content={"error": fault.model_dump()})
         return await call_next(request)
 
-    # Added after the token check, so it is asked before it: also for the paths that need no token.
+    # Added last, so it is asked first of all: also for the paths that need no token.
     @app.middleware("http")
     async def programs_only(request: Request, call_next):
         refusal = web_page_refusal(request, config)
@@ -136,9 +143,6 @@ def create_app(service, config: ServiceConfig) -> FastAPI:
             fault = F.make_fault(F.FaultCategory.PROTOCOL, F.PROTOCOL_FORBIDDEN, f"Refused: {refusal}")
             return JSONResponse(status_code=403, content={"error": fault.model_dump()})
         return await call_next(request)
-
-    # Added last, so they are asked first of all: the limits hold for every request, with or without a token.
-    app.add_middleware(RequestLimits, config=config)
 
     for router in build_routers():
         app.include_router(router)

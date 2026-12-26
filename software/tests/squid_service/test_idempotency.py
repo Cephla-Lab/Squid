@@ -1,7 +1,11 @@
 """A POST sent again with the same Idempotency-Key within 60 seconds runs once and gets the same answer."""
 
+import asyncio
+import socket
 import threading
+import time
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
@@ -9,6 +13,7 @@ from squid_service import faults as F
 from squid_service.config import ServiceConfig
 from squid_service.rest.app import create_app
 from squid_service.rest.idempotency import KEPT_FOR_S, StoredAnswers
+from squid_service.rest.server import CoreServiceServer
 
 LOCAL_URL = "http://127.0.0.1:8060"
 KEY = {"Idempotency-Key": "3f0a6c1e-7c1b-4f0e-9d58-0c8a2b6d1e11"}
@@ -23,6 +28,7 @@ class _Service:
         self.refusals_left = 0
         self.failures_left = 0
         self.breaks_left = 0
+        self.turned_down_left = 0
         self.entered = threading.Event()
         self.go_on = None  # set to an Event to keep reserve() from answering
 
@@ -38,6 +44,11 @@ class _Service:
         if self.refusals_left:
             self.refusals_left -= 1
             raise F.FaultError(F.make_fault(F.FaultCategory.PROTOCOL, F.PROTOCOL_WRONG_STATE, "Refused: busy"))
+        if self.turned_down_left:
+            self.turned_down_left -= 1
+            raise F.FaultError(
+                F.make_fault(F.FaultCategory.INVALID_PARAM, F.INVALID_PARAM_BAD_VALUE, "It ran until line 3 raised")
+            )
         if self.breaks_left:
             self.breaks_left -= 1
             raise RuntimeError("something nobody foresaw")
@@ -458,3 +469,147 @@ def test_what_a_key_names_is_the_whole_request(first, second):
 
     assert len(ran) == 1
     assert refused[0]["status"] == 422
+
+
+def test_a_request_that_ran_and_was_then_turned_down_is_not_run_again(client, service):
+    """Code sent to python_exec that acted and then raised is answered 400: what it did is done. Any fault but a
+    PROTOCOL one may come after work was done."""
+    service.turned_down_left = 1
+
+    first = client.post("/v1/system/reserve", headers=KEY)
+    again = client.post("/v1/system/reserve", headers=KEY)
+
+    assert first.status_code == again.status_code == 400
+    assert again.content == first.content
+    assert again.headers["idempotent-replayed"] == "true"
+    assert service.calls == ["reserve"]
+
+
+def test_a_redirect_is_not_the_requests_answer_what_follows_it_runs(client, service):
+    """A path with a slash at its end is answered with a redirect to the path without it. A client that follows
+    sends the same request there, key and all: that one is the request. A kept redirect made it "another request
+    under this key", and nothing ran for 60 s."""
+    answer = client.post("/v1/system/reserve/", headers=KEY)  # the test client follows the redirect
+
+    assert [r.status_code for r in answer.history] == [307]
+    assert answer.status_code == 200, answer.text
+    assert service.calls == ["reserve"]
+
+
+def test_a_body_that_cannot_be_read_as_text_is_not_stored(client, service):
+    headers = {**KEY, "Content-Type": "application/json"}
+
+    first = client.post("/v1/motion/move", content=b"\xff\xfe{", headers=headers)
+    again = client.post("/v1/motion/move", content=b"\xff\xfe{", headers=headers)
+
+    assert first.status_code == again.status_code and 400 <= first.status_code < 500
+    assert "idempotent-replayed" not in again.headers
+    assert service.calls == []
+
+
+def _collecting(messages):
+    async def send(message):
+        messages.append(message)
+
+    return send
+
+
+def test_a_request_cut_off_when_the_server_stops_is_not_run_again():
+    """Switching the service off and on in the window stops the server and keeps the answers. A handler's thread
+    cannot be stopped and goes on moving hardware: a repeat after the switch must not run it a second time, and
+    its key must not stay "in progress" for ever."""
+    from squid_service.rest.idempotency import RepeatedRequests
+
+    ran = []
+
+    async def scenario():
+        never = asyncio.Event()
+
+        async def application(scope, receive, send):
+            ran.append(scope["path"])
+            await never.wait()
+
+        middleware = RepeatedRequests(application, StoredAnswers())
+        first = asyncio.ensure_future(middleware(*_post(), _collecting([])))
+        await asyncio.sleep(0.05)
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        again = []
+        try:
+            await asyncio.wait_for(middleware(*_post(), _collecting(again)), timeout=1)
+        except asyncio.TimeoutError:
+            pass  # it was run again, and waits as the first did
+        return again
+
+    again = asyncio.run(scenario())
+
+    assert ran == ["/v1/motion/move"], "the request was run a second time"
+    assert again[0]["status"] == 500 and (b"idempotent-replayed", b"true") in again[0]["headers"]
+    assert b"not known" in again[1]["body"]
+
+
+@pytest.mark.parametrize("then", ["it broke", "the server stopped"])
+def test_an_answer_that_was_complete_is_the_one_kept_whatever_came_after(then):
+    from squid_service.rest.idempotency import RepeatedRequests
+
+    ran = []
+
+    async def scenario():
+        never = asyncio.Event()
+
+        async def application(scope, receive, send):
+            await _application(ran)(scope, receive, send)
+            if then == "it broke":
+                raise RuntimeError("after the answer")
+            await never.wait()
+
+        middleware = RepeatedRequests(application, StoredAnswers())
+        first = asyncio.ensure_future(middleware(*_post(), _collecting([])))
+        await asyncio.sleep(0.05)
+        first.cancel()
+        with pytest.raises((asyncio.CancelledError, RuntimeError)):
+            await first
+        again = []
+        try:
+            await asyncio.wait_for(middleware(*_post(), _collecting(again)), timeout=1)
+        except asyncio.TimeoutError:
+            pass  # it was run again, and waits as the first did
+        return again
+
+    again = asyncio.run(scenario())
+
+    assert len(ran) == 1
+    assert again[0]["status"] == 200 and again[1]["body"] == b'{"ran": 1}'
+
+
+def test_a_client_that_gave_up_waiting_gets_the_answer_when_it_asks_again(service):
+    """What the key is for, with the real server: the client's own timeout ends its wait and its connection while
+    the request runs on. The request is finished, its answer kept, and the repeat gets it."""
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    server = CoreServiceServer(create_app(service, ServiceConfig()), "127.0.0.1", port)
+    server.start()
+    url = f"http://127.0.0.1:{port}/v1/system/reserve"
+    service.go_on = threading.Event()
+    try:
+        with pytest.raises(httpx.TimeoutException):
+            httpx.post(url, headers=KEY, timeout=0.5)
+        assert service.entered.wait(5)
+        while_it_runs = httpx.post(url, headers=KEY, timeout=5)
+        service.go_on.set()
+
+        deadline = time.time() + 10
+        again = httpx.post(url, headers=KEY, timeout=5)
+        while again.status_code == 409 and time.time() < deadline:
+            time.sleep(0.05)
+            again = httpx.post(url, headers=KEY, timeout=5)
+    finally:
+        service.go_on.set()
+        server.stop()
+
+    assert while_it_runs.status_code == 409 and while_it_runs.json()["error"]["code"] == F.PROTOCOL_REQUEST_IN_PROGRESS
+    assert again.status_code == 200 and again.json()["call"] == 1
+    assert again.headers["idempotent-replayed"] == "true"
+    assert service.calls == ["reserve"]

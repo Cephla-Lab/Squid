@@ -1,5 +1,5 @@
-"""Per-request limits (spec §2.2): a body of at most 1 MB, a bounded number of connections, and 30 s for a request
-to arrive."""
+"""Per-request limits (spec §2.2): a body of at most 1 MB, 30 s for a body to arrive, and a bound on the requests
+that are answered at one time."""
 
 import asyncio
 import json
@@ -13,7 +13,7 @@ from fastapi.testclient import TestClient
 from squid_service import faults as F
 from squid_service.config import ServiceConfig
 from squid_service.rest.app import create_app
-from squid_service.rest.limits import RequestLimits
+from squid_service.rest.limits import STOP_PLACES, RequestLimits
 from squid_service.rest.server import CoreServiceServer
 
 LOCAL_URL = "http://127.0.0.1:8060"
@@ -164,7 +164,7 @@ def test_a_request_that_does_not_arrive_in_its_time_is_refused_and_nothing_runs(
     # what arrived is half a request: nothing more can be read on this connection
     assert (b"connection", b"close") in answer.messages[0]["headers"]
     assert answer.fault["code"] == F.PROTOCOL_REQUEST_TIMEOUT
-    assert "0.05 s" in answer.fault["message"] or "30 s" in answer.fault["message"]
+    assert "within 0.05 s" in answer.fault["message"]
 
 
 def test_a_request_that_arrives_in_its_time_reaches_the_application_whole():
@@ -246,7 +246,7 @@ def test_a_request_that_is_still_arriving_holds_no_place():
         "/v1/imaging/live/stop",
     ],
 )
-def test_a_command_that_stops_something_is_never_refused_for_want_of_a_place(path):
+def test_a_command_that_stops_something_is_not_kept_out_by_the_other_requests(path):
     async def scenario():
         held = asyncio.Event()
         reached = []
@@ -296,14 +296,169 @@ def test_reading_stops_as_soon_as_the_body_is_over_the_limit():
     assert len(pieces_read) == 17  # 16 pieces are 1 MB; the 17th is over it
 
 
-def test_the_limits_come_before_the_token(service):
-    """They hold for every request, with or without a token."""
+def _full_house_and(method, path):
+    """One place, taken by an open stream; then the request asked about. Returns its answer."""
+
+    async def scenario():
+        held = asyncio.Event()
+
+        async def application(scope, receive, send):
+            if scope["path"] == "/v1/events":
+                await held.wait()
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await send({"type": "http.response.body", "body": b""})
+
+        async def receive():
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        limits = RequestLimits(application, ServiceConfig(max_connections=1))
+        stream = asyncio.ensure_future(limits(_scope("GET", "/v1/events"), receive, _Answer().send))
+        await asyncio.sleep(0.05)
+        asked = _Answer()
+        await limits(_scope(method, path), receive, asked.send)
+        held.set()
+        await stream
+        return asked
+
+    return asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "method, path",
+    [
+        ("POST", "/v1/imaging/illumination/on"),
+        ("POST", "/v1/imaging/live/start"),
+        ("GET", "/v1/jobs/c46b7c7d825b"),
+        ("GET", "/v1/jobs/c46b7c7d825b/abort"),
+        ("POST", "/v1/jobs/c46b7c7d825b/abort/"),
+        ("POST", "/v1/jobs/c46b7c7d825b/more/abort"),
+        ("POST", "/v1/jobs/c46b7c7d825b/pause"),
+    ],
+)
+def test_a_command_that_stops_nothing_waits_for_a_place_like_any_other(method, path):
+    assert _full_house_and(method, path).status == 503
+
+
+def test_the_commands_that_stop_something_have_places_of_their_own():
+    """A bounded number, and none of the others' places: an abort waits for its run to stop, for minutes if it
+    must, and a client that asks again every second must not use up every thread the server has for handlers."""
+
+    async def scenario():
+        held = asyncio.Event()
+
+        async def application(scope, receive, send):
+            await held.wait()
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await send({"type": "http.response.body", "body": b""})
+
+        async def receive():
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def asked(path):
+            answer = _Answer()
+            await limits(_scope("POST", path), receive, answer.send)
+            return answer.status
+
+        async def asked_and_answered_at_once(path):
+            try:
+                return await asyncio.wait_for(asked(path), timeout=1)
+            except asyncio.TimeoutError:
+                return "it was let in"
+
+        abort, move = "/v1/jobs/c46b7c7d825b/abort", "/v1/motion/move"
+        limits = RequestLimits(application, ServiceConfig(max_connections=1))
+        waiting = [asyncio.ensure_future(asked(abort)) for _ in range(STOP_PLACES)]
+        await asyncio.sleep(0.05)
+        one_stop_too_many = await asked_and_answered_at_once(abort)
+        a_move = asyncio.ensure_future(asked(move))  # the stops took none of the others' places
+        await asyncio.sleep(0.05)
+        one_move_too_many = await asked_and_answered_at_once(move)
+        held.set()
+        first_answers = await asyncio.gather(*waiting, a_move)
+        return one_stop_too_many, one_move_too_many, first_answers, await asked(abort), await asked(move)
+
+    one_stop_too_many, one_move_too_many, first_answers, a_stop_after, a_move_after = asyncio.run(scenario())
+
+    assert one_stop_too_many == 503 and one_move_too_many == 503
+    assert first_answers == [200] * (STOP_PLACES + 1)
+    assert (a_stop_after, a_move_after) == (200, 200)  # every place was given back
+
+
+def test_a_request_that_has_a_place_does_not_wait_for_a_thread():
+    """The server runs a handler in one of a fixed number of threads. More requests in handlers than threads, and
+    the ones over wait without an answer, a stop command among them."""
+    import anyio
+    import anyio.to_thread
+
+    async def threads_for_handlers():
+        return anyio.to_thread.current_default_thread_limiter().total_tokens
+
+    assert ServiceConfig().max_connections + STOP_PLACES <= anyio.run(threads_for_handlers)
+
+
+def _the_real_application_asked(app, path, headers=()):
+    """One POST to the whole application whose body never arrives. Returns the answer, or None after 2 s."""
+
+    async def scenario():
+        never = asyncio.Event()
+
+        async def a_body_that_never_comes():
+            await never.wait()
+
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": path,
+            "raw_path": path.encode(),
+            "root_path": "",
+            "query_string": b"",
+            "headers": [(b"host", b"127.0.0.1:8060"), (b"content-length", b"1000"), *headers],
+            "server": ("127.0.0.1", 8060),
+            "client": ("127.0.0.1", 50000),
+        }
+        answer = _Answer()
+        try:
+            await asyncio.wait_for(app(scope, a_body_that_never_comes, answer.send), timeout=2)
+        except asyncio.TimeoutError:
+            return None
+        return answer
+
+    return asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("path", ["/v1/motion/move", "/v1/healthz"])
+def test_nothing_of_a_request_without_a_token_is_read(service, path):
+    """Where a token is required the server may be reached from other computers. A caller without the token is
+    answered from the headers alone: waiting for its body held a megabyte and 30 s for each such caller, without
+    a bound. A path that needs no token needs none to be read, not to be written to."""
+    app = create_app(service, ServiceConfig(auth_enabled=True, auth_token="the-token"))
+
+    answer = _the_real_application_asked(app, path)
+
+    assert answer is not None, "the server waited for the body of a caller it does not know"
+    assert answer.status == 401
+
+
+def test_with_the_token_the_request_is_waited_for(service):
+    app = create_app(service, ServiceConfig(auth_enabled=True, auth_token="the-token", request_timeout_s=0.05))
+
+    answer = _the_real_application_asked(app, "/v1/motion/move", headers=[(b"authorization", b"Bearer the-token")])
+
+    assert answer is not None and answer.status == 408
+
+
+def test_with_the_token_the_limits_hold_and_without_it_the_answer_is_the_same_no(service):
     app = create_app(service, ServiceConfig(auth_enabled=True, auth_token="the-token"))
     client = TestClient(app, base_url=LOCAL_URL)
     json_body = {"Content-Type": "application/json"}
+    with_the_token = {**json_body, "Authorization": "Bearer the-token"}
 
-    assert client.post("/v1/methods", content=_method_of(MEGABYTE + 1), headers=json_body).status_code == 413
-    assert client.post("/v1/methods", content=_method_of(1000), headers=json_body).status_code == 401
+    assert client.post("/v1/methods", content=_method_of(MEGABYTE + 1), headers=with_the_token).status_code == 413
+    assert client.post("/v1/methods", content=_method_of(MEGABYTE + 1), headers=json_body).status_code == 401
+    assert client.get("/v1/healthz").status_code == 200  # read without a token, as before
     assert service.calls == []
 
 
