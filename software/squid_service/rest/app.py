@@ -116,7 +116,7 @@ def create_app(service, config: ServiceConfig) -> FastAPI:
         return JSONResponse(status_code=F.http_status_for(fault), content={"error": fault.model_dump()})
 
     # Added first, so it is asked last: only a request that passed the checks below is looked up or stored.
-    app.add_middleware(RepeatedRequests, answers=app.state.stored_answers)
+    app.add_middleware(RepeatedRequests, answers=app.state.stored_answers, owned_by_token=config.auth_enabled)
 
     @app.middleware("http")
     async def bearer_auth(request: Request, call_next):
@@ -128,7 +128,7 @@ def create_app(service, config: ServiceConfig) -> FastAPI:
                 return JSONResponse(status_code=401, content={"error": fault.model_dump()})
         return await call_next(request)
 
-    # Added last, so it is asked first: also for the paths that need no token.
+    # Added after the token check, so it is asked before it: also for the paths that need no token.
     @app.middleware("http")
     async def programs_only(request: Request, call_next):
         refusal = web_page_refusal(request, config)
@@ -137,7 +137,7 @@ def create_app(service, config: ServiceConfig) -> FastAPI:
             return JSONResponse(status_code=403, content={"error": fault.model_dump()})
         return await call_next(request)
 
-    # Added last, so they are asked first, before the token: the limits hold for every request.
+    # Added last, so they are asked first of all: the limits hold for every request, with or without a token.
     app.add_middleware(RequestLimits, config=config)
 
     for router in build_routers():

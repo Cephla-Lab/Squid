@@ -161,6 +161,8 @@ def test_a_request_that_does_not_arrive_in_its_time_is_refused_and_nothing_runs(
 
     assert ran == []
     assert answer.status == 408
+    # what arrived is half a request: nothing more can be read on this connection
+    assert (b"connection", b"close") in answer.messages[0]["headers"]
     assert answer.fault["code"] == F.PROTOCOL_REQUEST_TIMEOUT
     assert "0.05 s" in answer.fault["message"] or "30 s" in answer.fault["message"]
 
@@ -204,6 +206,105 @@ def test_a_client_that_goes_away_before_its_request_is_whole_runs_nothing():
     asyncio.run(RequestLimits(application, ServiceConfig())(_scope(), receive, answer.send))
 
     assert ran == [] and answer.messages == []
+
+
+def test_a_request_that_is_still_arriving_holds_no_place():
+    """A place is for a request that is being answered. One whose body has not arrived is not, whoever sent it:
+    callers without a token could otherwise hold every place by sending headers and nothing more."""
+
+    async def scenario():
+        async def application(scope, receive, send):
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await send({"type": "http.response.body", "body": b""})
+
+        never = asyncio.Event()
+
+        async def half_a_request():
+            await never.wait()
+
+        async def whole_request():
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        limits = RequestLimits(application, ServiceConfig(max_connections=1))
+        arriving = asyncio.ensure_future(limits(_scope(), half_a_request, _Answer().send))
+        await asyncio.sleep(0.05)
+
+        meanwhile = _Answer()
+        await limits(_scope("GET", "/v1/system/status"), whole_request, meanwhile.send)
+        arriving.cancel()
+        return meanwhile
+
+    assert asyncio.run(scenario()).status == 200
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/v1/jobs/c46b7c7d825b/abort",
+        "/v1/jobs/c46b7c7d825b/emergency_stop",
+        "/v1/imaging/illumination/off",
+        "/v1/imaging/live/stop",
+    ],
+)
+def test_a_command_that_stops_something_is_never_refused_for_want_of_a_place(path):
+    async def scenario():
+        held = asyncio.Event()
+        reached = []
+
+        async def application(scope, receive, send):
+            reached.append(scope["path"])
+            if scope["path"] == "/v1/events":
+                await held.wait()
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await send({"type": "http.response.body", "body": b""})
+
+        async def receive():
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        limits = RequestLimits(application, ServiceConfig(max_connections=1))
+        stream = asyncio.ensure_future(limits(_scope("GET", "/v1/events"), receive, _Answer().send))
+        await asyncio.sleep(0.05)
+
+        other, stop = _Answer(), _Answer()
+        await limits(_scope("POST", "/v1/motion/move"), receive, other.send)
+        await limits(_scope("POST", path), receive, stop.send)
+        held.set()
+        await stream
+        return other, stop, reached
+
+    other, stop, reached = asyncio.run(scenario())
+
+    assert other.status == 503
+    assert stop.status == 200 and path in reached
+
+
+def test_reading_stops_as_soon_as_the_body_is_over_the_limit():
+    """A body that does not say its length must not be taken in whole before it is refused."""
+    pieces_read = []
+
+    async def application(scope, receive, send):
+        raise AssertionError("the application must not see it")
+
+    async def receive():
+        pieces_read.append(1)
+        return {"type": "http.request", "body": b"x" * (64 * 1024), "more_body": True}  # without end
+
+    answer = _Answer()
+    asyncio.run(RequestLimits(application, ServiceConfig())(_scope(), receive, answer.send))
+
+    assert answer.status == 413
+    assert len(pieces_read) == 17  # 16 pieces are 1 MB; the 17th is over it
+
+
+def test_the_limits_come_before_the_token(service):
+    """They hold for every request, with or without a token."""
+    app = create_app(service, ServiceConfig(auth_enabled=True, auth_token="the-token"))
+    client = TestClient(app, base_url=LOCAL_URL)
+    json_body = {"Content-Type": "application/json"}
+
+    assert client.post("/v1/methods", content=_method_of(MEGABYTE + 1), headers=json_body).status_code == 413
+    assert client.post("/v1/methods", content=_method_of(1000), headers=json_body).status_code == 401
+    assert service.calls == []
 
 
 def test_an_open_stream_holds_its_place_until_it_ends():
@@ -272,22 +373,19 @@ def _free_port() -> int:
         return s.getsockname()[1]
 
 
-def test_the_server_bounds_the_connections_that_are_open_and_send_nothing(service):
-    """The limit above counts requests. A client can also open connections and send nothing on them: the server takes
-    twice the limit of connections and answers 503 on any more."""
+def test_connections_that_send_nothing_lock_nobody_out(service):
+    """The limit counts requests that are being answered. A connection that is open and sends nothing holds no
+    place: with a bound on open connections in the server, a handful of silent ones refused every request."""
     port = _free_port()
     server = CoreServiceServer(create_app(service, ServiceConfig(max_connections=2)), "127.0.0.1", port)
     server.start()
-    idle = []
+    silent = []
     try:
+        for _ in range(10):
+            silent.append(socket.create_connection(("127.0.0.1", port), timeout=5))
+
         assert httpx.get(f"http://127.0.0.1:{port}/v1/healthz", timeout=5).status_code == 200
-        for _ in range(4):
-            idle.append(socket.create_connection(("127.0.0.1", port), timeout=5))
-
-        one_too_many = httpx.get(f"http://127.0.0.1:{port}/v1/healthz", timeout=5)
-
-        assert one_too_many.status_code == 503
     finally:
-        for connection in idle:
+        for connection in silent:
             connection.close()
         server.stop()

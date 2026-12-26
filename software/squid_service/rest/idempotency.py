@@ -4,18 +4,21 @@ A client that lost an answer (a timeout, a dropped connection) cannot tell wheth
 request again under the key it used the first time; within KEPT_FOR_S of the first answer it gets that answer back
 and nothing runs again. The answers are kept in memory only: a restart forgets them.
 
-What is kept is an answer that says the request ran (2xx). A refusal changed nothing and a failure is retried on
-purpose, so their repeat runs: the stored "no" would only be repeated after its reason is gone.
+Kept is the answer of every request that ran, a failure too: a request that failed may have done part of its work,
+and the client that lost the answer does not know that it failed. Not kept is a refusal made before anything ran
+(a fault of the PROTOCOL category: busy, not reserved, a body the API cannot read): its repeat runs, because the
+stored "no" would only be repeated after its reason is gone.
 """
 
 import hashlib
+import json
 import threading
 import time
 from collections import OrderedDict
 from typing import Callable, List, NamedTuple, Optional, Tuple
 
 from squid_service import faults as F
-from squid_service.rest.asgi import fault_response, the_body_again, whole_body
+from squid_service.rest.asgi import fault_response, first_header, the_body_again, whole_body
 
 KEPT_FOR_S = 60.0
 MOST_ANSWERS_KEPT = 1000
@@ -106,20 +109,52 @@ def _key_problem(key: str) -> Optional[str]:
     return None
 
 
-class RepeatedRequests:
-    """ASGI middleware. It stands inside the token check: only a request that may be answered is looked up."""
+def _what_a_key_names(scope, body: bytes) -> str:
+    """One value for the whole request. Each part goes in with its length, so that the same bytes cut at other
+    places are another request."""
+    digest = hashlib.sha256()
+    for part in (scope["path"].encode(), scope.get("query_string", b""), body):
+        digest.update(b"%d:" % len(part))
+        digest.update(part)
+    return digest.hexdigest()
 
-    def __init__(self, app, answers: StoredAnswers):
+
+def _refused_before_anything_ran(answer: "_AnswerOnItsWay") -> bool:
+    """A fault of the PROTOCOL category: the request was turned away as it came in."""
+    if 200 <= answer.status < 300:
+        return False
+    try:
+        return json.loads(b"".join(answer.body))["error"]["category"] == F.FaultCategory.PROTOCOL.value
+    except (ValueError, KeyError, TypeError):
+        return False
+
+
+def _internal_error() -> Answer:
+    """What a repeat gets for a request that broke: the server's answer to it was made outside this middleware."""
+    response = fault_response(
+        F.make_fault(F.FaultCategory.HARDWARE_FAULT, F.HARDWARE_FAULT_INTERNAL, "Internal server error")
+    )
+    return Answer(response.status_code, list(response.raw_headers), response.body)
+
+
+class RepeatedRequests:
+    """ASGI middleware. It stands inside the token check: only a request that may be answered is looked up.
+
+    owned_by_token: answers are kept for the token they were given under (authentication is on). Without it the
+    Authorization header means nothing to the server, and must not make two requests of one.
+    """
+
+    def __init__(self, app, answers: StoredAnswers, owned_by_token: bool = False):
         self.app = app
         self.answers = answers
+        self.owned_by_token = owned_by_token
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http" or scope["method"] != "POST":
             return await self.app(scope, receive, send)
-        headers = {name: value for name, value in scope["headers"]}
-        if KEY_HEADER.lower().encode() not in headers:
+        key = first_header(scope, KEY_HEADER)
+        if key is None:
             return await self.app(scope, receive, send)
-        key = headers[KEY_HEADER.lower().encode()].decode("latin-1")
         problem = _key_problem(key)
         if problem is not None:
             fault = F.make_fault(F.FaultCategory.PROTOCOL, F.PROTOCOL_SCHEMA_VIOLATION, problem)
@@ -128,9 +163,8 @@ class RepeatedRequests:
         body = await whole_body(receive)
         if body is None:
             return  # the client went away in the middle of its request: nothing to run, nobody to answer
-        owner = headers.get(b"authorization", b"").decode("latin-1")
-        request = hashlib.sha256(b"\n".join([scope["path"].encode(), scope.get("query_string", b""), body])).hexdigest()
-        found = self.answers.claim(owner, key, request)
+        owner = (first_header(scope, "Authorization") or "") if self.owned_by_token else ""
+        found = self.answers.claim(owner, key, _what_a_key_names(scope, body))
         if found is StoredAnswers.ANOTHER_REQUEST:
             fault = F.make_fault(
                 F.FaultCategory.PROTOCOL,
@@ -161,12 +195,17 @@ class RepeatedRequests:
         answer = _AnswerOnItsWay(send)
         try:
             await self.app(scope, the_body_again(body, receive), answer.send)
-        finally:
-            # Also when the first client is gone: its repeat is the one that needs the answer.
-            if answer.complete and 200 <= answer.status < 300:
-                self.answers.keep(owner, key, Answer(answer.status, answer.headers, b"".join(answer.body)))
-            else:
-                self.answers.drop(owner, key)
+        except Exception:
+            # It ran until it broke. The answer the client gets is made further out (the server's "internal error").
+            self.answers.keep(owner, key, answer.kept() if answer.complete else _internal_error())
+            raise
+        except BaseException:  # cancelled: the server stops
+            self.answers.drop(owner, key)
+            raise
+        if answer.complete and not _refused_before_anything_ran(answer):
+            self.answers.keep(owner, key, answer.kept())
+        else:
+            self.answers.drop(owner, key)
 
 
 class _AnswerOnItsWay:
@@ -174,10 +213,14 @@ class _AnswerOnItsWay:
 
     def __init__(self, send):
         self._send = send
+        self._client_is_gone = False
         self.status = 0
         self.headers: List[Tuple[bytes, bytes]] = []
         self.body: List[bytes] = []
         self.complete = False
+
+    def kept(self) -> Answer:
+        return Answer(self.status, self.headers, b"".join(self.body))
 
     async def send(self, message):
         if message["type"] == "http.response.start":
@@ -187,4 +230,11 @@ class _AnswerOnItsWay:
             self.body.append(message.get("body", b""))
             if not message.get("more_body", False):
                 self.complete = True
-        await self._send(message)
+        if self._client_is_gone:
+            return
+        try:
+            await self._send(message)
+        except Exception:
+            # Nobody is there to take the answer. The application goes on to its end all the same: the copy is
+            # what the client's repeat gets.
+            self._client_is_gone = True

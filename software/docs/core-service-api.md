@@ -396,8 +396,12 @@ curl -s -X POST http://127.0.0.1:8060/v1/acquisitions \
 - After 60 s the key is forgotten, and a request under it is a new request. The answers are kept in memory: a
   restart of Squid forgets them. Over a longer gap or a restart, read `GET /v1/jobs/last` and `GET /v1/jobs/{id}`
   and decide then.
-- Only an answer that says the request ran (2xx) is kept. A request that was refused changed nothing, and one that
-  failed is sent again on purpose: its repeat runs.
+- The answer of every request that ran is kept, a failure too. A request that failed may have done part of its
+  work (a move in X and Y whose Y failed), and the client that lost the answer does not know that it failed: its
+  repeat gets the same failure back and nothing runs again. To try on purpose, send a new key.
+- A refusal made before anything ran is not kept: a fault of the `PROTOCOL` category, such as "not reserved", a
+  state that takes no commands, or a body the API cannot read. Its repeat runs, so a client can wait and send the
+  same request under the same key until it is taken.
 - A repeat that arrives while the first request is still being answered runs nothing: `409` with a
   `PROTOCOL_REQUEST_IN_PROGRESS` (1008) fault, `scheduler_action` `RETRY`, and `Retry-After: 1`.
 - A key names one request. The same key with another path or another body is refused, and nothing runs: `422`
@@ -406,6 +410,8 @@ curl -s -X POST http://127.0.0.1:8060/v1/acquisitions \
 - A key has 1 to 255 printable characters without spaces. A request without the header runs every time, as
   before. `GET`, `PUT` and `DELETE` take no notice of the header.
 - With authentication on, an answer is kept for the token it was given under.
+- At most 1000 answers are kept. A client that sends more than 1000 keyed requests in 60 s loses the oldest
+  early.
 
 ## Limits
 
@@ -415,17 +421,20 @@ They hold for every request, with or without a token.
 |-------|-------|---------|
 | Size of a request's body | 1 MB | `413`, fault `PROTOCOL_BODY_TOO_LARGE` (1009). Nothing runs. |
 | Requests answered at one time, open event streams among them | 32 | `503`, fault `PROTOCOL_TOO_MANY_CONNECTIONS` (1010), `scheduler_action` `RETRY`, `Retry-After: 1` |
-| Time for a request to arrive whole | 30 s | `408`, fault `PROTOCOL_REQUEST_TIMEOUT` (1011). Nothing runs. |
+| Time for a request's body to arrive, once its headers are in | 30 s | `408`, fault `PROTOCOL_REQUEST_TIMEOUT` (1011), and the connection is closed. Nothing runs. |
 
 - An event stream holds its place for as long as it is open. A client that opens a new stream on every reconnect
   must close the old one.
-- The server takes at most 64 open connections (twice the limit above), so that a client cannot hold it with
-  connections that send nothing. On any more it answers a bare `503` without a fault body.
+- A place is taken when a request has arrived whole, and given back with its answer. A connection that is open
+  and sends nothing holds none.
+- A command that stops something needs no place and is never refused for want of one: `POST
+  /v1/jobs/{job_id}/abort`, `POST /v1/jobs/{job_id}/emergency_stop`, `POST /v1/imaging/illumination/off` and
+  `POST /v1/imaging/live/stop`.
 - There is no limit on how long an answer may take. A request that moves hardware (`home`, `initialize` with
   homing, a move that is waited for, `abort` with its own `timeout_s`) is answered when the hardware is done. Set
   the client's own timeout for those accordingly, and send an `Idempotency-Key` so that the request can be sent
   again after a client-side timeout.
-- There is no limit on how often a client may ask (no `429`).
+- There is no limit on how often a client may ask (no `429`), and none on the number of open connections.
 
 ## Server-Sent Events
 

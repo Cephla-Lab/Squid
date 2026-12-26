@@ -12,6 +12,15 @@ class BodyTooLarge(Exception):
     pass
 
 
+def first_header(scope, name: str) -> Optional[str]:
+    """The first value of a request header, as Starlette's request.headers.get() reads it, or None."""
+    wanted = name.lower().encode()
+    for header, value in scope["headers"]:
+        if header == wanted:
+            return value.decode("latin-1")
+    return None
+
+
 async def whole_body(receive, most: Optional[int] = None) -> Optional[bytes]:
     """The request's body, or None when the client went away before it was whole. With `most`, reading stops with
     BodyTooLarge as soon as the body is longer than that many bytes."""

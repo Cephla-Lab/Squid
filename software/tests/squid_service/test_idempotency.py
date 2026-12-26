@@ -22,6 +22,7 @@ class _Service:
         self.calls = []
         self.refusals_left = 0
         self.failures_left = 0
+        self.breaks_left = 0
         self.entered = threading.Event()
         self.go_on = None  # set to an Event to keep reserve() from answering
 
@@ -37,6 +38,9 @@ class _Service:
         if self.refusals_left:
             self.refusals_left -= 1
             raise F.FaultError(F.make_fault(F.FaultCategory.PROTOCOL, F.PROTOCOL_WRONG_STATE, "Refused: busy"))
+        if self.breaks_left:
+            self.breaks_left -= 1
+            raise RuntimeError("something nobody foresaw")
         if self.failures_left:
             self.failures_left -= 1
             raise F.FaultError(
@@ -165,18 +169,65 @@ def test_a_key_that_comes_with_another_request_is_refused_and_nothing_runs(clien
     assert client.post("/v1/motion/move", json={"x": 20.0}, headers=KEY).json() == {"x": 20.0, "call": 1}
 
 
-@pytest.mark.parametrize("how", ["refusals_left", "failures_left"])
-def test_a_request_that_was_refused_or_failed_is_not_stored_its_repeat_runs(client, service, how):
-    """A refusal changed nothing and a failure is retried on purpose: the stored answer would only repeat the "no"
-    after its reason is gone."""
-    setattr(service, how, 1)
+def test_a_request_that_was_refused_before_anything_ran_is_not_stored_its_repeat_runs(client, service):
+    """A refusal such as "busy" or "not reserved" changed nothing. Its stored "no" would only be repeated after its
+    reason is gone."""
+    service.refusals_left = 1
 
     first = client.post("/v1/system/reserve", headers=KEY)
     again = client.post("/v1/system/reserve", headers=KEY)
 
-    assert first.status_code in (409, 503)
+    assert first.status_code == 409 and first.json()["error"]["category"] == "PROTOCOL"
     assert again.status_code == 200 and again.json()["call"] == 2
+    assert "idempotent-replayed" not in again.headers
     assert service.calls == ["reserve", "reserve"]
+
+
+def test_a_request_that_is_not_one_the_api_can_read_is_not_stored(client, service):
+    first = client.post("/v1/motion/move", json={"x": "far"}, headers=KEY)
+    again = client.post("/v1/motion/move", json={"x": "far"}, headers=KEY)
+
+    assert first.status_code == again.status_code == 422
+    assert "idempotent-replayed" not in again.headers
+    assert service.calls == []
+
+
+def test_a_request_that_failed_is_not_run_again_its_repeat_gets_the_same_failure(client, service):
+    """A request that failed may have done part of its work (a move in X and Y whose Y failed). The client that lost
+    the answer does not know that it failed: its repeat must not do that part again."""
+    service.failures_left = 1
+
+    first = client.post("/v1/system/reserve", headers=KEY)
+    again = client.post("/v1/system/reserve", headers=KEY)
+
+    assert first.status_code == again.status_code == 503
+    assert first.json()["error"]["category"] == "HARDWARE_TRANSIENT"
+    assert again.content == first.content
+    assert again.headers["idempotent-replayed"] == "true"
+    assert service.calls == ["reserve"]
+
+
+def test_a_request_that_broke_is_not_run_again(service):
+    """An error nobody foresaw: the answer is the server's "internal error", made outside this middleware. What ran
+    until then is not run again."""
+    client = TestClient(create_app(service, ServiceConfig()), base_url=LOCAL_URL, raise_server_exceptions=False)
+    service.breaks_left = 1
+
+    first = client.post("/v1/system/reserve", headers=KEY)
+    again = client.post("/v1/system/reserve", headers=KEY)
+
+    assert first.status_code == again.status_code == 500
+    assert again.json()["error"]["code"] == F.HARDWARE_FAULT_INTERNAL
+    assert again.headers["idempotent-replayed"] == "true"
+    assert service.calls == ["reserve"]
+
+
+def test_with_authentication_off_a_token_sent_along_changes_nothing(client, service):
+    first = client.post("/v1/system/reserve", headers=KEY)
+    again = client.post("/v1/system/reserve", headers={**KEY, "Authorization": "Bearer whatever"})
+
+    assert again.content == first.content
+    assert service.calls == ["reserve"]
 
 
 def test_a_repeat_that_arrives_while_the_first_is_still_being_answered_runs_nothing(client, service):
@@ -315,3 +366,95 @@ def test_a_request_whose_body_never_arrived_whole_is_not_run():
     assert ran == []
     # and the key is free for the request when it does arrive
     assert answers.claim("", "key-1", "any request") is StoredAnswers.RUN_IT
+
+
+def test_a_request_that_takes_longer_than_60_seconds_is_still_one_request():
+    """The 60 seconds count from the answer. Homing can take longer than that: a repeat that arrives after 61 s of
+    it must not home again."""
+    clock = _Clock()
+    answers = StoredAnswers(clock=clock)
+    assert answers.claim("", "key", "request") is StoredAnswers.RUN_IT
+
+    clock.now += 61.0
+    assert answers.claim("", "key", "request") is StoredAnswers.IN_PROGRESS
+
+    answers.keep("", "key", "the answer")
+    clock.now += 59.0
+    assert answers.claim("", "key", "request") == "the answer"
+
+
+def _post(path="/v1/motion/move", query=b"", body=b"{}", key=b"key-1"):
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "path": path,
+        "query_string": query,
+        "headers": [(b"idempotency-key", key)],
+    }
+    messages = [{"type": "http.request", "body": body, "more_body": False}]
+
+    async def receive():
+        return messages.pop(0)
+
+    return scope, receive
+
+
+def _run(middleware, scope, receive, send=None):
+    import asyncio
+
+    sent = []
+
+    async def collect(message):
+        sent.append(message)
+
+    asyncio.run(middleware(scope, receive, send or collect))
+    return sent
+
+
+def _application(ran):
+    async def application(scope, receive, send):
+        ran.append(scope["path"])
+        await send({"type": "http.response.start", "status": 200, "headers": [(b"content-type", b"application/json")]})
+        await send({"type": "http.response.body", "body": b'{"ran": %d}' % len(ran)})
+
+    return application
+
+
+def test_an_answer_is_kept_when_the_first_client_is_gone():
+    """The case the key is for: the request ran, its answer could not be delivered, the client sends it again."""
+    from squid_service.rest.idempotency import RepeatedRequests
+
+    ran = []
+    middleware = RepeatedRequests(_application(ran), StoredAnswers())
+
+    async def nobody_there(message):
+        raise OSError("the connection is closed")
+
+    _run(middleware, *_post(), send=nobody_there)
+    again = _run(middleware, *_post())
+
+    assert ran == ["/v1/motion/move"]
+    assert again[0]["status"] == 200 and (b"idempotent-replayed", b"true") in again[0]["headers"]
+    assert again[1]["body"] == b'{"ran": 1}'
+
+
+@pytest.mark.parametrize(
+    "first, second",
+    [
+        (dict(query=b"dry_run=1"), dict(query=b"dry_run=0")),
+        # the same bytes in a row, cut at other places: another request all the same
+        (dict(path="/x\nq", query=b"", body=b"B"), dict(path="/x", query=b"q", body=b"\nB")),
+    ],
+    ids=["another query", "the same bytes cut elsewhere"],
+)
+def test_what_a_key_names_is_the_whole_request(first, second):
+    from squid_service.rest.idempotency import RepeatedRequests
+
+    ran = []
+    middleware = RepeatedRequests(_application(ran), StoredAnswers())
+
+    _run(middleware, *_post(**first))
+    refused = _run(middleware, *_post(**second))
+
+    assert len(ran) == 1
+    assert refused[0]["status"] == 422

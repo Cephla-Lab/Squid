@@ -22,7 +22,7 @@ class ServiceConfig(BaseModel):
     methods_dir: str = "machine_configs/acquisition_methods"
     # Per-request limits (spec §2.2)
     max_body_bytes: int = 1024 * 1024
-    request_timeout_s: float = 30.0  # for a request to arrive whole
+    request_timeout_s: float = 30.0  # for a request's body to arrive, once its headers are in
     max_connections: int = 32  # requests answered at one time, open event streams among them
 
     @model_validator(mode="after")
