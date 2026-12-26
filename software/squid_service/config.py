@@ -2,7 +2,7 @@
 
 import ipaddress
 
-from pydantic import BaseModel, model_validator
+from pydantic import BaseModel, ConfigDict, model_validator
 
 
 def is_loopback(host: str) -> bool:
@@ -15,6 +15,9 @@ def is_loopback(host: str) -> bool:
 
 
 class ServiceConfig(BaseModel):
+    # A refusal's text goes to the log: without this it quotes the end of what was given, the token's end with it.
+    model_config = ConfigDict(hide_input_in_errors=True)
+
     host: str = "127.0.0.1"
     port: int = 8060
     auth_enabled: bool = False
@@ -36,7 +39,7 @@ class ServiceConfig(BaseModel):
                 )
         if self.auth_enabled and not self.auth_token:
             raise ValueError("auth_enabled requires a non-empty auth_token")
-        if not self.auth_token.isascii():
+        if self.auth_enabled and not self.auth_token.isascii():
             # Programs do not agree on the bytes they send for another character (curl sends UTF-8, Python's
             # http.client latin-1, httpx refuses the header): such a token lets one program in and not another.
             raise ValueError("auth_token must be made of ASCII characters only")
