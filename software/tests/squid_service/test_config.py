@@ -43,6 +43,25 @@ def test_a_settings_error_does_not_show_the_token():
     assert "Z9" not in str(refused.value)
 
 
+def test_a_token_with_a_percent_sign_is_read_as_it_is_written():
+    """The settings file's reader takes % for the start of a reference. A token with one stopped the service, and
+    the reader's error, which goes to the log, quoted the token from the % on."""
+    from configparser import ConfigParser
+
+    import control._def
+
+    config = ConfigParser()
+    config.read_string("[CORE_SERVICE]\nauth_enabled = true\nauth_token = abc%def\n")
+
+    assert control._def.read_core_service_settings(config)["CORE_SERVICE_AUTH_TOKEN"] == "abc%def"
+
+
+def test_a_host_that_needs_a_token_is_named_in_the_refusal():
+    """The refusal no longer quotes the settings it was given: a mistyped host must still be seen."""
+    with pytest.raises(ValidationError, match="127.0.0.l"):
+        ServiceConfig(host="127.0.0.l")
+
+
 def test_from_def_reads_globals(monkeypatch):
     import control._def
 

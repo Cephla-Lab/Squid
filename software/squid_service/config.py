@@ -35,7 +35,8 @@ class ServiceConfig(BaseModel):
         if not is_loopback(self.host):
             if not self.auth_enabled or not self.auth_token:
                 raise ValueError(
-                    "CORE_SERVICE bound to a non-loopback host requires auth_enabled=true " "and a non-empty auth_token"
+                    f"CORE_SERVICE bound to a non-loopback host ({self.host!r}) requires auth_enabled=true "
+                    "and a non-empty auth_token"
                 )
         if self.auth_enabled and not self.auth_token:
             raise ValueError("auth_enabled requires a non-empty auth_token")

@@ -2010,7 +2010,9 @@ def read_core_service_settings(config: ConfigParser) -> dict:
         "host": ("CORE_SERVICE_HOST", lambda option: config.get("CORE_SERVICE", option)),
         "port": ("CORE_SERVICE_PORT", whole_number),
         "auth_enabled": ("CORE_SERVICE_AUTH_ENABLED", flag),
-        "auth_token": ("CORE_SERVICE_AUTH_TOKEN", lambda option: config.get("CORE_SERVICE", option)),
+        # Read as it is written: the reader takes a % for the start of a reference, refused a token with one, and
+        # quoted the token from the % on in its error, which goes to the log.
+        "auth_token": ("CORE_SERVICE_AUTH_TOKEN", lambda option: config.get("CORE_SERVICE", option, raw=True)),
         "methods_dir": ("CORE_SERVICE_METHODS_DIR", lambda option: config.get("CORE_SERVICE", option)),
     }
     return {
