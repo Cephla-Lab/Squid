@@ -90,12 +90,12 @@ def build_routers():
         return _svc(request).faults_since(since, limit)
 
     @system.post("/reserve")
-    def reserve():
-        _not_implemented("reserve")
+    def reserve(request: Request):
+        return _svc(request).reserve()
 
     @system.post("/release")
-    def release():
-        _not_implemented("release")
+    def release(request: Request):
+        return _svc(request).release()
 
     @system.post("/shutdown")
     def shutdown():

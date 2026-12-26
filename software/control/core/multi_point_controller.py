@@ -4,8 +4,10 @@ import math
 import os
 import pathlib
 import tempfile
+import threading
 import time
 import yaml
+from contextlib import contextmanager
 from datetime import datetime
 from enum import Enum
 from threading import Thread
@@ -41,6 +43,21 @@ from control.acquisition_history_recorder import NullAcquisitionHistoryRecorder
 
 # What a running acquisition holds the stage-motion reservation as (Microscope.stage_motion)
 ACQUISITION_RUNNING = "an acquisition is running"
+# Why starts cannot be reserved while a starter is between its first change for a run and its
+# run_acquisition() (MultiPointController.preparing_a_start)
+START_IN_PREPARATION = "a run is being started"
+
+
+@dataclasses.dataclass(frozen=True)
+class StartClaim:
+    """What a starter is told when it begins to prepare a run (MultiPointController.preparing_a_start)."""
+
+    refusal: Optional[str]  # why it must not go on (starts are reserved for another starter); None: it may
+
+    @property
+    def allowed(self) -> bool:
+        return self.refusal is None
+
 
 NoOpCallbacks = MultiPointControllerFunctions(
     signal_acquisition_start=lambda *a, **kw: None,
@@ -275,6 +292,14 @@ class MultiPointController:
         # stage: returns why the acquisition must not start now, or None. A Z lift system uses it to refuse a start
         # while the lift is moving.
         self.start_blocker: Optional[Callable[[], Optional[str]]] = None
+        # (starter, reason) while starts are reserved for one starter (reserve_starts), else None. One assignment sets
+        # both, so that a reader on another thread never sees one without the other.
+        self._starts_reserved: Optional[Tuple[str, str]] = None
+        # Asked by reserve_starts(): why starts cannot be reserved now for a reason only the window knows (it is
+        # in a workflow or a fluidics protocol, whose next run would be taken from it). On the reserver's thread.
+        self.reservation_blocker: Optional[Callable[[], Optional[str]]] = None
+        self._starts_in_preparation = 0  # see preparing_a_start
+        self._preparation_lock = threading.Lock()
         self.focus_map_storage = []
         self.already_using_fmap = False
         self.selected_configurations = []
@@ -809,8 +834,11 @@ class MultiPointController:
 
     _MCU_IDLE_WAIT_S = 15  # a wedged MCU clears a few seconds after live triggers stop
 
-    def run_acquisition(self, acquire_current_fov=False) -> bool:
-        """Start the acquisition worker; returns True once it is running, False if the start was aborted."""
+    def run_acquisition(self, acquire_current_fov=False, starter: Optional[str] = None) -> bool:
+        """Start the acquisition worker; returns True once it is running, False if the start was aborted.
+
+        starter: who starts. It matters only while starts are reserved (reserve_starts): then every start but the
+        reserver's is refused."""
         # Consume the per-region laser-AF offsets for THIS run and clear the sticky controller
         # copy up-front. Any early return below — or a prior GUI abort that pushed offsets but
         # never reached run_acquisition (e.g. aborted on the disk/RAM dialog) — then cannot leak
@@ -827,7 +855,7 @@ class MultiPointController:
         if not self.validate_acquisition_settings():
             self._end_refused_start(acquire_current_fov, run_protocol_info)  # tells the callers, to re-enable the UI
             return False
-        refusal = self._hold_stage_for_run()
+        refusal = self._hold_stage_for_run(starter)
         if refusal:
             self._log.error(f"Acquisition not started: {refusal}")
             self.last_start_refusal = refusal
@@ -1287,15 +1315,81 @@ class MultiPointController:
                 self._log.error("The acquisition ended without reporting its end")
                 self._release_stage_after_run(after_failed_move=True)
 
-    def _hold_stage_for_run(self) -> Optional[str]:
-        """Take the stage-motion reservation for this run, then ask the start blocker. Returns why the run must not
-        start (nothing held then), or None with the reservation held until _release_stage_after_run."""
+    @property
+    def starts_reserved_for(self) -> Optional[str]:
+        """The one starter that may start a run now, None while anyone may (nothing is reserved)."""
+        reserved = self._starts_reserved
+        return reserved[0] if reserved else None
+
+    def start_reservation_refusal(self, starter: Optional[str]) -> Optional[str]:
+        """Why `starter` may not start a run now: starts are reserved for another starter. None when it may.
+
+        run_acquisition() asks this itself once it holds the stage. A caller that prepares a run on the shared
+        controller (channels, regions, an experiment folder) holds preparing_a_start(), which asks this for it."""
+        reserved = self._starts_reserved
+        if reserved is None or reserved[0] == starter:
+            return None
+        return reserved[1]
+
+    def reserve_starts(self, starter: str, reason: str) -> Optional[str]:
+        """From now on only `starter` starts a run (run_acquisition(starter=...)); a start from anyone else is
+        refused with `reason`. Returns why the reservation was not made (a run is starting or in progress: it is its
+        starter's), or None when it was.
+
+        The order makes this safe against a start on another thread without a lock of its own: the reservation is
+        written first and the run is looked for second, and a start takes the stage first and reads the reservation
+        second. Whichever of the two is later sees the other. The same holds for a start that is still being
+        prepared (preparing_a_start): its claim is counted first and the reservation is read second."""
+        self._starts_reserved = (starter, reason)
+        refusal = self._why_starts_cannot_be_reserved()
+        if refusal:
+            self._starts_reserved = None
+        return refusal
+
+    def _why_starts_cannot_be_reserved(self) -> Optional[str]:
+        if self._another_acquisition_in_progress():
+            return ACQUISITION_RUNNING
+        if self._starts_in_preparation:
+            return START_IN_PREPARATION
+        if self.reservation_blocker is not None:
+            return self.reservation_blocker()
+        return None
+
+    @contextmanager
+    def preparing_a_start(self, starter: Optional[str] = None):
+        """Held by a starter from before it changes anything on this controller for its run (the channels, the
+        regions, the experiment and its folder) until its run_acquisition() has returned. Yields a StartClaim: the
+        starter goes on only when it is `allowed`, and otherwise has changed nothing.
+
+        For this span reserve_starts() is refused. Without it a reservation could land between a starter's question
+        and its start: the reserver's own run would then be prepared at the same time on the same controller, and
+        imaged with the other one's regions. Claims nest (a workflow's step, then the tab's Start that it presses).
+        Every new place that starts a run on behalf of the window's side holds one."""
+        with self._preparation_lock:
+            self._starts_in_preparation += 1
+        try:
+            yield StartClaim(self.start_reservation_refusal(starter))
+        finally:
+            with self._preparation_lock:
+                self._starts_in_preparation -= 1
+
+    def release_starts(self) -> None:
+        """Anyone may start a run again."""
+        self._starts_reserved = None
+
+    def _hold_stage_for_run(self, starter: Optional[str] = None) -> Optional[str]:
+        """Take the stage-motion reservation for this run, then ask whether starts are reserved for another starter,
+        then the start blocker. Returns why the run must not start (nothing held then), or None with the reservation
+        held until _release_stage_after_run."""
         try:
             hold = self.microscope.stage_motion.take(ACQUISITION_RUNNING)
         except StageMotionRefused as e:
             return e.reason
         try:
-            refusal = self.start_blocker() if self.start_blocker is not None else None
+            # After the stage is taken: see reserve_starts for the order
+            refusal = self.start_reservation_refusal(starter)
+            if refusal is None and self.start_blocker is not None:
+                refusal = self.start_blocker()
         except BaseException:
             hold.release()
             raise

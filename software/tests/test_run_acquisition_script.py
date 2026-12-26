@@ -34,9 +34,97 @@ def _response(status_code: int, payload: dict) -> httpx.Response:
     return httpx.Response(status_code, json=payload, request=httpx.Request("GET", "http://127.0.0.1:8060"))
 
 
+_ACCEPTED = {"job_id": "abc", "experiment_id": "e", "expected_image_count": 1, "output_dir": "/out"}
+_REFUSED = {"error": {"category": "PROTOCOL", "code": 1002, "message": "Refused: an acquisition is running"}}
+
+
+def _service_posts(posts, start=_ACCEPTED, start_status=202, reserve=None, reserve_status=200, release_status=200):
+    """A stand-in for httpx.post that answers as the service does, and lists the paths posted to in `posts`."""
+    reserve = {"state": "RESERVED", "no_op": False} if reserve is None else reserve
+
+    def post(url, **kwargs):
+        path = url.split("8060", 1)[1]
+        posts.append(path)
+        if path == "/v1/system/reserve":
+            return _response(reserve_status, reserve)
+        if path == "/v1/system/release":
+            return _response(
+                release_status, {"state": "INITIALIZED", "no_op": False} if release_status == 200 else _REFUSED
+            )
+        return _response(start_status, start)
+
+    return post
+
+
+def _job_ends(outcome="SUCCESS"):
+    job = {"state": "COMPLETED", "outcome": outcome, "result": {"end_reason": "completed"}, "progress": {}}
+    return lambda url, **kwargs: _response(200, job)
+
+
+def test_the_microscope_is_reserved_for_the_run_and_given_back_after_it(script, monkeypatch):
+    """With Squid's window, a start over the API is refused until the microscope is reserved there."""
+    posts = []
+    monkeypatch.setattr(script.httpx, "post", _service_posts(posts))
+    monkeypatch.setattr(script.httpx, "get", _job_ends())
+
+    assert script.start_and_wait(_args()) == 0
+
+    assert posts == ["/v1/system/reserve", "/v1/acquisitions", "/v1/system/release"]
+
+
+def test_a_reservation_that_someone_else_made_is_left_to_them(script, monkeypatch):
+    posts = []
+    monkeypatch.setattr(script.httpx, "post", _service_posts(posts, reserve={"state": "RESERVED", "no_op": True}))
+    monkeypatch.setattr(script.httpx, "get", _job_ends())
+
+    assert script.start_and_wait(_args()) == 0
+
+    assert posts == ["/v1/system/reserve", "/v1/acquisitions"]
+
+
+def test_without_the_reservation_nothing_is_started(script, monkeypatch, capsys):
+    posts = []
+    monkeypatch.setattr(script.httpx, "post", _service_posts(posts, reserve=_REFUSED, reserve_status=409))
+
+    assert script.start_and_wait(_args()) == 1
+
+    assert posts == ["/v1/system/reserve"]
+    assert "an acquisition is running" in capsys.readouterr().out
+
+
+def test_a_refused_start_gives_the_microscope_back(script, monkeypatch):
+    posts = []
+    monkeypatch.setattr(script.httpx, "post", _service_posts(posts, start=_REFUSED, start_status=409))
+
+    assert script.start_and_wait(_args()) == 1
+
+    assert posts == ["/v1/system/reserve", "/v1/acquisitions", "/v1/system/release"]
+
+
+def test_a_run_that_is_not_waited_for_keeps_the_microscope_and_the_script_says_so(script, monkeypatch, capsys):
+    """The script ends while the run goes on: the reservation cannot end before the run does."""
+    posts = []
+    monkeypatch.setattr(script.httpx, "post", _service_posts(posts))
+
+    assert script.start_and_wait(_args(wait=False)) == 0
+
+    assert posts == ["/v1/system/reserve", "/v1/acquisitions"]
+    assert "/v1/system/release" in capsys.readouterr().out  # how to give it back
+
+
+def test_a_release_that_is_refused_is_said_and_does_not_change_the_result(script, monkeypatch, capsys):
+    posts = []
+    monkeypatch.setattr(script.httpx, "post", _service_posts(posts, release_status=409))
+    monkeypatch.setattr(script.httpx, "get", _job_ends())
+
+    assert script.start_and_wait(_args()) == 0
+
+    assert "still reserved" in capsys.readouterr().out
+
+
 def test_waiting_ends_when_the_service_no_longer_knows_the_job(script, monkeypatch, capsys):
     # Squid was restarted during the run: the new process answers 404 for the old job, every time
-    accepted = {"job_id": "abc", "experiment_id": "e", "expected_image_count": 1, "output_dir": "/out"}
+    accepted = _ACCEPTED
     unknown = {"error": {"category": "PROTOCOL", "code": 1001, "message": "Unknown job: abc"}}
     polls = []
 
@@ -46,7 +134,7 @@ def test_waiting_ends_when_the_service_no_longer_knows_the_job(script, monkeypat
             raise AssertionError("still asking for a job the service does not know")
         return _response(404, unknown)
 
-    monkeypatch.setattr(script.httpx, "post", lambda url, **kwargs: _response(202, accepted))
+    monkeypatch.setattr(script.httpx, "post", _service_posts([], accepted))
     monkeypatch.setattr(script.httpx, "get", get)
 
     assert script.start_and_wait(_args()) == 1

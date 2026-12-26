@@ -155,11 +155,10 @@ def test_fault_envelope_goldens(client):
     assert uc.json()["error"]["category"] == "CONFIG"
     assert uc.json()["error"]["code"] == 3001
 
-    # (g) reserved / not-implemented endpoints -> 501 / 1006.
-    for path in ("/v1/system/reserve", "/v1/system/release", "/v1/system/shutdown"):
-        r = client.post(path)
-        assert r.status_code == 501
-        assert r.json()["error"]["code"] == 1006
+    # (g) not-implemented endpoints -> 501 / 1006.
+    sd = client.post("/v1/system/shutdown")
+    assert sd.status_code == 501
+    assert sd.json()["error"]["code"] == 1006
     es = client.post("/v1/jobs/x/emergency_stop")
     assert es.status_code == 501
     assert es.json()["error"]["code"] == 1006
@@ -168,6 +167,33 @@ def test_fault_envelope_goldens(client):
     pe = client.post("/v1/debug/python_exec", json={"code": "result=1"})
     assert pe.status_code == 403
     assert pe.json()["error"]["code"] == 1005
+
+
+# ---- 2b. Reserve and release -----------------------------------------------
+
+
+def test_reserve_and_release_contract(client):
+    # Pins reserve / release: 200 with the state and no_op, the state between them, and a repeat as a no-op.
+    assert client.get("/v1/system/status").json()["state"] == "INITIALIZED"
+
+    reserve = client.post("/v1/system/reserve")
+    assert reserve.status_code == 200
+    assert reserve.json() == {"state": "RESERVED", "no_op": False}
+    assert client.get("/v1/system/status").json()["state"] == "RESERVED"
+    assert client.get("/v1/system/heartbeat").json()["state"] == "RESERVED"
+
+    again = client.post("/v1/system/reserve")
+    assert again.status_code == 200
+    assert again.json() == {"state": "RESERVED", "no_op": True}
+
+    release = client.post("/v1/system/release")
+    assert release.status_code == 200
+    assert release.json() == {"state": "INITIALIZED", "no_op": False}
+    assert client.get("/v1/system/status").json()["state"] == "INITIALIZED"
+
+    again = client.post("/v1/system/release")
+    assert again.status_code == 200
+    assert again.json() == {"state": "INITIALIZED", "no_op": True}
 
 
 # ---- 3. System shapes ------------------------------------------------------

@@ -303,6 +303,14 @@ async def _run_method(c, a):
     return await _call(c, "POST", "/v1/acquisitions", body)
 
 
+async def _reserve(c, a):
+    return await _call(c, "POST", "/v1/system/reserve")
+
+
+async def _release(c, a):
+    return await _call(c, "POST", "/v1/system/release")
+
+
 async def _autofocus_status(c, a):
     return await _call(c, "GET", "/v1/autofocus/status")
 
@@ -312,6 +320,13 @@ async def _store_af_reference(c, a):
 
 
 # ---- tool registry -----------------------------------------------------------
+
+
+# Said by every tool that starts a run
+_RESERVE_FIRST = (
+    " With Squid's window open, call microscope_reserve first: until then the window has the microscope and the "
+    "start is refused."
+)
 
 
 def _tool(name: str, description: str, properties: Optional[dict] = None, required: Optional[list] = None) -> Tool:
@@ -411,7 +426,7 @@ _TOOLS: Dict[str, tuple] = {
     "microscope_run_acquisition_from_yaml": (
         _tool(
             "run_acquisition_from_yaml",
-            "Start a wellplate acquisition from a saved acquisition.yaml; returns a job handle",
+            "Start a wellplate acquisition from a saved acquisition.yaml; returns a job handle." + _RESERVE_FIRST,
             {
                 "yaml_path": _STR,
                 "wells": {"type": "string", "description": "Override wells, e.g. 'A1:B3' or 'A1,B2'"},
@@ -452,7 +467,7 @@ _TOOLS: Dict[str, tuple] = {
     "microscope_run_acquisition": (
         _tool(
             "run_acquisition",
-            "Run a grid-mode multi-well acquisition (legacy grid API); returns a job handle",
+            "Run a grid-mode multi-well acquisition (legacy grid API); returns a job handle." + _RESERVE_FIRST,
             {
                 "wells": _STR,
                 "channels": _ARR_STR,
@@ -529,11 +544,26 @@ _TOOLS: Dict[str, tuple] = {
     "microscope_run_method": (
         _tool(
             "run_method",
-            "Start an acquisition from a named server-side method; returns a job handle",
+            "Start an acquisition from a named server-side method; returns a job handle." + _RESERVE_FIRST,
             {"method": _STR, "experiment_id": _STR, "wells": _STR, "base_path": _STR, "operator": _STR},
             ["method"],
         ),
         _run_method,
+    ),
+    "microscope_reserve": (
+        _tool(
+            "reserve",
+            "Reserve the microscope for runs started with these tools. Until microscope_release, Squid's window "
+            "refuses its own Start and Snap Images, and shows that it is reserved; the person there can take it back.",
+        ),
+        _reserve,
+    ),
+    "microscope_release": (
+        _tool(
+            "release",
+            "Give the microscope back to Squid's window after microscope_reserve. Refused while a run is going.",
+        ),
+        _release,
     ),
     "microscope_autofocus_status": (
         _tool("autofocus_status", "Reflection (laser) autofocus hardware/reference readiness"),

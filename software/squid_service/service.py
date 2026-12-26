@@ -9,7 +9,7 @@ import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Tuple
 
 import yaml as _yaml
 
@@ -33,7 +33,7 @@ from squid_service.models import (
     MoveRequest,
     ZMillimeters,
 )
-from squid_service.state import InstrumentState, StateMachine
+from squid_service.state import IDLE_STATES, InstrumentState, StateMachine
 from squid_service.timeutil import utc_now_iso
 from squid_service.wells import parse_well_names, well_center_mm
 
@@ -44,6 +44,13 @@ API_VERSION = "v1"
 CORE_SERVICE_STAGE_MOVE = "a stage move from the core service is running"
 # Who keeps the selected channel's light path awake between illumination on and off (LiveController).
 CORE_SERVICE_CHANNEL_HOLDER = "core_service"
+# One starter of runs at a time (MultiPointController.reserve_starts): the name the service starts under, and what a
+# start from anyone else is told while the microscope is reserved over the API, or while it is initialized there.
+CORE_SERVICE_STARTER = "core_service"
+RESERVED_OVER_THE_API = (
+    "the microscope is reserved over the API (released there, or taken back in Squid's window, it starts runs again)"
+)
+INITIALIZED_OVER_THE_API = "the microscope is being initialized over the API"
 # How long a start waits for the thread of a run that has reported its end (see _let_the_ended_run_leave).
 RUN_THREAD_LEAVE_TIMEOUT_S = 30.0
 
@@ -72,6 +79,11 @@ class SquidCoreService:
         self.methods = MethodRegistry(methods_dir) if methods_dir is not None else None
         self._state = StateMachine(initial_state, on_transition=self._on_state_changed)
         self._command_lock = threading.Lock()
+        # The thread of the command that holds the lock through _exclusive(), None when none does
+        self._command_thread: Optional[int] = None
+        # An API client has reserved the microscope (reserve / release). The state reads RESERVED only while nothing
+        # is under way: a reserved microscope is ACQUIRING during its run, and may be in ERROR.
+        self._reserved = False
         self._python_exec_enabled = False
         self._acq_stats = None  # last AcquisitionStats from the worker
         # Per-acquisition observer state (set on start, updated on the worker thread).
@@ -88,6 +100,7 @@ class SquidCoreService:
         self._shutting_down = threading.Event()
         if self._mpc is not None:
             self._wrap_controller_callbacks()
+        self._gui_bridge.offer_take_back(self.take_back_for_the_window)
 
     # ---- infrastructure -------------------------------------------------
 
@@ -108,9 +121,10 @@ class SquidCoreService:
 
     @contextmanager
     def _exclusive(self, component: str):
-        """Serialize state-changing commands; only allow them from INITIALIZED (spec §3).
+        """Serialize state-changing commands; only allow them while nothing is under way: from INITIALIZED, or from
+        RESERVED, which is INITIALIZED with the microscope reserved over the API (spec §3).
 
-        Rejecting every non-INITIALIZED state (not just BUSY_STATES) is deliberate:
+        Rejecting every other state (not just BUSY_STATES) is deliberate:
         it keeps moves/imaging/autofocus/acquisitions out of ERROR (URS API-LIFE-003).
         Otherwise ``start_acquisition`` would create a job while in ERROR and then die
         on the illegal ERROR->ACQUIRING transition, orphaning that job behind a raw 500.
@@ -127,8 +141,9 @@ class SquidCoreService:
                     detail={"current_state": self.state.value},
                 )
             )
+        self._command_thread = threading.get_ident()
         try:
-            if self.state != InstrumentState.INITIALIZED:
+            if self.state not in IDLE_STATES:
                 self._fail(
                     F.make_fault(
                         F.FaultCategory.PROTOCOL,
@@ -139,6 +154,86 @@ class SquidCoreService:
                     )
                 )
             yield
+        finally:
+            self._command_thread = None
+            self._command_lock.release()
+
+    def _idle_state(self) -> InstrumentState:
+        """The state to go back to when nothing is under way any more."""
+        return InstrumentState.RESERVED if self._reserved else InstrumentState.INITIALIZED
+
+    def _wrong_state(self, message: str, component: str = "system") -> F.Fault:
+        return F.make_fault(
+            F.FaultCategory.PROTOCOL,
+            F.PROTOCOL_WRONG_STATE,
+            message,
+            component=component,
+            detail={"current_state": self.state.value},
+        )
+
+    # ---- one starter of runs at a time --------------------------------------
+
+    def reserve(self) -> dict:
+        """The microscope is the API client's until release(): from now on only the service starts a run.
+
+        With Squid's window the window has the microscope until this call, and start_acquisition() is refused before
+        it. From this call on every start from the window's side (a tab's Start, Snap Images, the control server, a
+        fluidics imaging step) is refused by the acquisition controller, and the window shows that it is reserved,
+        with a button that takes it back. Refused while a run is starting or in progress (it is its starter's), and in
+        every state but INITIALIZED. A reservation ends with release(), with the window's button, or with the
+        program: not with a run, and not with an error."""
+        with self._exclusive("system"):
+            if self._reserved:
+                return {"state": self.state.value, "no_op": True}
+            if self._mpc is not None:
+                self._let_the_ended_run_leave()
+                refusal = self._mpc.reserve_starts(CORE_SERVICE_STARTER, RESERVED_OVER_THE_API)
+                if refusal:
+                    self._fail(self._wrong_state(f"Refused: {refusal}"))
+            self._reserved = True
+            self._state.transition(InstrumentState.RESERVED)
+            self._gui_bridge.show_reserved(True)
+            return {"state": self.state.value, "no_op": False}
+
+    def release(self) -> dict:
+        """Give the microscope back: anyone may start a run again (with a window: the window). Not during a run."""
+        released, blocked_by = self._end_the_reservation()
+        if blocked_by is not None:
+            self._fail(self._wrong_state(f"Release not allowed: {blocked_by}"))
+        return {"state": self.state.value, "no_op": not released}
+
+    def take_back_for_the_window(self) -> Optional[str]:
+        """The window's "Take back" button: end the reservation. Returns None when the window has the microscope
+        again (also when it had it already), else the sentence that tells the person why not. Called on the
+        window's thread: it waits for nothing."""
+        _, blocked_by = self._end_the_reservation()
+        if blocked_by is None:
+            return None
+        if self.state in (InstrumentState.ACQUIRING, InstrumentState.PROCESSING):
+            # The window has no Stop for every run that the API started (a grid has none): name no button
+            return (
+                "A run that was started over the API is in progress. Take the microscope back when it has ended, or "
+                "was stopped over the API."
+            )
+        return f"The microscope is busy ({blocked_by}). Try again in a moment."
+
+    def _end_the_reservation(self) -> Tuple[bool, Optional[str]]:
+        """(True, None) when the reservation was ended, (False, None) when there was none, and (False, what is under
+        way) when it must stay: a run, or anything else the reserver started, is not left without its owner."""
+        if not self._command_lock.acquire(blocking=False):
+            return False, "another command is in flight"
+        try:
+            if not self._reserved:
+                return False, None
+            if self.state not in (InstrumentState.RESERVED, InstrumentState.ERROR):
+                return False, f"the state is {self.state.value}"
+            if self._mpc is not None:
+                self._mpc.release_starts()
+            self._reserved = False
+            if self.state == InstrumentState.RESERVED:
+                self._state.transition(InstrumentState.INITIALIZED)
+            self._gui_bridge.show_reserved(False)
+            return True, None
         finally:
             self._command_lock.release()
 
@@ -171,6 +266,7 @@ class SquidCoreService:
         stopped = active is None or self.jobs.wait(active.job_id, timeout_s=abort_timeout_s)
         if stopped and self.state in (
             InstrumentState.INITIALIZED,
+            InstrumentState.RESERVED,
             InstrumentState.ERROR,
             InstrumentState.UNINITIALIZED,
         ):
@@ -347,10 +443,14 @@ class SquidCoreService:
         through INITIALIZING, probes stage/camera/mcu, optionally homes, then
         returns to INITIALIZED. A probe failure moves the instrument to ERROR
         and raises a HARDWARE_FAULT naming the failed component.
+
+        Wherever this says INITIALIZED, a microscope that is reserved over the API reads RESERVED. From the first
+        probe to the last line nobody else starts a run: one that the window started in between would be under way
+        when the state is put back.
         """
         started = time.monotonic()
         self._refuse_when_shutting_down("system")
-        if self.state == InstrumentState.INITIALIZED and not home:
+        if self.state in IDLE_STATES and not home:
             return {
                 "state": self.state.value,
                 "no_op": True,
@@ -370,7 +470,7 @@ class SquidCoreService:
                 )
             )
         try:
-            if self.state not in (InstrumentState.INITIALIZED, InstrumentState.ERROR):
+            if self.state not in IDLE_STATES and self.state != InstrumentState.ERROR:
                 self._fail(
                     F.make_fault(
                         F.FaultCategory.PROTOCOL,
@@ -379,73 +479,96 @@ class SquidCoreService:
                         detail={"current_state": self.state.value},
                     )
                 )
-            state_before = self.state
-            self._state.transition(InstrumentState.INITIALIZING)
-
-            verified_components = []
-            probes = (
-                ("stage", lambda: self._microscope.stage.get_pos()),
-                ("camera", lambda: self._microscope.camera.get_resolution()),
-                ("mcu", lambda: self._microscope.low_level_drivers.microcontroller.firmware_version),
-            )
-            for component, probe in probes:
-                try:
-                    probe()
-                except Exception as e:
-                    self._state.transition(InstrumentState.ERROR)
-                    self._fail(
-                        F.make_fault(
-                            F.FaultCategory.HARDWARE_FAULT,
-                            F.HARDWARE_FAULT_GENERIC,
-                            f"{component} probe failed during initialize: {e}",
-                            component=component,
-                            detail={"verified_components": list(verified_components)},
-                        )
-                    )
-                verified_components.append(component)
-
-            home_performed = False
-            if home:
-                try:
-                    self._home_xyz(objective_lowered)
-                except F.FaultError as refused:
-                    # Refused with nothing moved: not a failure of the hardware. The instrument is where it was.
-                    self._state.transition(state_before)
-                    raise F.FaultError(self._record_fault(refused.fault))
-                except Exception as e:
-                    self._state.transition(InstrumentState.ERROR)
-                    self._fail(
-                        F.make_fault(
-                            F.FaultCategory.HARDWARE_FAULT,
-                            F.HARDWARE_FAULT_GENERIC,
-                            f"Homing failed during initialize: {e}",
-                            component="stage",
-                            detail={"verified_components": list(verified_components)},
-                        )
-                    )
-                home_performed = True
-
-            self._state.transition(InstrumentState.INITIALIZED)
-            return {
-                "state": self.state.value,
-                "no_op": False,
-                "duration_s": time.monotonic() - started,
-                "verified_components": verified_components,
-                "home_performed": home_performed,
-            }
+            # A reserved microscope's runs are the service's already
+            holds_starts_here = self._mpc is not None and not self._reserved
+            if holds_starts_here:
+                self._let_the_ended_run_leave()
+                refusal = self._mpc.reserve_starts(CORE_SERVICE_STARTER, INITIALIZED_OVER_THE_API)
+                if refusal:
+                    self._fail(self._wrong_state(f"Refused: {refusal}"))
+            try:
+                return self._probe_and_home(home, objective_lowered, started)
+            finally:
+                if holds_starts_here:
+                    self._mpc.release_starts()
         finally:
             self._command_lock.release()
+
+    def _probe_and_home(self, home: bool, objective_lowered: bool, started: float) -> dict:
+        """initialize()'s work, with the command lock held and nobody else able to start a run."""
+        state_before = self.state
+        self._state.transition(InstrumentState.INITIALIZING)
+
+        verified_components = []
+        probes = (
+            ("stage", lambda: self._microscope.stage.get_pos()),
+            ("camera", lambda: self._microscope.camera.get_resolution()),
+            ("mcu", lambda: self._microscope.low_level_drivers.microcontroller.firmware_version),
+        )
+        for component, probe in probes:
+            try:
+                probe()
+            except Exception as e:
+                self._state.transition(InstrumentState.ERROR)
+                self._fail(
+                    F.make_fault(
+                        F.FaultCategory.HARDWARE_FAULT,
+                        F.HARDWARE_FAULT_GENERIC,
+                        f"{component} probe failed during initialize: {e}",
+                        component=component,
+                        detail={"verified_components": list(verified_components)},
+                    )
+                )
+            verified_components.append(component)
+
+        home_performed = False
+        if home:
+            try:
+                self._home_xyz(objective_lowered)
+            except F.FaultError as refused:
+                # Refused with nothing moved: not a failure of the hardware. The instrument is where it was.
+                self._state.transition(state_before)
+                raise F.FaultError(self._record_fault(refused.fault))
+            except Exception as e:
+                self._state.transition(InstrumentState.ERROR)
+                self._fail(
+                    F.make_fault(
+                        F.FaultCategory.HARDWARE_FAULT,
+                        F.HARDWARE_FAULT_GENERIC,
+                        f"Homing failed during initialize: {e}",
+                        component="stage",
+                        detail={"verified_components": list(verified_components)},
+                    )
+                )
+            home_performed = True
+
+        self._state.transition(self._idle_state())
+        return {
+            "state": self.state.value,
+            "no_op": False,
+            "duration_s": time.monotonic() - started,
+            "verified_components": verified_components,
+            "home_performed": home_performed,
+        }
 
     def reset(self) -> dict:
         started = time.monotonic()
         self._refuse_when_shutting_down("system")
-        if self.state == InstrumentState.INITIALIZED:
+        if self.state in IDLE_STATES:
             return {"state": self.state.value, "no_op": True, "duration_s": time.monotonic() - started}
         if self.state == InstrumentState.ERROR:
-            if self._mpc is not None and self._mpc.acquisition_in_progress():
-                self._mpc.request_abort_aquisition()  # misspelling is the real API
-            self._state.transition(InstrumentState.RECOVERING)
-            self._state.transition(InstrumentState.INITIALIZED)
+            # With the command lock: a release (or the window's Take back) reads the state and ends the reservation
+            # in two steps, and this reads the reservation and sets the state in two. Interleaved, the state read
+            # RESERVED with nothing reserved.
+            if not self._command_lock.acquire(blocking=False):
+                self._fail(self._wrong_state("Another state-changing command is in flight"))
+            try:
+                if self._mpc is not None and self._mpc.acquisition_in_progress():
+                    self._mpc.request_abort_aquisition()  # misspelling is the real API
+                self._state.transition(InstrumentState.RECOVERING)
+                self._state.transition(self._idle_state())  # a reservation outlives the error
+            finally:
+                self._command_lock.release()
             return {"state": self.state.value, "no_op": False, "duration_s": time.monotonic() - started}
         self._fail(
             F.make_fault(
@@ -985,6 +1108,8 @@ class SquidCoreService:
 
     def _on_acq_finished(self) -> None:
         job = self.jobs.active
+        if job is not None and job.started_at is None and self._an_end_reported_by_someone_else():
+            return
         stats = self._acq_stats
         self._acq_stats = None
         yaml_data = getattr(self, "_api_yaml_data", None)
@@ -1015,7 +1140,7 @@ class SquidCoreService:
             if self.state == InstrumentState.ACQUIRING:
                 self._state.transition(InstrumentState.PROCESSING)
             if self.state == InstrumentState.PROCESSING:
-                self._state.transition(InstrumentState.ERROR if go_error else InstrumentState.INITIALIZED)
+                self._state.transition(InstrumentState.ERROR if go_error else self._idle_state())
         except Exception:
             self._log.exception("state transition on acquisition finish failed")
 
@@ -1093,6 +1218,18 @@ class SquidCoreService:
                 "completed_at": completed.completed_at,
             },
         )
+
+    def _an_end_reported_by_someone_else(self) -> bool:
+        """True when the end that is being reported is not the end of the job that is being started.
+
+        A job that has not started is between its creation and its run, inside the command that starts it, which
+        closes it itself when the start goes nowhere. An end reported meanwhile on another thread is the end of a
+        start that someone else made and that the controller refused (a start from the window's side while the
+        microscope is reserved): closing the job for it would report a run that goes on as failed. The run's own
+        thread is the exception: a run that dies before its first step reports its end there."""
+        command_thread = self._command_thread
+        me = threading.current_thread()
+        return command_thread is not None and me.ident != command_thread and me is not self._mpc.thread
 
     # -- source resolution & checks --
 
@@ -1597,6 +1734,16 @@ class SquidCoreService:
                 )
             )
         with self._exclusive("acquisition"):
+            if self._gui_bridge.has_gui and not self._reserved:
+                # One starter at a time. Refused before anything is read or changed: the regions, the controller's
+                # settings and the tab's controls are the window's.
+                self._fail(
+                    self._wrong_state(
+                        "Refused: Squid's window has the microscope. Reserve it first (POST /v1/system/reserve); "
+                        "from then on runs are started over the API, until it is released or taken back in the window",
+                        component="acquisition",
+                    )
+                )
             self._let_the_ended_run_leave()
             if self._mpc.acquisition_in_progress():
                 self._fail(
@@ -1666,7 +1813,7 @@ class SquidCoreService:
                     self._gui_bridge.set_acquisition_state(yaml_data, running=True)
                 self._state.transition(InstrumentState.ACQUIRING)
                 try:
-                    started = self._mpc.run_acquisition()
+                    started = self._mpc.run_acquisition(starter=CORE_SERVICE_STARTER)
                 except Exception as e:
                     self._close_unstarted_job(job.job_id)
                     fault = self._record_fault(

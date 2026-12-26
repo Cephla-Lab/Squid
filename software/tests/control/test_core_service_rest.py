@@ -109,11 +109,35 @@ def test_unknown_channel_is_config_fault(client):
     assert r.json()["error"]["category"] == "CONFIG"
 
 
-def test_reserved_endpoints_501(client):
-    for path in ("/v1/system/reserve", "/v1/system/release", "/v1/system/shutdown"):
-        r = client.post(path)
-        assert r.status_code == 501
-        assert r.json()["error"]["code"] == 1006
+def test_shutdown_is_not_built_yet(client):
+    r = client.post("/v1/system/shutdown")
+    assert r.status_code == 501
+    assert r.json()["error"]["code"] == 1006
+
+
+def test_reserve_and_release(client):
+    r = client.post("/v1/system/reserve")
+    assert r.status_code == 200
+    assert r.json() == {"state": "RESERVED", "no_op": False}
+    assert client.get("/v1/system/status").json()["state"] == "RESERVED"
+
+    assert client.post("/v1/system/reserve").json() == {"state": "RESERVED", "no_op": True}
+
+    r = client.post("/v1/system/release")
+    assert r.status_code == 200
+    assert r.json() == {"state": "INITIALIZED", "no_op": False}
+    assert client.post("/v1/system/release").json() == {"state": "INITIALIZED", "no_op": True}
+
+
+def test_a_reservation_that_cannot_be_made_is_a_conflict(client, service, monkeypatch):
+    monkeypatch.setattr(service._mpc, "_another_acquisition_in_progress", lambda: True)
+
+    r = client.post("/v1/system/reserve")
+
+    assert r.status_code == 409
+    error = r.json()["error"]
+    assert error["code"] == 1002 and "an acquisition is running" in error["message"]
+    assert client.get("/v1/system/status").json()["state"] == "INITIALIZED"
 
 
 def test_auth_enforced_when_enabled(service):
