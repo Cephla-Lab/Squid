@@ -2,7 +2,8 @@
 answered at one time.
 
 They stand inside the token check. Where a token is required the server may be reached from other computers, and
-a caller without the token is answered from its headers alone: nothing of its request is read or waited for.
+a caller without the token is answered from its headers alone: nothing of its request is read or waited for (the
+paths that need no token are open only to a GET or HEAD that announces no body, and no body is read for those).
 
 Not here: a limit on how long an answer may take. A request that moves hardware is answered when the hardware is
 done, and that time is the hardware's. Nor a bound on open connections: uvicorn's limit_concurrency refuses every
@@ -16,7 +17,7 @@ import threading
 
 from squid_service import faults as F
 from squid_service.config import ServiceConfig
-from squid_service.rest.asgi import BodyTooLarge, fault_response, the_body_again, whole_body
+from squid_service.rest.asgi import BodyTooLarge, broke_off, fault_response, the_body_again, the_requests_body
 
 MEGABYTE = 1024 * 1024
 
@@ -83,7 +84,9 @@ class RequestLimits:
         if declared.isdigit() and int(declared) > self.most_body_bytes:
             return await fault_response(too_large)(scope, receive, send)
         try:
-            body = await asyncio.wait_for(whole_body(receive, most=self.most_body_bytes), timeout=self.arrive_within_s)
+            body = await asyncio.wait_for(
+                the_requests_body(scope, receive, most=self.most_body_bytes), timeout=self.arrive_within_s
+            )
         except BodyTooLarge:
             return await fault_response(too_large)(scope, receive, send)
         except asyncio.TimeoutError:
@@ -97,7 +100,7 @@ class RequestLimits:
             # What arrived is half a request: nothing more can be read on this connection.
             return await fault_response(fault, headers={"Connection": "close"})(scope, receive, send)
         if body is None:
-            return  # the client went away in the middle of its request: nothing to run, nobody to answer
+            return await broke_off()(scope, receive, send)  # nothing runs
 
         # A place is taken only now: a request that is still arriving is not being answered.
         places = self._stop_places if _stops_something(scope) else self._places

@@ -126,7 +126,10 @@ def test_no_more_requests_are_answered_at_one_time_than_the_limit(service):
 # --- the middleware by itself: what a test client cannot do (a slow sender, a client that goes away, a stream) ---
 
 
-def _scope(method="POST", path="/v1/motion/move", headers=()):
+def _scope(method="POST", path="/v1/motion/move", headers=None):
+    """A request as the server hands it on. A POST says that it has a body, as a client's does."""
+    if headers is None:
+        headers = [(b"content-length", b"10")] if method == "POST" else []
     return {"type": "http", "method": method, "path": path, "query_string": b"", "headers": list(headers)}
 
 
@@ -205,12 +208,50 @@ def test_a_client_that_goes_away_before_its_request_is_whole_runs_nothing():
     answer = _Answer()
     asyncio.run(RequestLimits(application, ServiceConfig())(_scope(), receive, answer.send))
 
-    assert ran == [] and answer.messages == []
+    assert ran == []
+    # An answer is given all the same, to nobody: the layers around this one take "no answer" for an error of
+    # the server, and recorded a hardware fault for every client that hung up.
+    assert answer.status == 400 and answer.fault["category"] == "PROTOCOL"
+
+
+def test_a_client_that_hangs_up_in_the_middle_of_its_request_is_no_fault_of_the_server(service):
+    """Through the whole application: nothing runs, nothing is raised, no internal error is answered."""
+    app = create_app(service, ServiceConfig())
+    arriving = [{"type": "http.request", "body": b'{"x": 2', "more_body": True}, {"type": "http.disconnect"}]
+
+    async def receive():
+        return arriving.pop(0) if arriving else {"type": "http.disconnect"}
+
+    answer = _Answer()
+    asyncio.run(app(_whole_scope("POST", "/v1/motion/move", [(b"content-length", b"1000")]), receive, answer.send))
+
+    assert answer.status == 400
+    assert service.calls == []
+
+
+def test_a_request_without_a_body_is_whole_when_its_headers_are(service):
+    """An abort that is sent and hung up on is still an abort. The server answers "disconnected" to every read
+    once the client is gone, so a request that has no body must not be read for one."""
+    ran = []
+
+    async def application(scope, receive, send):
+        ran.append(scope["path"])
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b""})
+
+    async def the_client_is_gone():
+        return {"type": "http.disconnect"}
+
+    limits = RequestLimits(application, ServiceConfig())
+    for headers in ([], [(b"content-length", b"0")]):
+        asyncio.run(limits(_scope("POST", "/v1/jobs/c46b7c7d825b/abort", headers), the_client_is_gone, _Answer().send))
+
+    assert ran == ["/v1/jobs/c46b7c7d825b/abort"] * 2
 
 
 def test_a_request_that_is_still_arriving_holds_no_place():
-    """A place is for a request that is being answered. One whose body has not arrived is not, whoever sent it:
-    callers without a token could otherwise hold every place by sending headers and nothing more."""
+    """A place is for a request that is being answered. One whose body has not arrived is not: a slow or stalled
+    client must not keep the others out."""
 
     async def scenario():
         async def application(scope, receive, send):
@@ -290,7 +331,8 @@ def test_reading_stops_as_soon_as_the_body_is_over_the_limit():
         return {"type": "http.request", "body": b"x" * (64 * 1024), "more_body": True}  # without end
 
     answer = _Answer()
-    asyncio.run(RequestLimits(application, ServiceConfig())(_scope(), receive, answer.send))
+    scope = _scope(headers=[(b"transfer-encoding", b"chunked")])
+    asyncio.run(RequestLimits(application, ServiceConfig())(scope, receive, answer.send))
 
     assert answer.status == 413
     assert len(pieces_read) == 17  # 16 pieces are 1 MB; the 17th is over it
@@ -396,8 +438,27 @@ def test_a_request_that_has_a_place_does_not_wait_for_a_thread():
     assert ServiceConfig().max_connections + STOP_PLACES <= anyio.run(threads_for_handlers)
 
 
-def _the_real_application_asked(app, path, headers=()):
-    """One POST to the whole application whose body never arrives. Returns the answer, or None after 2 s."""
+def _whole_scope(method, path, headers=()):
+    """A request as uvicorn hands it to the whole application."""
+    return {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": method,
+        "scheme": "http",
+        "path": path,
+        "raw_path": path.encode(),
+        "root_path": "",
+        "query_string": b"",
+        "headers": [(b"host", b"127.0.0.1:8060"), *headers],
+        "server": ("127.0.0.1", 8060),
+        "client": ("127.0.0.1", 50000),
+    }
+
+
+def _the_real_application_asked(app, path, headers=(), method="POST"):
+    """One request to the whole application that says it has a body, which never arrives. Returns the answer, or
+    None after 2 s."""
 
     async def scenario():
         never = asyncio.Event()
@@ -405,21 +466,8 @@ def _the_real_application_asked(app, path, headers=()):
         async def a_body_that_never_comes():
             await never.wait()
 
-        scope = {
-            "type": "http",
-            "asgi": {"version": "3.0"},
-            "http_version": "1.1",
-            "method": "POST",
-            "scheme": "http",
-            "path": path,
-            "raw_path": path.encode(),
-            "root_path": "",
-            "query_string": b"",
-            "headers": [(b"host", b"127.0.0.1:8060"), (b"content-length", b"1000"), *headers],
-            "server": ("127.0.0.1", 8060),
-            "client": ("127.0.0.1", 50000),
-        }
         answer = _Answer()
+        scope = _whole_scope(method, path, [(b"content-length", b"1000"), *headers])
         try:
             await asyncio.wait_for(app(scope, a_body_that_never_comes, answer.send), timeout=2)
         except asyncio.TimeoutError:
@@ -429,14 +477,14 @@ def _the_real_application_asked(app, path, headers=()):
     return asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("path", ["/v1/motion/move", "/v1/healthz"])
-def test_nothing_of_a_request_without_a_token_is_read(service, path):
+@pytest.mark.parametrize("method, path", [("POST", "/v1/motion/move"), ("POST", "/v1/healthz"), ("GET", "/v1/healthz")])
+def test_nothing_of_a_request_without_a_token_is_read(service, method, path):
     """Where a token is required the server may be reached from other computers. A caller without the token is
     answered from the headers alone: waiting for its body held a megabyte and 30 s for each such caller, without
-    a bound. A path that needs no token needs none to be read, not to be written to."""
+    a bound. A path that needs no token is open to a read that brings no body, and to nothing else."""
     app = create_app(service, ServiceConfig(auth_enabled=True, auth_token="the-token"))
 
-    answer = _the_real_application_asked(app, path)
+    answer = _the_real_application_asked(app, path, method=method)
 
     assert answer is not None, "the server waited for the body of a caller it does not know"
     assert answer.status == 401
@@ -448,6 +496,7 @@ def test_with_the_token_the_request_is_waited_for(service):
     answer = _the_real_application_asked(app, "/v1/motion/move", headers=[(b"authorization", b"Bearer the-token")])
 
     assert answer is not None and answer.status == 408
+    assert (b"connection", b"close") in answer.messages[0]["headers"]  # through every layer
 
 
 def test_with_the_token_the_limits_hold_and_without_it_the_answer_is_the_same_no(service):

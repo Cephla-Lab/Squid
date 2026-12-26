@@ -361,20 +361,20 @@ def test_a_request_whose_body_never_arrived_whole_is_not_run():
     async def receive():
         return arriving.pop(0)
 
-    async def send(message):
-        raise AssertionError("nobody is there to answer")
-
+    sent = []
     answers = StoredAnswers()
     scope = {
         "type": "http",
         "method": "POST",
         "path": "/v1/motion/move",
         "query_string": b"",
-        "headers": [(b"idempotency-key", b"key-1")],
+        "headers": [(b"idempotency-key", b"key-1"), (b"content-length", b"1000")],
     }
-    asyncio.run(RepeatedRequests(application, answers)(scope, receive, send))
+    asyncio.run(RepeatedRequests(application, answers)(scope, receive, _collecting(sent)))
 
     assert ran == []
+    # an answer is given all the same, to nobody: "no answer" is an error of the server to the layers around
+    assert sent[0]["status"] == 400
     # and the key is free for the request when it does arrive
     assert answers.claim("", "key-1", "any request") is StoredAnswers.RUN_IT
 
@@ -400,7 +400,7 @@ def _post(path="/v1/motion/move", query=b"", body=b"{}", key=b"key-1"):
         "method": "POST",
         "path": path,
         "query_string": query,
-        "headers": [(b"idempotency-key", key)],
+        "headers": [(b"idempotency-key", key), (b"content-length", str(len(body)).encode())],
     }
     messages = [{"type": "http.request", "body": body, "more_body": False}]
 
@@ -613,3 +613,112 @@ def test_a_client_that_gave_up_waiting_gets_the_answer_when_it_asks_again(servic
     assert again.status_code == 200 and again.json()["call"] == 1
     assert again.headers["idempotent-replayed"] == "true"
     assert service.calls == ["reserve"]
+
+
+@pytest.mark.parametrize("then", ["it broke", "the server stopped"])
+def test_a_refusal_that_was_complete_gives_the_key_back_whatever_came_after(then):
+    """The answer says that nothing ran: what happens after it does not change that."""
+    from squid_service.rest.asgi import fault_response
+    from squid_service.rest.idempotency import RepeatedRequests
+
+    ran = []
+
+    async def scenario():
+        never = asyncio.Event()
+
+        async def application(scope, receive, send):
+            ran.append(scope["path"])
+            if len(ran) > 1:
+                return await _application([])(scope, receive, send)
+            busy = F.make_fault(F.FaultCategory.PROTOCOL, F.PROTOCOL_WRONG_STATE, "Refused: busy")
+            await fault_response(busy)(scope, receive, send)
+            if then == "it broke":
+                raise RuntimeError("after the answer")
+            await never.wait()
+
+        middleware = RepeatedRequests(application, StoredAnswers())
+        first = asyncio.ensure_future(middleware(*_post(), _collecting([])))
+        await asyncio.sleep(0.05)
+        first.cancel()
+        with pytest.raises((asyncio.CancelledError, RuntimeError)):
+            await first
+        again = []
+        await asyncio.wait_for(middleware(*_post(), _collecting(again)), timeout=1)
+        return again
+
+    again = asyncio.run(scenario())
+
+    assert len(ran) == 2, "the refused request was not tried again"
+    assert again[0]["status"] == 200
+
+
+def test_an_answer_that_broke_off_is_not_taken_for_nothing_ran():
+    from squid_service.rest.idempotency import RepeatedRequests
+
+    ran = []
+
+    async def application(scope, receive, send):
+        ran.append(scope["path"])
+        await send({"type": "http.response.start", "status": 200, "headers": []})  # and no body after it
+
+    middleware = RepeatedRequests(application, StoredAnswers())
+    _run(middleware, *_post())
+    again = _run(middleware, *_post())
+
+    assert ran == ["/v1/motion/move"]
+    assert again[0]["status"] == 500 and b"not known" in again[1]["body"]
+
+
+def test_a_command_in_its_thread_when_the_server_stops_is_not_run_again(service):
+    """The real application, with the command in a worker thread as the server runs it. The stop cancels the
+    request; the thread cannot be stopped and finishes later."""
+    app = create_app(service, ServiceConfig())
+    service.go_on = threading.Event()
+
+    def request():
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": "/v1/system/reserve",
+            "raw_path": b"/v1/system/reserve",
+            "root_path": "",
+            "query_string": b"",
+            "headers": [(b"host", b"127.0.0.1:8060"), (b"idempotency-key", b"key-1")],
+            "server": ("127.0.0.1", 8060),
+            "client": ("127.0.0.1", 50000),
+        }
+
+        async def receive():
+            await asyncio.Event().wait()  # the client stays and sends nothing more
+
+        return scope, receive
+
+    async def scenario():
+        first = asyncio.ensure_future(app(*request(), _collecting([])))
+        for _ in range(300):
+            if service.entered.is_set():
+                break
+            await asyncio.sleep(0.01)
+        assert service.entered.is_set(), "the command was never run"
+        first.cancel()
+        try:
+            await asyncio.wait_for(asyncio.shield(first), timeout=1)
+        except (asyncio.CancelledError, asyncio.TimeoutError, Exception):
+            pass
+        service.go_on.set()  # the thread finishes its command
+        try:
+            await asyncio.wait_for(first, timeout=5)
+        except (asyncio.CancelledError, Exception):
+            pass
+        again = []
+        await asyncio.wait_for(app(*request(), _collecting(again)), timeout=5)
+        return again
+
+    again = asyncio.run(scenario())
+
+    assert service.calls == ["reserve"], "the command was run a second time"
+    assert again[0]["status"] in (200, 500)
+    assert (b"idempotent-replayed", b"true") in again[0]["headers"]

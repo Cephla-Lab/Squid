@@ -6,9 +6,10 @@ and nothing runs again. The answers are kept in memory only: a restart of Squid 
 
 Kept is the answer of every request that ran, a failure too: a request that failed may have done part of its work,
 and the client that lost the answer does not know that it failed. A request that was cut off (it broke, or the
-server stopped) may have run as well: its key answers "not known" and is never given back as new. A key is given
-back only when the answer itself says that nothing ran (_ran): its repeat then runs, because the stored "no" would
-only be repeated after its reason is gone.
+server stopped) may have run as well: its key answers "not known" for KEPT_FOR_S from the cut-off (when the
+command's thread ends is not known here) and is not given back as new. A key is given back at once only when the
+answer itself says that nothing ran (_ran): its repeat then runs, because the stored "no" would only be repeated
+after its reason is gone.
 """
 
 import hashlib
@@ -19,7 +20,7 @@ from collections import OrderedDict
 from typing import Callable, List, NamedTuple, Optional, Tuple
 
 from squid_service import faults as F
-from squid_service.rest.asgi import fault_response, first_header, the_body_again, whole_body
+from squid_service.rest.asgi import broke_off, fault_response, first_header, the_body_again, the_requests_body
 
 KEPT_FOR_S = 60.0
 MOST_ANSWERS_KEPT = 1000
@@ -176,9 +177,9 @@ class RepeatedRequests:
             fault = F.make_fault(F.FaultCategory.PROTOCOL, F.PROTOCOL_SCHEMA_VIOLATION, problem)
             return await fault_response(fault)(scope, receive, send)
 
-        body = await whole_body(receive)
+        body = await the_requests_body(scope, receive)
         if body is None:
-            return  # the client went away in the middle of its request: nothing to run, nobody to answer
+            return await broke_off()(scope, receive, send)  # nothing runs
         owner = (first_header(scope, "Authorization") or "") if self.owned_by_token else ""
         found = self.answers.claim(owner, key, _what_a_key_names(scope, body))
         if found is StoredAnswers.ANOTHER_REQUEST:

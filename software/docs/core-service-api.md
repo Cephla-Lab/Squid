@@ -38,6 +38,9 @@ This implementation intentionally deviates from the abstract Core Service spec i
 ## Endpoint reference
 
 Every non-2xx response body is `{"error": <Fault>}` — see [Fault model](#fault-model). An address that does not exist (404) and a method an address does not take (405, `PROTOCOL_UNKNOWN_RESOURCE`) are answered in the same form.
+Two answers come from the web framework itself and are not in that shape: the redirect (`307`) from an
+address written with a slash at its end to the address without it, and `400 {"detail": ...}` for a body
+that cannot be read as text.
 
 ### Meta
 
@@ -400,9 +403,10 @@ curl -s -X POST http://127.0.0.1:8060/v1/acquisitions \
   work (a move in X and Y whose Y failed), and the client that lost the answer does not know that it failed: its
   repeat gets the same failure back and nothing runs again.
 - A request that broke with an error nobody foresaw, or that was being answered when the service was switched
-  off, is not run again either: its repeat gets a `500` with a `HARDWARE_FAULT_INTERNAL` fault (for the first,
-  the same status and code as the first answer, not the same bytes). What it did is not known: read the state,
-  then send a new key.
+  off, is not run again either: for 60 s from that moment its repeat gets a `500` with a
+  `HARDWARE_FAULT_INTERNAL` fault (for the first, the same status and code as the first answer, not the same
+  bytes). What it did is not known, and a command that was cut off may still be running: read the state, then
+  send a new key.
 - Not kept is an answer that says nothing ran: a fault of the `PROTOCOL` category (a command in flight, "not
   reserved", a state that takes no commands, a body that does not fit the schema), and the redirect from a path
   with a slash at its end. The repeat runs, so a client can wait and send the same request under the same key
@@ -424,8 +428,8 @@ curl -s -X POST http://127.0.0.1:8060/v1/acquisitions \
 ## Limits
 
 They hold for every request that may be answered. Where a token is required, a request without it is answered
-`401` from its headers alone: nothing of its body is read or waited for. (The paths that need no token need none
-to be read, with `GET`; a `POST` to one of them needs the token.)
+`401` from its headers alone: nothing of its body is read or waited for. (The paths that need no token are open
+to a `GET` that brings no body; anything else sent to them needs the token.)
 
 | Limit | Value | Over it |
 |-------|-------|---------|
@@ -436,12 +440,15 @@ to be read, with `GET`; a `POST` to one of them needs the token.)
 - An event stream holds its place for as long as it is open. A client that opens a new stream on every reconnect
   must close the old one.
 - A place is taken when a request has arrived whole, and given back with its answer. A connection that is open
-  and sends nothing holds none.
+  and sends nothing holds none. A request without a body is whole with its headers: it runs also when its client
+  hangs up at once. A request whose client hangs up in the middle of its body does not run.
 - A command that stops something uses none of those places, so open streams and long commands never keep it
   out: `POST /v1/jobs/{job_id}/abort`, `POST /v1/jobs/{job_id}/emergency_stop`, `POST
   /v1/imaging/illumination/off` and `POST /v1/imaging/live/stop`. They have 8 places of their own; a ninth at one
   time gets the same `503`. An `abort` holds its place until the run has stopped or its `timeout_s` is over: a
-  client that gave up waiting should ask `GET /v1/jobs/{job_id}` before it sends another.
+  client that gave up waiting should ask `GET /v1/jobs/{job_id}` before it sends another. The four share the 8
+  places, so eight aborts that wait keep the two light commands out as well (while a run is in progress those
+  two are refused in any case).
 - There is no limit on how long an answer may take. A request that moves hardware (`home`, `initialize` with
   homing, a move that is waited for, `abort` with its own `timeout_s`) is answered when the hardware is done. Set
   the client's own timeout for those accordingly, and send an `Idempotency-Key` so that the request can be sent
@@ -480,7 +487,8 @@ Bearer token auth, off by default:
 - **Non-loopback bind**: auth is **mandatory** — the service refuses to start (`ServiceConfig` validation
   error) unless `auth_enabled=true` and `auth_token` is a non-empty string.
 
-When enabled, send `Authorization: Bearer <token>` on every request except a `GET` of the open paths: `/v1/healthz`,
+When enabled, send `Authorization: Bearer <token>` on every request except a `GET` (without a body) of the open
+paths: `/v1/healthz`,
 `/v1/system/auth_status`, `/openapi.json`, `/docs`, `/redoc`. A missing/invalid token yields `401` with a
 `PROTOCOL_AUTH` (1004) fault. `GET /v1/system/auth_status` lets a client check whether it needs a token
 before making authenticated calls.

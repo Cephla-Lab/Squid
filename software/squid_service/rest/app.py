@@ -14,6 +14,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 import squid.logging
 from squid_service import faults as F
 from squid_service.config import ServiceConfig, is_loopback
+from squid_service.rest.asgi import declares_a_body
 from squid_service.rest.idempotency import KEY_PARAMETER, RepeatedRequests, StoredAnswers
 from squid_service.rest.limits import RequestLimits
 from squid_service.rest.routers import build_routers
@@ -124,9 +125,10 @@ def create_app(service, config: ServiceConfig) -> FastAPI:
 
     @app.middleware("http")
     async def bearer_auth(request: Request, call_next):
-        # The open paths are open to be read. Sending to them needs the token like everything else: a request
-        # that passes here has its body waited for.
-        open_to_all = request.method in ("GET", "HEAD") and request.url.path in OPEN_PATHS
+        # The open paths are open to be read, by a request that brings nothing. Everything else needs the token:
+        # a request that passes here has the body it announces waited for.
+        reads = request.method in ("GET", "HEAD") and not declares_a_body(request.scope)
+        open_to_all = reads and request.url.path in OPEN_PATHS
         if config.auth_enabled and not open_to_all:
             header = request.headers.get("authorization", "")
             token = header[7:] if header.startswith("Bearer ") else ""
