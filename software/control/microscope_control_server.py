@@ -272,7 +272,10 @@ def keeps_its_regions(command: Callable) -> Callable:
     @functools.wraps(command)
     def with_the_regions_held(self, *args, **kwargs):
         if not _ONE_RUN_COMMAND.acquire(blocking=False):
-            raise RuntimeError("Refused: another run command is being started")
+            raise RuntimeError(
+                "Refused: another run command is being started; ask get_acquisition_status before sending this "
+                "one again"
+            )
         try:
             with self._scan_regions_held():
                 return command(self, *args, **kwargs)

@@ -813,13 +813,17 @@ class TestARunKeepsItsRegions:
         first_client.start()
         try:
             qtbot.waitUntil(first_is_inside.is_set, timeout=10000)
+            sent = time.monotonic()
             answer = self._from_the_servers_thread(qtbot, second_command)  # raises here if it is kept waiting
+            answered_after_s = time.monotonic() - sent
             while_the_first_was_inside = list(events)
         finally:
             go_on.set()
         qtbot.waitUntil(lambda: not first_client.is_alive(), timeout=10000)
 
         assert isinstance(answer, RuntimeError) and "another run command" in str(answer), answer
+        assert "get_acquisition_status" in str(answer)  # what the client can do: its first command may still start
+        assert answered_after_s < 2.0, "the second command was kept waiting before it was refused"
         assert while_the_first_was_inside.count(("tab held", True, True)) == 1
         assert while_the_first_was_inside.count("regions cleared") == 1
         assert events.count("run asked to start") == 1  # the first one's
