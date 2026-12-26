@@ -174,7 +174,7 @@ HTTP status is advisory triage only). Codes are allocated in 1000-blocks per cat
 
 | Category | Code block | Meaning | Typical HTTP status |
 |----------|-----------|---------|---------------------|
-| `PROTOCOL` | 1xxx | Unknown resource, wrong state, schema violation, auth, forbidden, not-implemented | 401/403/404/409/422/501 |
+| `PROTOCOL` | 1xxx | Unknown resource, wrong state, schema violation, auth, forbidden, not-implemented, an `Idempotency-Key` used for another request (1007) or whose first request is still being answered (1008) | 401/403/404/409/422/501 |
 | `INVALID_PARAM` | 2xxx | Out-of-range or malformed request parameter | 400 |
 | `CONFIG` | 3xxx | Unknown channel/objective, missing capability, hardware mismatch | 422 |
 | `HARDWARE_TRANSIENT` | 4xxx | Timeout or other retryable hardware issue | 503 |
@@ -378,6 +378,34 @@ round-trip to the MCU or block on hardware I/O, so they are cheap to poll freque
 Short bursts above these rates are tolerated (there is no server-side rate limiting), but sustained polling
 faster than ~1 Hz per client provides no additional information — state only changes on hardware/acquisition
 events, not on a faster clock.
+
+## Sending a request again (`Idempotency-Key`)
+
+A client that lost an answer (a timeout, a dropped connection) cannot tell whether its request ran. Every `POST`
+takes an `Idempotency-Key` header for that: a value of the client's own, such as a UUID, that names the request.
+
+```bash
+curl -s -X POST http://127.0.0.1:8060/v1/acquisitions \
+     -H "Idempotency-Key: 3f0a6c1e-7c1b-4f0e-9d58-0c8a2b6d1e11" \
+     -H "Content-Type: application/json" -d '{"method": "plate_scan"}'
+```
+
+- The same request sent again under the same key, within 60 s of its answer, gets that answer back: the same
+  status, the same headers (`Location` too), the same body. Nothing runs again. The answer carries
+  `Idempotent-Replayed: true`.
+- After 60 s the key is forgotten, and a request under it is a new request. The answers are kept in memory: a
+  restart of Squid forgets them. Over a longer gap or a restart, read `GET /v1/jobs/last` and `GET /v1/jobs/{id}`
+  and decide then.
+- Only an answer that says the request ran (2xx) is kept. A request that was refused changed nothing, and one that
+  failed is sent again on purpose: its repeat runs.
+- A repeat that arrives while the first request is still being answered runs nothing: `409` with a
+  `PROTOCOL_REQUEST_IN_PROGRESS` (1008) fault, `scheduler_action` `RETRY`, and `Retry-After: 1`.
+- A key names one request. The same key with another path or another body is refused, and nothing runs: `422`
+  with a `PROTOCOL_IDEMPOTENCY_KEY_REUSED` (1007) fault. Send a new key with every new request, and the same key
+  with every repeat of one.
+- A key has 1 to 255 printable characters without spaces. A request without the header runs every time, as
+  before. `GET`, `PUT` and `DELETE` take no notice of the header.
+- With authentication on, an answer is kept for the token it was given under.
 
 ## Server-Sent Events
 
