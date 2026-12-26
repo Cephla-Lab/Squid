@@ -21,6 +21,10 @@ class CoreServiceServer:
             app,
             host=host,
             port=port,
+            # The program's logging is Squid's. uvicorn's own set-up (logging.config.dictConfig) closes every log
+            # handler of the process: the session's log and a run's acquisition.log. Without it uvicorn's warnings
+            # and errors go to stderr as before, through Python's handler of last resort.
+            log_config=None,
             log_level="warning",
             lifespan="off",
             timeout_graceful_shutdown=OPEN_CONNECTIONS_AT_STOP_S,

@@ -125,7 +125,7 @@ def test_stop_ends_an_open_event_stream_itself_and_does_not_wait_to_cut_it(caplo
     listener.start()
     assert first_message.wait(timeout=10), "the event stream never started"
 
-    # uvicorn's loggers do not hand their records on to the root logger, where caplog listens
+    # uvicorn's records are read at their own logger, wherever they go from there
     uvicorn_log = logging.getLogger("uvicorn.error")
     uvicorn_log.addHandler(caplog.handler)
     try:
@@ -183,3 +183,18 @@ def test_a_server_started_again_serves_event_streams_again():
     finally:
         server.stop()
         listener.join(timeout=5)
+
+
+def test_building_the_server_leaves_the_programs_log_files_open(tmp_path):
+    """The session's log and a run's acquisition.log belong to the program, not to the web server. uvicorn's own
+    logging set-up closes every log handler of the process; a closed handler opens its file again at the next line,
+    and that fails for a run whose folder is gone."""
+    import squid.logging
+
+    run_log = squid.logging.add_file_handler(str(tmp_path / "run" / "acquisition.log"))
+    try:
+        assert run_log.stream is not None
+        CoreServiceServer(create_app(service=object(), config=ServiceConfig()), "127.0.0.1", _free_port())
+        assert run_log.stream is not None, "building the server closed the run's log file"
+    finally:
+        squid.logging.remove_handler(run_log)
