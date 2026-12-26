@@ -32,6 +32,10 @@ class ServiceConfig(BaseModel):
                 )
         if self.auth_enabled and not self.auth_token:
             raise ValueError("auth_enabled requires a non-empty auth_token")
+        if not self.auth_token.isascii():
+            # Programs do not agree on the bytes they send for another character (curl sends UTF-8, Python's
+            # http.client latin-1, httpx refuses the header): such a token lets one program in and not another.
+            raise ValueError("auth_token must be made of ASCII characters only")
         return self
 
     @classmethod

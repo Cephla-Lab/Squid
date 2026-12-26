@@ -152,23 +152,38 @@ def test_auth_enforced_when_enabled(service):
     assert ok.status_code == 200
 
 
-def test_a_token_with_a_character_outside_ascii_is_compared_like_any_other(service):
-    """The comparison that is used for tokens refuses text with a character outside ASCII. A caller without the
-    token who sent one got a 500 and a recorded hardware fault in place of the 401, and a configured token with
-    such a character let nobody in."""
-    wrong = create_app(service, ServiceConfig(auth_enabled=True, auth_token="s3cret"))
-    client = TestClient(wrong, base_url=LOCAL_URL, raise_server_exceptions=False)
-    refused = client.get("/v1/system/status", headers={"Authorization": b"Bearer \xe9"})
+@pytest.mark.parametrize("sent", [b"Bearer \xe9", b"Bearer \xc3\xa9", b"Bearer s3cret\xe9"])
+def test_a_wrong_token_with_bytes_outside_ascii_is_refused_like_any_wrong_token(service, sent):
+    """The comparison that is used for tokens refuses text with a character outside ASCII: a caller without the
+    token who sent one got a 500 and a recorded hardware fault in place of the 401. The header's bytes are given
+    as a client sends them (the test client would send them as UTF-8 whatever they were)."""
+    app = create_app(service, ServiceConfig(auth_enabled=True, auth_token="s3cret"))
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "GET",
+        "scheme": "http",
+        "path": "/v1/system/status",
+        "raw_path": b"/v1/system/status",
+        "root_path": "",
+        "query_string": b"",
+        "headers": [(b"host", b"127.0.0.1:8060"), (b"authorization", sent)],
+        "server": ("127.0.0.1", 8060),
+        "client": ("127.0.0.1", 50000),
+    }
+    answered = []
 
-    assert refused.status_code == 401
-    assert refused.json()["error"]["code"] == 1004
+    async def receive():
+        return {"type": "http.request", "body": b"", "more_body": False}
 
-    accented = create_app(service, ServiceConfig(auth_enabled=True, auth_token="s3cr\u00e9t"))
-    client = TestClient(accented, base_url=LOCAL_URL, raise_server_exceptions=False)
-    as_it_is_sent = {"Authorization": "Bearer s3cr\u00e9t".encode("utf-8")}
+    async def send(message):
+        answered.append(message)
 
-    assert client.get("/v1/system/status", headers=as_it_is_sent).status_code == 200
-    assert client.get("/v1/system/status", headers={"Authorization": b"Bearer s3cret"}).status_code == 401
+    asyncio.run(app(scope, receive, send))
+
+    assert answered[0]["status"] == 401
+    assert json.loads(answered[1]["body"])["error"]["code"] == 1004
 
 
 def test_jobs_last_404_when_none(client):

@@ -117,9 +117,10 @@ def create_app(service, config: ServiceConfig) -> FastAPI:
         if config.auth_enabled and request.url.path not in OPEN_PATHS:
             header = request.headers.get("authorization", "")
             token = header[7:] if header.startswith("Bearer ") else ""
-            # Compared as bytes: compare_digest refuses text with a character outside ASCII. A header's text is
-            # its bytes read as latin-1, so this gives back the bytes as they were sent.
-            sent, wanted = token.encode("latin-1"), config.auth_token.encode("utf-8")
+            # Compared as bytes: compare_digest refuses text with a character outside ASCII, which a caller may
+            # send. A header's text is its bytes read as latin-1, so this gives back the bytes as they were sent.
+            # The configured token is ASCII (ServiceConfig refuses another).
+            sent, wanted = token.encode("latin-1"), config.auth_token.encode("ascii")
             if not (token and secrets.compare_digest(sent, wanted)):
                 fault = F.make_fault(F.FaultCategory.PROTOCOL, F.PROTOCOL_AUTH, "Missing or invalid bearer token")
                 return JSONResponse(status_code=401, content={"error": fault.model_dump()})

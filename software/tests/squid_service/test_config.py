@@ -21,6 +21,13 @@ def test_non_loopback_requires_auth_token():
     assert cfg.auth_enabled
 
 
+def test_a_token_with_a_character_outside_ascii_is_refused_at_the_start():
+    """Programs do not agree on the bytes they send for such a character, and some cannot send it at all: the
+    token would let one program in and keep another out."""
+    with pytest.raises(ValidationError, match="ASCII"):
+        ServiceConfig(auth_enabled=True, auth_token="s3cr\u00e9t")
+
+
 def test_from_def_reads_globals(monkeypatch):
     import control._def
 
