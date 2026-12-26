@@ -848,18 +848,6 @@ class TestARunKeepsItsRegions:
         server.multipoint_controller.run_acquisition.assert_not_called()
 
     @pytest.mark.parametrize("which", ["wells", "file"])
-    def test_a_window_without_the_wellplate_tab_has_nothing_to_hold(self, qtbot, tmp_path, which):
-        """The live-only window: nothing follows the stage there."""
-        events = []
-        server = self._server_in_a_window(events)
-        server.gui = SimpleNamespace(wellplateMultiPointWidget=None)
-
-        answer = self._from_the_servers_thread(qtbot, self._command(server, which, tmp_path))
-
-        assert isinstance(answer, dict) and answer["started"] is True, answer
-        assert events == ["regions cleared", "run asked to start"]
-
-    @pytest.mark.parametrize("which", ["wells", "file"])
     def test_the_commands_keep_their_description_and_parameters(self, which):
         from control.microscope_control_server import MicroscopeControlServer
 

@@ -92,7 +92,7 @@ def _wellplate_stub(acquiring, spy):
         entry_overlap=types.SimpleNamespace(value=lambda: 10.0),
         combobox_shape=types.SimpleNamespace(currentText=lambda: "Square"),
         scanCoordinates=spy,
-        _regions_held_for_a_start=False,
+        _starts_holding_the_regions=0,
     )
 
 
@@ -127,3 +127,32 @@ def test_live_scan_grid_leaves_the_regions_alone_while_a_start_from_outside_hold
     hold(tab, False)
     update(tab, _pos(10.0, 20.0))
     assert len(spy.calls) == 1, "the tab follows the stage again once the start let go"
+
+
+def test_the_regions_stay_held_until_every_start_that_holds_them_has_let_go():
+    """The control server serves several clients, each on its own thread, and a command lets go when it is
+    refused too. With one yes or no for all of them, a second client's refused command ended the first one's hold
+    while that one was still between building its regions and starting."""
+    update = control.widgets.WellplateMultiPointWidget.update_live_coordinates
+    hold = control.widgets.WellplateMultiPointWidget.hold_scan_regions_for_a_start
+    spy = _SpyScanCoordinates()
+    tab = _wellplate_stub(acquiring=False, spy=spy)
+
+    hold(tab, True)  # the first client's start
+    hold(tab, True)  # a second client's command ...
+    hold(tab, False)  # ... which is refused
+    update(tab, _pos(10.0, 20.0))
+    assert spy.calls == [], "the first start's regions were replaced after another command let go"
+
+    hold(tab, False)
+    update(tab, _pos(10.0, 20.0))
+    assert len(spy.calls) == 1
+
+
+def test_the_real_tab_can_be_held_from_another_thread_and_starts_out_free():
+    """The control server reaches the tab's hold by its name and argument type, through Qt. A hold that is not a
+    slot taking a bool is not found, and every run command then answers that the tab could not be held."""
+    tab_class = control.widgets.WellplateMultiPointWidget
+
+    assert tab_class.staticMetaObject.indexOfMethod("hold_scan_regions_for_a_start(bool)") >= 0
+    assert tab_class._starts_holding_the_regions == 0

@@ -245,13 +245,17 @@ _ACQUISITION_NOT_STARTED = (
 
 
 def keeps_its_regions(command: Callable) -> Callable:
-    """For a command that starts a run: the regions it builds are still the run's when the run reads them.
+    """For a command that starts a run: the window's tab does not put its own field in the run's regions' place.
 
-    The window's wellplate tab follows the stage: whenever the stage comes to rest and no run is in progress it
-    replaces the shared ScanCoordinates regions with its own one field at that place, and a run is in progress only
-    once its thread is alive. A command that builds its regions there and then starts was open to that for the
-    whole span between: a run sent right after a move was imaged as the tab's one field, and answered "started".
-    The tab is held from before the command's first line until it has returned, which is after run_acquisition().
+    The window's wellplate tab follows the stage: while the stage rests and no run is in progress it replaces the
+    shared ScanCoordinates regions with its own one field at that place, and a run is in progress only once its
+    thread is alive. A command that builds its regions there and then starts was open to that for the whole span
+    between: a run sent right after a move was imaged as the tab's one field, and answered "started". The tab's
+    follow is held from before the command's first line until it has returned, which is after run_acquisition()
+    has read the regions.
+
+    Only the follow is held. What somebody does in the window in that span (a well clicked, another tab, an
+    objective change that ends, the window's own Start) still changes the regions, as before.
 
     Goes below @schema_method, which reads the command's own parameters and docstring through this.
     """
@@ -530,17 +534,16 @@ class MicroscopeControlServer:
 
     @contextlib.contextmanager
     def _scan_regions_held(self):
-        """The shared regions are the caller's for the length of the block (see keeps_its_regions).
+        """The window's tab does not follow the stage for the length of the block (see keeps_its_regions).
 
         The hold is made on the window's thread and waited for: when the block begins no replacement by the tab is
         under way, and none follows before the block ends. A hold that cannot be made raises: the run would image
-        whatever the tab put in its regions' place. Without a window, or in a window without the wellplate tab
-        (live only), nothing follows the stage.
+        whatever the tab put in its regions' place. Without a window nothing follows the stage.
         """
-        tab = self.gui.wellplateMultiPointWidget if QT_AVAILABLE and self.gui is not None else None
-        if tab is None:
+        if not QT_AVAILABLE or self.gui is None:
             yield
             return
+        tab = self.gui.wellplateMultiPointWidget
         try:
             QMetaObject.invokeMethod(
                 tab, "hold_scan_regions_for_a_start", Qt.BlockingQueuedConnection, Q_ARG(bool, True)
