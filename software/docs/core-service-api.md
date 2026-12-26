@@ -361,8 +361,64 @@ curl -X POST http://127.0.0.1:8060/v1/acquisitions \
 ```
 
 `GET /v1/methods` returns a summary per method including `estimated_duration_s`, which is **always `null`
-in this version** — it is a documented placeholder for a future duration estimator, not a bug. Deleting a
+in this version** — it is a documented placeholder for a future duration estimator, not a bug. The summary
+also reports `pattern` (the `fov_pattern` type, or `"coverage"` when none is set) and `wells`. Deleting a
 method while an acquisition is in progress is rejected with a `PROTOCOL_WRONG_STATE` fault.
+
+### Method schema v2
+
+A wellplate method's `wellplate_scan` accepts three optional schema-v2 fields. All are validated when the
+method is parsed (`POST`/`PUT /v1/methods`) and again at acquisition preflight; `fov_pattern.type` and `wells`
+are surfaced in the `GET /v1/methods` summary.
+
+**`fov_pattern`** — per-well FOV layout, a mapping with a `type` key. One of:
+
+| Type | Keys | Meaning |
+|------|------|---------|
+| `coverage` | `scan_size_mm`, `overlap_percent`, `shape` | Default when omitted: flat tiling that covers a `scan_size_mm` area. |
+| `centered_grid` | `nx`, `ny`, `overlap_percent` | An `nx`×`ny` tile grid centered on each well. |
+| `grid_subset` | `nx`, `ny`, `tiles`, `overlap_percent` | A chosen subset of an `nx`×`ny` grid; `tiles` is a non-empty list of `[row, col]` (0-indexed, in-range, no duplicates). |
+| `random` | `n_fovs`, `seed` | `n_fovs` randomly placed FOVs; `seed` (optional int) makes the layout reproducible. |
+
+Every type except `coverage` is a per-well pattern and requires `wellplate_scan.wells`.
+
+The FOVs of a pattern are X and Y positions: the run's Z is the request's (`z_reference`), as for a coverage
+scan. A `centered_grid` leaves out the FOVs the stage cannot reach, as a coverage scan does. A `grid_subset`
+whose grid reaches outside the stage's travel is refused (a tile's place in the grid would name another FOV),
+and so is a `random` FOV outside it (`INVALID_PARAM`).
+
+Only this API runs these three patterns. The window's wellplate tab has no controls for them: it shows a
+`coverage` pattern, refuses to load a file with another one, and during an API run of such a method it keeps
+what it showed before. The TCP control server's `run_acquisition_from_yaml` refuses such a file.
+
+**`well_z_offsets_um`** — per-well laser-AF **target** offsets, a mapping of well name → µm from the AF
+reference plane (an optional `default` key applies to unlisted wells). Requires `laser_af`; each entry is
+range-checked against the laser-AF search range at preflight (`INVALID_PARAM`, component `well_z_offsets_um`,
+if `|offset| >` the range). The offsets are handed to the one run the request starts
+(`set_region_laser_af_offsets`, the acquisition controller's own per-region offsets): a later acquisition, from
+this API or from the window, has none unless it names its own. This is
+a **TYPE-1** correction — it shifts *where autofocus focuses*, not the coarse stage Z.
+
+**`z_plan`** — pre-AF stage positioning for tilted plates: `{"type": "focus_map", ...}` with **exactly one**
+of `generate: true` (measure a 3-corner focus-map plane at run start) or `points` (exactly three
+`[x_mm, y_mm, z_mm]` entries defining a plane, which is baked into every FOV's coarse Z). This is a **TYPE-2**
+correction — it sets the coarse stage Z *before* autofocus runs, distinct from the `well_z_offsets_um` AF
+target offsets, and the two may be combined.
+
+Neither form moves the stage before the run: the three corners are measured, and each FOV's Z is read from the
+plane, once the run holds the stage. `points` is the one Z a method gives the stage, so a FOV whose Z on the
+plane is outside the stage's Z limits refuses the start (`INVALID_PARAM`, component `z_plan`). `generate` is
+asked of the one run the request starts, with laser autofocus as well; the window's "generate focus map"
+setting is not changed by it. The plane of `points` is that one run's too: no later acquisition, from this API,
+the window or the control server, starts on it.
+
+### What a run's `acquisition.yaml` records
+
+A run whose wells were filled from a `fov_pattern` (a method that names one, or a `grid` request, recorded as a
+`centered_grid`) is recorded as `wells` + `fov_pattern`: run again through this API, X and Y are derived from
+the plate again. Every other run (a method of wells without a pattern, a method of regions, a run started from
+the window) is recorded with `regions`, each with its centre and the X and Y of every FOV. `well_z_offsets_um`
+and `z_plan` are not written to the record.
 
 ## Polling guidance (URS API-POLL-005)
 

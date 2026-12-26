@@ -3280,6 +3280,7 @@ def _yaml_data(**overrides):
         laser_af=False,
         use_piezo=False,
         xy_mode="Select Wells",
+        wells=None,
         wellplate_regions=None,
         flexible_positions=None,
         z_stack_order="CHANNEL FIRST",

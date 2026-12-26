@@ -133,7 +133,15 @@ def _save_acquisition_yaml(
     }
 
     # Add widget-specific scan section
-    if widget_type == "wellplate":
+    if widget_type == "wellplate" and params.fov_pattern:
+        # Schema v2: a run whose regions were made from a named per-well FOV pattern is recorded as the wells and
+        # that pattern. X and Y are derived again from the plate when the file is run (the core service). Every
+        # other run keeps the form below, with each region's own FOV list.
+        yaml_dict["wellplate_scan"] = {
+            "wells": list(params.scan_position_information.scan_region_names),
+            "fov_pattern": _serialize_for_yaml(params.fov_pattern),
+        }
+    elif widget_type == "wellplate":
         yaml_dict["wellplate_scan"] = {
             "scan_size_mm": scan_size_mm,
             "overlap_percent": overlap_percent,
@@ -287,6 +295,13 @@ class MultiPointController:
 
         self.focus_map = None
         self.region_laser_af_offsets = {}
+        # Two more that only one run carries, as the offsets above: run_acquisition hands each to its run and forgets
+        # it. The schema v2 FOV pattern the run's regions were made from (for its acquisition.yaml), and the request
+        # to find the focus plane before the run's first FOV (set_focus_plane_for_next_run).
+        self.fov_pattern = None
+        self.focus_plane_for_next_run = False
+        # True from the moment a run has found its focus plane until the autofocus controller's own map is put back
+        self._focus_plane_made_for_run = False
         self.gen_focus_map = False
         # Optional check run before every start (GUI widgets, workflow runner, TCP server), once the run holds the
         # stage: returns why the acquisition must not start now, or None. A Z lift system uses it to refuse a start
@@ -591,6 +606,20 @@ class MultiPointController:
         # every FOV targets the reference (displacement 0), i.e. current behavior.
         self.region_laser_af_offsets = dict(offsets or {})
 
+    def set_fov_pattern(self, pattern):
+        # The normalized fov_pattern (acquisition_yaml_loader) the next run's regions were made from, or None.
+        # For that run only: run_acquisition hands it to the run and forgets it, so it never reaches a later run.
+        self.fov_pattern = pattern
+
+    def set_focus_plane_for_next_run(self, flag: bool):
+        """For the next run only: before its first FOV the run finds the focus at three corners of the scan, and
+        every FOV starts on the plane through them (a tilted plate: the schema v2 z_plan "generate").
+
+        What gen_focus_map asks for every run with contrast autofocus, asked for one run, and for a run with laser
+        autofocus as well: there the worker moves each FOV to the plane before its laser autofocus. gen_focus_map
+        itself still does nothing for a run with laser autofocus."""
+        self.focus_plane_for_next_run = flag
+
     def set_base_path(self, path):
         self.base_path = path
 
@@ -846,6 +875,12 @@ class MultiPointController:
         # widget, TCP control server).
         run_region_laser_af_offsets = self.region_laser_af_offsets
         self.region_laser_af_offsets = {}
+        # The same for the schema v2 FOV pattern and the request for a focus plane: a run started from the window
+        # never sets them, so one left behind would change that run.
+        run_fov_pattern = self.fov_pattern
+        self.fov_pattern = None
+        run_finds_focus_plane = self.focus_plane_for_next_run
+        self.focus_plane_for_next_run = False
         # Same one-run consumption for the protocol context: an early return must not leak it into a later run.
         run_protocol_info = self.protocol_info
         self.protocol_info = None
@@ -984,7 +1019,7 @@ class MultiPointController:
                         z = self.focus_map.interpolate(x, y, region_id)
                         region_fov_coords[i] = (x, y, z)
 
-            elif self.gen_focus_map and not self.do_reflection_af:
+            elif run_finds_focus_plane or (self.gen_focus_map and not self.do_reflection_af):
                 self._log.info("Generating autofocus plane for multipoint grid")
                 bounds = self.scanCoordinates.get_scan_bounds()
                 if not bounds:
@@ -1041,7 +1076,21 @@ class MultiPointController:
 
                     # Generate and enable the AF map
                     self.autofocusController.gen_focus_map(coord1, coord2, coord3)
-                    self.autofocusController.set_focus_map_use(True)
+                    self._focus_plane_made_for_run = True
+                    if self.do_reflection_af:
+                        # A run with laser AF never asks the contrast autofocus for the plane. The plane's z is
+                        # written into this run's own copy of the coordinates instead, as the focus surface above
+                        # is: the worker moves each FOV there before its laser AF, which on a tilted plate brings
+                        # the spot into the laser AF's range. The GUI's ScanCoordinates keeps its coordinates.
+                        pts = [tuple(p) for p in self.autofocusController.focus_map_coords[:3]]
+                        for region_id in scan_position_information.scan_region_names:
+                            region_fov_coords = scan_position_information.scan_region_fov_coords_mm[region_id]
+                            for i, coords in enumerate(region_fov_coords):
+                                x, y = coords[:2]
+                                z = utils.interpolate_plane(pts[0], pts[1], pts[2], (x, y))
+                                region_fov_coords[i] = (x, y, z)
+                    else:
+                        self.autofocusController.set_focus_map_use(True)
 
                     # Return to center position
                     self.stage.move_x_to(x_center)
@@ -1069,6 +1118,7 @@ class MultiPointController:
             acquisition_params = self.build_params(
                 scan_position_information=scan_position_information,
                 region_laser_af_offsets=run_region_laser_af_offsets,
+                fov_pattern=run_fov_pattern,
             )
 
             # Gather objective and camera info for YAML
@@ -1220,7 +1270,10 @@ class MultiPointController:
         return thread_started
 
     def build_params(
-        self, scan_position_information: ScanPositionInformation, region_laser_af_offsets: Optional[dict] = None
+        self,
+        scan_position_information: ScanPositionInformation,
+        region_laser_af_offsets: Optional[dict] = None,
+        fov_pattern: Optional[dict] = None,
     ) -> AcquisitionParameters:
         # Determine plate dimensions from wellplate format if available
         plate_num_rows = 8  # Default for 96-well
@@ -1268,6 +1321,7 @@ class MultiPointController:
             plate_num_cols=plate_num_cols,
             xy_mode=self.xy_mode,
             region_laser_af_offsets=region_laser_af_offsets if region_laser_af_offsets is not None else {},
+            fov_pattern=fov_pattern,
         )
 
     def _on_acquisition_completed(self):
@@ -1413,7 +1467,8 @@ class MultiPointController:
         # Note: Plate views are saved per timepoint in the worker's run_single_time_point method
 
         # restore the previous focus map
-        if self.gen_focus_map:
+        if self.gen_focus_map or self._focus_plane_made_for_run:
+            self._focus_plane_made_for_run = False
             self.autofocusController.clear_focus_map()
             for x, y, z in self.focus_map_storage:
                 self.autofocusController.focus_map_coords.append((x, y, z))

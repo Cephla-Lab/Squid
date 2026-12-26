@@ -81,6 +81,11 @@ class AcquisitionParameters:
     # in which case each FOV in a region targets that region's offset instead of 0.
     region_laser_af_offsets: Dict[str, float] = field(default_factory=dict)
 
+    # Schema v2: the per-well FOV pattern this run's regions were made from (the core service hands it to the
+    # run), carried to the writer of acquisition.yaml: such a run is recorded as its wells and the pattern.
+    # None, as for every run started from the window: the run is recorded with its regions and their FOVs.
+    fov_pattern: Optional[dict] = None
+
 
 def piezo_z_range_problem(
     piezo_z_range_um: Tuple[float, float], nz: int, delta_z_um: float, z_stacking_config: str, travel_um: float

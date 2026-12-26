@@ -1077,7 +1077,11 @@ class MicroscopeControlServer:
         import os
 
         import control._def
-        from control.acquisition_yaml_loader import parse_acquisition_yaml, validate_hardware
+        from control.acquisition_yaml_loader import (
+            fov_pattern_without_gui_controls,
+            parse_acquisition_yaml,
+            validate_hardware,
+        )
 
         self._log.info(f"Starting acquisition from YAML: {yaml_path}")
 
@@ -1131,6 +1135,15 @@ class MicroscopeControlServer:
 
         if not validation.is_valid:
             raise RuntimeError(f"Hardware configuration mismatch:\n{validation.message}")
+
+        # Schema v2: this command fills each well with a coverage scan and nothing else. A file with another FOV
+        # pattern is refused here, before the tab is asked to load it (it would answer with a message box, and this
+        # command would wait until someone closed it) and before the wells are scanned without the pattern.
+        unsupported_pattern = fov_pattern_without_gui_controls(yaml_data)
+        if unsupported_pattern:
+            raise ValueError(
+                f"This file's fov_pattern '{unsupported_pattern}' is run by the core service (REST API) only"
+            )
 
         # Update GUI widgets (thread-safe) if GUI is available
         self._update_gui_from_yaml(yaml_data, yaml_path)

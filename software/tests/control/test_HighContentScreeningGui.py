@@ -1646,3 +1646,115 @@ def test_performance_mode_keeps_mosaic_fed_and_shows_it_at_completion(qtbot, mon
     win.toggleAcquisitionStart(False)
     assert win.imageDisplayTabs.isTabEnabled(mosaic_idx)
     assert win.imageDisplayTabs.currentWidget() is mosaic
+
+
+# ---- schema v2 in the wellplate tab: wells by name, and the FOV patterns it has no controls for ----
+
+
+def _hcs_gui(qtbot):
+    scope = control.microscope.Microscope.build_from_global_config(True)
+    win = control.gui_hcs.HighContentScreeningGui(microscope=scope, is_simulation=True)
+    qtbot.add_widget(win)
+    assert win.wellplateMultiPointWidget.well_selection_widget is not None
+    return win
+
+
+def test_wellplate_widget_loads_v2_wells_coverage_yaml(qtbot, confirm_exit_yes):
+    """Schema v2: a wells+coverage yaml selects the named wells (range-expanded)
+    and applies the coverage scan settings to the wellplate widget controls."""
+    from control.acquisition_yaml_loader import AcquisitionYAMLData
+
+    widget = _hcs_gui(qtbot).wellplateMultiPointWidget
+
+    yaml_data = AcquisitionYAMLData(
+        widget_type="wellplate",
+        wells="A1:A2",
+        overlap_percent=10.0,
+        fov_pattern={
+            "type": "coverage",
+            "scan_size_mm": 2.5,
+            "overlap_percent": 15.0,
+            "shape": "Circle",
+        },
+    )
+
+    widget._apply_yaml_settings(yaml_data)
+
+    assert widget.entry_scan_size.value() == pytest.approx(2.5)
+    # overlap comes from the pattern (15.0), not the flat default (10.0)
+    assert widget.entry_overlap.value() == pytest.approx(15.0)
+    assert widget.combobox_shape.currentText() == "Circle"
+    assert widget.checkbox_xy.isChecked()
+    # "A1:A2" range-expands to two wells -> two selected cells
+    assert len(widget.well_selection_widget.selectedItems()) == 2
+
+
+def test_a_fov_pattern_the_tab_cannot_show_is_refused_before_anything_is_loaded(
+    qtbot, monkeypatch, confirm_exit_yes, tmp_path
+):
+    """Schema v2: the tab has no controls for a centered_grid, grid_subset or random pattern. The load says so
+    once, answers False (a workflow must not go on as if the file were loaded), and has changed no control: not
+    the wells, and not the settings the file gives before them."""
+    widget = _hcs_gui(qtbot).wellplateMultiPointWidget
+    widget.well_selection_widget.clearSelection()
+    nz_before = widget.entry_NZ.value()
+    assert nz_before != 7
+
+    warnings = []
+
+    def capture_warning(parent, title, text, *args, **kwargs):
+        warnings.append((title, text))
+        return QMessageBox.Ok
+
+    monkeypatch.setattr(QMessageBox, "warning", capture_warning)
+
+    yaml_path = tmp_path / "noncoverage.yaml"
+    yaml_path.write_text(
+        "acquisition:\n"
+        "  widget_type: wellplate\n"
+        "z_stack:\n"
+        "  nz: 7\n"
+        "wellplate_scan:\n"
+        '  wells: "A1"\n'
+        "  fov_pattern:\n"
+        "    type: centered_grid\n"
+        "    nx: 3\n"
+        "    ny: 3\n"
+        "    overlap_percent: 10.0\n"
+    )
+
+    assert widget._load_acquisition_yaml(str(yaml_path)) is False
+
+    assert [title for title, _ in warnings] == ["Pattern Not Supported in GUI"]
+    assert "centered_grid" in warnings[0][1]
+    assert len(widget.well_selection_widget.selectedItems()) == 0
+    assert widget.entry_NZ.value() == nz_before
+
+
+def test_load_acquisition_yaml_coverage_returns_true(qtbot, monkeypatch, confirm_exit_yes, tmp_path):
+    """Full-path regression: a wells+coverage v2 yaml loads successfully via the full
+    _load_acquisition_yaml path and returns True."""
+    widget = _hcs_gui(qtbot).wellplateMultiPointWidget
+
+    def fail_on_warning(parent, title, text, *args, **kwargs):
+        raise RuntimeError(f"Unexpected QMessageBox.warning: {title} - {text}")
+
+    monkeypatch.setattr(QMessageBox, "warning", fail_on_warning)
+
+    yaml_path = tmp_path / "coverage.yaml"
+    yaml_path.write_text(
+        "acquisition:\n"
+        "  widget_type: wellplate\n"
+        "wellplate_scan:\n"
+        '  wells: "A1:A2"\n'
+        "  overlap_percent: 10.0\n"
+        "  fov_pattern:\n"
+        "    type: coverage\n"
+        "    scan_size_mm: 2.5\n"
+        "    overlap_percent: 15.0\n"
+        "    shape: Circle\n"
+    )
+
+    assert widget._load_acquisition_yaml(str(yaml_path)) is True
+    assert widget.checkbox_xy.isChecked()
+    assert len(widget.well_selection_widget.selectedItems()) == 2

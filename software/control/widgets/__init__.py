@@ -1134,7 +1134,11 @@ class AcquisitionYAMLDropMixin:
         Returns:
             True if settings were loaded successfully, False otherwise.
         """
-        from control.acquisition_yaml_loader import parse_acquisition_yaml, validate_hardware
+        from control.acquisition_yaml_loader import (
+            fov_pattern_without_gui_controls,
+            parse_acquisition_yaml,
+            validate_hardware,
+        )
 
         try:
             yaml_data = parse_acquisition_yaml(file_path)
@@ -1177,6 +1181,18 @@ class AcquisitionYAMLDropMixin:
         if not validation.is_valid:
             dialog = AcquisitionYAMLMismatchDialog(validation, self)
             dialog.exec_()
+            return False
+
+        # Schema v2: a FOV pattern the tabs have no controls for. Refused before any control is changed, so a
+        # caller is never left with half of the file loaded and the wells of the run before.
+        unsupported_pattern = fov_pattern_without_gui_controls(yaml_data)
+        if unsupported_pattern:
+            QMessageBox.warning(
+                self,
+                "Pattern Not Supported in GUI",
+                f"This acquisition uses fov_pattern '{unsupported_pattern}', which the GUI "
+                "cannot represent yet. Run it via the API/method registry instead.",
+            )
             return False
 
         # Apply settings with signal blocking
@@ -11110,8 +11126,22 @@ class WellplateMultiPointWidget(
             if yaml_data.xy_mode in ["Current Position", "Select Wells", "Manual", "Load Coordinates"]:
                 self.combobox_xy_mode.setCurrentText(yaml_data.xy_mode)
 
-            # Load well regions if present and update XY checkbox state
-            if yaml_data.wellplate_regions:
+            # Load the well selection: schema v2 wells by name first, then regions. The pattern of a file with
+            # wells is a coverage scan here: _load_acquisition_yaml refuses the patterns the tab cannot show.
+            if yaml_data.wells:
+                from squid_service.wells import parse_well_names
+
+                pattern = yaml_data.fov_pattern or {"type": "coverage"}
+                if pattern.get("scan_size_mm"):
+                    self.entry_scan_size.setValue(pattern["scan_size_mm"])
+                self.entry_overlap.setValue(pattern.get("overlap_percent", yaml_data.overlap_percent))
+                if pattern.get("shape"):
+                    index = self.combobox_shape.findText(pattern["shape"])
+                    if index >= 0:
+                        self.combobox_shape.setCurrentIndex(index)
+                self._load_well_regions([{"name": n} for n in parse_well_names(yaml_data.wells)])
+                self.checkbox_xy.setChecked(True)
+            elif yaml_data.wellplate_regions:
                 self._load_well_regions(yaml_data.wellplate_regions)
                 self.checkbox_xy.setChecked(True)
             else:

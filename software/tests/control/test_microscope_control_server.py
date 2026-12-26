@@ -179,6 +179,26 @@ class TestRunAcquisitionFromYAML:
         with pytest.raises(RuntimeError, match="did not start"):
             mock_server._cmd_run_acquisition_from_yaml(yaml_path=yaml_file)
 
+    def test_a_fov_pattern_this_command_cannot_scan_is_refused_before_the_tab_is_asked(self, mock_server, tmp_path):
+        """Schema v2: this command fills a well with a coverage scan only. A file with another fov_pattern is
+        refused, also with a wells override (the wells would be scanned without the pattern), and before the tab is
+        asked to load it: the tab would answer with a message box, and the command would wait for someone to close
+        it."""
+        pattern_yaml = SAMPLE_WELLPLATE_YAML.split("wellplate_scan:")[0] + (
+            "wellplate_scan:\n" "  wells: B6\n" "  fov_pattern:\n" "    type: random\n" "    n_fovs: 3\n"
+        )
+        yaml_path = tmp_path / "pattern.yaml"
+        yaml_path.write_text(pattern_yaml)
+        mock_server._update_gui_from_yaml = MagicMock()
+
+        for wells in (None, "B6"):
+            with pytest.raises(ValueError, match="fov_pattern 'random' is run by the core service"):
+                mock_server._cmd_run_acquisition_from_yaml(yaml_path=str(yaml_path), wells=wells)
+
+        mock_server._update_gui_from_yaml.assert_not_called()
+        mock_server.scan_coordinates.clear_regions.assert_not_called()
+        mock_server.multipoint_controller.run_acquisition.assert_not_called()
+
     def test_wells_override(self, mock_server, yaml_file):
         """Test that wells parameter overrides YAML regions."""
         result = mock_server._cmd_run_acquisition_from_yaml(yaml_path=yaml_file, wells="A1:A2")
