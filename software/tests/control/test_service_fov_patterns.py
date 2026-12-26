@@ -324,7 +324,8 @@ def test_the_tab_is_not_asked_to_load_a_pattern_it_has_no_controls_for(service, 
         "sync_yaml_to_widgets",
         lambda yaml_data, yaml_path: loaded.append((yaml_data.fov_pattern or {}).get("type")),
     )
-    monkeypatch.setattr(service._mpc, "run_acquisition", lambda: False)  # the start is refused: nothing runs
+    # The start is refused: nothing runs.
+    monkeypatch.setattr(service._mpc, "run_acquisition", lambda starter=None: False)
 
     for wellplate_scan in (
         {"fov_pattern": {"type": "random", "n_fovs": 2, "seed": 1}},

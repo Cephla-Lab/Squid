@@ -17,6 +17,9 @@ class InstrumentState(str, Enum):
     SHUTTING_DOWN = "SHUTTING_DOWN"
 
 
+# Nothing is under way: commands are taken. RESERVED is INITIALIZED with the microscope reserved over the API.
+IDLE_STATES: FrozenSet[InstrumentState] = frozenset({InstrumentState.INITIALIZED, InstrumentState.RESERVED})
+
 BUSY_STATES: FrozenSet[InstrumentState] = frozenset(
     {
         InstrumentState.INITIALIZING,
@@ -29,8 +32,9 @@ BUSY_STATES: FrozenSet[InstrumentState] = frozenset(
 
 _ALLOWED: Dict[InstrumentState, Set[InstrumentState]] = {
     InstrumentState.UNINITIALIZED: {InstrumentState.INITIALIZING, InstrumentState.SHUTTING_DOWN},
-    InstrumentState.INITIALIZING: {InstrumentState.INITIALIZED, InstrumentState.ERROR},
+    InstrumentState.INITIALIZING: {InstrumentState.INITIALIZED, InstrumentState.RESERVED, InstrumentState.ERROR},
     InstrumentState.INITIALIZED: {
+        InstrumentState.RESERVED,  # reserve
         InstrumentState.ACQUIRING,
         InstrumentState.INITIALIZING,
         InstrumentState.RECOVERING,
@@ -41,15 +45,24 @@ _ALLOWED: Dict[InstrumentState, Set[InstrumentState]] = {
         InstrumentState.PROCESSING,
         InstrumentState.ERROR,
         InstrumentState.INITIALIZED,  # abort path collapses PROCESSING when nothing to drain
+        InstrumentState.RESERVED,
     },
-    InstrumentState.PROCESSING: {InstrumentState.INITIALIZED, InstrumentState.ERROR},
+    InstrumentState.PROCESSING: {InstrumentState.INITIALIZED, InstrumentState.RESERVED, InstrumentState.ERROR},
     InstrumentState.ERROR: {
         InstrumentState.RECOVERING,
         InstrumentState.INITIALIZING,
         InstrumentState.SHUTTING_DOWN,
     },
-    InstrumentState.RECOVERING: {InstrumentState.INITIALIZED, InstrumentState.ERROR},
-    InstrumentState.RESERVED: set(),
+    InstrumentState.RECOVERING: {InstrumentState.INITIALIZED, InstrumentState.RESERVED, InstrumentState.ERROR},
+    # Everything INITIALIZED allows, and back to it (release, or the window takes the microscope back)
+    InstrumentState.RESERVED: {
+        InstrumentState.INITIALIZED,
+        InstrumentState.ACQUIRING,
+        InstrumentState.INITIALIZING,
+        InstrumentState.RECOVERING,
+        InstrumentState.ERROR,
+        InstrumentState.SHUTTING_DOWN,
+    },
     InstrumentState.SHUTTING_DOWN: set(),
 }
 

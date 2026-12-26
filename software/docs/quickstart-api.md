@@ -42,7 +42,25 @@ curl http://127.0.0.1:8060/v1/system/capabilities   # objectives, stage limits, 
 
 Channel names must match exactly, e.g. `BF LED matrix full`, `Fluorescence 488 nm Ex`.
 
-## 3. Run a scan — pick one of three ways
+## 3. Reserve the microscope
+
+With Squid's window open, the window has the microscope until you take it for the API:
+
+```bash
+curl -X POST http://127.0.0.1:8060/v1/system/reserve     # -> {"state": "RESERVED", "no_op": false}
+```
+
+From now on runs are started over the API, and the window's own Start and Snap Images are refused; it shows
+"Reserved over the API" with a **Take back** button. When you are done:
+
+```bash
+curl -X POST http://127.0.0.1:8060/v1/system/release     # not during a run
+```
+
+Without this step a start is answered 409, `Refused: Squid's window has the microscope. Reserve it first ...`.
+Headless (`main_headless.py`) there is no window and the step is not needed; it does no harm there.
+
+## 4. Run a scan — pick one of three ways
 
 ### A. Inline grid (fastest — no setup)
 
@@ -132,7 +150,7 @@ curl -X POST http://127.0.0.1:8060/v1/acquisitions \
   -d '{"yaml_path": "/path/to/acquisition.yaml", "overrides": {"wells": "A1:B2"}}'
 ```
 
-## 4. What you get back
+## 5. What you get back
 
 Every start returns **202 Accepted** with a job handle:
 
@@ -145,7 +163,7 @@ Every start returns **202 Accepted** with a job handle:
 }
 ```
 
-## 5. Track it
+## 6. Track it
 
 ```bash
 curl http://127.0.0.1:8060/v1/jobs/5903a3e01d4f
@@ -178,9 +196,10 @@ Abort a running scan:
 curl -X POST http://127.0.0.1:8060/v1/jobs/5903a3e01d4f/abort   # graceful; finishes current FOV
 ```
 
-## 6. Validate before running (optional)
+## 7. Validate before running (optional)
 
-`preflight` runs all checks (channels, format, wells, disk space) with **no hardware motion**:
+`preflight` runs all checks of the request (channels, format, wells, disk space) with **no hardware motion**; it
+does not look at the reservation of step 3:
 
 ```bash
 curl -X POST http://127.0.0.1:8060/v1/acquisitions/preflight -H "Content-Type: application/json" -d '<same body as the run>'
@@ -195,6 +214,8 @@ Same three modes, wrapped:
 # CLI script
 python scripts/run_acquisition.py --method spheroid_4ch_20x --wells "A1:B3" --wait
 python scripts/run_acquisition.py --yaml acquisition.yaml --wait
+
+# (the script reserves the microscope before its start; with --wait it gives it back after the run)
 
 # Claude Code (MCP): just ask in plain language, e.g.
 #   "scan wells A1 to B3 in brightfield and 488, then tell me when it's done"

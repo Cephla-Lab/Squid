@@ -123,7 +123,7 @@ def test_the_run_is_handed_its_offsets_and_a_run_without_them_is_handed_none(ser
     does not list), and only for that run: the next start, of a file without offsets, hands over none."""
     handed = []
 
-    def start_refused():
+    def start_refused(starter=None):
         handed.append(dict(service._mpc.region_laser_af_offsets))
         return False
 

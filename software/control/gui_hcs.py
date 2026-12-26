@@ -19,7 +19,7 @@ os.environ["QT_API"] = "pyqt6"
 import re
 import time
 from enum import Enum, auto
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 import serial
@@ -761,6 +761,10 @@ class HighContentScreeningGui(QMainWindow):
         self.workflowRunnerDialog = None
         self.workflowRunner = None
         self.control_server = None  # the MCP control server, set by main_hcs.py
+        # The Core Service's reserve: an API client has the microscope (set_reserved_over_the_api), and what the
+        # "Take back" button calls, set by the service when there is one (squid_service.gui_bridge)
+        self._reserved_over_the_api = False
+        self.take_back_from_the_api: Optional[Callable[[], Optional[str]]] = None
 
         # Load Slack settings from cache
         load_slack_settings_from_cache()
@@ -1630,6 +1634,21 @@ class HighContentScreeningGui(QMainWindow):
             self.statusBar().addWidget(self.warningErrorWidget)  # Left-aligned
             self.warningErrorWidget.signal_messages_changed.connect(self._update_status_bar_visibility)
 
+        # Shown while the microscope is reserved over the API (the Core Service's reserve), on the right
+        self.apiReservationWidget = QWidget()
+        reservation_layout = QHBoxLayout(self.apiReservationWidget)
+        reservation_layout.setContentsMargins(0, 0, 0, 0)
+        reservation_layout.addWidget(QLabel("Reserved over the API: runs are started there."))
+        self.btn_take_back_from_the_api = QPushButton("Take back")
+        self.btn_take_back_from_the_api.setToolTip(
+            "End the reservation: runs are started in this window again, and a start over the API is refused "
+            "until the microscope is reserved there again. Not during a run."
+        )
+        self.btn_take_back_from_the_api.clicked.connect(self._take_back_from_the_api)
+        reservation_layout.addWidget(self.btn_take_back_from_the_api)
+        self.apiReservationWidget.setVisible(False)
+        self.statusBar().addPermanentWidget(self.apiReservationWidget)
+
         # A transient message (e.g. "Stage homed") shows the status bar for as long as it is displayed
         # A bound method, not a lambda: under PyQt6 a garbage collection can free a lambda slot while the window's
         # C++ side still lives (a closed window awaiting deletion), and its status-bar timer then calls freed memory.
@@ -2374,15 +2393,6 @@ class HighContentScreeningGui(QMainWindow):
             )
             return None, settings, coordinates
 
-        def fluidics_busy_check():
-            if self.multipointController.acquisition_in_progress():
-                return "an acquisition is already in progress"
-            if self.workflowRunner is not None and self.workflowRunner.is_running():
-                return "a workflow is running"
-            if self.fluidicsDisplayTab is not None and self.fluidicsDisplayTab.quick_op_active():
-                return "a manual fluidics operation is running"
-            return None
-
         self.fluidicsDisplayTab = FluidicsDisplayTab(self.fluidics, current_source=current_imaging_source)
         if isinstance(self.imageDisplayTabs, QTabWidget):  # absent in live-only mode
             self.imageDisplayTabs.addTab(self.fluidicsDisplayTab, self.FLUIDICS_TAB_NAME)
@@ -2390,7 +2400,7 @@ class HighContentScreeningGui(QMainWindow):
             self.fluidics,
             self.fluidicsDisplayTab.protocol_tab,
             imaging_port=self.qtImagingPort,
-            busy_check=fluidics_busy_check,
+            busy_check=self._fluidics_busy_check,
         )
         # Acquisition history: a protocol run is one Gallery entry, its imaging rounds nested under it.
         self.fluidicsProtocolWidget.signal_run_started.connect(self._on_protocol_run_started)
@@ -2508,8 +2518,6 @@ class HighContentScreeningGui(QMainWindow):
 
     def _start_workflow(self, workflow):
         """Start executing a workflow."""
-        from control.workflow_runner import WorkflowRunner
-
         # Validate: if any acquisition has config_path, current widget must support YAML loading
         has_config_path = any(seq.is_acquisition() and seq.config_path for seq in workflow.get_included_sequences())
         if has_config_path:
@@ -2527,6 +2535,21 @@ class HighContentScreeningGui(QMainWindow):
                     f"• Edit the acquisition sequences to remove config file paths",
                 )
                 return
+
+        # A workflow is a series of runs: not while the microscope is reserved over the API (its acquisition steps
+        # would each be refused, and its scripts would run all the same). The claim is held until the runner counts
+        # as running, which is what a reserver is told from then on (_reservation_blocker).
+        with self.multipointController.preparing_a_start() as start:
+            if start.allowed:
+                self._begin_workflow(workflow)
+        if not start.allowed:
+            self._tell_workflow_not_started(start.refusal)
+
+    def _tell_workflow_not_started(self, refusal: str):
+        QMessageBox.warning(self, "Workflow not started", f"The workflow was not started: {refusal}.")
+
+    def _begin_workflow(self, workflow):
+        from control.workflow_runner import WorkflowRunner
 
         # Create runner if needed
         if self.workflowRunner is None:
@@ -2914,6 +2937,30 @@ class HighContentScreeningGui(QMainWindow):
         self._acquisition_holds_lift = True
         return None
 
+    def _fluidics_busy_check(self) -> Optional[str]:
+        """Why a fluidics protocol cannot start (or be resumed) now; None when it can."""
+        if self.multipointController.acquisition_in_progress():
+            return "an acquisition is already in progress"
+        # Its fluidics steps would run, and its first imaging step would be refused
+        reserved = self.multipointController.start_reservation_refusal(None)
+        if reserved:
+            return reserved
+        if self.workflowRunner is not None and self.workflowRunner.is_running():
+            return "a workflow is running"
+        if self.fluidicsDisplayTab is not None and self.fluidicsDisplayTab.quick_op_active():
+            return "a manual fluidics operation is running"
+        return None
+
+    def _reservation_blocker(self) -> Optional[str]:
+        """MultiPointController.reservation_blocker: not while the window is in a series of runs. Between two runs
+        of a workflow or a fluidics protocol nothing runs, and a reservation made then would take the rest of the
+        series away: its next run would be refused. Asked on the reserver's thread: plain reads only, no widget."""
+        if self.workflowRunner is not None and self.workflowRunner.is_running():
+            return "a workflow is running in Squid's window"
+        if self.fluidicsProtocolWidget is not None and self.fluidicsProtocolWidget.is_run_active():
+            return "a fluidics protocol is running in Squid's window"
+        return None
+
     def _acquisition_start_blocker(self) -> Optional[str]:
         """MultiPointController.start_blocker: no acquisition while the stage homes; on a Z lift system the
         acquisition also holds the lift."""
@@ -2976,6 +3023,28 @@ class HighContentScreeningGui(QMainWindow):
             if current_widget:
                 current_widget.setEnabled(enabled)
 
+    @Slot(bool)
+    def set_reserved_over_the_api(self, reserved: bool) -> None:
+        """Show or hide the bar that says an API client has the microscope (the Core Service's reserve / release).
+
+        For the Core Service, whose thread is not this one. The refusal itself is not here: the acquisition
+        controller refuses every start but the reserver's, and each tab asks it before it prepares a run."""
+        try:  # called through BlockingQueuedConnection, where Qt would swallow an exception
+            self._reserved_over_the_api = reserved
+            self.apiReservationWidget.setVisible(reserved)
+            self._update_status_bar_visibility()
+        except Exception:
+            self.log.exception("The window could not show whether the microscope is reserved over the API")
+
+    def _take_back_from_the_api(self) -> None:
+        """The "Take back" button: end the API client's reservation. The service hides the bar when it is done, and
+        says why when the reservation must stay (a run started over the API is in progress)."""
+        if self.take_back_from_the_api is None:
+            return
+        refusal = self.take_back_from_the_api()
+        if refusal:
+            QMessageBox.information(self, "Reserved over the API", refusal)
+
     def _fail_workflow_acquisition(self, error_msg: str):
         """Fail the current workflow acquisition step with an error."""
         self.log.error(error_msg)
@@ -2991,6 +3060,16 @@ class HighContentScreeningGui(QMainWindow):
                         settings are loaded from the file before starting acquisition.
         """
         self.log.info(f"Workflow requesting acquisition start (config_path={config_path or 'None'})")
+        # The claim is held from before the file is loaded into the tab (its wells and channels are replaced) until
+        # the tab's Start has run: nobody reserves the microscope in between. Refused here, before the file: a start
+        # that the tab refuses without a word would leave the workflow waiting for the end of a run that never began.
+        with self.multipointController.preparing_a_start() as start:
+            if start.allowed:
+                self._load_and_start_for_workflow(config_path)
+            else:
+                self._fail_workflow_acquisition(f"Acquisition not started: {start.refusal}")
+
+    def _load_and_start_for_workflow(self, config_path: str):
         widget = self.recordTabWidget.currentWidget()
 
         # Check if current tab supports acquisition
@@ -3270,6 +3349,7 @@ class HighContentScreeningGui(QMainWindow):
         # No acquisition starts while the stage homes. Every start goes through run_acquisition, so the check covers
         # the GUI widgets, the workflow runner and the server.
         self.multipointController.start_blocker = self._acquisition_start_blocker
+        self.multipointController.reservation_blocker = self._reservation_blocker
         if self.zLiftWidget is not None:
             # Z lift system: an acquisition holds the lift (no lift move, loading toggle or swap while it images),
             # and does not start while the lift is moving or the stage is at the loading position.
@@ -3394,11 +3474,13 @@ class HighContentScreeningGui(QMainWindow):
 
     def _update_status_bar_visibility(self):
         """Show the status bar while there is something in it: the RAM monitor, the backpressure monitor, a pending
-        warning or error, or a transient message. With nothing in it, it is hidden."""
+        warning or error, a transient message, or the bar that says the microscope is reserved over the API. With
+        nothing in it, it is hidden."""
         warning_has_messages = self.warningErrorWidget is not None and self.warningErrorWidget.has_messages()
         self.statusBar().setVisible(
             self._ram_monitor_should_show
             or self._bp_monitor_should_show
+            or self._reserved_over_the_api
             or warning_has_messages
             or bool(self.statusBar().currentMessage())
         )

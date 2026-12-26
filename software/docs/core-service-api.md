@@ -58,9 +58,9 @@ Every non-2xx response body is `{"error": <Fault>}` — see [Fault model](#fault
 | GET | `/v1/system/version` | | Software/API/firmware version strings |
 | GET | `/v1/system/auth_status` | open | `{"auth_enabled", "bind_to_tls", "scheme"}` |
 | GET | `/v1/system/faults?since=&limit=` | | Fault history (monotonic `sequence` cursor) |
-| POST | `/v1/system/reserve` | | **501** — see [Deferred endpoints](#deferred-endpoints-501) |
-| POST | `/v1/system/release` | | **501** |
-| POST | `/v1/system/shutdown` | | **501** |
+| POST | `/v1/system/reserve` | | Take the microscope for runs started over the API: see [One starter of runs at a time](#one-starter-of-runs-at-a-time). `{"state": "RESERVED", "no_op": false}` |
+| POST | `/v1/system/release` | | Give it back. `{"state": "INITIALIZED", "no_op": false}` |
+| POST | `/v1/system/shutdown` | | **501** — see [Deferred endpoints](#deferred-endpoints-501) |
 
 ### Motion
 
@@ -198,12 +198,49 @@ it with `since=<last sequence you've seen>` to get only new faults.
 | `UNINITIALIZED` | Service constructed but `initialize()` not yet called |
 | `INITIALIZING` | Homing/initialization in progress |
 | `INITIALIZED` | Idle and ready to accept commands |
-| `RESERVED` | Reserved for exclusive use (reserve/release are currently 501 — see below) |
+| `RESERVED` | As `INITIALIZED`, with the microscope reserved over the API: see [One starter of runs at a time](#one-starter-of-runs-at-a-time) |
 | `ACQUIRING` | An acquisition job is actively imaging |
 | `PROCESSING` | Acquisition imaging finished; post-processing/writers draining |
 | `ERROR` | An unrecoverable fault occurred; call `POST /v1/system/reset` after resolving it |
 | `RECOVERING` | Recovering from an error |
 | `SHUTTING_DOWN` | The program is ending (headless: Ctrl+C or SIGTERM). A run in progress was stopped first; every command that changes something is refused with `PROTOCOL_WRONG_STATE` (1002), `Refused: the service is shutting down` |
+
+### One starter of runs at a time
+
+Runs are started in one place at a time: in Squid's window, or over this API.
+
+- **With Squid's window** (`main_hcs.py`) the window has the microscope when the program starts, and
+  `POST /v1/acquisitions` answers 409 with a `PROTOCOL_WRONG_STATE` (1002) fault that says to reserve first.
+  Nothing was read or changed: the window's regions and settings are as they were.
+- `POST /v1/system/reserve` takes the microscope for the API. The state reads `RESERVED`. From then on runs are
+  started over the API, and every start from the window's side is refused: the Start and Snap Images buttons of
+  its tabs, the legacy TCP control server's `run_acquisition` commands, a workflow and a fluidics protocol (neither
+  is started while reserved). The window shows a bar, "Reserved over the API: runs are started there.", with a
+  **Take back** button. Moving the stage, live view and every other control of the window work as before.
+- `POST /v1/system/release` gives it back. So does **Take back** in the window: a client that listens to
+  `/v1/events` sees `state_changed` from `RESERVED` to `INITIALIZED`, and its next start is refused until it
+  reserves again.
+- A reservation does not end with a run (the state reads `RESERVED` again after it, so a scheduler runs plate
+  after plate), nor with an error (`reset` and `initialize` end in `RESERVED`), nor after any time, nor when the
+  servers are switched off in the window's Settings menu. It ends with `release`, with **Take back**, or with the
+  program.
+- Neither `release` nor **Take back** is accepted during a run (409, and the window says why): stop the run
+  first with `POST /v1/jobs/{job_id}/abort`. A run from a file or a method also shows in its tab of the window,
+  whose button stops it; a `grid` run has no Stop in the window.
+- `reserve` is refused (409, the message says which) while the window's side has a run of its own: one that is
+  in progress or starting, one that is being prepared (a Start whose question is still open, a control-server
+  command that is building its regions), and for the whole of a workflow or a fluidics protocol, also between two
+  of its runs and while it is paused. It is refused in every state but `INITIALIZED` too. `reserve` on a reserved
+  microscope and `release` on one that is not answer 200 with `"no_op": true`.
+- **Without a window** (`main_headless.py`) nobody else can start a run: `POST /v1/acquisitions` needs no
+  reservation. `reserve` and `release` work the same, so a client that always reserves first runs unchanged
+  against both programs.
+
+Every other command (moves, single images, live, autofocus, channel settings) is accepted with or without a
+reservation, as before. `POST /v1/system/initialize` keeps the window from starting a run from its first probe to
+its end, and is refused where `reserve` is: while the window's side has a run of its own, a workflow or a fluidics
+protocol. `POST /v1/acquisitions/preflight` checks the request, not who has the microscope: it can pass on a
+microscope that is not reserved yet.
 
 ### One thing drives the stage at a time
 
@@ -214,7 +251,7 @@ stage, `POST /v1/motion/move`, `POST /v1/motion/home`, `POST /v1/system/initiali
 objective changer) and `POST /v1/acquisitions` answer 409 with a `PROTOCOL_WRONG_STATE` (1002) fault whose
 message says what holds it (`Refused: an acquisition is running`, `Home XYZ refused: ...`); nothing has moved.
 While the stage is homing, `POST /v1/imaging/objective` is refused in the same way on every system.
-The instrument `state` is not changed by such a refusal: it stays `INITIALIZED`. A move that fails part-way
+The instrument `state` is not changed by such a refusal: it stays `INITIALIZED` (or `RESERVED`). A move that fails part-way
 (a timeout) keeps the stage until the controller reports it stopped; moves are refused until then.
 
 On a piezo-only system (no Z stepper) the software cannot move the objective clear, so a home of X and Y needs
@@ -463,8 +500,6 @@ requirement so the compliance gap is explicit:
 | Endpoint | URS id | Notes |
 |----------|--------|-------|
 | `POST /v1/jobs/{job_id}/emergency_stop` | API-ACQ-005 | Use `POST /v1/jobs/{job_id}/abort` for a graceful stop today |
-| `POST /v1/system/reserve` | API-LIFE-005 | Exclusive-reservation lifecycle not yet implemented |
-| `POST /v1/system/release` | API-LIFE-006 | See above |
 | `POST /v1/system/shutdown` | — | No remote shutdown path yet |
 
 Additionally, **plate-handling endpoints do not exist at all yet** (no routes registered) — tracked as

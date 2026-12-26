@@ -105,3 +105,47 @@ def test_start_refusals_raise_imaging_start_error(qtbot, qt_controller, tmp_path
     with pytest.raises(ImagingStartError, match="Invalid channels"):
         port.start(bad)
     assert not (tmp_path / "R05_image").exists()
+
+
+def test_start_is_refused_while_runs_are_reserved_for_someone_else(qtbot, qt_controller, tmp_path):
+    """The Core Service's reserve: until it is released, an imaging step must not replace the regions and the
+    experiment that belong to the API client's run, and it is told why at once."""
+    scope, controller = qt_controller
+    controller.set_base_path(str(tmp_path / "manual"))
+    regions_before = dict(controller.scanCoordinates.region_centers)
+    controller.reserve_starts("api", "the microscope is reserved over the API")
+    port = QtImagingPort(controller, controller.scanCoordinates, scope)
+    try:
+        with pytest.raises(ImagingStartError, match="reserved over the API"):
+            port.start(_request(scope, controller, tmp_path))
+    finally:
+        controller.release_starts()
+
+    assert dict(controller.scanCoordinates.region_centers) == regions_before
+    assert controller.base_path == str(tmp_path / "manual")
+    assert not (tmp_path / "R01_image").exists()
+
+
+def test_no_reservation_while_the_step_prepares_its_run(qtbot, qt_controller, tmp_path, monkeypatch):
+    """The step puts its settings, its regions and its folder on the shared controller before it starts: a
+    reservation made in that span, and a run started over the API, would be changed by the rest of it."""
+    import control.widgets_fluidics.qt_imaging_port as port_module
+
+    scope, controller = qt_controller
+    port = QtImagingPort(controller, controller.scanCoordinates, scope)
+    seen = []
+    real_apply = port_module.apply_acquisition_settings
+
+    def apply_acquisition_settings(*args, **kwargs):  # the step is in the middle of its preparation here
+        seen.append(controller.reserve_starts("api", "the microscope is reserved over the API"))
+        return real_apply(*args, **kwargs)
+
+    monkeypatch.setattr(port_module, "apply_acquisition_settings", apply_acquisition_settings)
+    try:
+        handle = port.start(_request(scope, controller, tmp_path))
+        result = _wait_result(qtbot, handle)
+    finally:
+        controller.release_starts()
+
+    assert seen == ["a run is being started"]
+    assert result.end_reason == "completed"  # the step that was told it may ran

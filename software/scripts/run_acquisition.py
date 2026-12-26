@@ -189,13 +189,65 @@ def print_acquisition_result(payload: dict) -> None:
     print(f"  Expected images: {payload.get('expected_image_count')}")
 
 
+def reserve_microscope(base: str):
+    """POST /v1/system/reserve: with Squid's window, a run is started over the API only while the microscope is
+    reserved there (the window's own Start is refused meanwhile).
+
+    Returns True when this call made the reservation (the caller gives it back), False when the microscope was
+    reserved already (whoever reserved it gives it back), and None, with the reason printed, when it was refused."""
+    try:
+        r = httpx.post(f"{base}/v1/system/reserve", headers=auth_headers(), timeout=60.0)
+        payload = r.json()
+    except (httpx.TransportError, ValueError) as e:
+        print(f"Error reserving the microscope: {e}")
+        return None
+    if r.status_code != 200:
+        print(f"The microscope could not be reserved: {_error_message(payload)}")
+        return None
+    return not payload.get("no_op", False)
+
+
+def release_microscope(base: str) -> None:
+    """POST /v1/system/release. A refusal is printed: the microscope then stays reserved (a run is still going)."""
+    how = "POST /v1/system/release, or Take back in Squid's window"
+    try:
+        r = httpx.post(f"{base}/v1/system/release", headers=auth_headers(), timeout=60.0)
+        if r.status_code != 200:
+            print(f"The microscope is still reserved: {_error_message(r.json())}. To give it back: {how}.")
+    except (httpx.TransportError, ValueError) as e:
+        print(f"The microscope may be still reserved ({e}). To give it back: {how}.")
+
+
 def start_and_wait(args) -> int:
-    """POST /v1/acquisitions, then (if --wait) poll GET /v1/jobs/{id} until COMPLETED.
+    """Reserve the microscope, POST /v1/acquisitions, then (if --wait) poll GET /v1/jobs/{id} until COMPLETED and
+    give the microscope back.
 
     Returns 0 iff the acquisition was accepted (and, with --wait, completed with
     outcome SUCCESS); 1 otherwise.
     """
     base = service_url(args)
+    reserved_here = reserve_microscope(base)
+    if reserved_here is None:
+        return 1
+    if not args.wait:
+        result = _start_and_wait(args, base)
+        if result != 0 and reserved_here:
+            release_microscope(base)
+        elif reserved_here:
+            # The script ends and the run goes on: a reservation cannot end before its run
+            print(
+                "\nThe microscope stays reserved for this run. When it has ended, give it back: "
+                "POST /v1/system/release, or Take back in Squid's window."
+            )
+        return result
+    try:
+        return _start_and_wait(args, base)
+    finally:
+        if reserved_here:
+            release_microscope(base)
+
+
+def _start_and_wait(args, base: str) -> int:
     try:
         r = httpx.post(f"{base}/v1/acquisitions", json=build_body(args), headers=auth_headers(), timeout=60.0)
     except httpx.TransportError as e:

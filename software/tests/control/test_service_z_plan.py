@@ -88,7 +88,7 @@ def test_a_run_without_a_z_plan_is_given_no_plane(service, sim_scope, tmp_path, 
     """After a run with a plane, a method without a z_plan starts with no focus surface and no request for one."""
     seen = []
 
-    def start_refused():
+    def start_refused(starter=None):
         seen.append((service._mpc.focus_map, service._mpc.focus_plane_for_next_run))
         return False
 
@@ -152,7 +152,7 @@ def test_z_plan_generate_asks_the_run_for_a_focus_plane_and_leaves_no_setting_be
     did not ask for. A start that was refused has left neither the request nor a plane on the controller."""
     asked = []
 
-    def start_refused():
+    def start_refused(starter=None):
         asked.append((service._mpc.focus_plane_for_next_run, service._mpc.gen_focus_map, service._mpc.focus_map))
         return False
 
