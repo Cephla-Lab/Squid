@@ -1885,9 +1885,14 @@ class PreferencesDialog(QDialog):
         self.limit_x_pos.setSuffix(" mm")
         limits_layout.addRow("X Positive:", self.limit_x_pos)
 
+        # A lower limit can be a little below zero (two shipped configurations have Z at -0.05 mm, and the built-in
+        # X and Y are -0.5 mm). A box that began at 0 showed 0 for it, and a save of anything else then wrote 0
+        # over it. Zero is the home position, so a box goes only a little below it (1 mm; Z 0.1 mm), and as far as
+        # the value that the file already holds: Preferences never puts another value in its place.
+        x_negative = self._get_config_float("SOFTWARE_POS_LIMIT", "x_negative", 5)
         self.limit_x_neg = QDoubleSpinBox()
-        self.limit_x_neg.setRange(0, 500)
-        self.limit_x_neg.setValue(self._get_config_float("SOFTWARE_POS_LIMIT", "x_negative", 5))
+        self.limit_x_neg.setRange(min(-1.0, x_negative), 500)
+        self.limit_x_neg.setValue(x_negative)
         self.limit_x_neg.setSuffix(" mm")
         limits_layout.addRow("X Negative:", self.limit_x_neg)
 
@@ -1897,9 +1902,10 @@ class PreferencesDialog(QDialog):
         self.limit_y_pos.setSuffix(" mm")
         limits_layout.addRow("Y Positive:", self.limit_y_pos)
 
+        y_negative = self._get_config_float("SOFTWARE_POS_LIMIT", "y_negative", 4)
         self.limit_y_neg = QDoubleSpinBox()
-        self.limit_y_neg.setRange(0, 500)
-        self.limit_y_neg.setValue(self._get_config_float("SOFTWARE_POS_LIMIT", "y_negative", 4))
+        self.limit_y_neg.setRange(min(-1.0, y_negative), 500)
+        self.limit_y_neg.setValue(y_negative)
         self.limit_y_neg.setSuffix(" mm")
         limits_layout.addRow("Y Negative:", self.limit_y_neg)
 
@@ -1909,10 +1915,11 @@ class PreferencesDialog(QDialog):
         self.limit_z_pos.setSuffix(" mm")
         limits_layout.addRow("Z Positive:", self.limit_z_pos)
 
+        z_negative = self._get_config_float("SOFTWARE_POS_LIMIT", "z_negative", 0.05)
         self.limit_z_neg = QDoubleSpinBox()
-        self.limit_z_neg.setRange(0, 50)
+        self.limit_z_neg.setRange(min(-0.1, z_negative), 50)
         self.limit_z_neg.setDecimals(3)
-        self.limit_z_neg.setValue(self._get_config_float("SOFTWARE_POS_LIMIT", "z_negative", 0.05))
+        self.limit_z_neg.setValue(z_negative)
         self.limit_z_neg.setSuffix(" mm")
         limits_layout.addRow("Z Negative:", self.limit_z_neg)
 
