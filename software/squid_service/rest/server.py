@@ -27,6 +27,10 @@ class CoreServiceServer:
             log_config=None,
             log_level="warning",
             lifespan="off",
+            # The application answers at most max_connections requests at one time, each further one with a fault
+            # (rest/limits.py). This bounds what that cannot see, connections that are open and send nothing:
+            # uvicorn answers 503 on any more.
+            limit_concurrency=2 * app.state.config.max_connections,
             timeout_graceful_shutdown=OPEN_CONNECTIONS_AT_STOP_S,
         )
         self._server = uvicorn.Server(self._config)

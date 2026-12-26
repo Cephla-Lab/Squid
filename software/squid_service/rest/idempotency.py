@@ -14,9 +14,8 @@ import time
 from collections import OrderedDict
 from typing import Callable, List, NamedTuple, Optional, Tuple
 
-from fastapi.responses import JSONResponse
-
 from squid_service import faults as F
+from squid_service.rest.asgi import fault_response, the_body_again, whole_body
 
 KEPT_FOR_S = 60.0
 MOST_ANSWERS_KEPT = 1000
@@ -107,10 +106,6 @@ def _key_problem(key: str) -> Optional[str]:
     return None
 
 
-def _fault_response(fault: F.Fault, headers: Optional[dict] = None) -> JSONResponse:
-    return JSONResponse(status_code=F.http_status_for(fault), content={"error": fault.model_dump()}, headers=headers)
-
-
 class RepeatedRequests:
     """ASGI middleware. It stands inside the token check: only a request that may be answered is looked up."""
 
@@ -128,9 +123,9 @@ class RepeatedRequests:
         problem = _key_problem(key)
         if problem is not None:
             fault = F.make_fault(F.FaultCategory.PROTOCOL, F.PROTOCOL_SCHEMA_VIOLATION, problem)
-            return await _fault_response(fault)(scope, receive, send)
+            return await fault_response(fault)(scope, receive, send)
 
-        body = await _whole_body(receive)
+        body = await whole_body(receive)
         if body is None:
             return  # the client went away in the middle of its request: nothing to run, nobody to answer
         owner = headers.get(b"authorization", b"").decode("latin-1")
@@ -143,7 +138,7 @@ class RepeatedRequests:
                 f"Refused: this {KEY_HEADER} came with another request in the last {self.answers.kept_for_s:.0f} s. "
                 "A key names one request: send a new key with a new request.",
             )
-            return await _fault_response(fault)(scope, receive, send)
+            return await fault_response(fault)(scope, receive, send)
         if found is StoredAnswers.IN_PROGRESS:
             fault = F.make_fault(
                 F.FaultCategory.PROTOCOL,
@@ -152,7 +147,7 @@ class RepeatedRequests:
                 recoverable=True,
                 scheduler_action=F.SchedulerAction.RETRY,
             )
-            return await _fault_response(fault, headers={"Retry-After": "1"})(scope, receive, send)
+            return await fault_response(fault, headers={"Retry-After": "1"})(scope, receive, send)
         if found is not StoredAnswers.RUN_IT:
             await send(
                 {
@@ -165,39 +160,13 @@ class RepeatedRequests:
 
         answer = _AnswerOnItsWay(send)
         try:
-            await self.app(scope, _the_body_again(body, receive), answer.send)
+            await self.app(scope, the_body_again(body, receive), answer.send)
         finally:
             # Also when the first client is gone: its repeat is the one that needs the answer.
             if answer.complete and 200 <= answer.status < 300:
                 self.answers.keep(owner, key, Answer(answer.status, answer.headers, b"".join(answer.body)))
             else:
                 self.answers.drop(owner, key)
-
-
-async def _whole_body(receive) -> Optional[bytes]:
-    """The request's body, or None when the client went away before it was whole."""
-    parts = []
-    while True:
-        message = await receive()
-        if message["type"] != "http.request":
-            return None
-        parts.append(message.get("body", b""))
-        if not message.get("more_body", False):
-            return b"".join(parts)
-
-
-def _the_body_again(body: bytes, receive):
-    """The request's body, read once already, for the application to read."""
-    handed_out = False
-
-    async def receive_again():
-        nonlocal handed_out
-        if not handed_out:
-            handed_out = True
-            return {"type": "http.request", "body": body, "more_body": False}
-        return await receive()
-
-    return receive_again
 
 
 class _AnswerOnItsWay:

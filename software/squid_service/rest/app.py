@@ -15,6 +15,7 @@ import squid.logging
 from squid_service import faults as F
 from squid_service.config import ServiceConfig, is_loopback
 from squid_service.rest.idempotency import KEY_PARAMETER, RepeatedRequests, StoredAnswers
+from squid_service.rest.limits import RequestLimits
 from squid_service.rest.routers import build_routers
 from squid_service.rest.sse import build_sse_router
 
@@ -135,6 +136,9 @@ def create_app(service, config: ServiceConfig) -> FastAPI:
             fault = F.make_fault(F.FaultCategory.PROTOCOL, F.PROTOCOL_FORBIDDEN, f"Refused: {refusal}")
             return JSONResponse(status_code=403, content={"error": fault.model_dump()})
         return await call_next(request)
+
+    # Added last, so they are asked first, before the token: the limits hold for every request.
+    app.add_middleware(RequestLimits, config=config)
 
     for router in build_routers():
         app.include_router(router)

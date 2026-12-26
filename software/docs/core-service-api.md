@@ -174,7 +174,7 @@ HTTP status is advisory triage only). Codes are allocated in 1000-blocks per cat
 
 | Category | Code block | Meaning | Typical HTTP status |
 |----------|-----------|---------|---------------------|
-| `PROTOCOL` | 1xxx | Unknown resource, wrong state, schema violation, auth, forbidden, not-implemented, an `Idempotency-Key` used for another request (1007) or whose first request is still being answered (1008) | 401/403/404/409/422/501 |
+| `PROTOCOL` | 1xxx | Unknown resource, wrong state, schema violation, auth, forbidden, not-implemented, an `Idempotency-Key` used for another request (1007) or whose first request is still being answered (1008), a request over a limit (1009, 1010, 1011: see [Limits](#limits)) | 401/403/404/408/409/413/422/501/503 |
 | `INVALID_PARAM` | 2xxx | Out-of-range or malformed request parameter | 400 |
 | `CONFIG` | 3xxx | Unknown channel/objective, missing capability, hardware mismatch | 422 |
 | `HARDWARE_TRANSIENT` | 4xxx | Timeout or other retryable hardware issue | 503 |
@@ -406,6 +406,26 @@ curl -s -X POST http://127.0.0.1:8060/v1/acquisitions \
 - A key has 1 to 255 printable characters without spaces. A request without the header runs every time, as
   before. `GET`, `PUT` and `DELETE` take no notice of the header.
 - With authentication on, an answer is kept for the token it was given under.
+
+## Limits
+
+They hold for every request, with or without a token.
+
+| Limit | Value | Over it |
+|-------|-------|---------|
+| Size of a request's body | 1 MB | `413`, fault `PROTOCOL_BODY_TOO_LARGE` (1009). Nothing runs. |
+| Requests answered at one time, open event streams among them | 32 | `503`, fault `PROTOCOL_TOO_MANY_CONNECTIONS` (1010), `scheduler_action` `RETRY`, `Retry-After: 1` |
+| Time for a request to arrive whole | 30 s | `408`, fault `PROTOCOL_REQUEST_TIMEOUT` (1011). Nothing runs. |
+
+- An event stream holds its place for as long as it is open. A client that opens a new stream on every reconnect
+  must close the old one.
+- The server takes at most 64 open connections (twice the limit above), so that a client cannot hold it with
+  connections that send nothing. On any more it answers a bare `503` without a fault body.
+- There is no limit on how long an answer may take. A request that moves hardware (`home`, `initialize` with
+  homing, a move that is waited for, `abort` with its own `timeout_s`) is answered when the hardware is done. Set
+  the client's own timeout for those accordingly, and send an `Idempotency-Key` so that the request can be sent
+  again after a client-side timeout.
+- There is no limit on how often a client may ask (no `429`).
 
 ## Server-Sent Events
 
