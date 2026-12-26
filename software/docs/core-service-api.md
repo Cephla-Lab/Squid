@@ -559,7 +559,7 @@ methods_dir = machine_configs/acquisition_methods
 | `host` | `127.0.0.1` | Bind address. Non-loopback requires `auth_enabled=true` + `auth_token` (see [Authentication](#authentication)) |
 | `port` | `8060` | Bind port. Deliberately NOT 5060 (the original spec value): browsers block port 5060 (SIP) via their unsafe-port lists (`ERR_UNSAFE_PORT` in Chrome/Edge), which would make `/docs` unreachable |
 | `auth_enabled` | `false` | See [Authentication](#authentication) |
-| `auth_token` | `""` | Bearer token; required (non-empty) when `auth_enabled=true` |
+| `auth_token` | `""` | Bearer token; required (non-empty) when `auth_enabled=true`. ASCII characters only: the service does not start with another |
 | `methods_dir` | `machine_configs/acquisition_methods` | Directory for the [method registry](#method-registry), relative to the `software/` working directory |
 
 A value that cannot be read (a `port` that is no number) means none of the section is in use and the service
