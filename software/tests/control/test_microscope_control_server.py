@@ -5,11 +5,12 @@ Tests for the _cmd_run_acquisition_from_yaml command.
 """
 
 import threading
+import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
-from qtpy.QtCore import QObject, Slot
+from qtpy.QtCore import QObject, QThread, Slot
 
 from squid.stage.reservation import StageMotionReservation
 
@@ -699,3 +700,171 @@ def test_acquisition_status_is_never_idle_together_with_progress():
 
     assert (result["in_progress"], result["status"]) == (True, "running")
     assert {key: result[key] for key in progress} == progress
+
+
+class _TabThatFollowsTheStage(QObject):
+    """The wellplate tab's part in a start from outside the window: the slot that holds it, and the two slots the
+    file command calls. Each call is recorded with whether it ran on the tab's own thread."""
+
+    def __init__(self, events):
+        super().__init__()
+        self.events = events
+
+    def _on_own_thread(self) -> bool:
+        return QThread.currentThread() is self.thread()
+
+    @Slot(bool)
+    def hold_scan_regions_for_a_start(self, held):
+        self.events.append(("tab held", held, self._on_own_thread()))
+
+    @Slot(str)
+    def load_acquisition_yaml_slot(self, path):
+        self.events.append("tab loaded the file")
+
+    @Slot(bool, int, float)
+    def set_acquisition_running_state(self, is_running, nz, delta_z_um):
+        self.events.append(("tab told running", is_running))
+
+
+class TestARunKeepsItsRegions:
+    """The window's wellplate tab follows the stage: when the stage comes to rest and no run is in progress it
+    replaces the shared regions with its own one field at that place, and a run is in progress only once its thread
+    is alive. Both run commands build their regions in the shared object and then start. In the simulated window a
+    run sent right after a move was imaged as the tab's one field (1 of 15), and the command answered "started"."""
+
+    CHANNEL = "BF LED matrix full"
+
+    def _server_in_a_window(self, events, run_starts=True):
+        server = create_mock_server()
+        server.microscope.live_controller.get_channels.return_value = [create_mock_channel(self.CHANNEL)]
+        server.gui = SimpleNamespace(wellplateMultiPointWidget=_TabThatFollowsTheStage(events))
+        server.scan_coordinates.clear_regions.side_effect = lambda: events.append("regions cleared")
+
+        def run_acquisition():
+            events.append("run asked to start")
+            return run_starts
+
+        server.multipoint_controller.run_acquisition.side_effect = run_acquisition
+        return server
+
+    def _command(self, server, which, tmp_path, **changes):
+        if which == "wells":
+            arguments = dict(wells="A1", channels=[self.CHANNEL], nx=1, ny=1, base_path=str(tmp_path))
+            return lambda: server._cmd_run_acquisition(**{**arguments, **changes})
+        yaml_path = tmp_path / "acquisition.yaml"
+        yaml_path.write_text(SAMPLE_WELLPLATE_YAML)
+        arguments = dict(yaml_path=str(yaml_path), base_path=str(tmp_path))
+        return lambda: server._cmd_run_acquisition_from_yaml(**{**arguments, **changes})
+
+    @staticmethod
+    def _from_the_servers_thread(qtbot, call):
+        """As a client's command arrives: on a thread without a Qt event loop. Returns what the call returned, or
+        the exception it raised."""
+        outcome = []
+
+        def run():
+            try:
+                outcome.append(call())
+            except Exception as e:
+                outcome.append(e)
+
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        qtbot.waitUntil(lambda: not thread.is_alive(), timeout=10000)
+        return outcome[0]
+
+    @pytest.mark.parametrize("which", ["wells", "file"])
+    def test_the_tab_is_held_from_before_the_regions_change_until_the_run_was_asked_to_start(
+        self, qtbot, tmp_path, which
+    ):
+        events = []
+        server = self._server_in_a_window(events)
+
+        answer = self._from_the_servers_thread(qtbot, self._command(server, which, tmp_path))
+
+        assert isinstance(answer, dict) and answer["started"] is True, answer
+        # each call into the tab was made on the tab's thread and waited for: it has its place in the order
+        held, let_go = events.index(("tab held", True, True)), events.index(("tab held", False, True))
+        assert held < events.index("regions cleared") < events.index("run asked to start") < let_go
+        assert events.count(("tab held", True, True)) == events.count(("tab held", False, True)) == 1
+
+    @pytest.mark.parametrize("which", ["wells", "file"])
+    def test_the_command_waits_until_the_tab_is_held(self, qtbot, tmp_path, which):
+        """A hold that is only sent comes too late: the window's thread may be in the middle of replacing the
+        regions, or get to the hold after the command has built its own."""
+
+        class SlowTab(_TabThatFollowsTheStage):
+            @Slot(bool)
+            def hold_scan_regions_for_a_start(self, held):
+                if held:
+                    time.sleep(0.3)  # the window's thread is busy
+                self.events.append(("tab held", held, self._on_own_thread()))
+
+        events = []
+        server = self._server_in_a_window(events)
+        server.gui = SimpleNamespace(wellplateMultiPointWidget=SlowTab(events))
+
+        self._from_the_servers_thread(qtbot, self._command(server, which, tmp_path))
+
+        assert events[0] == ("tab held", True, True), events
+
+    @pytest.mark.parametrize("which", ["wells", "file"])
+    def test_the_tab_is_let_go_when_the_run_did_not_start(self, qtbot, tmp_path, which):
+        events = []
+        server = self._server_in_a_window(events, run_starts=False)
+
+        answer = self._from_the_servers_thread(qtbot, self._command(server, which, tmp_path))
+
+        assert isinstance(answer, RuntimeError)
+        assert events.index("run asked to start") < events.index(("tab held", False, True))
+        assert events[-1] == ("tab held", False, True)
+
+    @pytest.mark.parametrize("which", ["wells", "file"])
+    def test_the_tab_is_let_go_when_the_command_is_refused_before_it_changes_anything(self, qtbot, tmp_path, which):
+        events = []
+        server = self._server_in_a_window(events)
+        server.multipoint_controller.acquisition_in_progress.return_value = True
+
+        answer = self._from_the_servers_thread(qtbot, self._command(server, which, tmp_path))
+
+        assert isinstance(answer, RuntimeError) and "already in progress" in str(answer)
+        assert events == [("tab held", True, True), ("tab held", False, True)]
+
+    @pytest.mark.parametrize("which", ["wells", "file"])
+    def test_a_tab_that_cannot_be_held_means_no_run(self, qtbot, tmp_path, which):
+        """Going on would image whatever the tab puts in the regions' place, and call that a start."""
+
+        class TabWithoutTheSlot(QObject):
+            pass
+
+        events = []
+        server = self._server_in_a_window(events)
+        server.gui = SimpleNamespace(wellplateMultiPointWidget=TabWithoutTheSlot())
+
+        answer = self._from_the_servers_thread(qtbot, self._command(server, which, tmp_path))
+
+        assert isinstance(answer, RuntimeError) and "could not be held for this start" in str(answer), answer
+        assert events == []
+        server.multipoint_controller.run_acquisition.assert_not_called()
+
+    @pytest.mark.parametrize("which", ["wells", "file"])
+    def test_a_window_without_the_wellplate_tab_has_nothing_to_hold(self, qtbot, tmp_path, which):
+        """The live-only window: nothing follows the stage there."""
+        events = []
+        server = self._server_in_a_window(events)
+        server.gui = SimpleNamespace(wellplateMultiPointWidget=None)
+
+        answer = self._from_the_servers_thread(qtbot, self._command(server, which, tmp_path))
+
+        assert isinstance(answer, dict) and answer["started"] is True, answer
+        assert events == ["regions cleared", "run asked to start"]
+
+    @pytest.mark.parametrize("which", ["wells", "file"])
+    def test_the_commands_keep_their_description_and_parameters(self, which):
+        from control.microscope_control_server import MicroscopeControlServer
+
+        name = {"wells": "run_acquisition", "file": "run_acquisition_from_yaml"}[which]
+        schema = MicroscopeControlServer(MagicMock())._cmd_get_schemas()["schemas"][name]
+
+        assert schema["description"].startswith("Run ")
+        assert {"wells": "channels", "file": "yaml_path"}[which] in schema["required"]

@@ -9021,6 +9021,8 @@ class WellplateMultiPointWidget(
         self._last_update_time = 0
         self._last_x_mm = None
         self._last_y_mm = None
+        # True while a run is being started from outside the window: see hold_scan_regions_for_a_start
+        self._regions_held_for_a_start = False
 
         # Add state tracking for coordinates
         self.has_loaded_coordinates = False
@@ -10535,6 +10537,18 @@ class WellplateMultiPointWidget(
         elif self.scanCoordinates.has_regions():
             self.scanCoordinates.clear_regions()
 
+    @Slot(bool)
+    def hold_scan_regions_for_a_start(self, held: bool) -> None:
+        """Keep this tab from replacing the shared regions while a run is started from outside the window.
+
+        A starter outside the window (the control server) builds its run's regions in the shared ScanCoordinates and
+        then starts the run. This tab follows the stage: whenever the stage comes to rest it replaces the regions
+        with its own grid at that place (update_live_coordinates), unless a run is in progress, and a run is in
+        progress only once its thread is alive. The starter calls this on the window's thread and waits
+        (BlockingQueuedConnection): on return no replacement is under way and none follows until it lets go.
+        """
+        self._regions_held_for_a_start = held
+
     def update_live_coordinates(self, pos: squid.abc.Pos):
         if self.tab_widget and self.tab_widget.currentWidget() != self:
             return
@@ -10542,6 +10556,10 @@ class WellplateMultiPointWidget(
         # through the planned FOVs, and the orange planned-coordinate grid must stay fixed rather
         # than re-centering on the current position.
         if self.multipointController.acquisition_in_progress():
+            return
+        # Nor while a run is being started from outside the window: the regions are that run's, and until its thread
+        # is alive nothing above says so.
+        if self._regions_held_for_a_start:
             return
         # Don't update scan coordinates if we're navigating focus points. A temporary fix for focus map with glass slide.
         # This disables updating scanning grid when focus map is checked

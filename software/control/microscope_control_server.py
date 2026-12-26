@@ -244,6 +244,26 @@ _ACQUISITION_NOT_STARTED = (
 )
 
 
+def keeps_its_regions(command: Callable) -> Callable:
+    """For a command that starts a run: the regions it builds are still the run's when the run reads them.
+
+    The window's wellplate tab follows the stage: whenever the stage comes to rest and no run is in progress it
+    replaces the shared ScanCoordinates regions with its own one field at that place, and a run is in progress only
+    once its thread is alive. A command that builds its regions there and then starts was open to that for the
+    whole span between: a run sent right after a move was imaged as the tab's one field, and answered "started".
+    The tab is held from before the command's first line until it has returned, which is after run_acquisition().
+
+    Goes below @schema_method, which reads the command's own parameters and docstring through this.
+    """
+
+    @functools.wraps(command)
+    def with_the_regions_held(self, *args, **kwargs):
+        with self._scan_regions_held():
+            return command(self, *args, **kwargs)
+
+    return with_the_regions_held
+
+
 class MicroscopeControlServer:
     """
     TCP server that exposes microscope control functions to external clients.
@@ -508,6 +528,36 @@ class MicroscopeControlServer:
         else:
             self.microscope.release_stage_motion_when_stopped(hold)
 
+    @contextlib.contextmanager
+    def _scan_regions_held(self):
+        """The shared regions are the caller's for the length of the block (see keeps_its_regions).
+
+        The hold is made on the window's thread and waited for: when the block begins no replacement by the tab is
+        under way, and none follows before the block ends. A hold that cannot be made raises: the run would image
+        whatever the tab put in its regions' place. Without a window, or in a window without the wellplate tab
+        (live only), nothing follows the stage.
+        """
+        tab = self.gui.wellplateMultiPointWidget if QT_AVAILABLE and self.gui is not None else None
+        if tab is None:
+            yield
+            return
+        try:
+            QMetaObject.invokeMethod(
+                tab, "hold_scan_regions_for_a_start", Qt.BlockingQueuedConnection, Q_ARG(bool, True)
+            )
+        except Exception as e:
+            raise RuntimeError(f"Refused: the window's wellplate tab could not be held for this start: {e}") from e
+        try:
+            yield
+        finally:
+            # The run may have started by now: a failure here must not turn it into a failed start
+            try:
+                QMetaObject.invokeMethod(
+                    tab, "hold_scan_regions_for_a_start", Qt.BlockingQueuedConnection, Q_ARG(bool, False)
+                )
+            except Exception as e:
+                self._log.error(f"The window's tab was not told that the start is over: {e}")
+
     def _refuse_while_stage_held(self) -> None:
         """An acquisition command, before it replaces the GUI's regions and experiment: refused while anything holds
         the stage. run_acquisition() takes the stage itself, in one step, so this is only the early answer."""
@@ -749,6 +799,7 @@ class MicroscopeControlServer:
         return result
 
     @schema_method
+    @keeps_its_regions
     def _cmd_run_acquisition(
         self,
         wells: str = Field(..., description="Well selection string (e.g., 'A1:B3' for range or 'A1,A2,B1' for list)"),
@@ -1030,6 +1081,7 @@ class MicroscopeControlServer:
         return available_channel_names
 
     @schema_method
+    @keeps_its_regions
     def _cmd_run_acquisition_from_yaml(
         self,
         yaml_path: str = Field(..., description="Path to acquisition.yaml file saved by the GUI"),
