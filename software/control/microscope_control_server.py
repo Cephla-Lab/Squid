@@ -244,6 +244,13 @@ _ACQUISITION_NOT_STARTED = (
 )
 
 
+# One run command at a time, whichever client sent it (each client has a thread of its own). Two that arrived
+# together both passed the "already running" check, since neither had started yet, and then cleared and filled the
+# same regions. The second now waits for the first to have answered, and is then refused or started on its own.
+# Of the module, not of the server: tests call the commands on stand-ins that were never constructed.
+_ONE_RUN_COMMAND = threading.RLock()
+
+
 def keeps_its_regions(command: Callable) -> Callable:
     """For a command that starts a run: the window's tab does not put its own field in the run's regions' place.
 
@@ -255,14 +262,15 @@ def keeps_its_regions(command: Callable) -> Callable:
     has read the regions.
 
     Only the follow is held. What somebody does in the window in that span (a well clicked, another tab, an
-    objective change that ends, the window's own Start) still changes the regions, as before.
+    objective change that ends, the window's own Start) still changes the regions, as before. Another client's
+    run command does not: these commands run one at a time.
 
     Goes below @schema_method, which reads the command's own parameters and docstring through this.
     """
 
     @functools.wraps(command)
     def with_the_regions_held(self, *args, **kwargs):
-        with self._scan_regions_held():
+        with _ONE_RUN_COMMAND, self._scan_regions_held():
             return command(self, *args, **kwargs)
 
     return with_the_regions_held

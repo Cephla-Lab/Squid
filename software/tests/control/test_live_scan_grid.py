@@ -149,6 +149,26 @@ def test_the_regions_stay_held_until_every_start_that_holds_them_has_let_go():
     assert len(spy.calls) == 1
 
 
+def test_after_a_start_from_outside_the_tab_puts_its_own_field_back_where_the_stage_still_is():
+    """The tab replaces the regions only when the stage is somewhere else than where it last did. A run sent over
+    the control server ends with the stage back where it was: the regions stayed that run's wells until the next
+    move, and a Start pressed in the window at "Current Position" meanwhile would image them."""
+    update = control.widgets.WellplateMultiPointWidget.update_live_coordinates
+    hold = control.widgets.WellplateMultiPointWidget.hold_scan_regions_for_a_start
+    spy = _SpyScanCoordinates()
+    tab = _wellplate_stub(acquiring=False, spy=spy)
+    tab._last_update_time = 0.0  # long ago: only the place decides
+    update(tab, _pos(10.0, 20.0))
+    assert len(spy.calls) == 1  # the tab's own field, at this place
+
+    hold(tab, True)  # a start from outside builds its regions and runs ...
+    hold(tab, False)
+    tab._last_update_time = 0.0
+    update(tab, _pos(10.0, 20.0))  # ... and afterwards the stage rests at the same place
+
+    assert len(spy.calls) == 2, "the regions were left as the start from outside made them"
+
+
 def test_the_real_tab_can_be_held_from_another_thread_and_starts_out_free():
     """The control server reaches the tab's hold by its name and argument type, through Qt. A hold that is not a
     slot taking a bool is not found, and every run command then answers that the tab could not be held."""

@@ -10550,6 +10550,12 @@ class WellplateMultiPointWidget(
         (BlockingQueuedConnection): on return no replacement is under way and none follows until it lets go.
         """
         self._starts_holding_the_regions += 1 if held else -1
+        if not held:
+            # The regions are that start's now. Forget where this tab last put its own: once no run is in progress
+            # (the start was refused, or its run has ended) the next report of the stage's position puts this
+            # tab's field back, also when the stage rests where it was. Without this the regions stayed the
+            # start's until the next move, and a Start pressed here meanwhile would have imaged them.
+            self._last_x_mm = self._last_y_mm = None
 
     def update_live_coordinates(self, pos: squid.abc.Pos):
         if self.tab_widget and self.tab_widget.currentWidget() != self:

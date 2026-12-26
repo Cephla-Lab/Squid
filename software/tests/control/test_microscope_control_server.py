@@ -789,6 +789,46 @@ class TestARunKeepsItsRegions:
         assert events.count(("tab held", True, True)) == events.count(("tab held", False, True)) == 1
 
     @pytest.mark.parametrize("which", ["wells", "file"])
+    def test_two_clients_run_commands_do_not_build_their_regions_at_the_same_time(self, qtbot, tmp_path, which):
+        """Each client has a thread of its own. Two run commands that arrive together both pass the "already
+        running" check (neither has started yet); both then cleared and filled the same regions, and the run that
+        started could image a mix of the two."""
+        events = []
+        server = self._server_in_a_window(events)
+        first_is_inside, go_on = threading.Event(), threading.Event()
+
+        def clear_regions():
+            events.append("regions cleared")
+            if not first_is_inside.is_set():
+                first_is_inside.set()
+                assert go_on.wait(10)
+
+        server.scan_coordinates.clear_regions.side_effect = clear_regions
+        command = self._command(server, which, tmp_path)
+
+        def a_client():
+            try:
+                command()
+            except Exception as e:
+                events.append(e)
+
+        first = threading.Thread(target=a_client, daemon=True)
+        first.start()
+        qtbot.waitUntil(first_is_inside.is_set, timeout=10000)
+        second = threading.Thread(target=a_client, daemon=True)
+        second.start()
+        qtbot.wait(500)  # the second command has had its time to get in
+        while_the_first_was_inside = list(events)
+        go_on.set()
+        qtbot.waitUntil(lambda: not first.is_alive() and not second.is_alive(), timeout=10000)
+
+        assert while_the_first_was_inside.count(("tab held", True, True)) == 1
+        assert while_the_first_was_inside.count("regions cleared") == 1
+        # and afterwards the second had its turn, whole
+        holds = [event for event in events if isinstance(event, tuple) and event[0] == "tab held"]
+        assert [held for _, held, _ in holds] == [True, False, True, False]
+
+    @pytest.mark.parametrize("which", ["wells", "file"])
     def test_the_command_waits_until_the_tab_is_held(self, qtbot, tmp_path, which):
         """A hold that is only sent comes too late: the window's thread may be in the middle of replacing the
         regions, or get to the hold after the command has built its own."""
