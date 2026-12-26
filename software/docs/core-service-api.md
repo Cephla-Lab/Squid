@@ -38,9 +38,9 @@ This implementation intentionally deviates from the abstract Core Service spec i
 ## Endpoint reference
 
 Every non-2xx response body is `{"error": <Fault>}` — see [Fault model](#fault-model). An address that does not exist (404) and a method an address does not take (405, `PROTOCOL_UNKNOWN_RESOURCE`) are answered in the same form.
-Two answers come from the web framework itself and are not in that shape: the redirect (`307`) from an
-address written with a slash at its end to the address without it, and `400 {"detail": ...}` for a body
-that cannot be read as text.
+Three answers come from the web server or its framework and are not in that shape: the redirect (`307`) from
+an address written with a slash at its end to the address without it, `400 {"detail": ...}` for a body that
+cannot be read as text, and a plain-text `400` for a request that is not valid HTTP.
 
 ### Meta
 
@@ -441,7 +441,9 @@ to a `GET` that brings no body; anything else sent to them needs the token.)
   must close the old one.
 - A place is taken when a request has arrived whole, and given back with its answer. A connection that is open
   and sends nothing holds none. A request without a body is whole with its headers: it runs also when its client
-  hangs up at once. A request whose client hangs up in the middle of its body does not run.
+  hangs up at once. A request whose client hangs up in the middle of its body does not run, and one whose
+  client hangs up right after the last byte of its body may not run either (the web server reports the client
+  as gone before it hands the body on). A client that wants to send a stop and leave sends it without a body.
 - A command that stops something uses none of those places, so open streams and long commands never keep it
   out: `POST /v1/jobs/{job_id}/abort`, `POST /v1/jobs/{job_id}/emergency_stop`, `POST
   /v1/imaging/illumination/off` and `POST /v1/imaging/live/stop`. They have 8 places of their own; a ninth at one

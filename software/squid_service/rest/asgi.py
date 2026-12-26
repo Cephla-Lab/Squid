@@ -50,7 +50,9 @@ async def the_requests_body(scope, receive, most: Optional[int] = None) -> Optio
     """The request's body, or None when the client went away before a body it announced was whole.
 
     A request that announces no body is not read for one. The server answers "disconnected" to every read once the
-    client is gone, also when the request was whole: an abort that is sent and hung up on must still be an abort.
+    client is gone, also when the request was whole: an abort without a body that is sent and hung up on must
+    still be an abort. (One WITH a body can still be lost that way: the server says "gone" before it hands out
+    the body it holds. The API document tells clients to send a stop without a body.)
     """
     if not declares_a_body(scope):
         return b""

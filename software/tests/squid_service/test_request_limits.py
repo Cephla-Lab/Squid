@@ -490,6 +490,25 @@ def test_nothing_of_a_request_without_a_token_is_read(service, method, path):
     assert answer.status == 401
 
 
+def test_the_paths_that_need_no_token_are_open_to_a_read_that_brings_nothing(service):
+    app = create_app(service, ServiceConfig(auth_enabled=True, auth_token="the-token"))
+
+    def asked(method, headers=()):
+        async def scenario():
+            async def receive():
+                return {"type": "http.request", "body": b"", "more_body": False}
+
+            answer = _Answer()
+            await app(_whole_scope(method, "/v1/healthz", headers), receive, answer.send)
+            return answer.status
+
+        return asyncio.run(scenario())
+
+    assert asked("GET") == 200
+    assert asked("GET", [(b"content-length", b"0")]) == 200  # an empty body announced is no body
+    assert asked("HEAD") == 405  # "not served", which is true, and not "needs a token", which a GET does not
+
+
 def test_with_the_token_the_request_is_waited_for(service):
     app = create_app(service, ServiceConfig(auth_enabled=True, auth_token="the-token", request_timeout_s=0.05))
 
@@ -593,3 +612,45 @@ def test_connections_that_send_nothing_lock_nobody_out(service):
         for connection in silent:
             connection.close()
         server.stop()
+
+
+def test_an_event_stream_ends_and_gives_its_place_back_when_its_client_leaves(service):
+    """Through the whole application. The stream learns that its client left from the reads that come after the
+    request, and those pass through every layer here."""
+    from types import SimpleNamespace
+
+    from squid_service.events import EventBus
+
+    service.events = EventBus()
+    service.state = SimpleNamespace(value="INITIALIZED")
+    app = create_app(service, ServiceConfig(max_connections=1))
+
+    async def scenario():
+        leaves = asyncio.Event()
+        given = []
+
+        async def the_streams_client():
+            # As the server does: the request's empty body once, then nothing until the client leaves.
+            if not given:
+                given.append(True)
+                return {"type": "http.request", "body": b"", "more_body": False}
+            await leaves.wait()
+            return {"type": "http.disconnect"}
+
+        async def a_whole_request():
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        stream = asyncio.ensure_future(app(_whole_scope("GET", "/v1/events"), the_streams_client, _Answer().send))
+        await asyncio.sleep(0.3)
+        during = _Answer()
+        await app(_whole_scope("GET", "/v1/system/status"), a_whole_request, during.send)
+        leaves.set()
+        await asyncio.wait_for(stream, timeout=5)
+        after = _Answer()
+        await app(_whole_scope("GET", "/v1/system/status"), a_whole_request, after.send)
+        return during.status, after.status
+
+    during, after = asyncio.run(scenario())
+
+    assert during == 503  # the stream holds the one place
+    assert after == 200
