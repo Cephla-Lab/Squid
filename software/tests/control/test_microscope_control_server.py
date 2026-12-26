@@ -788,11 +788,14 @@ class TestARunKeepsItsRegions:
         assert held < events.index("regions cleared") < events.index("run asked to start") < let_go
         assert events.count(("tab held", True, True)) == events.count(("tab held", False, True)) == 1
 
-    @pytest.mark.parametrize("which", ["wells", "file"])
-    def test_two_clients_run_commands_do_not_build_their_regions_at_the_same_time(self, qtbot, tmp_path, which):
+    @pytest.mark.parametrize(
+        "first, second", [("wells", "wells"), ("file", "file"), ("wells", "file"), ("file", "wells")]
+    )
+    def test_a_run_command_that_arrives_while_another_is_being_started_is_refused(self, qtbot, tmp_path, first, second):
         """Each client has a thread of its own. Two run commands that arrive together both pass the "already
         running" check (neither has started yet); both then cleared and filled the same regions, and the run that
-        started could image a mix of the two."""
+        started could image a mix of the two. The second is refused at once, not kept waiting: a command that
+        waits can start its run after its client has given up, and holds one of the server's few connections."""
         events = []
         server = self._server_in_a_window(events)
         first_is_inside, go_on = threading.Event(), threading.Event()
@@ -804,29 +807,50 @@ class TestARunKeepsItsRegions:
                 assert go_on.wait(10)
 
         server.scan_coordinates.clear_regions.side_effect = clear_regions
-        command = self._command(server, which, tmp_path)
+        first_command = self._command(server, first, tmp_path)
+        second_command = self._command(server, second, tmp_path)
+        first_client = threading.Thread(target=first_command, daemon=True)
+        first_client.start()
+        try:
+            qtbot.waitUntil(first_is_inside.is_set, timeout=10000)
+            answer = self._from_the_servers_thread(qtbot, second_command)  # raises here if it is kept waiting
+            while_the_first_was_inside = list(events)
+        finally:
+            go_on.set()
+        qtbot.waitUntil(lambda: not first_client.is_alive(), timeout=10000)
 
-        def a_client():
-            try:
-                command()
-            except Exception as e:
-                events.append(e)
-
-        first = threading.Thread(target=a_client, daemon=True)
-        first.start()
-        qtbot.waitUntil(first_is_inside.is_set, timeout=10000)
-        second = threading.Thread(target=a_client, daemon=True)
-        second.start()
-        qtbot.wait(500)  # the second command has had its time to get in
-        while_the_first_was_inside = list(events)
-        go_on.set()
-        qtbot.waitUntil(lambda: not first.is_alive() and not second.is_alive(), timeout=10000)
-
+        assert isinstance(answer, RuntimeError) and "another run command" in str(answer), answer
         assert while_the_first_was_inside.count(("tab held", True, True)) == 1
         assert while_the_first_was_inside.count("regions cleared") == 1
-        # and afterwards the second had its turn, whole
-        holds = [event for event in events if isinstance(event, tuple) and event[0] == "tab held"]
-        assert [held for _, held, _ in holds] == [True, False, True, False]
+        assert events.count("run asked to start") == 1  # the first one's
+
+    @pytest.mark.parametrize("which", ["wells", "file"])
+    def test_a_run_command_that_failed_does_not_keep_the_next_one_out(self, qtbot, tmp_path, which):
+        events = []
+        server = self._server_in_a_window(events, run_starts=False)
+        command = self._command(server, which, tmp_path)
+        failed, the_client_stays = [], threading.Event()
+
+        def a_client_whose_command_fails():
+            try:
+                failed.append(command())
+            except Exception as e:
+                failed.append(e)
+            # The client's thread lives on: a new thread can get a dead one's identity, and would then pass for
+            # the owner of what that one still held.
+            the_client_stays.wait(10)
+
+        first_client = threading.Thread(target=a_client_whose_command_fails, daemon=True)
+        first_client.start()
+        try:
+            qtbot.waitUntil(lambda: bool(failed), timeout=10000)
+            assert isinstance(failed[0], Exception)
+            server.multipoint_controller.run_acquisition.side_effect = lambda: True
+            answer = self._from_the_servers_thread(qtbot, self._command(server, which, tmp_path))
+        finally:
+            the_client_stays.set()
+
+        assert isinstance(answer, dict) and answer["started"] is True, answer
 
     @pytest.mark.parametrize("which", ["wells", "file"])
     def test_the_command_waits_until_the_tab_is_held(self, qtbot, tmp_path, which):
