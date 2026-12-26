@@ -28,6 +28,21 @@ def test_a_token_with_a_character_outside_ascii_is_refused_at_the_start():
         ServiceConfig(auth_enabled=True, auth_token="s3cr\u00e9t")
 
 
+def test_a_token_that_is_not_in_use_is_not_checked():
+    """With authentication off the token is never read: a leftover one must not stop the service."""
+    assert ServiceConfig(auth_enabled=False, auth_token="s3cr\u00e9t").auth_enabled is False
+
+
+def test_a_settings_error_does_not_show_the_token():
+    """The error's text goes to the log, and the library's text quotes the end of what it was given: the end of
+    the token, when the token came last."""
+    with pytest.raises(ValidationError) as refused:
+        ServiceConfig(auth_enabled=True, auth_token="a-token-that-is-long-enough-to-be-cut-Z9\u00e9")
+
+    assert "ASCII" in str(refused.value)
+    assert "Z9" not in str(refused.value)
+
+
 def test_from_def_reads_globals(monkeypatch):
     import control._def
 
