@@ -152,6 +152,25 @@ def test_auth_enforced_when_enabled(service):
     assert ok.status_code == 200
 
 
+def test_a_token_with_a_character_outside_ascii_is_compared_like_any_other(service):
+    """The comparison that is used for tokens refuses text with a character outside ASCII. A caller without the
+    token who sent one got a 500 and a recorded hardware fault in place of the 401, and a configured token with
+    such a character let nobody in."""
+    wrong = create_app(service, ServiceConfig(auth_enabled=True, auth_token="s3cret"))
+    client = TestClient(wrong, base_url=LOCAL_URL, raise_server_exceptions=False)
+    refused = client.get("/v1/system/status", headers={"Authorization": b"Bearer \xe9"})
+
+    assert refused.status_code == 401
+    assert refused.json()["error"]["code"] == 1004
+
+    accented = create_app(service, ServiceConfig(auth_enabled=True, auth_token="s3cr\u00e9t"))
+    client = TestClient(accented, base_url=LOCAL_URL, raise_server_exceptions=False)
+    as_it_is_sent = {"Authorization": "Bearer s3cr\u00e9t".encode("utf-8")}
+
+    assert client.get("/v1/system/status", headers=as_it_is_sent).status_code == 200
+    assert client.get("/v1/system/status", headers={"Authorization": b"Bearer s3cret"}).status_code == 401
+
+
 def test_jobs_last_404_when_none(client):
     r = client.get("/v1/jobs/last")
     assert r.status_code == 404
