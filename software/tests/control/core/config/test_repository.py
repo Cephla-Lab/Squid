@@ -9,7 +9,7 @@ import shutil
 
 import yaml
 
-from control._def import SpotDetectionMode
+from control._def import SpotDetectionMode, SpotDetector
 from control.core.config import ConfigRepository
 from control.models import (
     GeneralChannelConfig,
@@ -17,6 +17,7 @@ from control.models import (
     AcquisitionChannel,
     IlluminationSettings,
     CameraSettings,
+    LaserAFConfig,
 )
 from control.models.camera_registry import CameraRegistryConfig, CameraDefinition
 from control.models.filter_wheel_config import FilterWheelRegistryConfig, FilterWheelDefinition, FilterWheelType
@@ -53,6 +54,38 @@ min_peak_width: 10.0
 min_peak_distance: 10.0
 min_peak_prominence: 0.2
 spot_spacing: 100.0
+focus_camera_exposure_time_ms: 0.8
+focus_camera_analog_gain: 0.0
+initialize_crop_width: 1200
+initialize_crop_height: 800
+"""
+
+# As this branch saved it while connected components was the only detector: its settings, and none of the line
+# profile's. No release has written this.
+LASER_AF_PROFILE_SAVED_WHILE_CONNECTED_COMPONENTS_WAS_THE_ONLY_DETECTOR = """\
+version: 1
+x_offset: 776.0
+y_offset: 904.0
+width: 1536
+height: 256
+pixel_to_um: 0.2
+x_reference: 760.0
+has_reference: false
+calibration_timestamp: ''
+pixel_to_um_calibration_distance: 6.0
+laser_af_range: 100.0
+search_for_spot: true
+laser_af_averaging_n: 3
+spot_detection_mode: multi_left
+displacement_success_window_pixels: 300.0
+spot_crop_size: 100
+correlation_threshold: 0.7
+cc_threshold: 8.0
+cc_min_area: 5
+cc_max_area: 5000
+cc_row_tolerance: 50.0
+cc_max_aspect_ratio: 2.5
+filter_sigma: 1
 focus_camera_exposure_time_ms: 0.8
 focus_camera_analog_gain: 0.0
 initialize_crop_width: 1200
@@ -361,6 +394,43 @@ class TestConfigRepositoryProfileConfigs:
         reopened = ConfigRepository(base_path=temp_dir)
         reopened.set_profile("default")
         assert reopened.get_laser_af_config("20x").spot_detection_mode == SpotDetectionMode.MULTI_LEFT
+
+    def test_laser_af_config_saved_by_an_earlier_release_keeps_the_line_profile_detector(
+        self, repo_with_profile, temp_dir
+    ):
+        """A profile from before there were two detectors names none. It goes on with the one it was set up with,
+        and with the settings it has for it."""
+        path = temp_dir / "user_profiles" / "default" / "laser_af_configs" / "20x.yaml"
+        path.write_text(LASER_AF_PROFILE_SAVED_BY_AN_EARLIER_RELEASE.replace("y_window: 96", "y_window: 80"))
+
+        config = repo_with_profile.get_laser_af_config("20x")
+
+        assert config.spot_detector == SpotDetector.LINE_PROFILE
+        assert config.spot_detection_arguments()["params"]["y_window"] == 80
+
+    def test_laser_af_config_names_its_detector_when_saved(self, repo_with_profile, temp_dir):
+        path = temp_dir / "user_profiles" / "default" / "laser_af_configs" / "20x.yaml"
+        config = LaserAFConfig(spot_detector=SpotDetector.CONNECTED_COMPONENTS, cc_max_area=9000)
+
+        repo_with_profile.save_laser_af_config("default", "20x", config)
+
+        saved = yaml.safe_load(path.read_text())
+        assert (saved["spot_detector"], saved["cc_max_area"]) == ("connected_components", 9000)
+        reopened = ConfigRepository(base_path=temp_dir)
+        reopened.set_profile("default")
+        assert reopened.get_laser_af_config("20x").spot_detector == SpotDetector.CONNECTED_COMPONENTS
+
+    def test_laser_af_config_saved_while_connected_components_was_the_only_detector(self, repo_with_profile, temp_dir):
+        """It loads, with the settings it has. It names no detector, so it gets the line profile like every profile
+        that names none: connected components is chosen in the panel, and Initialize saves it."""
+        path = temp_dir / "user_profiles" / "default" / "laser_af_configs" / "20x.yaml"
+        path.write_text(LASER_AF_PROFILE_SAVED_WHILE_CONNECTED_COMPONENTS_WAS_THE_ONLY_DETECTOR)
+
+        config = repo_with_profile.get_laser_af_config("20x")
+
+        assert config is not None
+        assert config.spot_detector == SpotDetector.LINE_PROFILE
+        assert (config.cc_max_area, config.search_for_spot, config.pixel_to_um) == (5000, True, 0.2)
 
 
 class TestConfigRepositoryCacheManagement:

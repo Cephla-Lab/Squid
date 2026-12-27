@@ -522,6 +522,8 @@ search_range_up_um: 50.0
 # Spot detection
 spot_crop_size: 100
 correlation_threshold: 0.9
+spot_detector: line_profile   # line_profile or connected_components
+# Settings of the line-profile detector
 y_window: 96
 x_window: 20
 min_peak_width: 10.0
@@ -529,6 +531,13 @@ min_peak_distance: 10.0
 min_peak_prominence: 0.25
 spot_spacing: 100.0
 filter_sigma: null
+# Settings of the connected-components detector
+cc_threshold: 8.0
+cc_min_area: 5
+cc_max_area: 20000
+cc_row_tolerance: 50.0
+cc_max_aspect_ratio: 2.5
+cc_filter_sigma: 1.0
 
 # Camera settings
 focus_camera_exposure_time_ms: 0.2
@@ -567,6 +576,39 @@ spot look for it in z:
 
 Reading the displacement (Measure Displacement, and the capture of a channel or region offset) never searches. A release
 from before these settings treats a profile saved with them as missing, like one saved with `multi_left`.
+
+`spot_detector` says how the spots are found on the focus camera frame ("Spot Detector" in the panel, applied by
+Initialize). A profile keeps the settings of both detectors, and the panel shows those of the one that is chosen.
+
+| Detector | Finds | Its settings |
+|---|---|---|
+| `line_profile` (default) | The peaks of the frame summed along y | `y_window` to `filter_sigma` |
+| `connected_components` | The regions of pixels brighter than a threshold | `cc_threshold` to `cc_filter_sigma` |
+
+The connected-components detector:
+
+1. Filters the frame with a Gaussian of `cc_filter_sigma` pixels (0 for no filter).
+2. Takes the connected regions of pixels brighter than `cc_threshold` (of 255).
+3. Accepts a region as a spot if its area is between `cc_min_area` and `cc_max_area` pixels, its centre is within
+   `cc_row_tolerance` rows of the centre row of the crop region, and the longer side of its bounding box is at most
+   `cc_max_aspect_ratio` times the shorter. Initialize looks for the spot in a crop around the centre of the whole
+   sensor (`initialize_crop_width` by `initialize_crop_height`), and does not check the row there.
+4. Picks among the spots by `spot_detection_mode`, and returns the intensity-weighted centroid of that region.
+
+With this detector, the alignment check after an autofocus move filters the two crops it compares with
+`cc_filter_sigma`. With the line profile it compares them as they are, as it always has. The reference image is saved
+unfiltered with either detector.
+
+The threshold is a brightness, not a share of the brightest pixel. A spot bright enough to join its scattered light
+into one region larger than `cc_max_area` is not accepted, and a smaller region beside it can be picked instead: lower
+the exposure of the focus camera, or raise `cc_max_area`.
+
+A machine's `.ini` sets the values that the connected-components settings start with, as for the other laser AF
+settings: `laser_af_cc_threshold` to `laser_af_cc_filter_sigma`. It does not choose the detector, which is `line_profile`
+until connected components is chosen in the panel for an objective.
+
+A profile saved before there were two detectors names none, and keeps the line profile and its settings. A release from
+before `spot_detector` treats a profile saved with it as missing, like one saved with `multi_left`.
 
 ---
 
