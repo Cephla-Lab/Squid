@@ -26,7 +26,7 @@ def test_simulated_acquisition_writes_ended_breadcrumb(qtbot):
     assert ast.read_run(state_dir)["status"] == "running"
 
     # Abort and confirm the worker writes the end breadcrumb (deterministic path).
-    mpc.request_abort_aquisition()
+    mpc.request_abort_acquisition()
     assert _wait_for(lambda: (ast.read_run(state_dir) or {}).get("status") == "ended", timeout=30.0)
 
     rec = ast.read_run(state_dir)
