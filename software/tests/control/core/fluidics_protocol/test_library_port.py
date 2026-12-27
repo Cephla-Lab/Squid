@@ -1,4 +1,6 @@
 import logging
+import threading
+import time
 
 import pytest
 
@@ -75,6 +77,40 @@ def test_run_finishes_with_reagent_totals_and_run_id(service):
     assert service.system.busy is False
 
 
+def test_after_sequence_runs_on_the_job_thread_between_sequences(service):
+    from fluidics.events import SequenceStarted
+
+    order = []
+    threads = []
+
+    def on_event(event):
+        if isinstance(event, SequenceStarted):
+            order.append(("started", event.position))
+
+    def after_sequence(position):
+        threads.append(threading.current_thread())
+        time.sleep(0.05)  # the next sequence must wait for this to return
+        order.append(("after", position))
+
+    service.system.session.events.subscribe(on_event)
+    port = LibraryFluidicsPort(service.system)
+    ticket = port.start(ROWS, after_sequence=after_sequence)
+    outcome = _wait_outcome(ticket)
+
+    assert outcome is not None and outcome.outcome == "finished"
+    assert order == [("started", 0), ("after", 0), ("started", 1), ("after", 1)]
+    assert threads and all(t is not threading.current_thread() for t in threads)
+
+
+def test_a_failing_after_sequence_hook_does_not_change_the_run(service):
+    def after_sequence(position):
+        raise RuntimeError("focus camera gone")
+
+    ticket = LibraryFluidicsPort(service.system).start(ROWS, after_sequence=after_sequence)
+    outcome = _wait_outcome(ticket)
+    assert outcome is not None and outcome.outcome == "finished" and outcome.reagent_used_ul.get(2, 0) > 0
+
+
 def test_abort_during_incubation_reports_stopped_with_position_and_the_tail_resumes(service):
     port = LibraryFluidicsPort(service.system)
     plan = port.plan(SLOW_ROWS)
@@ -130,3 +166,21 @@ def test_library_run_log_lines_reach_squid_handlers(service):
     finally:
         squid.logging.get_logger().removeHandler(capture)
     assert any(name.startswith("fluidics") for name in capture.names)
+
+
+def test_the_flow_sensor_and_the_pump_can_be_listened_to_without_commanding_anything(service):
+    port = LibraryFluidicsPort(service.system)
+    readings, draws, moving = [], [], []
+    stop_flow = port.subscribe_flow(lambda flow, ts: (readings.append((flow, ts)), moving.append(port.pump_moving())))
+    stop_draws = port.subscribe_draws(draws.append)
+    assert stop_flow is not None and stop_draws is not None and port.pump_moving() is False
+    ticket = port.start(ROWS)
+    assert _wait_outcome(ticket).outcome == "finished"
+    assert wait_until(lambda: len(readings) >= 2, timeout=2)  # the simulated sensor publishes every 60 ms
+    assert all(isinstance(ts, float) for _flow, ts in readings)
+    assert draws and all(isinstance(volume, float) and volume > 0 for volume in draws)  # every dispatched extract
+    assert port.pump_moving() is False and set(moving) <= {True, False}
+    stop_flow()
+    stop_draws()
+    count = len(readings)
+    assert wait_until(lambda: False, timeout=0.2) is False and len(readings) <= count + 1
