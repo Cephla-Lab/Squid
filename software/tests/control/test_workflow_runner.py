@@ -528,3 +528,60 @@ print(f'Port: {args.port}')
         assert runner._abort_requested is True
         # resume_event should be set to allow workflow to exit
         assert runner._resume_event.is_set()
+
+    def test_a_workflow_runs_from_the_call_of_start(self, runner, monkeypatch):
+        """A caller that looks right after start() must see a workflow that runs: the thread of the workflow has
+        not run its first line yet at that moment. A check such as "no fluidics run while a workflow runs" reads
+        is_running() on the thread that called start()."""
+        import control.workflow_runner as workflow_runner
+
+        made = []
+
+        class NotYetRunning:  # a thread that the system has not given time yet
+            def __init__(self, target, **kwargs):
+                made.append(target)
+
+            def start(self):
+                pass
+
+        monkeypatch.setattr(workflow_runner, "Thread", NotYetRunning)
+        runner.set_workflow(Workflow.create_default())
+        runner.start()
+        assert runner.is_running() is True
+        runner.start()  # a second start in that moment starts no second thread
+        assert len(made) == 1
+
+    def test_a_start_with_no_workflow_does_not_leave_a_workflow_that_runs(self, runner):
+        runner.start()
+        runner._thread.join(10)
+        assert runner.is_running() is False
+
+    def test_a_stop_right_after_the_start_is_not_lost(self, runner, monkeypatch):
+        """The person presses Stop before the thread of the workflow has run its first line. The workflow must end
+        with no sequence started. Before, the thread set the stop request back at its first lines and ran on."""
+        import threading
+
+        import control.workflow_runner as workflow_runner
+
+        made = []
+
+        class NotYetRunning:
+            def __init__(self, target, **kwargs):
+                made.append(target)
+
+            def start(self):
+                pass
+
+        monkeypatch.setattr(workflow_runner, "Thread", NotYetRunning)
+        started = []
+        runner.signal_sequence_started.connect(lambda index, name: started.append(name))
+        runner.set_workflow(Workflow.create_default())
+        runner.start()
+        runner.request_stop()
+        thread = threading.Thread(target=made[0], daemon=True)  # now the system gives the thread its time
+        thread.start()
+        thread.join(3)
+        ended = not thread.is_alive()
+        runner.request_stop()  # for a workflow that ran on: let it end
+        thread.join(5)
+        assert ended and started == [] and runner.is_running() is False
