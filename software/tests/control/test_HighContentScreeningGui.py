@@ -1362,8 +1362,8 @@ def test_gallery_is_wired_to_the_history_viewer_and_launcher(qtbot, confirm_exit
 
 
 def test_gallery_tab_is_shown_only_with_a_viewer(qtbot, confirm_exit_yes, monkeypatch):
-    """Without the NDViewer tab or an ndviewer_light to start, the Gallery tab is hidden and the first-launch import
-    is not offered; both come once the Preferences make a viewer available, and the tab goes again with it.
+    """Without the Mosaic View, the NDViewer tab or an ndviewer_light to start, the Gallery tab is hidden and the
+    first-launch import is not offered; both come once the Preferences make a viewer available, and the tab goes again with it.
 
     "Enable NDViewer" is on here, without the submodule the tab needs: the empty folder of one that was never
     fetched imports without error, so the tab used to be made and failed when used. Now it is not made."""
@@ -1373,6 +1373,7 @@ def test_gallery_tab_is_shown_only_with_a_viewer(qtbot, confirm_exit_yes, monkey
     none = LauncherResolution(None, "none", "ndviewer_light is not installed")
     found = LauncherResolution(["ndviewer-light"], "preference", "the location set in Preferences")
     resolutions = [none]
+    monkeypatch.setattr(control.gui_hcs, "USE_NAPARI_FOR_MOSAIC_DISPLAY", False)
     monkeypatch.setattr(control.gui_hcs, "resolve_ndviewer_light", lambda preference="": resolutions[-1])
     monkeypatch.setattr(control._def, "ENABLE_NDVIEWER", True)
     monkeypatch.setattr(control.widgets.NDViewerTab, "viewer_importable", staticmethod(lambda: False))
@@ -1420,10 +1421,12 @@ def test_gallery_tab_is_shown_only_with_a_viewer(qtbot, confirm_exit_yes, monkey
 
 
 def test_ndviewer_tab_alone_is_viewer_enough_for_the_gallery_tab(qtbot, confirm_exit_yes, monkeypatch):
-    """With the NDViewer tab there, the Gallery tab is shown though no ndviewer_light can be started in a window."""
+    """With the NDViewer tab there, the Gallery tab is shown though there is no Mosaic View and no ndviewer_light
+    can be started in a window."""
     from control.ndviewer_launcher import LauncherResolution
 
     none = LauncherResolution(None, "none", "ndviewer_light is not installed")
+    monkeypatch.setattr(control.gui_hcs, "USE_NAPARI_FOR_MOSAIC_DISPLAY", False)
     monkeypatch.setattr(control.gui_hcs, "resolve_ndviewer_light", lambda preference="": none)
     monkeypatch.setattr(control._def, "ENABLE_NDVIEWER", True)
     # CI does not fetch the submodule; making the tab imports nothing from it.
@@ -1432,8 +1435,35 @@ def test_ndviewer_tab_alone_is_viewer_enough_for_the_gallery_tab(qtbot, confirm_
     win = _gui(qtbot)
     tabs = win.imageDisplayTabs
 
-    assert win.ndviewerTab is not None
+    assert win.ndviewerTab is not None and win.unifiedMosaicWidget is None
     assert tabs.isTabVisible(tabs.indexOf(win.acquisitionGalleryWidget))
+
+
+def test_mosaic_view_alone_is_viewer_enough_for_the_gallery_tab(qtbot, confirm_exit_yes, monkeypatch):
+    """With no NDViewer at all, the Gallery tab is shown while there is a Mosaic View: "Show mosaic" needs only that."""
+    import control.widgets_gallery
+    from control.ndviewer_launcher import LauncherResolution
+
+    none = LauncherResolution(None, "none", "ndviewer_light is not installed")
+    monkeypatch.setattr(control.gui_hcs, "USE_NAPARI_FOR_MOSAIC_DISPLAY", True)
+    monkeypatch.setattr(control.gui_hcs, "resolve_ndviewer_light", lambda preference="": none)
+    monkeypatch.setattr(control._def, "ENABLE_NDVIEWER", False)
+    offers = []
+    monkeypatch.setattr(
+        control.widgets_gallery.AcquisitionGalleryWidget, "offer_initial_import", lambda self: offers.append(self)
+    )
+
+    win = _gui(qtbot)
+    tabs, gallery = win.imageDisplayTabs, win.acquisitionGalleryWidget
+    index = tabs.indexOf(gallery)
+
+    assert win.ndviewerTab is None and win.unifiedMosaicWidget is not None
+    assert tabs.isTabVisible(index)
+    qtbot.waitUntil(lambda: offers == [gallery], timeout=2000)
+
+    # Applying the Preferences leaves it there.
+    win._refresh_viewers()
+    assert tabs.isTabVisible(index)
 
 
 def _preview_timing_gui(qtbot, monkeypatch, tmp_path):
