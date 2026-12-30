@@ -1754,7 +1754,7 @@ class HighContentScreeningGui(QMainWindow):
 
             # Gallery of the acquisitions saved under the saving folder: one opens in the NDViewer tab, shows
             # in the file browser, or hands its settings back to the multipoint tab it was run from. Its tab is
-            # hidden while Squid has no viewer to open one with (_update_gallery_tab_visibility).
+            # hidden while Squid has nothing to show one in (_update_gallery_tab_visibility).
             from control.widgets_gallery import AcquisitionGalleryWidget
 
             self.acquisitionGalleryWidget = AcquisitionGalleryWidget(
@@ -2187,7 +2187,7 @@ class HighContentScreeningGui(QMainWindow):
             self.multipointController.signal_acquisition_progress.connect(self._on_gallery_acquisition_progress)
             self.multipointController.signal_region_progress.connect(self._on_gallery_region_progress)
             self.multipointController.acquisition_finished.connect(self._refresh_gallery_after_acquisition)
-            # Not while the tab is hidden for lack of a viewer: _update_gallery_tab_visibility offers it then.
+            # Not while the tab is hidden (nothing to show an acquisition in): _update_gallery_tab_visibility offers it then.
             if self.imageDisplayTabs.isTabVisible(self.imageDisplayTabs.indexOf(gallery)):
                 QTimer.singleShot(0, gallery.offer_initial_import)
 
@@ -4500,9 +4500,10 @@ class HighContentScreeningGui(QMainWindow):
         self._update_gallery_tab_visibility()
 
     def _update_gallery_tab_visibility(self) -> None:
-        """The Gallery tab is shown only while Squid has a viewer to open an acquisition with: the NDViewer tab,
-        or an ndviewer_light it can start in a window. Without one the tab is hidden and the first-launch import
-        is not offered; the history is recorded all the same, so the runs are there once a viewer is.
+        """The Gallery tab is shown only while Squid has something to show an acquisition in: the Mosaic View
+        ("Show mosaic"), the NDViewer tab, or an ndviewer_light it can start in a window. Without any the tab is
+        hidden and the first-launch import is not offered; the history is recorded all the same, so the runs are
+        there once a viewer is.
 
         Not called when the tab is shown (a tab must not vanish as the user opens it): a viewer that went away
         since startup disables Open in window, which says why."""
@@ -4511,7 +4512,11 @@ class HighContentScreeningGui(QMainWindow):
             return
         index = self.imageDisplayTabs.indexOf(gallery)
         launcher = self._ndviewer_launcher
-        has_viewer = self.ndviewerTab is not None or (launcher is not None and launcher.command is not None)
+        has_viewer = (
+            self.unifiedMosaicWidget is not None
+            or self.ndviewerTab is not None
+            or (launcher is not None and launcher.command is not None)
+        )
         if has_viewer == self.imageDisplayTabs.isTabVisible(index):
             return
         self.imageDisplayTabs.setTabVisible(index, has_viewer)

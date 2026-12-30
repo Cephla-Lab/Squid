@@ -2171,7 +2171,7 @@ class PreferencesDialog(QDialog):
             "Leave empty to find ndviewer_light automatically (the ndviewer-light command on the PATH, "
             "the package in Squid's Python, or Squid's submodule). Otherwise an executable, a command line, "
             "or a folder containing the ndviewer_light package.\n"
-            "The Gallery tab is shown only when ndviewer_light is found or the NDViewer tab is on."
+            "The Gallery tab is shown only when the Mosaic View or the NDViewer tab is on, or ndviewer_light is found."
         )
         gallery_layout.addRow("ndviewer_light location:", self.ndviewer_light_command_edit)
 
