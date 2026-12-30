@@ -2666,7 +2666,7 @@ class FocusMap:
             elif method == "constant":
                 return surface_fit(x, y)
             else:  # rbf
-                return float(surface_fit([[x, y]]))
+                return float(surface_fit([[x, y]])[0])
         else:
             x = np.asarray(x)
             y = np.asarray(y)
