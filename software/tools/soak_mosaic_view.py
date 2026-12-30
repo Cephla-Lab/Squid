@@ -136,7 +136,9 @@ def _child(work_dir: str, seconds: float, seed: int) -> None:
 
     class _Errors(logging.Handler):
         def emit(self, record):
-            if record.levelno >= logging.ERROR:
+            # A folder without its view gets no .done and says so: which do, and that it is for that, is
+            # looked at in the end (views_of).
+            if record.levelno >= logging.ERROR and not record.getMessage().startswith("No .done is written in"):
                 note(f"logged {record.levelname} by {record.name}: {record.getMessage()[:300]}")
 
     logging.getLogger().addHandler(_Errors())
@@ -265,6 +267,7 @@ def _child(work_dir: str, seconds: float, seed: int) -> None:
         "waited_for_views": 0,
     }
     let_go = {}  # folder -> what was in it when its .done was written
+    views_of = {}  # marker -> the futures of the views it waits for
     being_saved = {}  # folder -> set when its images are saved and its .done is dealt with
     to_take_away = []  # acquisitions' folders whose .done is written, oldest first
 
@@ -363,6 +366,7 @@ def _child(work_dir: str, seconds: float, seed: int) -> None:
             saving.start()
             done_counts["waited_for_images"] += 1
         done = DoneFile(folder, write=write)
+        views_of[done] = list(views_saved)
         if images_saved is not None:
             done.wait_for(images_saved)
         for view_saved in views_saved:
@@ -495,7 +499,7 @@ def _child(work_dir: str, seconds: float, seed: int) -> None:
                 done, save_dir = None, run_dir
                 if rng.random() < 0.7:  # the folder's .done goes with the end of the time point
                     # And the view of the time point is saved into that folder, as an acquisition's is. Now and
-                    # then the .done does not wait long for it: the save then leaves the folder alone.
+                    # then it is not waited for long: the save then leaves the folder alone, which gets no .done.
                     save_dir = copies_dir
                     view_saved = widget.expect_timepoint_save(
                         folder, float(rng.uniform(0.0, 0.3)) if rng.random() < 0.1 else 30.0
@@ -690,17 +694,25 @@ def _child(work_dir: str, seconds: float, seed: int) -> None:
                 if not any(info.kept and info.export in ("failed", "pending") for info in record.time_points()):
                     note(f"{name} was left though no copy is owed from it")
         names = [name for name in names if name.endswith(".mosaic.sqlite")]
-        # Every .done that was handed over is written, and only for want of a copy that could not be made.
+        # Every .done that was handed over is written, but for those of folders whose view was not saved.
         # (Those whose images were still "being saved" when the soak ended are written when they are.)
         deadline = time.monotonic() + 10.0
-        while any(done.held or (done.released and not done.written) for done in done_files) and (
-            time.monotonic() < deadline
-        ):
+        while any(
+            done.held or (done.released and not done.written and not done.incomplete) for done in done_files
+        ) and (time.monotonic() < deadline):
             time.sleep(0.05)
-        unwritten = sum(1 for done in done_files if not done.written)
-        if unwritten:
-            held = sum(1 for done in done_files if not done.written and done.held)
-            asked = sum(1 for done in done_files if not done.written and done.released)
+        without_view = [done for done in done_files if done.incomplete]
+        if any(done.written for done in without_view):
+            note("a .done was written though the view of its folder was not saved")
+        for done in done_files:
+            view_missing = any(view.done() and view.result() is False for view in views_of[done])
+            if done.incomplete != view_missing:
+                note(f"{done.folder}: incomplete is {done.incomplete}, a view of it missing is {view_missing}")
+        left = [done for done in done_files if not done.written and not done.incomplete]
+        if left:
+            unwritten = len(left)
+            held = sum(1 for done in left if done.held)
+            asked = sum(1 for done in left if done.released)
             note(f"{unwritten} of {len(done_files)} .done files were never written ({held} held, {asked} asked for)")
         if done_counts["without_copy"] > recorder.exports_failed:
             note(

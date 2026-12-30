@@ -1,5 +1,6 @@
 """The Gallery tab lists the acquisition history, newest first, in a grid or a list, narrowed by status and text."""
 
+import dataclasses
 import os
 import shutil
 import threading
@@ -12,6 +13,7 @@ import numpy as np
 import pytest
 import yaml
 from qtpy.QtCore import Qt
+from qtpy.QtGui import QPixmap
 from qtpy.QtWidgets import QApplication
 
 import control._def
@@ -1488,5 +1490,30 @@ def test_the_folder_of_an_offline_entry_is_not_read(gallery, monkeypatch):
     monkeypatch.setattr(mosaic_record, "_exported_copies", lambda folder: looked.append(folder) or {})
     monkeypatch.setattr(gallery_previews, "_timepoint_dirs", lambda folder: looked.append(folder) or [])
     details = gallery.details
-    details._load_in_background(details._token, None, None, None, (row.entry.folder, row.entry.id))
-    assert looked == []
+    asked = []
+    monkeypatch.setattr(mosaic_record, "find_record", lambda directory, entry_id, *a: asked.append(entry_id))
+    details._load_in_background(details._token, None, None, None, row.entry.id)
+    assert looked == [] and asked == [row.entry.id]
+
+
+def test_the_planes_of_a_moved_run_come_from_the_record_under_its_history_id(gallery, qtbot, monkeypatch):
+    """Its record on this computer is kept under the id the run was made with, which the folder it is in now does
+    not give. Of a protocol run it is the id of the round that is shown."""
+    from control import widgets_gallery_details
+
+    asked = []
+    monkeypatch.setattr(
+        widgets_gallery_details,
+        "load_preview_planes",
+        lambda folder, side, entry_id=None: asked.append((folder, entry_id)) or (None, {}),
+    )
+    details, entry = gallery.details, _row(gallery, "complete").entry
+    round_ = dataclasses.replace(entry, id="a-round")
+    protocol = dataclasses.replace(entry, id="a-protocol", kind="protocol_run", rounds=[round_])
+    for shown, expected in ((dataclasses.replace(entry, id="made-elsewhere"), "made-elsewhere"), (protocol, "a-round")):
+        asked.clear()
+        details.show_entry(
+            shown, "", placeholder=QPixmap(8, 8), preview_png=None, data_folder="moved", planes_allowed=True
+        )
+        qtbot.waitUntil(lambda: bool(asked), timeout=5000)
+        assert asked == [("moved", expected)]

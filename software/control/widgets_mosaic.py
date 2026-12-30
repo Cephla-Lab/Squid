@@ -92,15 +92,18 @@ def timepoint_overview_max_bytes() -> int:
 
 
 class SaveGivenUp(Exception):
-    """The folder's .done no longer waits for this save: it puts nothing more into the folder."""
+    """This save is no longer waited for: it puts nothing more into the folder."""
 
 
 class PendingSave:
     """The save of a time point's view into its folder, which the folder's .done waits for.
 
     ``future`` is done when the save is made, has failed or turns out not to be needed (:meth:`finish`), or
-    when it has been waited for long enough (:meth:`give_up`). The .done may be written, and the folder
-    uploaded and removed, from that moment: nothing in the folder changes afterwards. So all that a save
+    when it has been waited for long enough (:meth:`give_up`). It is done with True when the folder has all it
+    should have of the view (the save is complete, or none was to be made), and with False when a view that
+    should be there is not: the folder then gets no .done (control.core.mosaic_record.DoneFile.wait_for).
+    With True the .done may be written, and the folder uploaded and removed, from that moment. Either way
+    nothing in the folder changes afterwards. So all that a save
     does in the folder is done between :meth:`begin_write` and :meth:`end_write`, it asks :meth:`check`
     before each step and stops when that says so, and giving up waits for a save that is at work to have
     stopped. That takes as long as the step it is in (one strip of a TIFF; longer only on a drive that does
@@ -113,6 +116,7 @@ class PendingSave:
         self.gave_up = False
         self.taken = False  # the end of the time point has reached the view: the save is made, or is not
         self._writing = False
+        self._complete = False  # the save got to its end: all its files are in the folder
         self._changed = threading.Condition()
         self._timer = threading.Timer(max(0.0, float(timeout_s)), self.give_up)
         self._timer.daemon = True
@@ -123,11 +127,13 @@ class PendingSave:
             self.gave_up = not self.future.done()
             while self._writing:
                 self._changed.wait()
-        self._settle()
+            complete = self._complete  # it may have got to its end while it was waited for
+        self._settle(complete)
 
-    def finish(self) -> None:
+    def finish(self, saved: bool) -> None:
+        """``saved``: nothing is missing from the folder. False when the view should be there and is not."""
         self._timer.cancel()
-        self._settle()
+        self._settle(saved)
 
     def give_up_unless_writing(self) -> bool:
         """:meth:`give_up`, but never waiting: False, and nothing is given up, while the save is at work in the
@@ -136,7 +142,7 @@ class PendingSave:
             if self._writing:
                 return False
             self.gave_up = not self.future.done()
-        self.finish()
+        self.finish(saved=not self.taken)  # not taken: its time point never ended, and there is no view of it
         return True
 
     def check(self) -> None:
@@ -149,14 +155,15 @@ class PendingSave:
             self.check()
             self._writing = True
 
-    def end_write(self) -> None:
+    def end_write(self, complete: bool) -> None:
         with self._changed:
             self._writing = False
+            self._complete = complete
             self._changed.notify_all()
 
-    def _settle(self) -> None:
+    def _settle(self, saved: bool) -> None:
         try:
-            self.future.set_result(None)  # the .done is written from here, when this was all it waited for
+            self.future.set_result(bool(saved))  # the .done is written from here, when this was all it waited for
         except InvalidStateError:
             pass
 
@@ -1208,7 +1215,8 @@ class UnifiedMosaicWidget(QWidget):
         """Said by an acquisition when a time point ends, before that end is handed to the ingestion: the
         view of the time point will be saved into ``timepoint_dir``, and the folder's .done should wait for
         it. Returns a future that is done when the save is (or is not made after all), and after
-        ``timeout_s`` at the latest; None when no save is made automatically. From any thread."""
+        ``timeout_s`` at the latest: with False when the view should be in the folder and is not. None when no save is made automatically. From any thread.
+        """
         if self._shut_down:
             return None
         key = self._folder_key(timepoint_dir)
@@ -1270,7 +1278,7 @@ class UnifiedMosaicWidget(QWidget):
                 return
             pending.taken = True
             del self._pending_saves[key]
-        pending.finish()
+        pending.finish(saved=True)  # none was to be made
 
     def _submit_save(self, function, *args) -> Future:
         """Hand something to the save thread. RuntimeError when the widget is shut down."""
@@ -1295,15 +1303,16 @@ class UnifiedMosaicWidget(QWidget):
                 return False
         return True
 
-    def _finish_unsaved(self, pending: Optional[PendingSave]) -> None:
-        """The save that ``pending`` stands for is not made. Said from the save thread: behind the saves
-        already queued, and the .done that may follow is not written on the GUI thread."""
+    def _finish_unsaved(self, pending: Optional[PendingSave], missing: bool) -> None:
+        """The save that ``pending`` stands for is not made; ``missing``: it should have been. Said from the
+        save thread: behind the saves already queued, and the .done that may follow is not written on the GUI
+        thread."""
         if pending is None:
             return
         try:
-            self._submit_save(pending.finish)
+            self._submit_save(pending.finish, not missing)
         except RuntimeError:  # shut down
-            pending.finish()
+            pending.finish(not missing)
 
     def save_for_timepoint(
         self, time_point: int, state: Optional[MosaicState] = None, save_dir: Optional[str] = None
@@ -1324,6 +1333,7 @@ class UnifiedMosaicWidget(QWidget):
         with self._pending_saves_lock:
             declined = bool(timepoint_dir) and self._declined_saves.pop(self._folder_key(timepoint_dir), False)
         dispatched = False
+        missing = False  # there is a view that should be in the folder, and it will not be
         try:
             if not (control._def.SAVE_DOWNSAMPLED_OVERVIEW or control._def.SAVE_DOWNSAMPLED_WELL_IMAGES):
                 return
@@ -1332,7 +1342,7 @@ class UnifiedMosaicWidget(QWidget):
                 self._log.info(f"The view is not saved in {timepoint_dir}: saving was turned on after its time point.")
                 return
             if pending is not None and pending.gave_up:
-                self._log.warning(f"The view is not saved in {timepoint_dir}: the folder's .done did not wait longer.")
+                self._log.warning(f"The view is not saved in {timepoint_dir}: it was not made in time.")
                 return
             if state is None:
                 self._catch_up()
@@ -1344,6 +1354,7 @@ class UnifiedMosaicWidget(QWidget):
             if not save_dir:
                 self._log.warning("Per-timepoint save requested but no acquisition save dir is set; skipping.")
                 return
+            missing = True  # until it is handed off
             if self._too_many_timepoint_saves():
                 self._log.warning(
                     f"The view is not saved in {timepoint_dir}: {MAX_UNFINISHED_TIMEPOINT_SAVES} earlier time points' "
@@ -1355,11 +1366,14 @@ class UnifiedMosaicWidget(QWidget):
             # for another kind of scan, the plate on screen is an earlier run's: this one is saved as Full View.
             # And as the view was when the acquisition started, whichever is shown now.
             as_plate = self._run_layouts.get(self._folder_key(save_dir), self.mode == DisplayMode.PLATE)
+            as_plate = bool(state.latest_tile_in_plate and as_plate)
+            snapshot = self._snapshot_for_save(plate=as_plate, state=state, run_only=True)
+            if snapshot is None:
+                missing = False  # nothing in the mosaic: there is no view to save
+                return
             dispatched = self._dispatch_save(
                 os.path.join(timepoint_dir, "mosaic_view"),
-                plate=bool(state.latest_tile_in_plate and as_plate),
-                state=state,
-                run_only=True,
+                snapshot=snapshot,
                 within=timepoint_dir,
                 # The pixel size the acquisition's overviews were given when it started.
                 overview_um=state.run_overview_um,
@@ -1368,7 +1382,7 @@ class UnifiedMosaicWidget(QWidget):
             )
         finally:
             if not dispatched:
-                self._finish_unsaved(pending)
+                self._finish_unsaved(pending, missing)
 
     def _on_save_clicked(self) -> None:
         """Manual Save View button: always prompt for a save directory, and always write the overview. The
@@ -1386,25 +1400,22 @@ class UnifiedMosaicWidget(QWidget):
     def _dispatch_save(
         self,
         target_dir: str,
-        plate: Optional[bool] = None,
-        state: Optional[MosaicState] = None,
-        run_only: bool = False,
+        snapshot: Optional[dict] = None,
         manual: bool = False,
         within: Optional[str] = None,
         overview_um=None,
         pending: Optional[PendingSave] = None,
         timepoint: bool = False,
     ) -> bool:
-        """Bundle a state of the mosaic (the one shown, unless given) + metadata on the GUI thread, then
-        hand off the actual disk writes to the save executor. ``plate``: laid out as the plate (True) or as
-        the Full View (False) whichever view is shown; None for the view that is shown. ``run_only`` leaves
-        out of a plate the wells that the latest acquisition did not scan. ``manual``: asked for by the
+        """Hand off the disk writes of ``snapshot`` (_snapshot_for_save; the view that is shown, bundled here on
+        the GUI thread, when none is given) to the save executor. ``manual``: asked for by the
         user, so the overview is written whatever the automatic save is set to. ``overview_um``: the pixel
         size to write the overview at, by how it is laid out ({"full": um, "plate": um}); without one it is
         written at the mosaic's. ``pending``: the folder's .done waits for this save, which says when it is
         done. ``timepoint``: the automatic save of a time point, of which only so many may be unfinished
         (MAX_UNFINISHED_TIMEPOINT_SAVES). True when the save was handed off."""
-        snapshot = self._snapshot_for_save(plate=plate, state=state, run_only=run_only)
+        if snapshot is None:
+            snapshot = self._snapshot_for_save()
         if snapshot is not None and manual:
             snapshot["save_overview"] = True
         if snapshot is None:
@@ -1667,6 +1678,7 @@ class UnifiedMosaicWidget(QWidget):
         the YAML sidecar so consumers know what (if anything) was produced."""
         pending = snapshot.get("pending")
         writing = False
+        complete = False
         try:
             if pending is not None:
                 # From here to the end the save is at work in the folder: its .done is not written meanwhile.
@@ -1675,6 +1687,7 @@ class UnifiedMosaicWidget(QWidget):
             within = snapshot.get("within")
             if within and not os.path.isdir(within):
                 self._log.info(f"The view is not saved in {target_dir}: {within} is no longer there.")
+                complete = True  # nothing is left to mark, or to miss a view
                 return
             ensure_directory_exists(target_dir)
             mode = snapshot["mode"]
@@ -1775,17 +1788,16 @@ class UnifiedMosaicWidget(QWidget):
             if pending is not None:
                 pending.check()
             write_sidecar()
+            complete = True
         except SaveGivenUp:
-            self._log.warning(
-                f"The view is not saved, or not all of it, in {target_dir}: the folder's .done did not wait longer."
-            )
+            self._log.warning(f"The view is not saved, or not all of it, in {target_dir}: it was not made in time.")
         except Exception:
             self._log.exception(f"Mosaic-view save failed for {target_dir}")
         finally:
             if pending is not None:
                 if writing:
-                    pending.end_write()
-                pending.finish()
+                    pending.end_write(complete)
+                pending.finish(complete)
             self.signal_view_saved.emit(target_dir)
 
     def _write_per_well_tiffs(self, target_dir: str, snapshot: dict) -> None:
@@ -1857,7 +1869,8 @@ class UnifiedMosaicWidget(QWidget):
             for save in self._saves_queued:
                 save.cancel()
             self._saves_queued = []  # not waited for again
-        # Saves that were expected and will not be made now: their folders' .done files stop waiting.
+        # Saves that were expected and will not be made now: their folders' .done files stop waiting. A folder
+        # whose view should have been saved gets none.
         with self._pending_saves_lock:
             unsaved = list(self._pending_saves.values())
         for pending in unsaved:

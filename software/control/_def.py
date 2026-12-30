@@ -1289,7 +1289,8 @@ SAVE_MOSAIC_RECORD = True
 # measured afterwards and nothing is rewritten.
 MOSAIC_LOCAL_COPY_MAX_GB_PER_TIME_POINT = 0.5
 # A folder's .done (which may start its upload and removal) waits for the mosaic record's copy for that folder
-# and for the overview saved there, but for neither longer than this.
+# and for the overview saved there, but for neither longer than this. Without the record's copy it is then written
+# all the same. An overview that is not saved by then, or fails, is given up, and the folder gets no .done.
 MOSAIC_DONE_FILE_TIMEOUT_S = 300.0
 
 # Plate view zoom limits
