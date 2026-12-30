@@ -1600,9 +1600,8 @@ def test_preview_waits_for_the_mosaic_record(qtbot, confirm_exit_yes, monkeypatc
         return str(tmp_path / f"run_{entry_id}")
 
     def start(entry_id):
-        mpc.mosaic_record_folder = folder(entry_id)  # as the controller sets it when it begins the run's record
         mpc.signal_acquisition_start.emit()
-        mpc.signal_history_run_started.emit(entry_id, folder(entry_id))
+        mpc.signal_history_run_started.emit(entry_id, folder(entry_id), True)
 
     def record_written(entry_id):
         win.signal_mosaic_record_event.emit("ended", {"entry_id": entry_id_for(folder(entry_id))})
@@ -1631,14 +1630,27 @@ def test_preview_waits_for_the_mosaic_record(qtbot, confirm_exit_yes, monkeypatc
     assert calls == [("r3", folder("r3"), False), ("r3", folder("r3"), True)]
     # A run with no mosaic record (a snap, or records turned off) does not wait for one.
     calls.clear()
-    mpc.mosaic_record_folder = None
     mpc.signal_acquisition_start.emit()
-    mpc.signal_history_run_started.emit("r4", folder("r4"))
+    mpc.signal_history_run_started.emit("r4", folder("r4"), False)
     monkeypatch.setattr(win.unifiedMosaicWidget, "layers_initialized", False)  # nor for an overview TIFF
     mpc.acquisition_finished.emit()
     assert calls == [("r4", folder("r4"), False)]
     win.signal_mosaic_record_event.emit("low_disk", {})
     assert "Disk nearly full" in win.statusBar().currentMessage()
+
+
+def test_a_run_s_record_is_told_with_its_start(qtbot, confirm_exit_yes, monkeypatch, tmp_path):
+    """Whether a run has a mosaic record travels with the signal that it started: by the time the window hears of
+    it, the next run may have begun and the controller know only of that one's."""
+    win, calls = _preview_timing_gui(qtbot, monkeypatch, tmp_path)
+    monkeypatch.setattr(control._def, "SAVE_DOWNSAMPLED_OVERVIEW", False)
+    mpc = win.multipointController
+    first = str(tmp_path / "first")
+    mpc.mosaic_record_folder = str(tmp_path / "second")
+    mpc.signal_acquisition_start.emit()
+    mpc.signal_history_run_started.emit("first", first, True)
+    mpc.acquisition_finished.emit()
+    assert calls == [], "its preview waits for its record"
 
 
 def test_preview_waits_for_the_final_overview_save(qtbot, confirm_exit_yes, monkeypatch, tmp_path):
@@ -1656,7 +1668,7 @@ def test_preview_waits_for_the_final_overview_save(qtbot, confirm_exit_yes, monk
     def start(entry_id):
         mpc.signal_acquisition_start.emit()
         mpc.signal_acquisition_save_target.emit(folder(entry_id))
-        mpc.signal_history_run_started.emit(entry_id, folder(entry_id))
+        mpc.signal_history_run_started.emit(entry_id, folder(entry_id), False)
 
     def saved(entry_id, time_point):
         mosaic.signal_view_saved.emit(os.path.join(folder(entry_id), str(time_point), "mosaic_view"))
@@ -1731,7 +1743,7 @@ def test_a_back_to_back_start_keeps_the_previous_runs_preview(qtbot, confirm_exi
     def run(entry_id):
         folder = str(tmp_path / f"run_{entry_id}")
         mpc.signal_acquisition_start.emit()
-        mpc.signal_history_run_started.emit(entry_id, folder)
+        mpc.signal_history_run_started.emit(entry_id, folder, False)
         mpc.timepoint_finished.emit(0)
         return folder
 
@@ -1767,7 +1779,7 @@ def test_the_preview_uses_the_history_id_captured_at_start(qtbot, confirm_exit_y
     folder = str(tmp_path / "run_e9")
     assert mpc.history_entry_id is None
 
-    mpc.signal_history_run_started.emit("e9", folder)
+    mpc.signal_history_run_started.emit("e9", folder, False)
     mpc.signal_acquisition_start.emit()
     mpc.timepoint_finished.emit(0)
     mpc.acquisition_finished.emit()
@@ -1790,7 +1802,7 @@ def test_previews_wait_for_the_running_acquisition_and_flush_when_it_ends(
     mpc = win.multipointController
     folder_a, folder_b = str(tmp_path / "run_a"), str(tmp_path / "run_b")
 
-    mpc.signal_history_run_started.emit("a", folder_a)
+    mpc.signal_history_run_started.emit("a", folder_a, False)
     mpc.signal_acquisition_start.emit()
     win.historyRecorder.make_preview("b", folder_b)  # e.g. an earlier run's late overview save landing now
     assert submitted == []
@@ -2078,6 +2090,7 @@ def test_a_folder_s_done_file_waits_for_the_view_saved_into_it(qtbot, confirm_ex
     from concurrent.futures import Future
 
     from control.core.mosaic_record import RunInfo
+    from control.core.multi_point_utils import done_future
     from squid.acquisition_history import entry_id_for
 
     monkeypatch.setenv("SQUID_ACQUISITION_HISTORY_DIR", str(tmp_path / "history"))
@@ -2151,6 +2164,26 @@ def test_a_folder_s_done_file_waits_for_the_view_saved_into_it(qtbot, confirm_ex
     saver.expected["2"].set_result(None)
     qtbot.waitUntil(lambda: (folder / ".done").exists(), timeout=10000)
     assert os.path.getmtime(folder / "2" / ".done") <= os.path.getmtime(folder / ".done")
+
+    # A view that should be in the folder and is not (its save failed, or took too long): no .done there, nor in
+    # the acquisition's folder, though everything else is in. The time point before it has its own.
+    folder = tmp_path / "data" / "second"
+    for time_point in range(2):
+        (folder / str(time_point)).mkdir(parents=True)
+    saver.expected.clear()
+    mpc._mosaic_save_target = str(folder)
+    ingest.submit_begin(RunInfo(entry_id=entry_id_for(str(folder)), folder=str(folder), target_pixel_size_um=2.0))
+    mpc._mosaic_recording = True
+    for time_point, view_saved in enumerate((True, False)):
+        assert mpc._take_timepoint_done_file_fn(time_point, str(folder / str(time_point)), done_future()) is True
+        mpc._signal_timepoint_finished_fn(time_point)
+        saver.expected[str(time_point)].set_result(view_saved)
+    assert mpc._take_acquisition_done_file_fn(str(folder), done_future()) is True
+    mpc._signal_acquisition_finished_fn()
+    assert ingest.flush() and recorder.flush()
+    qtbot.waitUntil(lambda: (folder / "0" / ".done").exists(), timeout=10000)
+    qtbot.wait(500)
+    assert not (folder / "1" / ".done").exists() and not (folder / ".done").exists()
 
 
 def test_a_folder_s_done_file_waits_for_the_mosaic_record(qtbot, confirm_exit_yes, monkeypatch, tmp_path):

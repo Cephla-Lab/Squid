@@ -235,7 +235,8 @@ class QtMultiPointController(MultiPointController, QObject):
     napari_layers_update = Signal(np.ndarray, float, float, int, str)  # image, x_mm, y_mm, k, channel
     signal_set_display_tabs = Signal(list, int, str)  # configs: list, Nz: int, xy_mode: str
     signal_acquisition_save_target = Signal(object)  # Optional[str] — output dir for save view
-    signal_history_run_started = Signal(object, object)  # history entry id or None, run folder or None
+    # History entry id or None, run folder or None, whether a mosaic record is made of the run.
+    signal_history_run_started = Signal(object, object, bool)
     signal_acquisition_progress = Signal(int, int, int)
     signal_region_progress = Signal(int, int)
     signal_coordinates = Signal(float, float, float, int)  # x, y, z, region
@@ -378,8 +379,9 @@ class QtMultiPointController(MultiPointController, QObject):
             except Exception:
                 self._log.exception("Could not tell the mosaic that an acquisition starts.")
         self._begin_mosaic_record(parameters, save_target)
-        # The history id is read now, on the starting thread: a short run clears it before a queued slot runs.
-        self.signal_history_run_started.emit(self.history_entry_id, save_target)
+        # The history id, and whether the run has a record, are read now, on the starting thread: a short run is
+        # over, and the next one may have begun, before a queued slot runs.
+        self.signal_history_run_started.emit(self.history_entry_id, save_target, self.mosaic_record_folder is not None)
 
         # NDViewer push-based API: emit start_acquisition signal
         scan_info = parameters.scan_position_information
@@ -571,7 +573,7 @@ class QtMultiPointController(MultiPointController, QObject):
         """The .done of ``folder``, to be written when the mosaic record's copy for the folder is in (that is
         waited for a limited time), the folder's images are saved (``images_saved``, a Future; that is
         waited for however long it takes) and the views saved into it are in (``views_saved``, Futures that
-        are done after a limited time whatever happens). None when there is neither a record nor a view to
+        are done after a limited time whatever happens). Not at all when images or a view are missing. None when there is neither a record nor a view to
         wait for: the acquisition writes it itself."""
         recording = self.mosaic_ingest is not None and self._mosaic_recording
         views_saved = [future for future in views_saved if future is not None]
@@ -4046,14 +4048,13 @@ class HighContentScreeningGui(QMainWindow):
     # Preview timing: the preview is drawn from the last timepoint's mosaic overview, which the save executor may
     # still be writing when acquisition_finished arrives (or which may never come).
 
-    def _on_history_run_started(self, entry_id: Optional[str], save_target: Optional[str]) -> None:
-        """A run started. The controller emits its history id and folder at start time, from the thread that started
+    def _on_history_run_started(
+        self, entry_id: Optional[str], save_target: Optional[str], record_expected: bool
+    ) -> None:
+        """A run started. The controller emits its history id, folder and whether it has a mosaic record at start time, from the thread that started
         it, so a short TCP-started run that is over before this slot runs still gets its preview. A run still waiting
         for its overview save keeps waiting: it is in _history_waiting with its own timer."""
-        self._history_run = _HistoryRun(entry_id, save_target)
-        # Whether its preview will come from a mosaic record: as the controller began the run.
-        record_folder = getattr(self.multipointController, "mosaic_record_folder", None)
-        self._history_run.record_expected = bool(save_target) and record_folder == save_target
+        self._history_run = _HistoryRun(entry_id, save_target, record_expected=bool(save_target) and record_expected)
 
     def _on_history_timepoint_finished(self, time_point: int) -> None:
         run = self._history_run
