@@ -1162,7 +1162,7 @@ class TestTheOverviewOfATimePoint:
         saved.add_done_callback(lambda _f: seen.append(sorted(os.listdir(os.path.join(folder, "mosaic_view")))))
         with qtbot.waitSignal(widget.signal_view_saved, timeout=20000):
             widget.save_for_timepoint(0)
-        saved.result(timeout=20)
+        assert saved.result(timeout=20) is True
         qtbot.waitUntil(lambda: bool(seen), timeout=5000)  # the callbacks follow the result by a moment
         # Everything was in the folder when the future was done: nothing follows the .done.
         assert seen == [["mosaic_mosaic_2um.ome.tiff", "mosaic_mosaic_2um.yaml"]]
@@ -1177,7 +1177,7 @@ class TestTheOverviewOfATimePoint:
         monkeypatch.setattr(control._def, "SAVE_DOWNSAMPLED_OVERVIEW", True)
         saved = widget.expect_timepoint_save(folder, 60.0)
         widget.save_for_timepoint(0)  # nothing in the mosaic: there is no view to save
-        saved.result(timeout=20)
+        assert saved.result(timeout=20) is True
         assert os.listdir(folder) == [] and widget._pending_saves == {}
 
         # Turned off between the end of the time point and its save.
@@ -1185,8 +1185,26 @@ class TestTheOverviewOfATimePoint:
         saved = widget.expect_timepoint_save(folder, 60.0)
         monkeypatch.setattr(control._def, "SAVE_DOWNSAMPLED_OVERVIEW", False)
         widget.save_for_timepoint(0)
-        saved.result(timeout=20)
+        assert saved.result(timeout=20) is True
         assert os.listdir(folder) == []
+
+    @pytest.mark.parametrize("what", ["_write_tiff_strips", "_snapshot_for_save"])
+    def test_the_folder_is_told_when_the_save_of_its_view_fails(self, widget, tmp_path, monkeypatch, what):
+        """The view should be in the folder and is not: False, on which the folder gets no .done."""
+
+        def fails(*args, **kwargs):
+            raise OSError("the disk is full")
+
+        monkeypatch.setattr(control._def, "SAVE_DOWNSAMPLED_OVERVIEW", True)
+        monkeypatch.setattr(widget, what, fails)
+        widget.updateTile(_update(_tile(1000), 10.0, 10.0))
+        saved = widget.expect_timepoint_save(self._run(widget, tmp_path), 60.0)
+        try:
+            widget.save_for_timepoint(0)
+        except OSError:
+            pass  # of the snapshot, on this thread
+        assert saved.result(timeout=20) is False
+        assert widget._pending_saves == {}
 
     def test_a_save_that_was_waited_for_long_enough_puts_nothing_into_the_folder(
         self, widget, qtbot, tmp_path, monkeypatch
@@ -1195,7 +1213,7 @@ class TestTheOverviewOfATimePoint:
         widget.updateTile(_update(_tile(1000), 10.0, 10.0))
         folder = self._run(widget, tmp_path)
         saved = widget.expect_timepoint_save(folder, 0.05)
-        saved.result(timeout=20)  # given up: the .done is written, the folder may go
+        assert saved.result(timeout=20) is False  # given up: the folder gets no .done
         assert widget.timepoint_saves_pending() == []
         widget.save_for_timepoint(0)  # the end of the time point reaches the view only now
         widget._save_executor.submit(lambda: None).result(timeout=20)
@@ -1226,11 +1244,11 @@ class TestTheOverviewOfATimePoint:
 
         monkeypatch.setattr(widgets_mosaic.tifffile, "imwrite", imwrite)
         seen = []
-        # What is in the folder when the .done may be written: the write has stopped and left nothing.
+        # What is in the folder when the save counts as given up: the write has stopped and left nothing.
         saved.add_done_callback(lambda _f: seen.append(os.listdir(os.path.join(folder, "mosaic_view"))))
         with qtbot.waitSignal(widget.signal_view_saved, timeout=20000):
             widget.save_for_timepoint(0)
-        saved.result(timeout=20)
+        assert saved.result(timeout=20) is False
         qtbot.waitUntil(lambda: bool(seen), timeout=5000)  # the callbacks follow the result by a moment
         assert seen == [[]]
         assert os.listdir(os.path.join(folder, "mosaic_view")) == []  # neither the TIFF, nor its part, nor the YAML
@@ -1240,7 +1258,7 @@ class TestTheOverviewOfATimePoint:
         folder = self._run(widget, tmp_path)
         saved = widget.expect_timepoint_save(folder, 600.0)
         widget.shutdown()
-        saved.result(timeout=20)
+        assert saved.result(timeout=20) is True  # its time point never ended: there is no view to miss
         assert widget.expect_timepoint_save(folder, 600.0) is None
 
 
@@ -1586,12 +1604,24 @@ class TestWhatCanChangeWhileAnAcquisitionRuns:
         assert giving_up.is_alive() and not pending.future.done(), "the .done would be written under the save"
         with pytest.raises(widgets_mosaic.SaveGivenUp):
             pending.check()  # the save is told at its next step
-        pending.end_write()
+        pending.end_write(complete=False)
         giving_up.join(5)
-        assert pending.future.done()
+        assert pending.future.result(timeout=5) is False
         with pytest.raises(widgets_mosaic.SaveGivenUp):
             pending.begin_write()  # and one that had not begun does not begin
-        pending.finish()
+        pending.finish(False)
+
+    def test_a_save_that_gets_to_its_end_while_it_is_given_up_counts(self):
+        import threading
+
+        pending = widgets_mosaic.PendingSave(timeout_s=3600)
+        pending.begin_write()
+        giving_up = threading.Thread(target=pending.give_up, daemon=True)
+        giving_up.start()
+        giving_up.join(0.3)
+        pending.end_write(complete=True)
+        giving_up.join(5)
+        assert pending.future.result(timeout=5) is True
 
     def test_a_tiff_that_fails_part_way_leaves_nothing_behind(self, widget, tmp_path):
         def read(source, y0, y1):
@@ -1755,7 +1785,7 @@ class TestWhatCanChangeWhileAnAcquisitionRuns:
 
 def test_saves_do_not_pile_up_behind_a_slow_drive(widget, monkeypatch, tmp_path):
     """Each unfinished one holds the mosaic of its time point in memory. Beyond the limit a time point's view
-    is not saved, its folder's .done does not wait for one, and the Save View button still works."""
+    is not saved, its folder gets no .done, and the Save View button still works."""
     import threading
 
     monkeypatch.setattr(control._def, "SAVE_DOWNSAMPLED_OVERVIEW", True)
@@ -1783,8 +1813,7 @@ def test_saves_do_not_pile_up_behind_a_slow_drive(widget, monkeypatch, tmp_path)
         assert widget._dispatch_save(str(tmp_path / "by_hand"), manual=True)
     finally:
         release.set()
-    for future in futures:
-        future.result(timeout=20)
+    assert [future.result(timeout=20) for future in futures] == [True] * limit + [False, False]
     widget._save_executor.submit(lambda: None).result(timeout=20)
     saved = [(run / str(t) / "mosaic_view").exists() for t in range(limit + 2)]
     assert saved == [True] * limit + [False, False]
@@ -1830,7 +1859,7 @@ class TestClosingWithASaveUnderWay:
             closing.join(8)
             assert not closing.is_alive()
             assert not stuck.done(), "the save is still at work in that folder: it gets no .done"
-            assert waiting.done(), "nothing will be put into this one any more"
+            assert waiting.result(timeout=5) is False, "its view is not saved: no .done"
             widget.shutdown()  # the second call does not wait again
         finally:
             release.set()

@@ -435,6 +435,8 @@ class GalleryDetailsPane(QWidget):
             data_folder,
             data_folder if planes_allowed else None,
             offline,
+            # The history's id, not the one the folder gives: a run that was moved keeps its record under it.
+            open_target(entry).id,
         )
 
     def _load_in_background(
@@ -444,6 +446,7 @@ class GalleryDetailsPane(QWidget):
         yaml_folder: Optional[str],
         planes_folder: Optional[str],
         offline: Optional[str] = None,
+        planes_id: Optional[str] = None,
     ) -> None:
         if token != self._token:
             return
@@ -463,7 +466,7 @@ class GalleryDetailsPane(QWidget):
                 self._emit(self._events.loaded, token, "planes", planes)
         if planes_folder is not None and token == self._token:
             try:
-                planes = load_preview_planes(planes_folder, PREVIEW_SIDE)[1]
+                planes = load_preview_planes(planes_folder, PREVIEW_SIDE, planes_id)[1]
             except Exception:
                 _log.exception(f"Reading the preview planes of {planes_folder} failed")
                 planes = {}
