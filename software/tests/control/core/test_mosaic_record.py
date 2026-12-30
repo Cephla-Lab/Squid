@@ -216,8 +216,9 @@ class TestRecorder:
                 # detail does not, until twice the room for waiting tiles is taken.
                 assert info.status == PARTIAL and info.recorded + info.missing == 20
                 assert info.missing < recorder.tiles_without_pixels
-                # Never more than twice the room (3 tiles) waiting: at most 6 before the disk answers.
-                assert info.recorded <= 6
+                # Never more than twice the room (3 tiles) waiting: at most 6 before the disk answers, and the
+                # one the writing thread has already taken from the queue, which is no longer waiting.
+                assert info.recorded <= 7
                 tiles = list(record.tiles(0))
                 assert len(tiles) == 20 and sum(t.image is None for t in tiles) == info.missing
         finally:
