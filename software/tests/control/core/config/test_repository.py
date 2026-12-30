@@ -1579,6 +1579,56 @@ class TestChannelMissingFromObjectiveConfig:
         repo.set_profile("default")
         return repo
 
+    @pytest.fixture
+    def repo_with_confocal_settings_in_general(self, repo_with_new_channel, tmp_path):
+        """As repo_with_new_channel, and '561nm - 1' has confocal settings in general.yaml (put there by hand:
+        Squid writes them into the objective files). Until the objective file has the channel, they apply."""
+        general = tmp_path / "user_profiles" / "default" / "channel_configs" / "general.yaml"
+        general.write_text(
+            general.read_text()
+            + "    confocal_hardware_settings: {illumination_iris: 60.0, emission_iris: 70.0}\n"
+            + "    confocal_override:\n"
+            + "      camera_settings: {exposure_time_ms: 80.0, gain_mode: 3.0}\n"
+            + "      illumination_settings: {intensity: 40.0}\n"
+        )
+        repo_with_new_channel.clear_profile_cache()
+        return repo_with_new_channel
+
+    @staticmethod
+    def _confocal_settings_of(repo, objective, name):
+        repo.clear_profile_cache()  # as after a restart: from the files
+        (channel,) = [ch for ch in repo.get_merged_channels(objective) if ch.name == name]
+        return (
+            channel.confocal_override.camera_settings.exposure_time_ms,
+            channel.confocal_override.camera_settings.gain_mode,
+            channel.confocal_override.illumination_settings.intensity,
+            channel.confocal_hardware_settings.illumination_iris,
+            channel.confocal_hardware_settings.emission_iris,
+        )
+
+    def test_the_first_change_in_an_objective_keeps_the_confocal_settings_that_applied(
+        self, repo_with_confocal_settings_in_general
+    ):
+        """The first change makes the channel's entry in the objective file. From then on the entry's confocal
+        settings apply, so the ones that applied until then have to be in it."""
+        repo = repo_with_confocal_settings_in_general
+        assert self._confocal_settings_of(repo, "20x", "561nm - 1") == (80.0, 3.0, 40.0, 60.0, 70.0)
+
+        assert repo.update_channel_setting("20x", "561nm - 1", "IlluminationIntensity", 7.0, confocal_mode=False)
+
+        assert self._confocal_settings_of(repo, "20x", "561nm - 1") == (80.0, 3.0, 40.0, 60.0, 70.0)
+
+    def test_the_first_confocal_change_in_an_objective_changes_only_what_was_asked(
+        self, repo_with_confocal_settings_in_general
+    ):
+        """Before, the entry got new confocal settings made from the widefield ones: a confocal exposure of 33 ms
+        also made the confocal intensity 44 % (the widefield one) where 40 % had applied."""
+        repo = repo_with_confocal_settings_in_general
+
+        assert repo.update_channel_setting("20x", "561nm - 1", "ExposureTime", 33.0, confocal_mode=True)
+
+        assert self._confocal_settings_of(repo, "20x", "561nm - 1") == (33.0, 3.0, 40.0, 60.0, 70.0)
+
     def test_update_seeds_missing_channel_and_persists(self, repo_with_new_channel):
         """Editing a channel absent from the objective file seeds it there and saves the edit."""
         result = repo_with_new_channel.update_channel_setting("20x", "561nm - 1", "ExposureTime", 123.0)

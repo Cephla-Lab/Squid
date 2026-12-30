@@ -70,6 +70,10 @@ def _objective_channel_from_general(ch: AcquisitionChannel) -> AcquisitionChanne
 
     Objective files only carry per-objective settings; channel identity fields
     (illumination_channel, filter wheel/position) stay in general.yaml.
+
+    The confocal settings are per-objective settings too. Squid writes them into the objective
+    files only, but until an objective file has the channel, the ones in general.yaml apply
+    (merge_channel_configs). They are copied, so that making the entry changes nothing.
     """
     return AcquisitionChannel(
         name=ch.name,
@@ -87,6 +91,10 @@ def _objective_channel_from_general(ch: AcquisitionChannel) -> AcquisitionChanne
             illumination_channel=None,
             intensity=ch.illumination_settings.intensity,
         ),
+        confocal_hardware_settings=(
+            ch.confocal_hardware_settings.model_copy(deep=True) if ch.confocal_hardware_settings else None
+        ),
+        confocal_override=ch.confocal_override.model_copy(deep=True) if ch.confocal_override else None,
     )
 
 
