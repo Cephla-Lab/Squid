@@ -180,8 +180,12 @@ def _first_image_file(folder: str) -> Optional[str]:
 
 
 def _overview_file(timepoint_folder: str) -> Optional[str]:
-    """The mosaic overview UnifiedMosaicWidget saves under <timepoint>/mosaic_view, if any."""
+    """The time point's mosaic under <timepoint>/mosaic_view, if any: the mosaic record an acquisition leaves there,
+    else the overview TIFF that UnifiedMosaicWidget saves when asked to."""
     mosaic_dir = os.path.join(timepoint_folder, "mosaic_view")
+    record = os.path.join(mosaic_dir, "mosaic_record.sqlite")
+    if os.path.isfile(record):
+        return record
     try:
         with os.scandir(mosaic_dir) as it:
             names = [

@@ -1,11 +1,11 @@
 import dataclasses
 import json
-import math
 import os
 import pathlib
 import tempfile
 import time
 import yaml
+from concurrent.futures import Future
 from datetime import datetime
 from enum import Enum
 from threading import Thread
@@ -17,11 +17,16 @@ import pandas as pd
 from control import utils, utils_acquisition
 import control._def
 from control.core.auto_focus_controller import AutoFocusController
+from control.core.mosaic_tile_store import BLOCK, count_blocks, tile_origin
+from control.core.mosaic_utils import pixels_to_cover
 from control.core.multi_point_utils import (
     MultiPointControllerFunctions,
     ScanPositionInformation,
     AcquisitionParameters,
+    done_future,
     piezo_z_range_problem,
+    wait_for_done_files,
+    write_done_file_when,
 )
 from control.core.scan_coordinates import ScanCoordinates
 from control.core.laser_auto_focus_controller import LaserAutofocusController
@@ -738,15 +743,11 @@ class MultiPointController:
         """
         Estimate the RAM (in bytes) required to hold the mosaic view in memory.
 
-        The estimate is based on:
-
-        * The mosaic scan bounds in stage space (mm) derived from ``self.scanCoordinates``.
-        * The effective camera pixel size at the sample, computed from the objective
-          magnification factor and the binned camera pixel size in microns.
-        * A downsampling factor chosen so that the effective mosaic pixel size is at
-          least ``control._def.MOSAIC_VIEW_TARGET_PIXEL_SIZE_UM`` (in µm). The scan
-          extents are divided by this downsampled pixel size to obtain the mosaic width
-          and height in pixels.
+        The mosaic view keeps each channel as a sparse image pyramid (control.core.mosaic_tile_store): memory
+        is taken in blocks where tiles land, plus the coarser levels above them. So the estimate follows the
+        area that is imaged, not the bounding box of the scan: a few wells far apart cost the wells, not the
+        plate. It counts the blocks the planned FOVs touch, at the mosaic's pixel size
+        (``control._def.MOSAIC_VIEW_TARGET_PIXEL_SIZE_UM``).
 
         Assumptions:
 
@@ -763,22 +764,24 @@ class MultiPointController:
         if not self.scanCoordinates or not self.scanCoordinates.has_regions():
             return 0
 
-        bounds = self.scanCoordinates.get_scan_bounds()
-        if not bounds:
-            return 0
-
-        # Calculate scan extents in mm
-        width_mm = bounds["x"][1] - bounds["x"][0]
-        height_mm = bounds["y"][1] - bounds["y"][0]
-
-        # Get effective pixel size (with downsampling)
+        # Tile size on the mosaic's pixel grid, as the mosaic widget resamples it.
         pixel_size_um = self.objectiveStore.get_pixel_size_factor() * self.camera.get_pixel_size_binned_um()
-        downsample_factor = max(1, int(control._def.MOSAIC_VIEW_TARGET_PIXEL_SIZE_UM / pixel_size_um))
-        viewer_pixel_size_mm = (pixel_size_um * downsample_factor) / 1000
+        target_pixel_size_um = float(control._def.MOSAIC_VIEW_TARGET_PIXEL_SIZE_UM)
+        crop_width, crop_height = self.camera.get_crop_size()
+        if crop_width is None or crop_height is None:
+            crop_width, crop_height = self.camera.get_resolution()
+        tile_width = pixels_to_cover(crop_width * pixel_size_um / target_pixel_size_um)
+        tile_height = pixels_to_cover(crop_height * pixel_size_um / target_pixel_size_um)
 
-        # Calculate mosaic dimensions in pixels
-        mosaic_width = int(math.ceil(width_mm / viewer_pixel_size_mm))
-        mosaic_height = int(math.ceil(height_mm / viewer_pixel_size_mm))
+        tile_rects = []
+        for coords in self.scanCoordinates.region_fov_coordinates.values():
+            for coord in coords:
+                row = tile_origin(coord[1], tile_height, target_pixel_size_um / 1000)
+                col = tile_origin(coord[0], tile_width, target_pixel_size_um / 1000)
+                tile_rects.append((row, row + tile_height, col, col + tile_width))
+        if not tile_rects:
+            return 0
+        mosaic_pixels = count_blocks(tile_rects) * BLOCK * BLOCK
 
         # Assume 2 bytes per pixel component (uint16), adjust for color and multiply by number of channels
         bytes_per_pixel = 2
@@ -805,7 +808,7 @@ class MultiPointController:
             )
             return 0
 
-        return mosaic_width * mosaic_height * bytes_per_pixel * num_channels
+        return mosaic_pixels * bytes_per_pixel * num_channels
 
     _MCU_IDLE_WAIT_S = 15  # a wedged MCU clears a few seconds after live triggers stop
 
@@ -1197,11 +1200,17 @@ class MultiPointController:
         # Determine plate dimensions from wellplate format if available
         plate_num_rows = 8  # Default for 96-well
         plate_num_cols = 12
+        plate_well_spacing_mm = None
         if hasattr(self.scanCoordinates, "format") and self.scanCoordinates.format:
             format_settings = control._def.get_wellplate_settings(self.scanCoordinates.format)
             if format_settings:
                 plate_num_rows = format_settings.get("rows", 8)
                 plate_num_cols = format_settings.get("cols", 12)
+                spacing = format_settings.get("well_spacing_mm")
+                spacing_x = format_settings.get("well_spacing_x_mm", spacing)
+                spacing_y = format_settings.get("well_spacing_y_mm", spacing)
+                if spacing_x and spacing_y:
+                    plate_well_spacing_mm = (float(spacing_x), float(spacing_y))
             else:
                 self._log.debug(
                     f"Unknown wellplate format '{self.scanCoordinates.format}', using default 96-well dimensions"
@@ -1238,6 +1247,7 @@ class MultiPointController:
             skip_saving=self.skip_saving,
             plate_num_rows=plate_num_rows,
             plate_num_cols=plate_num_cols,
+            plate_well_spacing_mm=plate_well_spacing_mm,
             xy_mode=self.xy_mode,
             region_laser_af_offsets=region_laser_af_offsets if region_laser_af_offsets is not None else {},
         )
@@ -1344,7 +1354,23 @@ class MultiPointController:
             Thread(target=_stop_monitor_background, daemon=True).start()
 
         self._log.info(f"total time for acquisition + processing + reset: {time.time() - self.recording_start_time}")
-        utils.create_done_file(os.path.join(self.base_path, self.experiment_ID))
+        acquisition_folder = os.path.join(self.base_path, self.experiment_ID)
+        # The folder's .done waits until the last images are saved and the processes that save them have
+        # ended: another program may upload the folder and take it away on seeing it.
+        images_saved = done_future()
+        try:
+            asked = self.multiPointWorker.all_images_saved() if self.multiPointWorker is not None else None
+            if isinstance(asked, Future):
+                images_saved = asked
+        except Exception:
+            self._log.exception("Could not ask when the acquisition's images are saved; not waiting for them.")
+        done_file_taken = False
+        try:
+            done_file_taken = self.callbacks.take_acquisition_done_file(acquisition_folder, images_saved) is True
+        except Exception:
+            self._log.exception("take_acquisition_done_file callback failed")
+        if not done_file_taken:
+            write_done_file_when(images_saved, acquisition_folder, self._log)
 
         if self.run_acquisition_current_fov:
             self.run_acquisition_current_fov = False
@@ -1434,6 +1460,7 @@ class MultiPointController:
         return None
 
     _PROCESS_TERMINATE_TIMEOUT_S = 1.0
+    _DONE_FILES_TIMEOUT_S = 3.0
 
     def close(self, timeout_s: float = 5.0) -> None:
         """Clean up resources on application shutdown.
@@ -1508,6 +1535,10 @@ class MultiPointController:
                     backpressure.close()
             except Exception:
                 self._log.exception("Error closing backpressure controller during shutdown")
+
+        # The folders' .done files that nobody took over: written when the processes above have ended.
+        if not wait_for_done_files(self._DONE_FILES_TIMEOUT_S):
+            self._log.warning("A .done file was not written in time as the acquisition's controller closed.")
 
         # Clear worker reference
         self.multiPointWorker = None

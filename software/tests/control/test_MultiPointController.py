@@ -5,10 +5,13 @@ import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import numpy as np
 import pytest
 
 import control._def
 import control.microscope
+from control.core import multi_point_controller
+from control.core.mosaic_utils import resample_tile_to_pixel_size
 from control.core.multi_point_controller import MultiPointController
 from control.core.multi_point_utils import MultiPointControllerFunctions, AcquisitionParameters
 
@@ -176,6 +179,35 @@ def test_multi_point_controller_mosaic_ram_estimate():
     finally:
         # Restore original value
         control._def.USE_NAPARI_FOR_MOSAIC_DISPLAY = original_use_napari
+
+
+def test_the_mosaic_ram_estimate_plans_a_tile_as_large_as_the_mosaic_makes_it(monkeypatch):
+    """The estimate counts the blocks the planned tiles touch, so it plans each tile at the size the mosaic
+    resamples a frame to: a part of a pixel is a whole one."""
+    scope = control.microscope.Microscope.build_from_global_config(True)
+    mpc = ts.get_test_multi_point_controller(microscope=scope)
+    monkeypatch.setattr(control._def, "USE_NAPARI_FOR_MOSAIC_DISPLAY", True)
+    pixel_size_um = mpc.objectiveStore.get_pixel_size_factor() * mpc.camera.get_pixel_size_binned_um()
+    frame_width, frame_height = mpc.camera.get_crop_size()
+    # A mosaic pixel size at which a frame is 100.25 pixels high.
+    target_um = frame_height * pixel_size_um / 100.25
+    monkeypatch.setattr(control._def, "MOSAIC_VIEW_TARGET_PIXEL_SIZE_UM", target_um)
+
+    x_min = mpc.stage.get_config().X_AXIS.MIN_POSITION + 0.01
+    y_min = mpc.stage.get_config().Y_AXIS.MIN_POSITION + 0.01
+    z_mid = (mpc.stage.get_config().Z_AXIS.MAX_POSITION - mpc.stage.get_config().Z_AXIS.MIN_POSITION) / 2.0
+    mpc.scanCoordinates.clear_regions()
+    mpc.scanCoordinates.add_flexible_region(1, x_min, y_min, z_mid, 1, 1, 0)
+    channels = mpc.liveController.get_channels(mpc.objectiveStore.current_objective)
+    mpc.set_selected_configurations([channels[0].name])
+
+    planned = []
+    monkeypatch.setattr(multi_point_controller, "count_blocks", lambda rects: planned.extend(rects) or 1)
+    assert mpc.get_estimated_mosaic_ram_bytes() > 0
+    ((row0, row1, col0, col1),) = planned
+
+    frame = np.zeros((frame_height, frame_width), np.uint16)
+    assert (row1 - row0, col1 - col0) == resample_tile_to_pixel_size(frame, pixel_size_um, target_um).shape
 
 
 def test_multi_point_controller_mosaic_ram_disabled():
@@ -1069,8 +1101,80 @@ def test_a_failed_hardware_restore_does_not_skip_the_software_state(tmp_path):
 
     assert tt.finished_count == 1
     assert mpc.last_end_reason == "completed"
-    assert (tmp_path / "acquisition" / ".done").exists()
+    # Written when the processes that save the images have ended, a moment after the acquisition.
+    assert _appears(tmp_path / "acquisition" / ".done")
     assert scope.camera.get_callbacks_enabled() is False
+
+
+def _appears(path, seconds=20.0):
+    deadline = time.monotonic() + seconds
+    while not path.exists() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    return path.exists()
+
+
+def test_the_acquisition_s_done_file_is_left_to_whoever_takes_it_over(tmp_path):
+    """The folder's .done may start its upload and removal: whoever still has something to put into the folder
+    (the mosaic record's last copy) is asked, before the end of the acquisition is told, and then writes it."""
+    scope, tt, mpc = _controller_with_tracker()
+    mpc.scanCoordinates.remove_region("region_grid")
+    mpc.set_base_path(str(tmp_path))
+    asked, futures = [], []
+    finished = mpc.callbacks.signal_acquisition_finished
+    mpc.callbacks = dataclasses.replace(
+        mpc.callbacks,
+        take_acquisition_done_file=lambda folder, images_saved: (asked.append(folder), futures.append(images_saved))
+        and True,
+        signal_acquisition_finished=lambda: (asked.append("finished"), finished())[1],
+    )
+    mpc.start_new_experiment("taken", add_timestamp=False)
+    mpc.run_acquisition()
+    assert tt.finished_event.wait(30)
+    mpc.thread.join(10)
+    assert asked == [str(tmp_path / "taken"), "finished"]
+    # It is told when the images are saved: a future that is done once the processes that save them have ended.
+    assert futures[0].result(20) is True
+    time.sleep(0.2)
+    assert not (tmp_path / "taken" / ".done").exists(), "whoever took it writes it"
+
+    # Asking fails: the .done is written by the acquisition, when the images are saved.
+    tt.finished_event.clear()
+    mpc.callbacks = dataclasses.replace(mpc.callbacks, take_acquisition_done_file=lambda *args: 1 / 0)
+    mpc.start_new_experiment("not_taken", add_timestamp=False)
+    mpc.run_acquisition()
+    assert tt.finished_event.wait(30)
+    mpc.thread.join(10)
+    assert _appears(tmp_path / "not_taken" / ".done")
+
+
+def test_the_acquisition_s_done_file_waits_for_the_processes_that_save_its_images(tmp_path):
+    """Another program may upload the folder and take it away on seeing its .done. The save jobs run in other
+    processes, behind the acquisition: the .done is written when those have ended, and the end of the
+    acquisition is not kept waiting for it."""
+    import threading
+
+    from control.core.multi_point_worker import MultiPointWorker
+
+    scope, tt, mpc = _controller_with_tracker()
+    mpc.scanCoordinates.remove_region("region_grid")
+    mpc.set_base_path(str(tmp_path))
+    still_saving = threading.Event()
+    conclude = MultiPointWorker._conclude_image_saving
+
+    def slow(worker, shutdown_threads):
+        held = threading.Thread(target=still_saving.wait, args=(30,), daemon=True)
+        held.start()
+        return conclude(worker, list(shutdown_threads) + [held])
+
+    with patch.object(MultiPointWorker, "_conclude_image_saving", slow):
+        mpc.start_new_experiment("slow", add_timestamp=False)
+        mpc.run_acquisition()
+        assert tt.finished_event.wait(30), "the acquisition ends without waiting"
+        mpc.thread.join(10)
+        time.sleep(0.3)
+        assert not (tmp_path / "slow" / ".done").exists()
+        still_saving.set()
+        assert _appears(tmp_path / "slow" / ".done")
 
 
 @pytest.mark.parametrize("name", ["FROM BOTTOM", "FROM CENTER", "FROM TOP"])
@@ -1089,3 +1193,28 @@ def test_set_z_stacking_config_rejects_an_unknown_name():
     with pytest.raises(ValueError, match="z_stacking_config"):
         MultiPointController.set_z_stacking_config(fake, "FROM NOWHERE")
     assert fake.z_stacking_config == "FROM BOTTOM"
+
+
+def test_closing_waits_for_the_done_files_that_the_acquisition_writes_itself(tmp_path):
+    """They are written a moment after the end of the acquisition, when its save processes have ended. Squid
+    leaves through os._exit: a .done not written by then never is, and an uploader waits for it for ever."""
+    import threading
+
+    from control.core.multi_point_worker import MultiPointWorker
+
+    scope, tt, mpc = _controller_with_tracker()
+    mpc.scanCoordinates.remove_region("region_grid")
+    mpc.set_base_path(str(tmp_path))
+    conclude = MultiPointWorker._conclude_image_saving
+
+    def slow(worker, shutdown_threads):
+        held = threading.Thread(target=time.sleep, args=(1.5,), daemon=True)
+        held.start()
+        return conclude(worker, list(shutdown_threads) + [held])
+
+    with patch.object(MultiPointWorker, "_conclude_image_saving", slow):
+        mpc.start_new_experiment("closed", add_timestamp=False)
+        mpc.run_acquisition()
+        assert tt.finished_event.wait(30)
+        mpc.close()
+        assert (tmp_path / "closed" / ".done").exists()

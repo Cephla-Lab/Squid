@@ -1475,3 +1475,18 @@ def test_a_reload_of_the_same_rows_keeps_the_scroll_position(gallery, qtbot):
     _reload_and_wait(gallery, qtbot)
     assert bar.value() == bar.maximum() > 0
     assert gallery.list_widget.currentItem().data(gallery._ROLE_ID) == _ids(gallery)[0]
+
+
+def test_the_folder_of_an_offline_entry_is_not_read(gallery, monkeypatch):
+    """It may be on a network share that is gone, where a single look can take many seconds, and the previews of
+    the entries selected next wait behind it. Its channels come from this computer's own record or not at all."""
+    from control import gallery_previews
+    from control.core import mosaic_record
+
+    row = _row(gallery, "offline")
+    looked = []
+    monkeypatch.setattr(mosaic_record, "_exported_copies", lambda folder: looked.append(folder) or {})
+    monkeypatch.setattr(gallery_previews, "_timepoint_dirs", lambda folder: looked.append(folder) or [])
+    details = gallery.details
+    details._load_in_background(details._token, None, None, None, (row.entry.folder, row.entry.id))
+    assert looked == []

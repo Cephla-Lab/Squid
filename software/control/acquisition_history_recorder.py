@@ -45,12 +45,12 @@ FOLDER_SIZE_BUDGET_S = 5.0
 FOLDER_SIZE_CHECK_EVERY = 256  # directory entries between two looks at the clock while adding up a folder's size
 
 
-def write_preview_png(folder: str, out_path: str) -> Optional[List[str]]:
+def write_preview_png(folder: str, out_path: str, entry_id: Optional[str] = None) -> Optional[List[str]]:
     """control.gallery_previews.write_preview_png, imported on first use: it pulls in Qt and image libraries, which
     the acquisition controller (it imports this module) does not otherwise need."""
     from control.gallery_previews import write_preview_png as write
 
-    return write(folder, out_path)
+    return write(folder, out_path, entry_id=entry_id)
 
 
 def map_protocol_outcome(word: str) -> str:
@@ -396,7 +396,10 @@ class AcquisitionHistoryRecorder:
     def _make_preview(self, entry_id: str, folder: str) -> None:
         try:
             out_path = self._store.previews_dir / f"{entry_id}.png"
-            channels = write_preview_png(folder, str(out_path))
+            if entry_id == entry_id_for(folder):
+                channels = write_preview_png(folder, str(out_path))
+            else:  # a folder that was moved: its mosaic record is still under the id it was made with
+                channels = write_preview_png(folder, str(out_path), entry_id)
         except Exception:
             _log.exception(f"Could not make the preview of {folder}")
             return

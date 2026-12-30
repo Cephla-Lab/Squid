@@ -1251,7 +1251,10 @@ ENABLE_NDVIEWER = False
 NDVIEWER_LIGHT_COMMAND = ""
 # Also record Snap images in the acquisition history
 RECORD_SNAPS_IN_HISTORY = False
-MOSAIC_VIEW_TARGET_PIXEL_SIZE_UM = 2
+# The mosaic's pixel size: what the Mosaic View shows, and what an acquisition's mosaic record keeps as
+# full detail. 5 um keeps a whole plate of several channels within a few GB of memory (the view is held in
+# memory: its cost goes with 1 / pixel size squared). Preferences > Views > Target Pixel Size changes it.
+MOSAIC_VIEW_TARGET_PIXEL_SIZE_UM = 5
 # How z-planes combine in the mosaic view (and its saved overview): running max, or last plane wins.
 MOSAIC_Z_PROJECTION = ZProjectionMode.MIP
 
@@ -1259,11 +1262,35 @@ MOSAIC_Z_PROJECTION = ZProjectionMode.MIP
 # output of the unified mosaic widget's save path:
 #   SAVE_DOWNSAMPLED_OVERVIEW    → mosaic_view/mosaic_<mode>_<N>um.ome.tiff
 #   SAVE_DOWNSAMPLED_WELL_IMAGES → mosaic_view/wells/<well_id>_<N>um.tiff (plate mode only)
-# Both gate auto-save on acquisition end AND the manual Save View button, so
-# the checkboxes are the single source of truth for what gets written.
-# The save resolution is coupled with the on-screen target (MOSAIC_VIEW_TARGET_PIXEL_SIZE_UM).
+# They gate the automatic save at the end of each time point. The overview is on by default: it is the file
+# other programs can open. The per-well images are off by default. Squid and the Gallery read an acquisition's
+# mosaic from its mosaic record (SAVE_MOSAIC_RECORD). The Save View button always writes the overview, and the
+# per-well images when SAVE_DOWNSAMPLED_WELL_IMAGES is on.
+# The files are at the mosaic's pixel size (MOSAIC_VIEW_TARGET_PIXEL_SIZE_UM), the overview coarser when the
+# acquisition's would pass the limit below.
 SAVE_DOWNSAMPLED_OVERVIEW = True
-SAVE_DOWNSAMPLED_WELL_IMAGES = True
+SAVE_DOWNSAMPLED_WELL_IMAGES = False
+# What the overview saved for one time point may take on disk. The file is not compressed and covers the
+# bounding box of what is imaged, so its size follows from what the acquisition plans to scan: the pixel size
+# of an acquisition's overviews is decided from that when it starts, the mosaic's or as much coarser as the
+# limit takes (rounded up to 0.5 um), and is the same for all its time points. 0, or more than 8: 8 GB, the
+# largest overview Squid writes.
+MOSAIC_OVERVIEW_MAX_GB_PER_TIME_POINT = 0.5
+
+# Keep each acquisition's mosaic on disk as it is acquired (control.core.mosaic_record). Two records, each
+# written once at a pixel size fixed before its first tile: the detail, at the mosaic's target pixel size, per
+# time point in the acquisition's folder (<time point>/mosaic_view/mosaic_record.sqlite), and a local copy of
+# every time point on this computer, in Squid's history folder, which stays when the acquisition's folder is
+# uploaded and removed. They are made whether or not the Mosaic View is shown.
+SAVE_MOSAIC_RECORD = True
+# What one time point of a local copy should stay under on this computer. The local copy is at the mosaic's target
+# pixel size too, unless an acquisition's time points would take more than this at it: then it gets a coarser
+# one. An estimate from the acquisition's plan decides the pixel size once, at its first tile; nothing is
+# measured afterwards and nothing is rewritten.
+MOSAIC_LOCAL_COPY_MAX_GB_PER_TIME_POINT = 0.5
+# A folder's .done (which may start its upload and removal) waits for the mosaic record's copy for that folder
+# and for the overview saved there, but for neither longer than this.
+MOSAIC_DONE_FILE_TIMEOUT_S = 300.0
 
 # Plate view zoom limits
 # MIN_VISIBLE_PIXELS: At maximum zoom, ensure at least this many pixels are visible
@@ -2229,6 +2256,15 @@ if CACHED_CONFIG_FILE_PATH and os.path.exists(CACHED_CONFIG_FILE_PATH):
                 SAVE_DOWNSAMPLED_WELL_IMAGES = _views_config.get(
                     "VIEWS", "generate_downsampled_well_images"
                 ).lower() in ("true", "1", "yes")
+            if _views_config.has_option("VIEWS", "save_mosaic_record"):
+                SAVE_MOSAIC_RECORD = _views_config.get("VIEWS", "save_mosaic_record").lower() in ("true", "1", "yes")
+            if _views_config.has_option("VIEWS", "mosaic_overview_max_gb_per_time_point"):
+                try:
+                    MOSAIC_OVERVIEW_MAX_GB_PER_TIME_POINT = max(
+                        0.0, _views_config.getfloat("VIEWS", "mosaic_overview_max_gb_per_time_point")
+                    )
+                except ValueError:
+                    pass
             if _views_config.has_option("VIEWS", "mosaic_view_target_pixel_size_um"):
                 try:
                     MOSAIC_VIEW_TARGET_PIXEL_SIZE_UM = _views_config.getfloat(

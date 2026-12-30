@@ -130,7 +130,8 @@ def test_three_round_gui_run_with_abort_and_restart(qtbot, qt_controller, tmp_pa
         assert man.status == "finished"
         assert [s.kind for s in man.steps] == ["fluidics", "imaging"] * 3
         for folder in ("R01_image", "R02_image_attempt2", "R03_image"):
-            assert (run_dir / folder / ".done").exists(), folder
+            # Written when the processes that save the images have ended, a moment after the acquisition.
+            qtbot.waitUntil(lambda folder=folder: (run_dir / folder / ".done").exists(), timeout=20000)
         r02 = man.steps[3]
         assert [a.outcome for a in r02.attempts] == ["user_abort", "completed"]
         assert [a.folder for a in r02.attempts] == ["R02_image", "R02_image_attempt2"]

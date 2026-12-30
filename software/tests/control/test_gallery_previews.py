@@ -344,3 +344,91 @@ def test_a_large_uncompressed_overview_is_sampled_through_a_memory_map(tmp_path,
     planes = load_channel_planes(source, 256)
     assert reads == [None, None]
     assert np.array_equal(planes["b"], previews._to_plane(stack[1], 256))
+
+
+def _write_record(history_dir, folder, wells=True, copy_to_folder=False):
+    """The mosaic record of an acquisition of two wells (or of two places that are not wells), two channels."""
+    from control.core.mosaic_record import MosaicRecorder, RecordTile, RunInfo
+    from squid.acquisition_history import entry_id_for
+
+    recorder = MosaicRecorder(history_dir)
+    recorder.begin(
+        RunInfo(
+            entry_id=entry_id_for(str(folder)), folder=str(folder) if copy_to_folder else None, target_pixel_size_um=2.0
+        )
+    )
+    if wells:
+        recorder.set_meta(
+            plate=dict(
+                num_rows=2, num_cols=3, well_slot_shape=[0, 0], fov_grid_shape=[1, 1], well_ids=["A1", "B3"],
+                well_slot_size_mm=[0.4, 0.4], well_origins_mm={"A1": [10.0, 10.0], "B3": [28.0, 19.0]},
+            )  # fmt: skip
+        )
+    for fov, (well, row, col, x0, y0) in enumerate((("A1", 0, 0, 10.0, 10.0), ("B3", 1, 2, 28.0, 19.0))):
+        for channel, value in ((BF, 1000), (F488, 3000)):
+            image = np.full((200, 200), value * (fov + 1), np.uint16)
+            recorder.add(
+                RecordTile(
+                    time_point=0, region=well, fov=0, channel=channel, x_mm=x0 + 0.2, y_mm=y0 + 0.2, pixel_size_um=2.0,
+                    image=image, well_row=row, well_col=col, well_origin_mm=(x0, y0) if wells else None,
+                )  # fmt: skip
+            )
+    recorder.end_time_point(0)
+    recorder.end()
+    recorder.stop()
+
+
+def test_the_preview_comes_from_the_mosaic_record_with_or_without_the_folder(saving_root, tmp_path, monkeypatch):
+    """The record on this computer is the first source, also over a saved overview, and it is there when the
+    acquisition's folder is not."""
+    monkeypatch.setenv("SQUID_ACQUISITION_HISTORY_DIR", str(tmp_path / "history"))
+    folder = write_acquisition(saving_root, "exp", nt=1, with_overview=True)
+    _write_record(tmp_path / "history", folder)
+
+    source, planes = load_preview_planes(str(folder), 256)
+    assert source.kind == "record" and source.channels == [BF, F488] and source.record_time_point == 0
+    # The plate, each well in its slot: 2 rows and 3 columns of slots, so three wide for two high.
+    assert set(planes) == {BF, F488} and planes[BF].shape == planes[F488].shape
+    height, width = planes[BF].shape
+    assert width == 256 and height == pytest.approx(256 * 2 / 3, abs=4)
+    slot_h, slot_w = height // 2, width // 3
+    assert (
+        planes[BF][slot_h // 2, slot_w // 2] == 1000
+        and planes[BF][slot_h + slot_h // 2, 2 * slot_w + slot_w // 2] == 2000
+    )
+    assert planes[F488][slot_h // 2, slot_w // 2] == 3000 and planes[BF][slot_h // 2, slot_w + slot_w // 2] == 0
+    assert write_preview_png(str(folder), str(tmp_path / "p.png")) == [BF, F488]
+    assert cv2.imread(str(tmp_path / "p.png")).shape[1] == 256 * 2
+
+    shutil.rmtree(folder)
+    source, planes = load_preview_planes(str(folder), 256)
+    assert source.kind == "record" and set(planes) == {BF, F488}
+
+
+def test_a_record_of_places_that_are_not_wells_is_drawn_where_they_are_on_the_stage(tmp_path, monkeypatch):
+    monkeypatch.setenv("SQUID_ACQUISITION_HISTORY_DIR", str(tmp_path / "history"))
+    folder = tmp_path / "data" / "run"
+    _write_record(tmp_path / "history", folder, wells=False)
+    planes = load_preview_planes(str(folder), 256)[1]
+    height, width = planes[BF].shape
+    # 18.4 mm across and 9.4 mm down: the two tiles are in opposite corners.
+    assert width == 256 and height == pytest.approx(256 * 9.4 / 18.4, abs=3)
+    assert planes[BF][1, 1] == 1000 and planes[BF][-2, -2] == 2000 and planes[BF][height // 2, width // 2] == 0
+
+
+def test_on_another_computer_the_preview_comes_from_the_copy_in_the_folder(tmp_path, monkeypatch):
+    from control.gallery_import import inspect_images
+
+    monkeypatch.setenv("SQUID_ACQUISITION_HISTORY_DIR", str(tmp_path / "history"))
+    folder = tmp_path / "data" / "run"
+    (folder / "0").mkdir(parents=True)
+    _write_record(tmp_path / "history", folder, copy_to_folder=True)
+    shutil.rmtree(tmp_path / "history")  # this computer never saw the acquisition
+    source = find_preview_source(str(folder))
+    assert source.kind == "record" and source.record_path == str(folder / "0" / "mosaic_view" / "mosaic_record.sqlite")
+    assert set(load_channel_planes(source, 128)) == {BF, F488}
+    # ... and "Add folder to history" draws its thumbnail from it.
+    _, thumbnail_source = inspect_images(str(folder))
+    assert thumbnail_source == source.record_path
+    thumbnail = load_thumbnail_array(thumbnail_source, 96)
+    assert thumbnail is not None and max(thumbnail.shape[:2]) == 96 and thumbnail.max() > 0

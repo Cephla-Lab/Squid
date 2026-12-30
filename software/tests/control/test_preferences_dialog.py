@@ -1775,3 +1775,14 @@ class TestWidefieldLimit:
         dialog = self._dialog(qtbot, sample_config, temp_config_file)
         assert dialog._apply_settings()
         assert not sample_config.has_option(*self.KEY)
+
+
+def test_the_overview_size_limit_shows_the_limit_that_is_applied(preferences_dialog):
+    """An overview is never larger than what the Mosaic View writes at most, whatever is entered: the control
+    offers no more than that, and does not call it "No limit"."""
+    from control.widgets_mosaic import SAVE_OVERVIEW_MAX_BYTES
+
+    limit = preferences_dialog.mosaic_overview_max_gb_spinbox
+    assert limit.maximum() * 1024**3 == SAVE_OVERVIEW_MAX_BYTES
+    limit.setValue(0.0)
+    assert limit.text() == "Largest (8 GB)"

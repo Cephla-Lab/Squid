@@ -7,6 +7,7 @@ import pytest
 
 from control.core.mosaic_utils import (
     _pyrdown_chain,
+    area_average_rows,
     calculate_overlap_pixels,
     downsample_tile,
     resample_tile_to_pixel_size,
@@ -420,6 +421,19 @@ class TestResampleTileToPixelSize:
         out = resample_tile_to_pixel_size(tile, 4.0, 2.0)  # scale 2.0
         assert out.shape == (200, 200)
 
+    def test_a_part_of_a_pixel_is_a_whole_one_so_the_tile_covers_what_it_shows(self):
+        # 2084 x 3104 camera pixels of 0.752 um are 313.43 x 466.84 pixels of 5 um. A tile of 313 rows, a
+        # frame's height from the next, leaves a row between them unwritten wherever the step is 314.
+        tile = np.full((2084, 3104), 100, dtype=np.uint16)
+        out = resample_tile_to_pixel_size(tile, 0.752, 5.0)
+        assert out.shape == (314, 467)
+
+    def test_a_whole_number_of_pixels_stays_that_number(self):
+        # 3000 pixels of 0.1 um are 1000 of 0.3 um; floating point makes it 1000.0000000000001.
+        tile = np.full((3000, 30), 100, dtype=np.uint16)
+        out = resample_tile_to_pixel_size(tile, 0.1, 0.3)
+        assert out.shape == (1000, 10)
+
     def test_identity_when_source_equals_target(self):
         tile = np.full((100, 100), 100, dtype=np.uint16)
         out = resample_tile_to_pixel_size(tile, 2.0, 2.0)
@@ -434,3 +448,93 @@ class TestResampleTileToPixelSize:
         tile = np.full((100, 100, 3), 100, dtype=np.uint8)
         out = resample_tile_to_pixel_size(tile, 1.0, 2.0)
         assert out.shape == (50, 50, 3)
+
+
+class TestAreaAverageRows:
+    """An image made coarser by a factor that need not be whole, a strip at a time."""
+
+    @pytest.mark.parametrize("factor", [1.0, 1.25, 1.55, 2.0, 3.1])
+    def test_it_is_the_area_average_and_the_same_in_strips(self, factor):
+        import cv2
+
+        rng = np.random.default_rng(0)
+        source = rng.integers(0, 60000, (310, 620), dtype=np.uint16)
+        height, width = round(310 / factor), round(620 / factor)  # these factors divide the image exactly
+
+        def read(a, b):
+            assert 0 <= a < b <= 310
+            return source[a:b]
+
+        whole = area_average_rows(read, source.shape, factor, 0, height, width, source.dtype)
+        assert whole.dtype == np.uint16 and whole.shape == (height, width)
+        expected = cv2.resize(source, (width, height), interpolation=cv2.INTER_AREA)
+        assert np.abs(whole.astype(int) - expected.astype(int)).max() <= 1
+        strips = [
+            area_average_rows(read, source.shape, factor, y, min(height, y + 7), width, source.dtype)
+            for y in range(0, height, 7)
+        ]
+        np.testing.assert_array_equal(np.vstack(strips), whole)
+
+    def test_only_the_rows_it_needs_are_read(self):
+        source = np.arange(100 * 40, dtype=np.uint16).reshape(100, 40)
+        asked = []
+
+        def read(a, b):
+            asked.append((a, b))
+            return source[a:b]
+
+        area_average_rows(read, source.shape, 1.5, 10, 20, 26, source.dtype)
+        assert asked == [(15, 30)]
+
+    def test_the_last_pixels_average_what_the_source_has_of_them(self):
+        source = np.full((10, 10), 100, np.uint8)
+        out = area_average_rows(lambda a, b: source[a:b], source.shape, 1.5, 0, 8, 8, np.uint8)
+        assert np.all(out[:7, :7] == 100)  # the seventh covers 9 to 10 only, and is not dimmed for it
+        assert not out[7].any() and not out[:, 7].any()  # past the source: nothing
+
+    def test_floats_are_not_rounded(self):
+        source = np.array([[0.0, 1.0, 1.0, 0.0]], np.float32)
+        out = area_average_rows(lambda a, b: source[a:b], source.shape, 2.0, 0, 1, 2, np.float32)
+        np.testing.assert_allclose(out, [[0.5, 0.5]])
+
+    @pytest.mark.parametrize("dtype", [np.uint32, np.int32, np.uint8, np.uint16])
+    def test_the_largest_value_of_a_type_stays_what_it_is(self, dtype):
+        top = np.iinfo(dtype).max
+        source = np.full((9, 9), top, dtype)
+        out = area_average_rows(lambda a, b: source[a:b], source.shape, 1.5, 0, 6, 6, dtype)
+        assert out.dtype == dtype and np.all(out == top), "not one less"
+
+    def test_an_image_of_part_of_the_source_starts_and_ends_where_that_part_does(self):
+        """The part need not start on a source pixel: a pixel it has half of counts half."""
+        rng = np.random.default_rng(3)
+        fine = rng.integers(0, 4000, (64, 48)).astype(np.float64)
+        # The source is ``fine`` made 4 times coarser; the image is of fine rows 6 to 58 and columns 3 to 43.
+        source = fine.reshape(16, 4, 12, 4).mean(axis=(1, 3))
+        window = (6 / 4, 58 / 4, 3 / 4, 43 / 4)
+        out = area_average_rows(lambda a, b: source[a:b], source.shape, 1.3, 0, 10, 8, np.float64, window=window)
+        assert out.shape == (10, 8)
+        # Every pixel is a weighted mean of the source over its own square, from where the window starts.
+        expected = np.zeros((10, 8))
+        for y in range(10):
+            for x in range(8):
+                r0, r1 = min(window[1], window[0] + y * 1.3), min(window[1], window[0] + (y + 1) * 1.3)
+                c0, c1 = min(window[3], window[2] + x * 1.3), min(window[3], window[2] + (x + 1) * 1.3)
+                rows = np.clip(np.minimum(r1, np.arange(16) + 1) - np.maximum(r0, np.arange(16)), 0, 1)
+                cols = np.clip(np.minimum(c1, np.arange(12) + 1) - np.maximum(c0, np.arange(12)), 0, 1)
+                expected[y, x] = (rows[:, None] * cols[None, :] * source).sum() / (rows.sum() * cols.sum())
+        np.testing.assert_allclose(out, expected, rtol=1e-9)
+        # In strips it is the same image.
+        strips = [
+            area_average_rows(lambda a, b: source[a:b], source.shape, 1.3, y, y + 3, 8, np.float64, window=window)
+            for y in (0, 3, 6)
+        ]
+        np.testing.assert_allclose(np.concatenate(strips), out[:9], rtol=1e-12)
+
+    def test_a_part_that_starts_outside_the_source_keeps_its_own_pixels(self):
+        source = np.array([[10.0, 20.0, 30.0]])
+        out = area_average_rows(lambda a, b: source[a:b], source.shape, 1.0, 0, 1, 3, np.float64, window=(0, 1, -1, 2))
+        np.testing.assert_allclose(out, [[0.0, 10.0, 20.0]])  # the first pixel lies left of the source
+        nothing = area_average_rows(
+            lambda a, b: source[a:b], source.shape, 1.0, 0, 1, 3, np.float64, window=(5, 6, 0, 3)
+        )
+        assert nothing.shape == (1, 3) and not nothing.any()

@@ -2,14 +2,15 @@
 
 - ``calculate_overlap_pixels``: derive per-edge crop pixels from FOV step size,
   used by the worker when building a plate-view layout.
-- ``downsample_tile`` / ``_pyrdown_chain``: tile downsampling at the widget's
-  display resolution; ``downsample_tile`` is the public entrypoint used by the
-  unified mosaic widget on every received tile.
+- ``resample_tile_to_pixel_size`` / ``_pyrdown_chain``: resampling a tile to the
+  mosaic's pixel size; the unified mosaic widget calls it on every received tile,
+  in both of its views. ``downsample_tile`` is the older integer-factor variant.
 - ``parse_well_id`` / ``format_well_id``: well-ID ↔ (row, col) conversions
   used by the widget's plate-mode positioning math and by the controller's
   per-tile metadata derivation.
 """
 
+import math
 import time
 from typing import Tuple
 
@@ -148,6 +149,20 @@ def downsample_tile(
     return downsampled
 
 
+def pixels_to_cover(length: float) -> int:
+    """The whole pixels a tile gets for ``length`` mosaic pixels, a frame's height or width: rounded up, and
+    at least one.
+
+    A tile rounded to the nearest pixel can be up to half a pixel shorter than the frame it shows. Tiles a
+    frame apart (a scan with no overlap) land on the pixel grid that distance rounded down or up from each
+    other, and where it is up, the shorter tiles leave a row or column between them unwritten: a frame of
+    313.43 pixels made tiles of 313 rows, 313 or 314 apart. The length is first rounded to a millionth of a
+    pixel, as ``mosaic_tile_store.nearest_pixel`` does, because a whole number of pixels comes out of the
+    division a hair off.
+    """
+    return max(1, int(math.ceil(round(float(length), 6))))
+
+
 def resample_tile_to_pixel_size(
     tile: np.ndarray,
     source_pixel_size_um: float,
@@ -157,8 +172,9 @@ def resample_tile_to_pixel_size(
 
     Unlike :func:`downsample_tile` (integer downsample factors only), this resamples
     to an exact target so tiles acquired at different magnifications all land on one
-    shared grid in Full View. Output dims are ``round(dim * source / target)``, so the
-    rendered pixel size matches the target to within integer-dimension rounding.
+    shared grid in Full View. Output dims are ``dim * source / target`` rounded up
+    (:func:`pixels_to_cover`), so a tile covers all of its frame and the rendered pixel
+    size matches the target to within a pixel of the tile's size.
 
     Shrinking (source < target) reuses the fast pyrDown chain; enlarging (objective
     coarser than target) uses INTER_LINEAR. Returns the tile unchanged when the output
@@ -168,8 +184,8 @@ def resample_tile_to_pixel_size(
         return tile
 
     scale = source_pixel_size_um / target_pixel_size_um
-    new_width = max(1, int(round(tile.shape[1] * scale)))
-    new_height = max(1, int(round(tile.shape[0] * scale)))
+    new_width = pixels_to_cover(tile.shape[1] * scale)
+    new_height = pixels_to_cover(tile.shape[0] * scale)
 
     if new_width == tile.shape[1] and new_height == tile.shape[0]:
         return tile
@@ -183,6 +199,73 @@ def resample_tile_to_pixel_size(
         resampled = resampled.astype(tile.dtype)
 
     return resampled
+
+
+def _area_average(data: np.ndarray, edges: np.ndarray, axis: int) -> np.ndarray:
+    """``data`` averaged along ``axis`` over the intervals between consecutive ``edges`` (in pixels of
+    ``data``, rising, within its length): floating point, zero where an interval is empty."""
+    data = np.moveaxis(data, axis, 0)
+    length = data.shape[0]
+    start, end = edges[:-1], edges[1:]
+    first = np.minimum(np.floor(start).astype(np.int64), max(0, length - 1))
+    # 32 bits hold 8- and 16-bit pixels exactly; wider ones need 64.
+    kind = np.float32 if data.dtype.itemsize <= 2 else np.float64
+    out = np.zeros((len(start),) + data.shape[1:], kind)
+    shape = (-1,) + (1,) * (data.ndim - 1)
+    for k in range(int(math.ceil(float(np.max(end - start, initial=0.0)))) + 1):
+        index = first + k
+        # How much of pixel ``index`` lies inside each interval.
+        weight = np.clip(np.minimum(end, index + 1) - np.maximum(start, index), 0.0, 1.0).astype(kind)
+        if not weight.any():
+            continue
+        out += data[np.minimum(index, length - 1)] * weight.reshape(shape)
+    width = (end - start).astype(kind)
+    out /= np.where(width > 0, width, 1.0).reshape(shape)
+    return np.moveaxis(out, 0, axis)
+
+
+def area_average_rows(
+    read, source_shape, factor: float, y0: int, y1: int, width: int, dtype, window=None
+) -> np.ndarray:
+    """Rows ``y0`` to ``y1`` of an image made ``factor`` (1 or more, whole or not) times coarser: pixel
+    (y, x) is the mean of the source over the square from (y, x) * factor to (y + 1, x + 1) * factor, as far
+    as the source reaches. ``read(a, b)`` gives the full-width source rows a to b; ``source_shape`` is the
+    source's (height, width). Only the source rows these rows cover are read, so a large image can be made
+    coarser a strip at a time, and every strip comes out as if the whole image had been done at once.
+
+    ``window``: (top, bottom, left, right) in source pixels, whole or not, when the image is of that part of
+    the source only: its pixel (0, 0) then starts at (top, left), and nothing outside the window counts."""
+    source_height, source_width = int(source_shape[0]), int(source_shape[1])
+    dtype = np.dtype(dtype)
+    out = np.zeros((max(0, y1 - y0), max(0, width)), dtype)
+    if out.size == 0 or source_height <= 0 or source_width <= 0:
+        return out
+    top, bottom, left, right = (0.0, source_height, 0.0, source_width) if window is None else window
+    top, left = float(top), float(left)
+    # The image's pixels are counted from where the window starts, also when that is outside the source;
+    # what they are the mean of is the window as far as the source reaches.
+    row_lo, row_hi = max(0.0, top), min(float(source_height), float(bottom))
+    col_lo, col_hi = max(0.0, left), min(float(source_width), float(right))
+    if row_hi <= row_lo or col_hi <= col_lo:
+        return out
+    row_edges = np.clip(top + np.arange(y0, y1 + 1, dtype=np.float64) * factor, row_lo, row_hi)
+    a, b = int(math.floor(row_edges[0])), int(math.ceil(row_edges[-1]))
+    if b <= a:
+        return out
+    col_edges = np.clip(left + np.arange(width + 1, dtype=np.float64) * factor, col_lo, col_hi)
+    averaged = _area_average(_area_average(read(a, b), col_edges, 1), row_edges - a, 0)
+    if np.issubdtype(dtype, np.integer):
+        info = np.iinfo(dtype)
+        np.rint(averaged, out=averaged)
+        # A mean lies between the values it is of; only its rounding in floating point can pass the type's
+        # largest value. Where floating point holds that value exactly it is the limit; where it does not
+        # (64-bit integers), the largest it holds below it.
+        highest = averaged.dtype.type(info.max)
+        if int(highest) > info.max:
+            highest = np.nextafter(highest, averaged.dtype.type(0))
+        np.clip(averaged, info.min, highest, out=averaged)
+    out[...] = averaged
+    return out
 
 
 def parse_well_id(well_id: str) -> Tuple[int, int]:
