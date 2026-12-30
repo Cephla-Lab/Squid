@@ -955,13 +955,18 @@ class MultiPointWorker:
         piezo_column = ["z_piezo (um)"] if self.use_piezo else []
         self.coordinates_pd = pd.DataFrame(columns=["region", "fov"] + base_columns + piezo_column)
 
-    def update_coordinates_dataframe(self, region_id, z_level, pos: squid.abc.Pos, fov=None, z_piezo_um=None):
+    def update_coordinates_dataframe(
+        self, region_id, z_level, pos: squid.abc.Pos, fov=None, z_piezo_um=None, time_s: Optional[float] = None
+    ):
+        """time_s: when the plane was imaged (epoch seconds), for a row that is written later than that - the
+        planes of a hardware-sequenced burst. Without it the row is stamped as it is written."""
+        when = datetime.now() if time_s is None else datetime.fromtimestamp(time_s)
         base_data = {
             "z_level": [z_level],
             "x (mm)": [pos.x_mm],
             "y (mm)": [pos.y_mm],
             "z (um)": [pos.z_mm * 1000],
-            "time": [datetime.now().strftime("%Y-%m-%d_%H-%M-%S.%f")],
+            "time": [when.strftime("%Y-%m-%d_%H-%M-%S.%f")],
         }
         piezo_data = {}
         if self.use_piezo:
@@ -1768,6 +1773,10 @@ class MultiPointWorker:
             )
         self._burst_configs = tuple(configs)
         self._applied_config = None
+        if len(configs) == 1:
+            # The software path tells the GUI every channel it selects (_select_config). A burst of one channel
+            # is that channel's whole stack (Z FIRST); a burst of several has no one channel to show.
+            self.callbacks.signal_current_configuration(configs[0])
 
     def _sequenced_burst_timeout_s(self, channel: Optional[int]) -> float:
         """Upper bound for one burst - of every channel, or of `channel` alone: what every step takes on
@@ -2255,11 +2264,17 @@ class MultiPointWorker:
             self._burst_dispatcher.submit((frames, fov * self.NZ * len(configs) + plan.channel_indices[0] * self.NZ))
 
             if burst_index == 0:
+                frames_per_plane = len(plan.channel_indices)
                 for z_level in range(self.NZ):
                     if self._stack_plan.drives_piezo:
                         # the coordinates table records the piezo z per level, where the controller put it
                         self.z_piezo_um = self._stack_plan.piezo_plane_z_um(start_um, z_level, dz_um)
-                    self.update_coordinates_dataframe(region_id, z_level, plane_position(z_level), fov)
+                    # ... and the time the plane was imaged, not the time the burst was over: its last frame's
+                    # arrival (frames come z outer, channels inner), where the software path writes the row.
+                    plane_imaged_s = frames[(z_level + 1) * frames_per_plane - 1][1].capture_time
+                    self.update_coordinates_dataframe(
+                        region_id, z_level, plane_position(z_level), fov, time_s=plane_imaged_s
+                    )
                     self.af_fov_count = self.af_fov_count + 1
             if self._stack_plan.drives_piezo:
                 self.z_piezo_um = start_um  # the controller returned the piezo to the start of the burst
