@@ -735,11 +735,14 @@ class ThemeManager(QObject):
         self._current = "classic"
         self._skinned_applied = False
         # The platform reloads its per-class palettes when the OS colour scheme changes; redo the indicator fix then,
-        # and restyle the Classic widgets whose colours depend on the palette.
-        app.installEventFilter(self)
+        # and restyle the Classic widgets whose colours depend on the palette. Heard on a hidden window of its own,
+        # which Qt tells of every application palette change: a filter on the application would be handed every
+        # event of every widget, each one a call into Python on the GUI thread.
+        self._palette_watch = QWidget()
+        self._palette_watch.installEventFilter(self)
 
     def eventFilter(self, obj, event) -> bool:
-        if obj is self._app and event.type() == QEvent.ApplicationPaletteChange:
+        if obj is self._palette_watch and event.type() == QEvent.ApplicationPaletteChange:
             _match_indicator_palettes(self._app)
             if self._current == "classic":
                 _restyle_palette_roles()
@@ -991,9 +994,11 @@ _XY_CONTROLS_STYLE = """
             }
         """
 
+# The blue of the Z band below (rgba(0, 120, 215, 0.15)). Not palette(highlight): that is the system accent, the
+# same blue only with Windows' default accent, so with any other accent the Z border did not match its band.
 _Z_ACTIVE_STYLE = """
             QFrame {
-                border: 1px solid palette(highlight);
+                border: 1px solid #0078D7;
                 border-radius: 2px;
             }
         """

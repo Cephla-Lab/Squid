@@ -1,6 +1,6 @@
 # tests/control/test_theme_roles.py
 import pytest
-from qtpy.QtCore import Qt
+from qtpy.QtCore import QEvent, Qt
 from qtpy.QtGui import QColor, QPalette
 from qtpy.QtWidgets import QApplication, QFrame, QLabel, QPushButton, QWidget
 
@@ -200,6 +200,15 @@ def test_group_styles_keep_todays_literals():
     assert g[("xy", "body", False)] == ""
 
 
+@pytest.mark.parametrize("axis", ["xy", "z", "time"])
+def test_group_border_is_the_colour_of_its_band(axis):
+    # Fixed colours, the same on every machine: the system accent (palette(highlight)) is any colour the user picked.
+    border = theme.CLASSIC_GROUP_STYLES[(axis, "frame", True)].split("border: 1px solid ", 1)[1].split(";", 1)[0]
+    band = theme.CLASSIC_GROUP_STYLES[(axis, "body", True)].split("background-color: rgba(", 1)[1].split(")", 1)[0]
+    red, green, blue = (int(v) for v in band.split(",")[:3])
+    assert QColor(border) == QColor(red, green, blue), axis
+
+
 @pytest.mark.parametrize(
     "background, extra", [("#C2C2FF", ""), ("#C2FFC2", ""), ("#FFD9B3", ""), ("#C2D9FF", ""), ("#FFB0B0", "")]
 )
@@ -258,6 +267,7 @@ def _set_app_window(qapp, base, colour):
     palette = QPalette(base)
     palette.setColor(QPalette.Window, QColor(colour))
     qapp.setPalette(palette)
+    qapp.processEvents()  # the theme hears of the change on its hidden window, through the event loop
 
 
 def test_classic_status_warn_follows_the_window_colour(qapp):
@@ -302,6 +312,30 @@ def test_classic_palette_roles_are_restyled_when_the_palette_changes(qapp, qtbot
         assert warn.property("_classicPaletteRole") is None
         _set_app_window(qapp, original, dark)
         assert warn.styleSheet() == "color: green;"
+    finally:
+        qapp.setPalette(original)
+
+
+def test_the_palette_hook_is_handed_palette_changes_not_every_event(qapp, monkeypatch):
+    # An event filter on the application is a global one: every event of every widget, each a call into Python on
+    # the GUI thread. The hook listens on a hidden window of its own, which Qt still tells of palette changes.
+    seen = []
+    original_filter = theme.ThemeManager.eventFilter
+
+    def spy(self, obj, event):
+        seen.append(obj)
+        return original_filter(self, obj, event)
+
+    monkeypatch.setattr(theme.ThemeManager, "eventFilter", spy)
+    monkeypatch.setattr(theme, "_manager", None)
+    m = theme.manager()
+    other = QWidget()
+    QApplication.sendEvent(other, QEvent(QEvent.User))
+    assert other not in seen and qapp not in seen
+    original = QPalette(qapp.palette())
+    try:
+        _set_app_window(qapp, original, "#123456")  # a change on any machine, light or dark
+        assert m._palette_watch in seen
     finally:
         qapp.setPalette(original)
 
