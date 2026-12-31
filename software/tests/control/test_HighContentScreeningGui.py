@@ -1476,7 +1476,7 @@ def test_mosaic_view_alone_is_viewer_enough_for_the_gallery_tab(qtbot, confirm_e
     qtbot.waitUntil(lambda: offers == [gallery], timeout=2000)
 
     # Applying the Preferences leaves it there.
-    win._refresh_viewers()
+    win._refresh_ndviewer_launcher()
     assert tabs.isTabVisible(index)
 
 
