@@ -1282,3 +1282,21 @@ def test_pi_focus_swap_sequence_thaws_the_profile_on_restore():
     stage.move_z_to(3.0)
 
     assert not stage.is_profile_frozen()
+
+
+def test_axis_move_timeout_allows_for_slow_acceleration():
+    """A long move at a low acceleration must not time out: on 2026-12-31 a 38 mm well-to-well move at
+    20 mm/s and 10 mm/s2 was given 5.6 s (3 x 38/20) and aborted the acquisition."""
+    from types import SimpleNamespace
+
+    stage = squid.stage.cephla.CephlaStage.__new__(squid.stage.cephla.CephlaStage)
+    slow = SimpleNamespace(MAX_SPEED=20.0, MAX_ACCELERATION=10.0)
+    fast = SimpleNamespace(MAX_SPEED=30.0, MAX_ACCELERATION=300.0)
+
+    assert stage._axis_move_timeout(37.6, slow) > 20.0
+    assert stage._axis_move_timeout(-37.6, slow) == stage._axis_move_timeout(37.6, slow)
+    # Measured medians for a 1.57 mm step: 2.07 s at 20/10, 0.25 s at 30/300.
+    assert stage._axis_move_timeout(1.57, slow) > 3 * 2.07
+    assert 3.0 < stage._axis_move_timeout(1.57, fast) < 4.0
+    # No usable acceleration: the plain timeout.
+    assert stage._axis_move_timeout(60.0, SimpleNamespace(MAX_SPEED=30.0, MAX_ACCELERATION=0)) == pytest.approx(6.0)
