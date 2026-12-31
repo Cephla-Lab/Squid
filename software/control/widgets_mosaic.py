@@ -134,7 +134,33 @@ def _draw_large_image_tiles_once():
     TiledImageNode.draw = lambda self: None
 
 
+def _let_large_image_layers_be_removed():
+    """Let a larger-than-texture image layer be removed, or shrunk back to a plain image.
+
+    napari's TiledImageNode rebuilds its tiles whenever their number changes, and the new
+    tiles never receive the filters (the viewbox clipper) that were attached to the node
+    earlier. When the node later leaves the scene, vispy detaches that clipper from every
+    current tile and raises "list.remove(x): x not in list" for the tiles that never had
+    it. The exception lands halfway through the scene-graph update, so the layer stays in
+    napari's layer list without a working visual, and from then on the layer list raises
+    "'NoneType' object has no attribute 'height'" on every repaint. Detaching only from the
+    tiles that hold the filter lets the removal finish.
+    """
+    try:
+        from napari._vispy.layers.tiled_image import TiledImageNode
+    except ImportError:  # other napari versions draw large images differently
+        return
+
+    def detach(self, filt, view=None):
+        for tile in self._subvisuals:
+            if filt in tile._filters:
+                tile.detach(filt, tile)
+
+    TiledImageNode.detach = detach
+
+
 _draw_large_image_tiles_once()
+_let_large_image_layers_be_removed()
 
 
 class UnifiedMosaicWidget(QWidget):

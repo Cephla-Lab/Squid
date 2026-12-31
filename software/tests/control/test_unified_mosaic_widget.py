@@ -310,3 +310,27 @@ class TestCanvasGrowth:
         assert widget._canvas_backing == {}
         widget.updateTile(_tile_update(tile, 20.0, 20.0))
         assert widget.viewer.layers["BF"].data.base is None  # one tile, no spare room yet
+
+
+def test_a_layer_larger_than_the_texture_limit_can_shrink_and_be_removed(mosaic_widget):
+    """napari raised "list.remove(x): x not in list" here, which left a dead layer behind."""
+    widget, _ = mosaic_widget
+    viewer = widget.viewer
+    canvas = viewer.window._qt_viewer.canvas
+
+    def add_tiled_layer(name):
+        layer = viewer.add_image(np.zeros((64, 64), np.uint16), name=name)
+        layer_node = canvas.layer_to_visual[layer]._layer_node
+        layer_node.MAX_TEXTURE_SIZE_2D = 256  # stand in for the 16384 px limit of the real GPU
+        layer_node._tiledimage_node.tile_size = 256
+        layer.data = np.zeros((300, 300), np.uint16)  # 4 tiles
+        layer.data = np.zeros((600, 600), np.uint16)  # 9 tiles: the tiles are rebuilt
+        return layer
+
+    layer = add_tiled_layer("shrinks")
+    layer.data = np.zeros((64, 64), np.uint16)  # back to a plain image, as a new acquisition does
+    viewer.layers.remove(layer)
+
+    layer = add_tiled_layer("removed while tiled")
+    viewer.layers.remove(layer)
+    assert len(viewer.layers) == 0
