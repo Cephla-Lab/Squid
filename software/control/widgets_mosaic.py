@@ -44,6 +44,8 @@ PLATE_VIEW_MAX_ZOOM_FACTOR = 50.0
 PLATE_BOUNDARIES_LAYER = "_plate_boundaries"
 MANUAL_ROI_LAYER = "Manual ROI"
 NON_IMAGE_LAYERS = (PLATE_BOUNDARIES_LAYER, MANUAL_ROI_LAYER)
+# Spare canvas allocated past each side the mosaic just grew on, as a fraction of its new size.
+CANVAS_GROWTH_HEADROOM = 0.5
 # Same cache/ YAML pattern other widget state uses (see e.g. cache/multipoint_widget_config.yaml).
 LAST_VIEW_MODE_CACHE = "cache/last_view_mode.yaml"
 
@@ -115,6 +117,26 @@ def blit_tiles_to_canvas(
             dst[...] = src
 
 
+def _draw_large_image_tiles_once():
+    """Stop napari drawing every tile of a larger-than-texture image twice.
+
+    napari's TiledImageNode holds its tiles both as scene children and as sub-visuals, so
+    each tile is drawn once by the scene and once more by the node itself. That goes
+    unnoticed on the bottom visible layer, but any layer blended additively over another
+    comes out at double brightness: a brightfield plate turns solid white as soon as the
+    plate-boundaries layer is shown under it, and so does every channel after the first
+    in a multi-channel mosaic. The scene's own pass is the one that is kept.
+    """
+    try:
+        from napari._vispy.layers.tiled_image import TiledImageNode
+    except ImportError:  # other napari versions draw large images differently
+        return
+    TiledImageNode.draw = lambda self: None
+
+
+_draw_large_image_tiles_once()
+
+
 class UnifiedMosaicWidget(QWidget):
     """Single widget for mosaic and plate view display.
 
@@ -157,6 +179,7 @@ class UnifiedMosaicWidget(QWidget):
 
         self.viewer_extents = None  # [min_y, max_y, min_x, max_x] in mm
         self.top_left_coordinate = None  # [y_mm, x_mm] of canvas origin
+        self._canvas_backing = {}  # layer name -> (backing array, top, left) of the canvas window
 
         self.num_rows = 0
         self.num_cols = 0
@@ -313,6 +336,17 @@ class UnifiedMosaicWidget(QWidget):
         else:
             self._pending_refresh = True
 
+    def _reapply_colormaps(self):
+        """Push each layer's colormap to its vispy node again.
+
+        Once a canvas outgrows the GPU's maximum texture size, napari draws it with a
+        tiled node whose tiles come up in vispy's default colormap (viridis), although
+        the layer still says e.g. gray. Re-sending the colormap corrects the tiles.
+        """
+        for lyr in self._image_layers():
+            if not getattr(lyr, "rgb", False):
+                lyr.events.colormap()
+
     def _reset_view_or_defer(self, reset_call):
         """Reset the camera now, or once the tab is next shown.
 
@@ -329,6 +363,7 @@ class UnifiedMosaicWidget(QWidget):
         super().showEvent(event)
         if self._pending_refresh:
             self._pending_refresh = False
+            self._reapply_colormaps()
             for lyr in self._image_layers():
                 lyr.refresh()
             if self.mode == DisplayMode.PLATE:
@@ -618,13 +653,8 @@ class UnifiedMosaicWidget(QWidget):
             y_offset = int(math.floor((prev_top_left[0] - self.top_left_coordinate[0]) / self.viewer_pixel_size_mm))
             x_offset = int(math.floor((prev_top_left[1] - self.top_left_coordinate[1]) / self.viewer_pixel_size_mm))
             for lyr in self._image_layers():
-                # Preserve trailing dims (RGB layers carry shape (H, W, 3)).
-                new_shape = (mosaic_height, mosaic_width) + lyr.data.shape[2:]
-                new_data = np.zeros(new_shape, dtype=lyr.data.dtype)
-                y_end = min(y_offset + lyr.data.shape[0], new_data.shape[0])
-                x_end = min(x_offset + lyr.data.shape[1], new_data.shape[1])
-                new_data[y_offset:y_end, x_offset:x_end] = lyr.data[: y_end - y_offset, : x_end - x_offset]
-                lyr.data = new_data
+                lyr.data = self._grow_canvas(lyr, mosaic_height, mosaic_width, y_offset, x_offset)
+            self._refresh_or_defer(self._reapply_colormaps)
             # Keep ROI vertices anchored to their stage-coordinate positions after the shift.
             self._update_shape_layer_position()
             self._reset_view_or_defer(self.resetView)
@@ -633,6 +663,43 @@ class UnifiedMosaicWidget(QWidget):
         x_pos = int(math.floor((tl_x_mm - self.top_left_coordinate[1]) / self.viewer_pixel_size_mm))
         blit_tiles_to_canvas(layer.data, [(image, y_pos, x_pos)], combine)
         self._refresh_or_defer(layer.refresh)
+
+    def _grow_canvas(self, lyr, height, width, y_offset, x_offset):
+        """Return the layer's canvas enlarged to (height, width), old content at (y_offset, x_offset).
+
+        The canvas is a window onto a larger backing array. While the window still
+        fits, growing it copies nothing. Reallocating and copying on every growth
+        (once per scan row) stalls the GUI for about a second on a multi-well
+        mosaic. The spare room is zero pages the OS only commits once written.
+        """
+        old = lyr.data
+        old_h, old_w = old.shape[:2]
+        backing, top, left = self._canvas_backing.get(lyr.name, (None, 0, 0))
+        if backing is None or old.base is not backing:
+            backing, top, left = old, 0, 0  # canvas set elsewhere: no spare room around it
+        new_top, new_left = top - y_offset, left - x_offset
+        if (
+            new_top < 0
+            or new_left < 0
+            or new_top + height > backing.shape[0]
+            or new_left + width > backing.shape[1]
+        ):
+            # Spare room only on the sides that just grew: a scan keeps going the same way.
+            pad_top = int(height * CANVAS_GROWTH_HEADROOM) if y_offset > 0 else 0
+            pad_bottom = int(height * CANVAS_GROWTH_HEADROOM) if height - y_offset > old_h else 0
+            pad_left = int(width * CANVAS_GROWTH_HEADROOM) if x_offset > 0 else 0
+            pad_right = int(width * CANVAS_GROWTH_HEADROOM) if width - x_offset > old_w else 0
+            # Preserve trailing dims (RGB layers carry shape (H, W, 3)).
+            new_shape = (pad_top + height + pad_bottom, pad_left + width + pad_right) + old.shape[2:]
+            backing = np.zeros(new_shape, dtype=old.dtype)
+            new_top, new_left = pad_top, pad_left
+            y_end = min(y_offset + old_h, height)
+            x_end = min(x_offset + old_w, width)
+            backing[new_top + y_offset : new_top + y_end, new_left + x_offset : new_left + x_end] = old[
+                : y_end - y_offset, : x_end - x_offset
+            ]
+        self._canvas_backing[lyr.name] = (backing, new_top, new_left)
+        return backing[new_top : new_top + height, new_left : new_left + width]
 
     def _create_channel_layer(self, channel_name, reference_image):
         """Create a new napari image layer for a channel.
@@ -857,6 +924,7 @@ class UnifiedMosaicWidget(QWidget):
         self.top_left_coordinate = None
         self.layers_initialized = False
         self.mosaic_dtype = None
+        self._canvas_backing.clear()
         self._pixel_size_um = 0.0
         self._downsample_factor = 1
         self._plate_well_origins_mm.clear()
@@ -976,8 +1044,10 @@ class UnifiedMosaicWidget(QWidget):
             if save_overview:
                 stack = np.stack([data for _, data in channels], axis=0)  # (C, H, W)
                 whole_path = os.path.join(target_dir, f"mosaic_{mode}_{res_tag}.ome.tiff")
+                # Written under another name and renamed when complete, so the gallery never opens half a file.
+                partial_path = whole_path + ".part"
                 tifffile.imwrite(
-                    whole_path,
+                    partial_path,
                     stack,
                     photometric="minisblack",
                     metadata={
@@ -990,6 +1060,7 @@ class UnifiedMosaicWidget(QWidget):
                     },
                     bigtiff=stack.nbytes > 2_000_000_000,
                 )
+                os.replace(partial_path, whole_path)
                 sidecar["whole_view_file"] = os.path.basename(whole_path)
                 self._log.info(f"Saved whole view: {whole_path} ({stack.shape}, {stack.nbytes/1e6:.1f} MB)")
 

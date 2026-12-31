@@ -241,3 +241,72 @@ def test_a_deferred_tile_refresh_keeps_the_view(mosaic_widget, monkeypatch):
     widget._reset_view_or_defer(widget.resetView)  # the canvas grew
     widget.showEvent(QShowEvent())
     assert resets == ["reset"]
+
+
+class TestCanvasGrowth:
+    """The Full View canvas grows inside a larger backing array instead of being copied on every growth."""
+
+    @staticmethod
+    def _copy_on_every_growth(lyr, height, width, y_offset, x_offset):
+        new_data = np.zeros((height, width) + lyr.data.shape[2:], dtype=lyr.data.dtype)
+        y_end = min(y_offset + lyr.data.shape[0], height)
+        x_end = min(x_offset + lyr.data.shape[1], width)
+        new_data[y_offset:y_end, x_offset:x_end] = lyr.data[: y_end - y_offset, : x_end - x_offset]
+        return new_data
+
+    @staticmethod
+    def _scan(widget, positions):
+        rng = np.random.default_rng(0)
+        for x_mm, y_mm in positions:
+            tile = rng.integers(1, 200, size=(60, 80), dtype=np.uint8)
+            widget.updateTile(_tile_update(tile, x_mm, y_mm))
+        return np.array(widget.viewer.layers["BF"].data)
+
+    @pytest.mark.parametrize("direction", [(1, 1), (-1, 1), (1, -1), (-1, -1)])
+    def test_same_mosaic_as_copying_on_every_growth(self, qtbot, monkeypatch, direction):
+        monkeypatch.setattr(control._def, "MOSAIC_VIEW_TARGET_PIXEL_SIZE_UM", 2.0)
+        dx, dy = direction
+        # Serpentine rows in two wells, so the canvas grows on every side the scan heads for.
+        positions = []
+        for well in range(2):
+            for row in range(6):
+                cols = range(5) if row % 2 == 0 else reversed(range(5))
+                positions += [(10 + dx * (well * 3.3 + c * 0.137), 10 + dy * row * 0.111) for c in cols]
+        widgets = []
+        for _ in range(2):
+            w = UnifiedMosaicWidget(_FakeObjectiveStore(factor=1.85), _FakeCamera(), _FakeContrast())
+            qtbot.addWidget(w)
+            w.mode = DisplayMode.MOSAIC
+            widgets.append(w)
+        monkeypatch.setattr(widgets[1], "_grow_canvas", self._copy_on_every_growth)
+        grown = self._scan(widgets[0], positions)
+        copied = self._scan(widgets[1], positions)
+        assert grown.shape == copied.shape
+        np.testing.assert_array_equal(grown, copied)
+        assert widgets[0].top_left_coordinate == widgets[1].top_left_coordinate
+
+    def test_a_row_of_tiles_reallocates_only_a_few_times(self, mosaic_widget, monkeypatch):
+        widget, _ = mosaic_widget
+        allocations = []
+        real_zeros = np.zeros
+        monkeypatch.setattr(
+            "control.widgets_mosaic.np.zeros", lambda *a, **k: allocations.append(a[0]) or real_zeros(*a, **k)
+        )
+        tile = np.full((60, 80), 9, dtype=np.uint8)
+        for row in range(40):
+            widget.updateTile(_tile_update(tile, 10.0, 10.0 + row * 0.1))
+        layer = widget.viewer.layers["BF"]
+        assert layer.data.shape[0] > 39 * 50  # the canvas did grow on every row
+        canvases = [shape for shape in allocations if isinstance(shape, tuple) and len(shape) == 2 and shape[0] > 60]
+        assert 1 <= len(canvases) <= 12
+
+    def test_clearing_releases_the_backing_arrays(self, mosaic_widget):
+        widget, _ = mosaic_widget
+        tile = np.full((60, 80), 9, dtype=np.uint8)
+        widget.updateTile(_tile_update(tile, 10.0, 10.0))
+        widget.updateTile(_tile_update(tile, 10.0, 10.5))
+        assert widget._canvas_backing
+        widget.clearAllLayers()
+        assert widget._canvas_backing == {}
+        widget.updateTile(_tile_update(tile, 20.0, 20.0))
+        assert widget.viewer.layers["BF"].data.base is None  # one tile, no spare room yet
