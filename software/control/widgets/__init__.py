@@ -10535,6 +10535,22 @@ class WellplateMultiPointWidget(
         elif self.scanCoordinates.has_regions():
             self.scanCoordinates.clear_regions()
 
+    # How many starts from outside the window hold the regions just now. A count, not a yes or no: the control
+    # server serves several clients, and a command that is refused lets go as well. Changed on the window's thread.
+    _starts_holding_the_regions = 0
+
+    @Slot(bool)
+    def hold_scan_regions_for_a_start(self, held: bool) -> None:
+        """Keep this tab from following the stage while a run is started from outside the window; False lets go.
+
+        A starter outside the window (the control server) builds its run's regions in the shared ScanCoordinates and
+        then starts the run. This tab follows the stage: while the stage rests it replaces the regions with its own
+        grid at that place (update_live_coordinates), unless a run is in progress, and a run is in progress only
+        once its thread is alive. The starter calls this on the window's thread and waits
+        (BlockingQueuedConnection): on return no replacement is under way and none follows until it lets go.
+        """
+        self._starts_holding_the_regions += 1 if held else -1
+
     def update_live_coordinates(self, pos: squid.abc.Pos):
         if self.tab_widget and self.tab_widget.currentWidget() != self:
             return
@@ -10542,6 +10558,10 @@ class WellplateMultiPointWidget(
         # through the planned FOVs, and the orange planned-coordinate grid must stay fixed rather
         # than re-centering on the current position.
         if self.multipointController.acquisition_in_progress():
+            return
+        # Nor while a run is being started from outside the window: the regions are that run's, and until its thread
+        # is alive nothing above says so.
+        if self._starts_holding_the_regions:
             return
         # Don't update scan coordinates if we're navigating focus points. A temporary fix for focus map with glass slide.
         # This disables updating scanning grid when focus map is checked

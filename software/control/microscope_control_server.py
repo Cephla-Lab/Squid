@@ -244,6 +244,47 @@ _ACQUISITION_NOT_STARTED = (
 )
 
 
+# One run command at a time, whichever client sent it (each client has a thread of its own). Two that arrived
+# together both passed the "already running" check, since neither had started yet, and then cleared and filled the
+# same regions. A second one is refused at once. It is not kept waiting: a command that waits can start its run
+# after its client has given up, and holds one of the server's few connections meanwhile.
+# Of the module, not of the server: tests call the commands on stand-ins that were never constructed.
+_ONE_RUN_COMMAND = threading.Lock()
+
+
+def keeps_its_regions(command: Callable) -> Callable:
+    """For a command that starts a run: the window's tab does not put its own field in the run's regions' place.
+
+    The window's wellplate tab follows the stage: while the stage rests and no run is in progress it replaces the
+    shared ScanCoordinates regions with its own one field at that place, and a run is in progress only once its
+    thread is alive. A command that builds its regions there and then starts was open to that for the whole span
+    between: a run sent right after a move was imaged as the tab's one field, and answered "started". The tab's
+    follow is held from before the command's first line until it has returned, which is after run_acquisition()
+    has read the regions.
+
+    Only the follow is held. What somebody does in the window in that span (a well clicked, another tab, an
+    objective change that ends, the window's own Start) still changes the regions, as before. Another client's
+    run command does not: while one is being started a second is refused.
+
+    Goes below @schema_method, which reads the command's own parameters and docstring through this.
+    """
+
+    @functools.wraps(command)
+    def with_the_regions_held(self, *args, **kwargs):
+        if not _ONE_RUN_COMMAND.acquire(blocking=False):
+            raise RuntimeError(
+                "Refused: another run command is being started; ask get_acquisition_status before sending this "
+                "one again"
+            )
+        try:
+            with self._scan_regions_held():
+                return command(self, *args, **kwargs)
+        finally:
+            _ONE_RUN_COMMAND.release()
+
+    return with_the_regions_held
+
+
 class MicroscopeControlServer:
     """
     TCP server that exposes microscope control functions to external clients.
@@ -508,6 +549,35 @@ class MicroscopeControlServer:
         else:
             self.microscope.release_stage_motion_when_stopped(hold)
 
+    @contextlib.contextmanager
+    def _scan_regions_held(self):
+        """The window's tab does not follow the stage for the length of the block (see keeps_its_regions).
+
+        The hold is made on the window's thread and waited for: when the block begins no replacement by the tab is
+        under way, and none follows before the block ends. A hold that cannot be made raises: the run would image
+        whatever the tab put in its regions' place. Without a window nothing follows the stage.
+        """
+        if not QT_AVAILABLE or self.gui is None:
+            yield
+            return
+        tab = self.gui.wellplateMultiPointWidget
+        try:
+            QMetaObject.invokeMethod(
+                tab, "hold_scan_regions_for_a_start", Qt.BlockingQueuedConnection, Q_ARG(bool, True)
+            )
+        except Exception as e:
+            raise RuntimeError(f"Refused: the window's wellplate tab could not be held for this start: {e}") from e
+        try:
+            yield
+        finally:
+            # The run may have started by now: a failure here must not turn it into a failed start
+            try:
+                QMetaObject.invokeMethod(
+                    tab, "hold_scan_regions_for_a_start", Qt.BlockingQueuedConnection, Q_ARG(bool, False)
+                )
+            except Exception as e:
+                self._log.error(f"The window's tab was not told that the start is over: {e}")
+
     def _refuse_while_stage_held(self) -> None:
         """An acquisition command, before it replaces the GUI's regions and experiment: refused while anything holds
         the stage. run_acquisition() takes the stage itself, in one step, so this is only the early answer."""
@@ -749,6 +819,7 @@ class MicroscopeControlServer:
         return result
 
     @schema_method
+    @keeps_its_regions
     def _cmd_run_acquisition(
         self,
         wells: str = Field(..., description="Well selection string (e.g., 'A1:B3' for range or 'A1,A2,B1' for list)"),
@@ -1030,6 +1101,7 @@ class MicroscopeControlServer:
         return available_channel_names
 
     @schema_method
+    @keeps_its_regions
     def _cmd_run_acquisition_from_yaml(
         self,
         yaml_path: str = Field(..., description="Path to acquisition.yaml file saved by the GUI"),
