@@ -84,6 +84,9 @@ def _run_plate(
     nz: int = 2,
     nt: int = 2,
     z_stack_order: str = "CHANNEL FIRST",
+    xy_mode: str = "Select Wells",
+    widget_type: str = "wellplate",
+    places: Optional[Sequence[Tuple[int, int]]] = None,
     abort_after_images: Optional[int] = None,
     on_first_image: Optional[Callable[[], None]] = None,
     at_finish: Optional[Callable[[MultiPointController, Path], Any]] = None,
@@ -124,12 +127,16 @@ def _run_plate(
     y0 = stage_config.Y_AXIS.MIN_POSITION + 12.0
     z0 = stage_config.Z_AXIS.MIN_POSITION + 1.0
     mpc.scanCoordinates.clear_regions()
-    for well in wells:
-        letters, digits = _well_row_col(well)
-        row, col = ord(letters) - ord("A"), int(digits) - 1
+    for i, well in enumerate(wells):
+        if places is not None:  # regions that are not wells: (row, column) of a 9 mm grid for each
+            row, col = places[i]
+        else:
+            letters, digits = _well_row_col(well)
+            row, col = ord(letters) - ord("A"), int(digits) - 1
         mpc.scanCoordinates.add_flexible_region(well, x0 + 9.0 * col, y0 + 9.0 * row, z0, nx, ny)
     run.planned = {name: len(coords) for name, coords in mpc.scanCoordinates.region_fov_coordinates.items()}
-    mpc.set_xy_mode("Select Wells")
+    mpc.set_xy_mode(xy_mode)  # set by the wellplate tab only: the flexible tab runs with what was left
+    mpc.set_widget_type(widget_type)
 
     channel_names = [m.name for m in mpc.liveController.get_channels(scope.objective_store.current_objective)]
     mpc.set_selected_configurations(selected_configurations_name=channel_names[:n_channels])
@@ -162,8 +169,9 @@ def fov_dirs(run: PlateRun) -> Dict[Tuple[str, int], Path]:
     return found
 
 
-def read_plane(fov_dir: Path, t: int, c: int, z: int) -> np.ndarray:
-    spec = {"driver": "zarr3", "kvstore": {"driver": "file", "path": str(fov_dir / "0")}}
+def read_plane(fov_dir: Path, t: int, c: int, z: int, array: str = "0") -> np.ndarray:
+    """A plane as saved (array 0), or a preview of its stack (array preview_middle or preview_mip, z 0)."""
+    spec = {"driver": "zarr3", "kvstore": {"driver": "file", "path": str(fov_dir / array)}}
     return np.asarray(tensorstore.open(spec, read=True).result()[t, c, z, :, :].read().result())
 
 
@@ -186,6 +194,40 @@ def test_every_plane_of_a_plate_run_is_saved_as_acquired(monkeypatch, z_stack_or
 
     plate = json.loads((run.plate / "zarr.json").read_text())["attributes"]["ome"]["plate"]
     assert [w["path"] for w in plate["wells"]] == ["A/1", "A/2", "B/1"]
+
+
+@pytest.mark.parametrize("z_stack_order", ["CHANNEL FIRST", "Z FIRST"])
+def test_every_stack_of_a_plate_run_gets_its_previews(monkeypatch, z_stack_order):
+    """What a viewer of the whole plate reads in place of the full planes: the middle plane and the max over z of
+    every FOV, time point and channel, 8 times smaller."""
+    from control.core.zarr_writer import preview_of
+
+    run = run_plate(monkeypatch, z_stack_order=z_stack_order)  # 2 z planes: the middle one is z 1
+
+    dirs = fov_dirs(run)
+    assert len(run.acquired) == 48
+    for well, fov, t, c in {key[:4] for key in run.acquired}:
+        small = [preview_of(run.acquired[(well, fov, t, c, z)]) for z in range(2)]
+        np.testing.assert_array_equal(read_plane(dirs[(well, fov)], t, c, 0, "preview_middle"), small[1])
+        np.testing.assert_array_equal(read_plane(dirs[(well, fov)], t, c, 0, "preview_mip"), np.maximum(*small))
+    for fov_dir in dirs.values():
+        assert sorted(entry.name for entry in fov_dir.iterdir()) == ["0", "preview_middle", "preview_mip", "zarr.json"]
+        levels = json.loads((fov_dir / "zarr.json").read_text())["attributes"]["ome"]["multiscales"][0]["datasets"]
+        assert [level["path"] for level in levels] == ["0"]
+        assert marked_complete(fov_dir)
+
+
+def test_a_plate_run_with_previews_turned_off_is_saved_as_before(monkeypatch):
+    monkeypatch.setattr(control._def, "ZARR_PREVIEWS", False)
+
+    run = run_plate(monkeypatch, wells=("A1",), nt=1)
+
+    dirs = fov_dirs(run)
+    assert len(run.acquired) == 8
+    for (well, fov, t, c, z), image in run.acquired.items():
+        np.testing.assert_array_equal(read_plane(dirs[(well, fov)], t, c, z), image)
+    for fov_dir in dirs.values():
+        assert sorted(entry.name for entry in fov_dir.iterdir()) == ["0", "zarr.json"]
 
 
 def test_an_aborted_run_marks_only_fully_written_fovs_complete(monkeypatch):

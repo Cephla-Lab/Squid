@@ -140,6 +140,7 @@ from concurrent.futures import ThreadPoolExecutor, wait as wait_for_futures
 from dataclasses import dataclass, field
 from control.acquisition_history_recorder import AcquisitionHistoryRecorder
 from control.ndviewer_launcher import default_log_path, launch_ndviewer_light, read_log_tail, resolve_ndviewer_light
+from control.plate_viewer.launcher import PlateViewerLauncher, plate_run_folder
 from squid.acquisition_history import HistoryStore, entry_id_for, history_dir, normalize_folder
 from squid.version import software_version
 
@@ -237,6 +238,7 @@ class QtMultiPointController(MultiPointController, QObject):
     signal_acquisition_save_target = Signal(object)  # Optional[str] — output dir for save view
     # History entry id or None, run folder or None, whether a mosaic record is made of the run.
     signal_history_run_started = Signal(object, object, bool)
+    signal_plate_viewer_run = Signal(str)  # folder of a starting run that the plate viewer should show
     signal_acquisition_progress = Signal(int, int, int)
     signal_region_progress = Signal(int, int)
     signal_coordinates = Signal(float, float, float, int)  # x, y, z, region
@@ -382,6 +384,9 @@ class QtMultiPointController(MultiPointController, QObject):
         # The history id, and whether the run has a record, are read now, on the starting thread: a short run is
         # over, and the next one may have begun, before a queued slot runs.
         self.signal_history_run_started.emit(self.history_entry_id, save_target, self.mosaic_record_folder is not None)
+        plate_viewer_folder = plate_run_folder(parameters, snap=self.run_acquisition_current_fov)
+        if plate_viewer_folder is not None:
+            self.signal_plate_viewer_run.emit(plate_viewer_folder)
 
         # NDViewer push-based API: emit start_acquisition signal
         scan_info = parameters.scan_position_information
@@ -1040,6 +1045,8 @@ class HighContentScreeningGui(QMainWindow):
         self._panel_lock_unsupported_logged = False
         # A transient status-bar message for startup, shown once the window first appears (showEvent)
         self._startup_status_message: Optional[str] = None
+        # The plate viewer's process (control/plate_viewer): made when the first run is shown
+        self._plate_viewer_launcher: Optional[PlateViewerLauncher] = None
 
         self.microscope: control.microscope.Microscope = microscope
         self.stage: AbstractStage = microscope.stage
@@ -1756,7 +1763,7 @@ class HighContentScreeningGui(QMainWindow):
 
             # Gallery of the acquisitions saved under the saving folder: one opens in the NDViewer tab, shows
             # in the file browser, or hands its settings back to the multipoint tab it was run from. Its tab is
-            # hidden while Squid has nothing to show one in (_update_gallery_tab_visibility).
+            # always there: the history, a run's settings and the plate viewer need no NDViewer.
             from control.widgets_gallery import AcquisitionGalleryWidget
 
             self.acquisitionGalleryWidget = AcquisitionGalleryWidget(
@@ -1764,7 +1771,7 @@ class HighContentScreeningGui(QMainWindow):
             )
             self.imageDisplayTabs.addTab(self.acquisitionGalleryWidget, "Gallery")
             self._set_gallery_open_in_squid(acquiring=False)
-            self._refresh_viewers()
+            self._refresh_ndviewer_launcher()
 
             # z plot
             self.zPlotWidget = widgets.SurfacePlotWidget()
@@ -2104,6 +2111,7 @@ class HighContentScreeningGui(QMainWindow):
         # builds during the run and only its redraw is deferred, by keeping the tab hidden
         # until the run finishes (UnifiedMosaicWidget.showEvent, toggleAcquisitionStart).
         self.multipointController.signal_acquisition_save_target.connect(self._on_acquisition_save_target)
+        self.multipointController.signal_plate_viewer_run.connect(self._on_plate_viewer_run)
         # Frames, the plate layout and the start and end of acquisitions and time points do not come
         # through Qt signals: the controller hands them to the mosaic's ingestion thread directly.
         self.multipointController.mosaic_ingest = getattr(self, "mosaicIngest", None)
@@ -2182,6 +2190,7 @@ class HighContentScreeningGui(QMainWindow):
             gallery.signal_open_in_window.connect(self._open_acquisition_in_window)
             gallery.signal_open_mosaic.connect(self._open_mosaic_record)
             gallery.set_open_mosaic(self.unifiedMosaicWidget is not None)
+            gallery.signal_open_in_plate_viewer.connect(self._on_plate_viewer_run)
             gallery.signal_load_settings.connect(self._load_acquisition_settings_from_folder)
             gallery.signal_shown.connect(self._refresh_ndviewer_launcher)
             self.multipointController.signal_acquisition_start.connect(self._on_gallery_acquisition_start)
@@ -2189,9 +2198,7 @@ class HighContentScreeningGui(QMainWindow):
             self.multipointController.signal_acquisition_progress.connect(self._on_gallery_acquisition_progress)
             self.multipointController.signal_region_progress.connect(self._on_gallery_region_progress)
             self.multipointController.acquisition_finished.connect(self._refresh_gallery_after_acquisition)
-            # Not while the tab is hidden (nothing to show an acquisition in): _update_gallery_tab_visibility offers it then.
-            if self.imageDisplayTabs.isTabVisible(self.imageDisplayTabs.indexOf(gallery)):
-                QTimer.singleShot(0, gallery.offer_initial_import)
+            QTimer.singleShot(0, gallery.offer_initial_import)
 
         self.recordTabWidget.currentChanged.connect(self.onTabChanged)
         if not self.live_only_mode:
@@ -2471,6 +2478,12 @@ class HighContentScreeningGui(QMainWindow):
         self.signal_performance_mode_changed.emit(self.performance_mode)
         print(f"Performance mode {'enabled' if self.performance_mode else 'disabled'}")
 
+    def _on_plate_viewer_run(self, folder: str):
+        """Show a starting run in the plate viewer (a separate process; started on its first run)."""
+        if self._plate_viewer_launcher is None:
+            self._plate_viewer_launcher = PlateViewerLauncher()
+        self._plate_viewer_launcher.show_run_later(folder)  # never waits: this is the window's thread
+
     def _on_acquisition_save_target(self, save_target):
         """Route the controller's per-run save dir to the unified widget."""
         if self.unifiedMosaicWidget is not None:
@@ -2653,9 +2666,8 @@ class HighContentScreeningGui(QMainWindow):
             dialog.signal_config_changed.connect(
                 lambda: self.navigationWidget.set_click_to_move(control._def.ENABLE_CLICK_TO_MOVE)
             )
-            # The ndviewer_light location preference applies live: the gallery re-resolves the launcher, and its
-            # tab comes or goes with it.
-            dialog.signal_config_changed.connect(self._refresh_viewers)
+            # The ndviewer_light location preference applies live: the gallery looks for the launcher again.
+            dialog.signal_config_changed.connect(self._refresh_ndviewer_launcher)
             # The Z-stack order dropdown preference applies live: the tabs re-read the flag.
             for tab in (self.wellplateMultiPointWidget, self.flexibleMultiPointWidget, self.templateMultiPointWidget):
                 if tab is not None:
@@ -4495,41 +4507,6 @@ class HighContentScreeningGui(QMainWindow):
         self._ndviewer_launcher = resolution
         self.acquisitionGalleryWidget.set_open_in_window(resolution.command is not None, resolution.reason)
 
-    def _refresh_viewers(self) -> None:
-        """At startup and when the Preferences change: look for ndviewer_light again, then show or hide the
-        Gallery tab."""
-        self._refresh_ndviewer_launcher()
-        self._update_gallery_tab_visibility()
-
-    def _update_gallery_tab_visibility(self) -> None:
-        """The Gallery tab is shown only while Squid has something to show an acquisition in: the Mosaic View
-        ("Show mosaic"), the NDViewer tab, or an ndviewer_light it can start in a window. Without any the tab is
-        hidden and the first-launch import is not offered; the history is recorded all the same, so the runs are
-        there once a viewer is.
-
-        Not called when the tab is shown (a tab must not vanish as the user opens it): a viewer that went away
-        since startup disables Open in window, which says why."""
-        gallery = self.acquisitionGalleryWidget
-        if gallery is None:  # live-only mode: no gallery and no display tabs, and the Preferences still call this
-            return
-        index = self.imageDisplayTabs.indexOf(gallery)
-        launcher = self._ndviewer_launcher
-        has_viewer = (
-            self.unifiedMosaicWidget is not None
-            or self.ndviewerTab is not None
-            or (launcher is not None and launcher.command is not None)
-        )
-        if has_viewer == self.imageDisplayTabs.isTabVisible(index):
-            return
-        self.imageDisplayTabs.setTabVisible(index, has_viewer)
-        if has_viewer:
-            self.log.info("Gallery tab shown: a viewer for saved acquisitions is available")
-            QTimer.singleShot(0, gallery.offer_initial_import)
-        else:
-            reason = launcher.reason if launcher is not None else "ndviewer_light could not be looked for"
-            self.log.info(f"Gallery tab hidden: no viewer for saved acquisitions ({reason})")
-            gallery.withdraw_initial_import()  # a folder check still running asks nothing when it comes back
-
     def _open_acquisition_in_window(self, folder: str) -> None:
         if self._ndviewer_launcher is None:
             self._refresh_ndviewer_launcher()
@@ -4751,6 +4728,13 @@ class HighContentScreeningGui(QMainWindow):
                 self.acquisitionGalleryWidget.shutdown()
             except Exception:
                 self.log.exception(f"Error shutting down the gallery tab during {context}")
+
+        # End the plate viewer's process (it would also end by itself when this process exits)
+        if getattr(self, "_plate_viewer_launcher", None) is not None:
+            try:
+                self._plate_viewer_launcher.close()
+            except Exception:
+                self.log.exception(f"Error closing the plate viewer during {context}")
 
         # Close napari viewers — they run background threads that prevent clean exit.
         for widget_name in [

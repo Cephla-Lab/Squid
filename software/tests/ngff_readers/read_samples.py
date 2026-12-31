@@ -20,7 +20,9 @@ two pull in do not change from run to run; move it forward with the pins.
 
 Exits non-zero if either library fails to open a sample or reads it differently
 from expected.json: fields, axes, channels, shape, known pixel values, and the
-pixel size and z step with their units.
+pixel size and z step with their units. The samples hold Squid's previews (two
+small arrays next to each image's own): the readers must take the image as one
+level all the same.
 """
 
 import json
@@ -52,6 +54,7 @@ def check_ngff_zarr_image(path: str, expected: dict) -> None:
     for pixel in expected["pixels"]:
         check_pixel(image.data[tuple(pixel["index"])].compute(), pixel)
     check_scale(image.scale, image.axes_units, expected)
+    assert len(multiscales.images) == 1, len(multiscales.images)  # the previews are not levels of the image
 
 
 def check_pixel(value, pixel: dict) -> None:

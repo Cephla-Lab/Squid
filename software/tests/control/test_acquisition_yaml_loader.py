@@ -708,6 +708,43 @@ class TestPiezoZRange:
         assert data.z_range_mm == (3.2, 3.204)
 
 
+class TestRegionNamesAreSavedAsText:
+    """The flexible tab keeps its region names in a NumPy array, and gives them on as NumPy strings once the
+    grid is changed. PyYAML writes such a name as a Python object, which no safe reader can read: the plate
+    viewer could not open the run."""
+
+    @pytest.mark.parametrize(
+        "widget_type, section, key",
+        [("flexible", "flexible_scan", "positions"), ("wellplate", "wellplate_scan", "regions")],
+    )
+    def test_names_from_a_numpy_array_are_read_back_by_a_safe_reader(self, tmp_path, widget_type, section, key):
+        import dataclasses
+
+        import numpy as np
+        import yaml
+
+        from control.core.multi_point_controller import _save_acquisition_yaml
+        from control.core.multi_point_utils import ScanPositionInformation
+
+        names = list(np.array(["R0", "R1"], dtype="<U20"))
+        assert type(names[0]) is np.str_
+        params = dataclasses.replace(
+            TestPiezoZRange()._params(None),
+            scan_position_information=ScanPositionInformation(
+                scan_region_coords_mm=[(1.0, 2.0, 0.5), (3.0, 4.0, 0.5)],
+                scan_region_names=names,
+                scan_region_fov_coords_mm={names[0]: [(1.0, 2.0, 0.5)], names[1]: [(3.0, 4.0, 0.5)]},
+            ),
+        )
+
+        _save_acquisition_yaml(params, str(tmp_path), widget_type=widget_type, region_shapes={names[0]: "Square"})
+
+        with open(tmp_path / "acquisition.yaml", encoding="utf-8") as f:
+            regions = yaml.safe_load(f)[section][key]
+        assert [r["name"] for r in regions] == ["R0", "R1"]
+        assert all(type(r["name"]) is str and len(r["fovs"]) == 1 for r in regions)
+
+
 class TestLaserAfPerStack:
     """autofocus.laser_af_per_stack: off unless asked for, and only with laser AF in Z First."""
 

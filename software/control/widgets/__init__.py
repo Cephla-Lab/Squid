@@ -2166,6 +2166,22 @@ class PreferencesDialog(QDialog):
         ndviewer_group.content.addLayout(ndviewer_layout)
         layout.addWidget(ndviewer_group)
 
+        # Plate viewer section
+        plate_viewer_group = CollapsibleGroupBox("Plate Viewer")
+        plate_viewer_layout = QFormLayout()
+
+        self.open_plate_viewer_checkbox = QCheckBox()
+        self.open_plate_viewer_checkbox.setChecked(control._def.OPEN_PLATE_VIEWER)
+        self.open_plate_viewer_checkbox.setToolTip(
+            "When a run with Zarr saving starts, open the plate viewer: a separate window that shows the run "
+            "while it is going on (plate map or list of regions, FOVs, channels, z and time).\n"
+            "It reads the saved files and does not slow the acquisition. Closing it does not affect the run."
+        )
+        plate_viewer_layout.addRow("Open the plate viewer:", self.open_plate_viewer_checkbox)
+
+        plate_viewer_group.content.addLayout(plate_viewer_layout)
+        layout.addWidget(plate_viewer_group)
+
         # Gallery section
         gallery_group = CollapsibleGroupBox("Gallery")
         gallery_layout = QFormLayout()
@@ -2185,8 +2201,7 @@ class PreferencesDialog(QDialog):
         self.ndviewer_light_command_edit.setToolTip(
             "Leave empty to find ndviewer_light automatically (the ndviewer-light command on the PATH, "
             "the package in Squid's Python, or Squid's submodule). Otherwise an executable, a command line, "
-            "or a folder containing the ndviewer_light package.\n"
-            "The Gallery tab is shown only when the Mosaic View or the NDViewer tab is on, or ndviewer_light is found."
+            "or a folder containing the ndviewer_light package."
         )
         gallery_layout.addRow("ndviewer_light location:", self.ndviewer_light_command_edit)
 
@@ -2676,6 +2691,11 @@ class PreferencesDialog(QDialog):
             "enable_ndviewer",
             "true" if self.enable_ndviewer_checkbox.isChecked() else "false",
         )
+        self.config.set(
+            "VIEWS",
+            "open_plate_viewer",
+            "true" if self.open_plate_viewer_checkbox.isChecked() else "false",
+        )
         self.config.set("VIEWS", "mosaic_z_projection", self.mosaic_z_projection_combo.currentData())
         self.config.set(
             "VIEWS",
@@ -2821,6 +2841,7 @@ class PreferencesDialog(QDialog):
         control._def.SAVE_MOSAIC_RECORD = self.save_mosaic_record_checkbox.isChecked()
         control._def.MOSAIC_OVERVIEW_MAX_GB_PER_TIME_POINT = self.mosaic_overview_max_gb_spinbox.value()
         control._def.ENABLE_NDVIEWER = self.enable_ndviewer_checkbox.isChecked()
+        control._def.OPEN_PLATE_VIEWER = self.open_plate_viewer_checkbox.isChecked()
         control._def.MOSAIC_Z_PROJECTION = control._def.ZProjectionMode.convert_to_enum(
             self.mosaic_z_projection_combo.currentData()
         )
@@ -3241,6 +3262,11 @@ class PreferencesDialog(QDialog):
         new_val = self.enable_ndviewer_checkbox.isChecked()
         if old_val != new_val:
             changes.append(("Enable NDViewer *", str(old_val), str(new_val), True))
+
+        old_val = control._def.OPEN_PLATE_VIEWER
+        new_val = self.open_plate_viewer_checkbox.isChecked()
+        if old_val != new_val:
+            changes.append(("Open the plate viewer", str(old_val), str(new_val), False))
 
         old_val = control._def.MOSAIC_Z_PROJECTION.value
         new_val = self.mosaic_z_projection_combo.currentData()
