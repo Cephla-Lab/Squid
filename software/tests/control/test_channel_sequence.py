@@ -80,6 +80,7 @@ class TestDelegate:
         palette.setColor(QPalette.Active, QPalette.HighlightedText, QColor("#000000"))
         palette.setColor(QPalette.Inactive, QPalette.Highlight, QColor("#1e1e1e"))
         palette.setColor(QPalette.Inactive, QPalette.HighlightedText, QColor("#ffffff"))
+        palette.setColor(QPalette.Mid, QColor("#808080"))  # the block's separator line, not whatever was left
         delegate = ChannelOrderDelegate(lw)
         opt = QStyleOptionViewItem()
         opt.rect = QRect(0, 0, 260, 22)
@@ -97,7 +98,8 @@ class TestDelegate:
         finally:
             painter.end()
         image = pixmap.toImage()
-        lightness = [QColor(image.pixel(x, y)).lightness() for x in range(260) for y in range(22)]
+        # Inside the row, where the text is: the edges hold the separator line and any outline the style draws.
+        lightness = [QColor(image.pixel(x, y)).lightness() for x in range(2, 258) for y in range(2, 20)]
         assert min(lightness) >= QColor("#1e1e1e").lightness()  # no black text
         assert max(lightness) > 200  # white text
 
