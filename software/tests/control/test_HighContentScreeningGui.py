@@ -538,7 +538,38 @@ def test_there_is_one_utils_menu_with_every_utility(qtbot, monkeypatch, confirm_
     menus = [action for action in win.menuBar().actions() if action.text() == "Utils"]
     assert len(menus) == 1
     items = [action.text() for action in menus[0].menu().actions()]
-    assert items[:3] == ["Stage Utils", "Reset Objective Turret", "Workflow Runner..."]
+    assert items[:4] == [
+        "Stage Utils",
+        "Reset Objective Turret",
+        "Workflow Runner...",
+        "Mosaic Copies on This Computer...",
+    ]
+
+
+def test_mosaic_copies_are_looked_at_after_an_acquisition_and_the_user_asked(qtbot, monkeypatch, confirm_exit_yes):
+    from control.core.mosaic_record import RunInfo, local_record_path
+    from squid.acquisition_history import history_dir
+
+    scope = control.microscope.Microscope.build_from_global_config(True)
+    win = control.gui_hcs.HighContentScreeningGui(microscope=scope, is_simulation=True)
+    qtbot.add_widget(win)
+    keeper = win.mosaicCopiesKeeper
+    assert keeper._timer.isActive(), "looked at once Squid has started"
+    keeper._timer.stop()
+
+    old = local_record_path(history_dir(), "old")
+    old.parent.mkdir(parents=True, exist_ok=True)
+    old.write_bytes(b"x" * 1024**2)
+    monkeypatch.setattr(control._def, "MOSAIC_LOCAL_COPIES_ASK_ABOVE_GB", 1 / 1024)
+    win.mosaicRecorder.begin(RunInfo(entry_id="new"))
+    assert keeper.dialog is None
+    win.mosaicRecorder.end()
+    qtbot.waitUntil(lambda: keeper.dialog is not None and keeper.dialog.table.rowCount() == 2, timeout=10000)
+    assert keeper.dialog.isVisible() and old.exists()
+
+    win.closeEvent = lambda event: event.accept()  # teardown closes the window: not everything twice
+    win._cleanup_common(for_restart=True)
+    assert not keeper.dialog.isVisible()
 
 
 # --- Home stage, Home X/Y and the homing lock ---

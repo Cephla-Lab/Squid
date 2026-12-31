@@ -1158,6 +1158,7 @@ class HighContentScreeningGui(QMainWindow):
         self.imageDisplayWindow: Optional[core.ImageDisplayWindow] = None
         self.imageDisplayWindow_focus: Optional[core.ImageDisplayWindow] = None
         self.napariMultiChannelWidget: Optional[widgets.NapariMultiChannelWidget] = None
+        self.mosaicCopiesKeeper = None  # widgets_mosaic_copies.MosaicCopiesKeeper unless live-only mode
         self.acquisitionGalleryWidget = None  # widgets_gallery.AcquisitionGalleryWidget unless live-only mode
         self.zPlotWidget: Optional[widgets.SurfacePlotWidget] = None
         self.ramMonitorWidget: Optional[widgets.RAMMonitorWidget] = None
@@ -1317,6 +1318,11 @@ class HighContentScreeningGui(QMainWindow):
         workflow_runner_action = QAction("Workflow Runner...", self)
         workflow_runner_action.triggered.connect(self.openWorkflowRunner)
         utils_menu.addAction(workflow_runner_action)
+        if self.mosaicCopiesKeeper is not None:
+            mosaic_copies_action = QAction("Mosaic Copies on This Computer...", self)
+            mosaic_copies_action.setMenuRole(QAction.NoRole)
+            mosaic_copies_action.triggered.connect(lambda: self.mosaicCopiesKeeper.show_dialog())
+            utils_menu.addAction(mosaic_copies_action)
         if self.zLiftWidget is not None:
             z_lift_action = QAction("Z Lift...", self)
             z_lift_action.setMenuRole(QAction.NoRole)
@@ -1761,6 +1767,17 @@ class HighContentScreeningGui(QMainWindow):
                 self.historyStore, import_root_provider=self._acquisition_saving_root
             )
             self.imageDisplayTabs.addTab(self.acquisitionGalleryWidget, "Gallery")
+
+            # Asks the user to remove some of the local copies of the mosaics when they take a lot of disk.
+            from control.widgets_mosaic_copies import FIRST_CHECK_MS, MosaicCopiesKeeper
+
+            self.mosaicCopiesKeeper = MosaicCopiesKeeper(
+                history_dir(),
+                busy=self._acquisition_is_running,
+                in_use=lambda: self.mosaicRecorder.entries_in_use() if self.mosaicRecorder is not None else set(),
+                parent=self,
+            )
+            self.mosaicCopiesKeeper.check_in(FIRST_CHECK_MS)
             self._set_gallery_open_in_squid(acquiring=False)
             self._refresh_viewers()
 
@@ -4134,8 +4151,13 @@ class HighContentScreeningGui(QMainWindow):
                 self.statusBar().showMessage(
                     "Disk nearly full: the mosaic is no longer recorded. The acquisition is not affected.", 30000
                 )
+            elif event in ("closed", "error") and self.mosaicCopiesKeeper is not None:
+                self.mosaicCopiesKeeper.check()  # an acquisition's local copy has its final size
         except Exception:
             self.log.exception(f"Could not handle the mosaic recorder's '{event}'")
+
+    def _acquisition_is_running(self) -> bool:
+        return self.multipointController is not None and self.multipointController.acquisition_in_progress()
 
     def _on_history_save_reported(self, saved: str) -> None:
         """What a run's preview may be waiting for is there: an overview save, or its mosaic record."""
@@ -4395,8 +4417,8 @@ class HighContentScreeningGui(QMainWindow):
                 reason = (
                     "Its mosaic record has no image in it."
                     if result.get("found")
-                    else "It left no mosaic record. Records are made by Squid from this version on, with the "
-                    "mosaic record turned on."
+                    else "It left no mosaic record, or the copy on this computer was removed and its folder has none. "
+                    "Records are made by Squid from this version on, with the mosaic record turned on."
                 )
                 if gallery is not None:
                     gallery.status_label.setText(f"No mosaic to show for {name}")
@@ -4728,6 +4750,12 @@ class HighContentScreeningGui(QMainWindow):
                 self.ndviewerTab.close()
             except Exception:
                 self.log.exception(f"Error closing NDViewer tab during {context}")
+
+        if self.mosaicCopiesKeeper is not None:
+            try:
+                self.mosaicCopiesKeeper.shutdown()
+            except Exception:
+                self.log.exception(f"Error closing the list of mosaic copies during {context}")
 
         # Stop the history's preview thread, then the gallery's scan and thumbnail threads
         if getattr(self, "historyRecorder", None) is not None:
