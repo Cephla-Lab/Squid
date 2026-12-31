@@ -230,6 +230,7 @@ class WorkflowRunner(QObject):
         self._current_process: Optional[subprocess.Popen] = None
         self._process_lock = Lock()  # Protects _current_process access
         self._acquisition_complete_event = Event()
+        self._acquisition_not_started = False  # the current acquisition step: see on_acquisition_not_started
         self._current_cycle = 0
         self._thread: Optional[Thread] = None
         self._acquisition_path_getter: Optional[Callable[[], str]] = None
@@ -286,6 +287,13 @@ class WorkflowRunner(QObject):
     def on_acquisition_finished(self):
         """Called when acquisition completes."""
         self._log.debug("Acquisition finished signal received")
+        self._acquisition_complete_event.set()
+
+    def on_acquisition_not_started(self):
+        """Called in place of on_acquisition_finished when the step's acquisition could not be started at all (no
+        tab that runs one, a file that did not load): the step has failed, and nothing was saved."""
+        self._log.debug("Acquisition not started")
+        self._acquisition_not_started = True
         self._acquisition_complete_event.set()
 
     def start(self):
@@ -392,6 +400,7 @@ class WorkflowRunner(QObject):
                         window will load settings from this file before starting acquisition.
                         If None or empty, uses current GUI settings.
         """
+        self._acquisition_not_started = False
         self._acquisition_complete_event.clear()
         self.signal_request_acquisition.emit(config_path or "")
         self.signal_acquisition_waiting.emit()
@@ -401,6 +410,9 @@ class WorkflowRunner(QObject):
             if self._abort_requested:
                 self._log.info("Acquisition wait aborted")
                 return False
+
+        if self._acquisition_not_started:
+            return False
 
         # Log the actual acquisition path
         if self._acquisition_path_getter:

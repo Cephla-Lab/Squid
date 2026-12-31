@@ -2965,7 +2965,7 @@ class HighContentScreeningGui(QMainWindow):
         self.log.error(error_msg)
         if self.workflowRunner:
             self.workflowRunner.signal_error.emit(error_msg)
-            self.workflowRunner.on_acquisition_finished()
+            self.workflowRunner.on_acquisition_not_started()
 
     def _run_acquisition_for_workflow(self, config_path: str = ""):
         """Called by workflow runner to start acquisition.
@@ -3011,7 +3011,7 @@ class HighContentScreeningGui(QMainWindow):
         self.log.error(error_msg)
         if self.workflowRunner:
             self.workflowRunner.signal_error.emit(error_msg)
-            self.workflowRunner.on_acquisition_finished()
+            self.workflowRunner.on_acquisition_not_started()
 
     def openChannelConfigurationEditor(self):
         """Open the illumination channel configurator dialog"""
