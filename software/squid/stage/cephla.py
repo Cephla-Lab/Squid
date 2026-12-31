@@ -20,6 +20,21 @@ class CephlaStage(AbstractStage):
         # The max(0.1, ...) protects against divide by zero.
         return max((3, 3 * abs(distance) / max(0.1, abs(max_speed))))
 
+    def _axis_move_timeout(self, distance, axis_config):
+        """Move timeout that also allows for the acceleration ramps.
+
+        _calc_move_timeout assumes the stage is at full speed the whole way.  At a low acceleration the
+        ramps dominate: a 38 mm move at 20 mm/s and 10 mm/s2 takes far longer than 3 x 38/20 s.  The
+        allowance is 3x a ramp time that is above every move measured on the Squid+ stage at
+        accelerations from 10 to 300 mm/s2 (the firmware's ramps are slower than an ideal trapezoid).
+        """
+        base = self._calc_move_timeout(distance, axis_config.MAX_SPEED)
+        acceleration = abs(getattr(axis_config, "MAX_ACCELERATION", 0) or 0)
+        if acceleration <= 0:
+            return base
+        ramp_s = 2.0 * math.sqrt(abs(distance) / acceleration) + abs(axis_config.MAX_SPEED) / acceleration
+        return base + 3.0 * ramp_s
+
     def __init__(self, microcontroller: control.microcontroller.Microcontroller, stage_config: StageConfig):
         super().__init__(stage_config)
         self._microcontroller = microcontroller
@@ -57,14 +72,14 @@ class CephlaStage(AbstractStage):
         self._microcontroller.move_x_usteps(self._config.X_AXIS.convert_real_units_to_ustep(rel_mm))
         if blocking:
             self._microcontroller.wait_till_operation_is_completed(
-                self._calc_move_timeout(rel_mm, self.get_config().X_AXIS.MAX_SPEED)
+                self._axis_move_timeout(rel_mm, self.get_config().X_AXIS)
             )
 
     def move_y(self, rel_mm: float, blocking: bool = True):
         self._microcontroller.move_y_usteps(self._config.Y_AXIS.convert_real_units_to_ustep(rel_mm))
         if blocking:
             self._microcontroller.wait_till_operation_is_completed(
-                self._calc_move_timeout(rel_mm, self.get_config().Y_AXIS.MAX_SPEED)
+                self._axis_move_timeout(rel_mm, self.get_config().Y_AXIS)
             )
 
     def move_z(self, rel_mm: float, blocking: bool = True):
@@ -88,27 +103,27 @@ class CephlaStage(AbstractStage):
             self._microcontroller.move_z_usteps(rel_move_with_backlash_offset_usteps)
             if blocking:
                 self._microcontroller.wait_till_operation_is_completed(
-                    self._calc_move_timeout(rel_move_with_backlash_offset_mm, self.get_config().Z_AXIS.MAX_SPEED)
+                    self._axis_move_timeout(rel_move_with_backlash_offset_mm, self.get_config().Z_AXIS)
                 )
 
         self._microcontroller.move_z_usteps(self._config.Z_AXIS.convert_real_units_to_ustep(final_rel_move_mm))
         if blocking:
             self._microcontroller.wait_till_operation_is_completed(
-                self._calc_move_timeout(final_rel_move_mm, self.get_config().Z_AXIS.MAX_SPEED)
+                self._axis_move_timeout(final_rel_move_mm, self.get_config().Z_AXIS)
             )
 
     def move_x_to(self, abs_mm: float, blocking: bool = True):
         self._microcontroller.move_x_to_usteps(self._config.X_AXIS.convert_real_units_to_ustep(abs_mm))
         if blocking:
             self._microcontroller.wait_till_operation_is_completed(
-                self._calc_move_timeout(abs_mm - self.get_pos().x_mm, self.get_config().X_AXIS.MAX_SPEED)
+                self._axis_move_timeout(abs_mm - self.get_pos().x_mm, self.get_config().X_AXIS)
             )
 
     def move_y_to(self, abs_mm: float, blocking: bool = True):
         self._microcontroller.move_y_to_usteps(self._config.Y_AXIS.convert_real_units_to_ustep(abs_mm))
         if blocking:
             self._microcontroller.wait_till_operation_is_completed(
-                self._calc_move_timeout(abs_mm - self.get_pos().y_mm, self.get_config().Y_AXIS.MAX_SPEED)
+                self._axis_move_timeout(abs_mm - self.get_pos().y_mm, self.get_config().Y_AXIS)
             )
 
     def move_z_to(self, abs_mm: float, blocking: bool = True):
@@ -138,15 +153,13 @@ class CephlaStage(AbstractStage):
             self._microcontroller.move_z_to_usteps(clamped_z_backlash_pos_usteps)
             if blocking:
                 self._microcontroller.wait_till_operation_is_completed(
-                    self._calc_move_timeout(
-                        clamped_z_backlash_pos - self.get_pos().z_mm, self.get_config().Z_AXIS.MAX_SPEED
-                    )
+                    self._axis_move_timeout(clamped_z_backlash_pos - self.get_pos().z_mm, self.get_config().Z_AXIS)
                 )
 
         self._microcontroller.move_z_to_usteps(self._config.Z_AXIS.convert_real_units_to_ustep(abs_mm))
         if blocking:
             self._microcontroller.wait_till_operation_is_completed(
-                self._calc_move_timeout(abs_mm - self.get_pos().z_mm, self.get_config().Z_AXIS.MAX_SPEED)
+                self._axis_move_timeout(abs_mm - self.get_pos().z_mm, self.get_config().Z_AXIS)
             )
 
     def get_pos(self) -> Pos:
