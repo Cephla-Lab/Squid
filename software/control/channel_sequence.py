@@ -99,15 +99,27 @@ class ChannelOrderDelegate(QStyledItemDelegate):
         return None if position is None else f"[{position}]"
 
     @staticmethod
-    def _arrow_color(palette, enabled):
+    def _color_group(opt):
+        """The colour group the style paints this row's background in (QCommonStyle's rule for item view rows).
+
+        A list without keyboard focus draws its selection Inactive while the window, and so the palette's current
+        group, is Active. In Windows dark mode Active HighlightedText is black (for the accent) and the Inactive
+        highlight is near-black, so text taken from the current group was black on near-black.
+        """
+        if not opt.state & QStyle.State_Enabled:
+            return QPalette.Disabled
+        return QPalette.Active if opt.state & QStyle.State_Active else QPalette.Inactive
+
+    @staticmethod
+    def _arrow_color(palette, enabled, group=QPalette.Active):
         # Faded highlighted-text: reads as gray on the selection background and
         # adapts to the theme; dimmer when the move is disabled (sequence ends).
-        color = QColor(palette.color(QPalette.HighlightedText))
+        color = QColor(palette.color(group, QPalette.HighlightedText))
         color.setAlpha(180 if enabled else 90)
         return color
 
-    def _draw_arrow(self, painter, palette, rect, glyph, enabled):
-        painter.setPen(self._arrow_color(palette, enabled))
+    def _draw_arrow(self, painter, palette, rect, glyph, enabled, group=QPalette.Active):
+        painter.setPen(self._arrow_color(palette, enabled, group))
         painter.drawText(rect, Qt.AlignCenter, glyph)
 
     @staticmethod
@@ -150,7 +162,8 @@ class ChannelOrderDelegate(QStyledItemDelegate):
 
         painter.save()
         selected = bool(opt.state & QStyle.State_Selected)
-        text_pen = opt.palette.color(QPalette.HighlightedText if selected else QPalette.Text)
+        group = self._color_group(opt)
+        text_pen = opt.palette.color(group, QPalette.HighlightedText if selected else QPalette.Text)
         painter.setPen(text_pen)
         name_rect = QRect(text_rect)
         name_rect.setLeft(text_rect.left() + gutter)
@@ -160,8 +173,8 @@ class ChannelOrderDelegate(QStyledItemDelegate):
             # the ends of the sequence (no up for the first, no down for the last)
             up_rect, down_rect = self._arrow_rects(option.rect)
             name_rect.setRight(up_rect.left() - 4)
-            self._draw_arrow(painter, opt.palette, up_rect, "▲", enabled=position > 1)
-            self._draw_arrow(painter, opt.palette, down_rect, "▼", enabled=position < count)
+            self._draw_arrow(painter, opt.palette, up_rect, "▲", enabled=position > 1, group=group)
+            self._draw_arrow(painter, opt.palette, down_rect, "▼", enabled=position < count, group=group)
             painter.setPen(text_pen)  # restore pen for the channel name
         painter.drawText(name_rect, alignment, fm.elidedText(name, Qt.ElideRight, max(0, name_rect.width())))
         painter.restore()

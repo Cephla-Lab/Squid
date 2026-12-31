@@ -1,8 +1,8 @@
 import control.channel_sequence as cs
 from qtpy.QtCore import QEvent, QPointF, QRect, Qt
-from qtpy.QtGui import QMouseEvent, QPainter, QPixmap
+from qtpy.QtGui import QColor, QMouseEvent, QPainter, QPalette, QPixmap
 from qtpy.QtTest import QTest
-from qtpy.QtWidgets import QAbstractItemView, QListWidget, QStyleOptionViewItem
+from qtpy.QtWidgets import QAbstractItemView, QListWidget, QStyle, QStyleFactory, QStyleOptionViewItem
 
 from control.channel_sequence import ChannelOrderDelegate, enable_channel_sequence
 
@@ -68,6 +68,38 @@ class TestDelegate:
         idx = lw.model().index(0, 0)
         delegate.initStyleOption(opt, idx)
         assert delegate.sizeHint(opt, idx).width() > 0
+
+    def test_selected_row_of_an_unfocused_list_has_readable_text(self, qtbot):
+        # A list without keyboard focus paints its selection in the Inactive colours while the window is active.
+        # Windows dark mode: Active HighlightedText is black (for the accent), the Inactive highlight near-black.
+        lw = _list(qtbot, ["Fluorescence 405 nm Ex", "b"], selected_rows=[0])
+        fusion = QStyleFactory.create("Fusion")  # paints the selection from the palette, on every platform
+        lw.setStyle(fusion)
+        palette = QPalette(lw.palette())
+        palette.setColor(QPalette.Active, QPalette.Highlight, QColor("#a94dc1"))
+        palette.setColor(QPalette.Active, QPalette.HighlightedText, QColor("#000000"))
+        palette.setColor(QPalette.Inactive, QPalette.Highlight, QColor("#1e1e1e"))
+        palette.setColor(QPalette.Inactive, QPalette.HighlightedText, QColor("#ffffff"))
+        delegate = ChannelOrderDelegate(lw)
+        opt = QStyleOptionViewItem()
+        opt.rect = QRect(0, 0, 260, 22)
+        idx = lw.model().index(0, 0)
+        delegate.initStyleOption(opt, idx)
+        opt.widget = lw
+        opt.palette = palette
+        opt.palette.setCurrentColorGroup(QPalette.Active)  # the window is active
+        opt.state = QStyle.State_Enabled | QStyle.State_Selected  # but the list is not focused
+        pixmap = QPixmap(260, 22)
+        pixmap.fill(QColor("#1e1e1e"))
+        painter = QPainter(pixmap)
+        try:
+            delegate.paint(painter, opt, idx)
+        finally:
+            painter.end()
+        image = pixmap.toImage()
+        lightness = [QColor(image.pixel(x, y)).lightness() for x in range(260) for y in range(22)]
+        assert min(lightness) >= QColor("#1e1e1e").lightness()  # no black text
+        assert max(lightness) > 200  # white text
 
     def test_paint_runs_without_error(self, qtbot):
         lw = _list(qtbot, ["a", "b", "c"], selected_rows=[0, 1])
