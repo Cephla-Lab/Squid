@@ -10,7 +10,8 @@ first tile is written; no record is ever rewritten at another.
 
 - The **local copy** (``<history folder>/mosaics/<entry id>.mosaic.sqlite``): every time point, at a coarse pixel
   size (:func:`local_copy_pixel_size_for`), on this computer, outside the acquisition's folder. It stays whatever
-  happens to the acquisition's folder, and Squid never removes it.
+  happens to the acquisition's folder, and Squid removes it only when the user says so
+  (:mod:`control.core.mosaic_copies`).
 - The **detail**, at the mosaic's own pixel size: one file per time point in the acquisition's folder
   (``<time point>/mosaic_view/mosaic_record.sqlite``). It is written on this computer first, in a working file
   (``<entry id>.work.sqlite``), so that whatever uploads or removes the acquisition's data never meets a file
@@ -1281,6 +1282,12 @@ class MosaicRecorder:
                 self._no_more_copies = True
             self._log.warning("The mosaic recorder did not finish in time; what it had written is safe.")
         return stopped
+
+    def entries_in_use(self) -> set:
+        """The entry ids of the acquisitions whose record files are open here: the running one, and those whose
+        copies into their folders are still being made."""
+        with self._lock:
+            return {run.info.entry_id for run in self._open_runs}
 
     def copying_into(self) -> Optional[str]:
         """The time point's folder that a copy is being made into right now; None when none is."""

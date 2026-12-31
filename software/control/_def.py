@@ -1288,6 +1288,10 @@ SAVE_MOSAIC_RECORD = True
 # one. An estimate from the acquisition's plan decides the pixel size once, at its first tile; nothing is
 # measured afterwards and nothing is rewritten.
 MOSAIC_LOCAL_COPY_MAX_GB_PER_TIME_POINT = 0.5
+# When the local copies of all acquisitions together take this much, Squid asks the user to remove some
+# (control.widgets_mosaic_copies): at its start and after an acquisition. It never removes one by itself. 0: it
+# does not ask.
+MOSAIC_LOCAL_COPIES_ASK_ABOVE_GB = 100.0
 # A folder's .done (which may start its upload and removal) waits for the mosaic record's copy for that folder
 # and for the overview saved there, but for neither longer than this.
 MOSAIC_DONE_FILE_TIMEOUT_S = 300.0

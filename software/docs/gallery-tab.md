@@ -64,6 +64,15 @@ One history per machine, shared by every Squid checkout on it, in `platformdirs.
 
 - `history.jsonl`: append-only, one JSON event per line: `started`, `finished`, `preview`, `imported`, `protocol_started`, `protocol_finished`, `relocated`, `removed`. The gallery folds the events into entries when it loads. A truncated last line (crash mid-write) is ignored, and so is any line that is not valid JSON or has no id; a wrongly typed field is read as unknown. Appends from Squid's own threads are serialised; two Squid processes writing at the same moment are not locked against each other.
 - `previews/<id>.png`: the preview images.
+- `mosaics/<id>.mosaic.sqlite`: a copy of each acquisition's mosaic, so that it can be shown when the acquisition's folder is gone. `mosaics/<id>.work.sqlite` is there while an acquisition runs, and stays when its full detail could not be copied into its folder.
+
+### When the mosaic copies take 100 GB
+
+Squid never removes a mosaic copy by itself. When the copies take 100 GB together, it opens the window "Mosaic copies on this computer" and asks you to remove some. It looks a few seconds after it has started and after each acquisition, and never opens the window while an acquisition runs. The window does not hold anything up; if you close it, Squid asks again at its next start, or when the copies have grown by another 10 GB.
+
+Select the acquisitions to remove (Ctrl or Shift for several) and click "Remove selected…". The last column says whether the acquisition's folder has the mosaic too. If you remove a copy whose folder does not, Squid may not be able to show that mosaic again; it names those before it removes anything. The acquisition's own folder, its history entry and its preview image are not touched. A copy that is in use cannot be selected.
+
+"Utils > Mosaic Copies on This Computer..." opens the same window at any time. `mosaic_local_copies_ask_above_gb` in the `[GENERAL]` section of the machine's configuration file changes the limit; 0 turns the question off.
 
 An entry id is the experiment folder name plus a short hash of its absolute path. Entries never expire. Deleting the history folder only forgets the runs; the data is untouched.
 
@@ -74,5 +83,6 @@ An entry id is the experiment folder name plus a short hash of its absolute path
 - `control/gallery_previews.py`: composite previews; `control/gallery_import.py`: folder import.
 - `control/ndviewer_launcher.py`: Open in window resolution.
 - `control/widgets_gallery.py`, `control/widgets_gallery_details.py`: the tab and its details pane; `control/widgets_mosaic.py`: MIP projection.
+- `control/core/mosaic_copies.py`, `control/widgets_mosaic_copies.py`: the size of the mosaic copies, and removing them.
 - Written against qtpy only (no binding-specific imports).
 - Tests: `tests/squid/test_acquisition_history.py`, `tests/control/test_acquisition_history_recorder.py`, `test_gallery_previews.py`, `test_gallery_import.py`, `test_ndviewer_launcher.py`, `test_widgets_gallery.py`.
