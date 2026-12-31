@@ -38,6 +38,9 @@ This implementation intentionally deviates from the abstract Core Service spec i
 ## Endpoint reference
 
 Every non-2xx response body is `{"error": <Fault>}` — see [Fault model](#fault-model). An address that does not exist (404) and a method an address does not take (405, `PROTOCOL_UNKNOWN_RESOURCE`) are answered in the same form.
+Three answers come from the web server or its framework and are not in that shape: the redirect (`307`) from
+an address written with a slash at its end to the address without it, `400 {"detail": ...}` for a body that
+cannot be read as text, and a plain-text `400` for a request that is not valid HTTP.
 
 ### Meta
 
@@ -174,7 +177,7 @@ HTTP status is advisory triage only). Codes are allocated in 1000-blocks per cat
 
 | Category | Code block | Meaning | Typical HTTP status |
 |----------|-----------|---------|---------------------|
-| `PROTOCOL` | 1xxx | Unknown resource, wrong state, schema violation, auth, forbidden, not-implemented | 401/403/404/409/422/501 |
+| `PROTOCOL` | 1xxx | Unknown resource, wrong state, schema violation, auth, forbidden, not-implemented, an `Idempotency-Key` used for another request (1007) or whose first request is still being answered (1008), a request over a limit (1009, 1010, 1011: see [Limits](#limits)) | 401/403/404/408/409/413/422/501/503 |
 | `INVALID_PARAM` | 2xxx | Out-of-range or malformed request parameter | 400 |
 | `CONFIG` | 3xxx | Unknown channel/objective, missing capability, hardware mismatch | 422 |
 | `HARDWARE_TRANSIENT` | 4xxx | Timeout or other retryable hardware issue | 503 |
@@ -379,6 +382,81 @@ Short bursts above these rates are tolerated (there is no server-side rate limit
 faster than ~1 Hz per client provides no additional information — state only changes on hardware/acquisition
 events, not on a faster clock.
 
+## Sending a request again (`Idempotency-Key`)
+
+A client that lost an answer (a timeout, a dropped connection) cannot tell whether its request ran. Every `POST`
+takes an `Idempotency-Key` header for that: a value of the client's own, such as a UUID, that names the request.
+
+```bash
+curl -s -X POST http://127.0.0.1:8060/v1/acquisitions \
+     -H "Idempotency-Key: 3f0a6c1e-7c1b-4f0e-9d58-0c8a2b6d1e11" \
+     -H "Content-Type: application/json" -d '{"method": "plate_scan"}'
+```
+
+- The same request sent again under the same key, within 60 s of its answer, gets that answer back: the same
+  status, the same headers (`Location` too), the same body. Nothing runs again. The answer carries
+  `Idempotent-Replayed: true`.
+- After 60 s the key is forgotten, and a request under it is a new request. The answers are kept in memory: a
+  restart of Squid forgets them (switching the service off and on in the window does not). Over a longer gap or
+  a restart, read `GET /v1/jobs/last` and `GET /v1/jobs/{id}` and decide then.
+- The answer of every request that ran is kept, a failure too. A request that failed may have done part of its
+  work (a move in X and Y whose Y failed), and the client that lost the answer does not know that it failed: its
+  repeat gets the same failure back and nothing runs again.
+- A request that broke with an error nobody foresaw, or that was being answered when the service was switched
+  off, is not run again either: for 60 s from that moment its repeat gets a `500` with a
+  `HARDWARE_FAULT_INTERNAL` fault (for the first, the same status and code as the first answer, not the same
+  bytes). What it did is not known, and a command that was cut off may still be running: read the state, then
+  send a new key.
+- Not kept is an answer that says nothing ran: a fault of the `PROTOCOL` category (a command in flight, "not
+  reserved", a state that takes no commands, a body that does not fit the schema), and the redirect from a path
+  with a slash at its end. The repeat runs, so a client can wait and send the same request under the same key
+  until it is taken.
+- A refusal of any other category is kept like a failure, also where nothing had run yet (`AUTOFOCUS_NOT_READY`,
+  a file that is not found, a channel the objective does not have). Under the same key it comes back for 60 s,
+  also after its cause is cured: after curing it, send the request under a new key.
+- A repeat that arrives while the first request is still being answered runs nothing: `409` with a
+  `PROTOCOL_REQUEST_IN_PROGRESS` (1008) fault, `scheduler_action` `RETRY`, and `Retry-After: 1`.
+- A key names one request. The same key with another path or another body is refused, and nothing runs: `422`
+  with a `PROTOCOL_IDEMPOTENCY_KEY_REUSED` (1007) fault. Send a new key with every new request, and the same key
+  with every repeat of one.
+- A key has 1 to 255 printable characters without spaces. A request without the header runs every time, as
+  before. `GET`, `PUT` and `DELETE` take no notice of the header.
+- With authentication on, an answer is kept for the token it was given under.
+- At most 1000 answers are kept. A client that sends more than 1000 keyed requests in 60 s loses the oldest
+  early.
+
+## Limits
+
+They hold for every request that may be answered. Where a token is required, a request without it is answered
+`401` from its headers alone: nothing of its body is read or waited for. (The paths that need no token are open
+to a `GET` that brings no body; anything else sent to them needs the token.)
+
+| Limit | Value | Over it |
+|-------|-------|---------|
+| Size of a request's body | 1 MB | `413`, fault `PROTOCOL_BODY_TOO_LARGE` (1009). Nothing runs. |
+| Requests answered at one time, open event streams among them | 32 | `503`, fault `PROTOCOL_TOO_MANY_CONNECTIONS` (1010), `scheduler_action` `RETRY`, `Retry-After: 1` |
+| Time for a request's body to arrive, once its headers are in | 30 s | `408`, fault `PROTOCOL_REQUEST_TIMEOUT` (1011), and the connection is closed. Nothing runs. |
+
+- An event stream holds its place for as long as it is open. A client that opens a new stream on every reconnect
+  must close the old one.
+- A place is taken when a request has arrived whole, and given back with its answer. A connection that is open
+  and sends nothing holds none. A request without a body is whole with its headers: it runs also when its client
+  hangs up at once. A request whose client hangs up in the middle of its body does not run, and one whose
+  client hangs up right after the last byte of its body may not run either (the web server reports the client
+  as gone before it hands the body on). A client that wants to send a stop and leave sends it without a body.
+- A command that stops something uses none of those places, so open streams and long commands never keep it
+  out: `POST /v1/jobs/{job_id}/abort`, `POST /v1/jobs/{job_id}/emergency_stop`, `POST
+  /v1/imaging/illumination/off` and `POST /v1/imaging/live/stop`. They have 8 places of their own; a ninth at one
+  time gets the same `503`. An `abort` holds its place until the run has stopped or its `timeout_s` is over: a
+  client that gave up waiting should ask `GET /v1/jobs/{job_id}` before it sends another. The four share the 8
+  places, so eight aborts that wait keep the two light commands out as well (while a run is in progress those
+  two are refused in any case).
+- There is no limit on how long an answer may take. A request that moves hardware (`home`, `initialize` with
+  homing, a move that is waited for, `abort` with its own `timeout_s`) is answered when the hardware is done. Set
+  the client's own timeout for those accordingly, and send an `Idempotency-Key` so that the request can be sent
+  again after a client-side timeout.
+- There is no limit on how often a client may ask (no `429`), and none on the number of open connections.
+
 ## Server-Sent Events
 
 `GET /v1/events` streams state changes, progress updates, and job completions as they happen, so clients
@@ -411,7 +489,8 @@ Bearer token auth, off by default:
 - **Non-loopback bind**: auth is **mandatory** — the service refuses to start (`ServiceConfig` validation
   error) unless `auth_enabled=true` and `auth_token` is a non-empty string.
 
-When enabled, send `Authorization: Bearer <token>` on every request except the open paths: `/v1/healthz`,
+When enabled, send `Authorization: Bearer <token>` on every request except a `GET` (without a body) of the open
+paths: `/v1/healthz`,
 `/v1/system/auth_status`, `/openapi.json`, `/docs`, `/redoc`. A missing/invalid token yields `401` with a
 `PROTOCOL_AUTH` (1004) fault. `GET /v1/system/auth_status` lets a client check whether it needs a token
 before making authenticated calls.

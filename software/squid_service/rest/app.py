@@ -14,6 +14,9 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 import squid.logging
 from squid_service import faults as F
 from squid_service.config import ServiceConfig, is_loopback
+from squid_service.rest.asgi import declares_a_body
+from squid_service.rest.idempotency import KEY_PARAMETER, RepeatedRequests, StoredAnswers
+from squid_service.rest.limits import RequestLimits
 from squid_service.rest.routers import build_routers
 from squid_service.rest.sse import build_sse_router
 
@@ -55,6 +58,7 @@ def create_app(service, config: ServiceConfig) -> FastAPI:
     app.state.config = config
     # Set while the server that runs this app stops (CoreServiceServer): the open event streams end themselves
     app.state.server_stopping = threading.Event()
+    app.state.stored_answers = StoredAnswers()
 
     @app.exception_handler(F.FaultError)
     async def fault_handler(request: Request, exc: F.FaultError):
@@ -112,9 +116,20 @@ def create_app(service, config: ServiceConfig) -> FastAPI:
                 _log.exception("failed to record internal-error fault")
         return JSONResponse(status_code=F.http_status_for(fault), content={"error": fault.model_dump()})
 
+    # Added first, so it is asked last: only a request that passed the checks below is looked up or stored.
+    app.add_middleware(RepeatedRequests, answers=app.state.stored_answers, owned_by_token=config.auth_enabled)
+
+    # Added second, so they are asked after the token check and before the lookup above: a body is read, and a
+    # place taken, only for a request that may be answered.
+    app.add_middleware(RequestLimits, config=config)
+
     @app.middleware("http")
     async def bearer_auth(request: Request, call_next):
-        if config.auth_enabled and request.url.path not in OPEN_PATHS:
+        # The open paths are open to be read, by a request that brings nothing. Everything else needs the token:
+        # a request that passes here has the body it announces waited for.
+        reads = request.method in ("GET", "HEAD") and not declares_a_body(request.scope)
+        open_to_all = reads and request.url.path in OPEN_PATHS
+        if config.auth_enabled and not open_to_all:
             header = request.headers.get("authorization", "")
             token = header[7:] if header.startswith("Bearer ") else ""
             # Compared as bytes: compare_digest refuses text with a character outside ASCII, which a caller may
@@ -126,7 +141,7 @@ def create_app(service, config: ServiceConfig) -> FastAPI:
                 return JSONResponse(status_code=401, content={"error": fault.model_dump()})
         return await call_next(request)
 
-    # Added last, so it is asked first: also for the paths that need no token.
+    # Added last, so it is asked first of all: also for the paths that need no token.
     @app.middleware("http")
     async def programs_only(request: Request, call_next):
         refusal = web_page_refusal(request, config)
@@ -138,4 +153,17 @@ def create_app(service, config: ServiceConfig) -> FastAPI:
     for router in build_routers():
         app.include_router(router)
     app.include_router(build_sse_router())
+
+    described = app.openapi
+
+    def openapi_with_the_key_on_every_post():
+        first_time = app.openapi_schema is None
+        schema = described()
+        if first_time:
+            for operations in schema["paths"].values():
+                if "post" in operations:
+                    operations["post"].setdefault("parameters", []).append(KEY_PARAMETER)
+        return schema
+
+    app.openapi = openapi_with_the_key_on_every_post
     return app
