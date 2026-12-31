@@ -704,12 +704,7 @@ class UnifiedMosaicWidget(QWidget):
         if backing is None or old.base is not backing:
             backing, top, left = old, 0, 0  # canvas set elsewhere: no spare room around it
         new_top, new_left = top - y_offset, left - x_offset
-        if (
-            new_top < 0
-            or new_left < 0
-            or new_top + height > backing.shape[0]
-            or new_left + width > backing.shape[1]
-        ):
+        if new_top < 0 or new_left < 0 or new_top + height > backing.shape[0] or new_left + width > backing.shape[1]:
             # Spare room only on the sides that just grew: a scan keeps going the same way.
             pad_top = int(height * CANVAS_GROWTH_HEADROOM) if y_offset > 0 else 0
             pad_bottom = int(height * CANVAS_GROWTH_HEADROOM) if height - y_offset > old_h else 0

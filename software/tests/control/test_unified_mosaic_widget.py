@@ -289,9 +289,13 @@ class TestCanvasGrowth:
         widget, _ = mosaic_widget
         allocations = []
         real_zeros = np.zeros
-        monkeypatch.setattr(
-            "control.widgets_mosaic.np.zeros", lambda *a, **k: allocations.append(a[0]) or real_zeros(*a, **k)
-        )
+
+        def counting_zeros(*args, **kwargs):
+            # numpy itself also calls np.zeros, in newer versions with shape= as a keyword
+            allocations.append(args[0] if args else kwargs.get("shape"))
+            return real_zeros(*args, **kwargs)
+
+        monkeypatch.setattr("control.widgets_mosaic.np.zeros", counting_zeros)
         tile = np.full((60, 80), 9, dtype=np.uint8)
         for row in range(40):
             widget.updateTile(_tile_update(tile, 10.0, 10.0 + row * 0.1))
