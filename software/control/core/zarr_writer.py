@@ -789,8 +789,19 @@ class ZarrWriter:
                 if "_squid" in attrs:
                     attrs["_squid"]["acquisition_complete"] = complete
                     zarr_json["attributes"] = attrs
-                with open(zarr_json_path, "w") as f:
-                    json.dump(zarr_json, f, indent=2)
+                # Beside the file and then moved over it: writing into it would empty it first, and a disk
+                # that is full then leaves the dataset without its metadata, unreadable.
+                temporary_path = zarr_json_path + ".tmp"
+                try:
+                    with open(temporary_path, "w") as f:
+                        json.dump(zarr_json, f, indent=2)
+                    os.replace(temporary_path, zarr_json_path)
+                except OSError:
+                    try:
+                        os.remove(temporary_path)
+                    except OSError:
+                        pass
+                    raise
         except (OSError, json.JSONDecodeError) as e:
             log.error(f"Failed to finalize zarr metadata at {zarr_json_path}: {e}")
             # Don't raise - data is already written, just log the metadata issue

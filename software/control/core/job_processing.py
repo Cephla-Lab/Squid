@@ -1,4 +1,6 @@
 import abc
+import errno
+import struct
 import logging
 import multiprocessing
 import queue
@@ -102,6 +104,10 @@ class SaveSettings:
     tiff_compression_level: int = field(default_factory=lambda: _def.TIFF_COMPRESSION_LEVEL)
     zarr_chunk_mode: _def.ZarrChunkMode = field(default_factory=lambda: _def.ZARR_CHUNK_MODE)
     zarr_compression: _def.ZarrCompression = field(default_factory=lambda: _def.ZARR_COMPRESSION)
+    # A save that fails is made again after each of these waits [s], then every hold_retry_interval_s for as
+    # long as it fails (see run_with_retry).
+    retry_waits_s: Tuple[float, ...] = field(default_factory=lambda: tuple(_def.SAVE_RETRY_WAITS_S))
+    hold_retry_interval_s: float = field(default_factory=lambda: float(_def.SAVE_HOLD_RETRY_INTERVAL_S))
 
 
 T = TypeVar("T")
@@ -114,6 +120,13 @@ class Job(abc.ABC, Generic[T]):
 
     job_id: str = field(default_factory=lambda: str(uuid4()))
     save_settings: SaveSettings = field(default_factory=SaveSettings)
+    # Set by JobRunner.dispatch(). sequence: which job this is of its runner, counted from 1, so that the
+    # runner's process notices one that never reached it. destination_marker: a file that was in the
+    # acquisition's folder when the acquisition started; see check_destination().
+    sequence: int = 0
+    # The image bytes of the jobs dispatched before this one (as the backpressure counts them)
+    bytes_before: int = 0
+    destination_marker: Optional[str] = None
 
     def image_array(self) -> np.array:
         if self.capture_image.image_array is not None:
@@ -134,6 +147,87 @@ class JobResult(Generic[T]):
     # The traceback of `exception` as text, from the process the job ran in: an exception loses its traceback on
     # the way through the output queue.
     exception_traceback: Optional[str] = None
+
+
+class JobCannotSucceed(ValueError):
+    """What a job was given cannot be saved, however often it is tried: a bug or a bad parameter, not the
+    disk. Such a job is not run again (see run_with_retry)."""
+
+
+class DestinationMissing(OSError):
+    """The acquisition's folder is not the one the acquisition started in (see check_destination)."""
+
+
+def check_destination(marker: Optional[str]) -> None:
+    """Raise DestinationMissing unless ``marker`` is there: a file that was in the acquisition's folder when
+    the acquisition started. A network share that drops can leave its mount point behind as an empty local
+    folder (Linux); the writers that create folders would rebuild the acquisition's tree in it and go on
+    saving onto the wrong disk. Nothing is checked without a marker."""
+    if marker and not os.path.isfile(marker):
+        raise DestinationMissing(
+            errno.ENOENT, "The acquisition's folder is not there (or is not the one the acquisition started in)", marker
+        )
+
+
+# The errors that making the save again cannot cure. Everything else is taken for the disk or the network
+# drive: a library does not say which it was (TensorStore reports a file it cannot write as a ValueError).
+# Raised before anything is written, or by code that does not touch the disk. (UnicodeError: a name that a TIFF
+# tag cannot hold. ArithmeticError, struct.error: a value that does not fit the file's format.)
+_NOT_RETRIED = (
+    JobCannotSucceed,
+    TypeError,
+    AttributeError,
+    NameError,
+    LookupError,
+    NotImplementedError,
+    AssertionError,
+    ImportError,
+    UnicodeError,
+    ArithmeticError,
+    struct.error,
+)
+
+
+def is_retried(error: BaseException) -> bool:
+    """Whether a save that failed with ``error`` is made again."""
+    return isinstance(error, Exception) and not isinstance(error, _NOT_RETRIED)
+
+
+def describe_save_error(error: BaseException, limit: int = 400) -> str:
+    """One line for the user: the kind of error and what the system said."""
+    text = " ".join(f"{type(error).__name__}: {error}".split())
+    return text if len(text) <= limit else text[: limit - 1] + "\u2026"
+
+
+def run_with_retry(
+    run,
+    retry_waits_s: Tuple[float, ...],
+    hold_retry_interval_s: float,
+    stop_wait,
+    on_attempt_failed=None,
+):
+    """Call ``run()`` until it succeeds, and return what it returned.
+
+    A call that raises is made again after each of ``retry_waits_s``; when those are used up the save is
+    held: it is made again every ``hold_retry_interval_s``, without end. An error that making it again
+    cannot cure (is_retried) is raised at once. ``stop_wait(seconds)`` waits and returns True when the retries
+    are to stop (the runner is shut down): the last error is then raised. ``on_attempt_failed(attempt, held,
+    error)`` is called after each failed attempt that will be made again.
+    """
+    attempt = 0
+    while True:
+        attempt += 1
+        try:
+            return run()
+        except Exception as error:
+            if not is_retried(error):
+                raise
+            held = attempt > len(retry_waits_s)
+            wait_s = hold_retry_interval_s if held else retry_waits_s[attempt - 1]
+            if on_attempt_failed is not None:
+                on_attempt_failed(attempt, held, error)
+            if stop_wait(max(0.0, float(wait_s))):
+                raise
 
 
 # Timeout in seconds for acquiring file locks during OME-TIFF writing
@@ -164,8 +258,156 @@ def _acquire_file_lock(lock_path: str, context: str = ""):
         ) from exc
 
 
+# A multi-page TIFF is a classic TIFF, whose offsets are 32 bits: nothing in it can begin past 4 GB. tifffile
+# refuses the page that would get there (measured with tifffile 2026.11.26: without compression the page that
+# begins past 4 GB, with compression the page that ends past it). An acquisition whose files would get there
+# is refused when it is started (MultiPointController.multi_page_tiff_problem).
+MULTI_PAGE_TIFF_MAX_BYTES = 2**32
+
+
+def multi_page_tiff_file_bytes(pages: int, image_bytes: int) -> int:
+    """The most that a multi-page TIFF of ``pages`` images of ``image_bytes`` takes.
+
+    A page's directory and description take well under 4 KiB, and an image that does not compress grows by
+    less than a thousandth when it is compressed (0.04 % measured, with its strip table).
+    """
+    return pages * (image_bytes + image_bytes // 1000 + 4096)
+
+
+class TiffPageAppend:
+    """Appends pages to a multi-page TIFF so that an append which failed can be made again.
+
+    tifffile's own ``TiffWriter(append=True)`` cannot be: it first links the new page into the file, then
+    writes the image, then the page's directory, so a failure in between leaves a file that the next append
+    makes unreadable. When it cannot read the existing file at open it starts a new file in its place, and
+    when it cannot read all of the file's pages it takes an earlier page for the last and links the new page
+    there: the pages behind it are gone, and the save reports success.
+
+    One of these belongs to one job and lives across the job's attempts. Before an append it notes what the
+    append will change (the file's length, its header, the link in the last page); a failed attempt puts that
+    back at once, or, when that fails too (the drive is gone), the next attempt does. A file that this job
+    itself created is removed in the same way.
+    """
+
+    def __init__(self) -> None:
+        # What an attempt that failed has still to undo: (path, length, header, link at, link) of the file
+        # as it was, or the path of the file that this job created.
+        self._before: Optional[Tuple[str, int, bytes, Optional[int], bytes]] = None
+        self._created: Optional[str] = None
+
+    @staticmethod
+    def _restore(before: Tuple[str, int, bytes, Optional[int], bytes]) -> None:
+        path, length, header, link_at, link = before
+        with open(path, "r+b") as fh:
+            if fh.seek(0, os.SEEK_END) < length:
+                raise OSError(errno.EIO, "The file is shorter than before the save that failed", path)
+            fh.seek(0)
+            fh.write(header)
+            if link_at is not None:
+                fh.seek(link_at)
+                fh.write(link)
+            fh.truncate(length)
+
+    @staticmethod
+    def _remove(path: str) -> None:
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass
+
+    def _undo(self) -> None:
+        """Take back what a failed attempt left. Raises when it cannot be (the drive is gone): it is then
+        still to do, and nothing is written before it is done."""
+        if self._before is not None:
+            self._restore(self._before)
+            self._before = None
+        if self._created is not None:
+            self._remove(self._created)
+            self._created = None
+
+    def _undo_now(self) -> None:
+        """Right after a failed attempt, so that the earlier pages are readable also when the save is never
+        made again (the run is stopped)."""
+        try:
+            self._undo()
+        except Exception:
+            pass  # the next attempt does it
+
+    def write(self, path: str, image: np.ndarray, **write_kwargs) -> None:
+        self._undo()
+        try:
+            length = os.stat(path).st_size
+        except FileNotFoundError:
+            length = None  # a new file. Any other error is the disk's: the file may be there
+        try:
+            if length is None:
+                self._write_new(path, image, write_kwargs)
+            else:
+                self._append(path, length, image, write_kwargs)
+        except BaseException:
+            self._undo_now()
+            raise
+        self._before = self._created = None  # the page is in
+
+    def _write_new(self, path: str, image: np.ndarray, write_kwargs: dict) -> None:
+        # "x": never over a file that is there (the folder may have come back with it in it). Opened here and
+        # not by the writer, so that it is closed, and can be removed, when the writer fails.
+        with open(path, "x+b") as new_file:
+            self._created = path  # only now: a file that this job did not create is never removed
+            with tifffile.TiffWriter(new_file) as writer:
+                writer.write(image, **write_kwargs)
+
+    def _append(self, path: str, length: int, image: np.ndarray, write_kwargs: dict) -> None:
+        with open(path, "rb") as fh:
+            header = fh.read(16)
+        self._before = (path, length, header, None, b"")  # a writer that begins the file anew rewrites the header
+        try:
+            writer = tifffile.TiffWriter(path, mode="r+", append=True)
+        except ValueError as error:  # the file is untouched
+            self._before = None
+            if "containing metadata" in str(error):
+                raise JobCannotSucceed(f"Cannot append to {path}: {error}") from error
+            # What tifffile makes of a file that it could not read (a "corrupted tag list")
+            raise OSError(errno.EIO, f"The existing file could not be read to append to it ({error})", path) from error
+        try:
+            # A writer that could not read the file does not append: it begins the file anew, from its header.
+            # Its position tells: an appending one stands at the end of the file.
+            if not hasattr(writer, "_ifdoffset"):
+                # Without it nothing tells whether the writer saw every page. Not a matter of the disk.
+                raise JobCannotSucceed(
+                    f"tifffile {tifffile.__version__} does not say where it links a new page: cannot append to {path}"
+                )
+            link_at = writer._ifdoffset  # where it will link the new page
+            handle = writer.filehandle
+            if link_at is None or handle.tell() != length:
+                raise OSError(errno.EIO, "The existing file could not be read to append to it", path)
+            # The link it will write over must be that of the last page, which is zero. A writer that could
+            # not read all the pages stands at an earlier one, whose link leads to the pages it did not see.
+            handle.seek(link_at)
+            link = handle.read(writer.tiff.offsetsize)
+            handle.seek(length)
+            if len(link) != writer.tiff.offsetsize or any(link):
+                raise OSError(errno.EIO, "Not all pages of the existing file could be read to append to it", path)
+            self._before = (path, length, header, int(link_at), link)
+            try:
+                writer.write(image, **write_kwargs)
+            except (ValueError, struct.error) as error:
+                # The file has reached a TIFF's 4 GB. tifffile says so in two ways: where it looks, with a
+                # ValueError; elsewhere the offset does not fit its 32 bits (a struct.error).
+                past_4_gb = length + multi_page_tiff_file_bytes(1, image.nbytes) > MULTI_PAGE_TIFF_MAX_BYTES
+                if (isinstance(error, struct.error) and past_4_gb) or "too large for non-BigTIFF" in str(error):
+                    raise JobCannotSucceed(
+                        f"Cannot append to {path}: the file has reached the 4 GB that a multi-page TIFF can hold "
+                        f"({error})"
+                    ) from error
+                raise
+        finally:
+            writer.close()
+
+
 class SaveImageJob(Job):
     _log: ClassVar = squid.logging.get_logger("SaveImageJob")
+    _page_append: Optional[TiffPageAppend] = None  # of this job, across its attempts (multi-page TIFF)
 
     def run(self) -> bool:
         from control.core.io_simulation import is_simulation_enabled, simulated_tiff_write
@@ -216,14 +458,16 @@ class SaveImageJob(Job):
             # PageName (285) expects ASCII; dtype 's' denotes a null-terminated string in tifffile
             extratags = [(285, "s", 0, page_name, False)]
 
-            with tifffile.TiffWriter(output_path, append=True) as tiff_writer:
-                tiff_writer.write(
-                    image,
-                    metadata=metadata,
-                    description=description,
-                    extratags=extratags,
-                    **utils_acquisition.tiff_compression_kwargs(self.save_settings.tiff_compression_level),
-                )
+            if self._page_append is None:
+                self._page_append = TiffPageAppend()
+            self._page_append.write(
+                output_path,
+                image,
+                metadata=metadata,
+                description=description,
+                extratags=extratags,
+                **utils_acquisition.tiff_compression_kwargs(self.save_settings.tiff_compression_level),
+            )
         else:
             saved_image = utils_acquisition.save_image(
                 image=image,
@@ -250,10 +494,13 @@ class SaveOMETiffJob(Job):
 
     _log: ClassVar = squid.logging.get_logger("SaveOMETiffJob")
     acquisition_info: Optional[AcquisitionInfo] = field(default=None)
+    _began_stack: ClassVar[bool] = False  # set on the job (not the class) that creates the stack's file
+    # What a failed write of the stack's final description has still to put back (set on the job)
+    _description_before: ClassVar[Optional[tuple]] = None
 
     def run(self) -> bool:
         if self.acquisition_info is None:
-            raise ValueError(
+            raise JobCannotSucceed(
                 "SaveOMETiffJob.run() requires acquisition_info but it is None. "
                 "This job must be dispatched via JobRunner.dispatch(), which injects acquisition_info. "
                 "If running directly, set job.acquisition_info before calling run()."
@@ -311,10 +558,19 @@ class SaveOMETiffJob(Job):
         with _acquire_file_lock(lock_path, context=output_path):
             metadata = ome_tiff_writer.load_metadata(metadata_path)
             if metadata is None:
+                # No record of planes written: this is the stack's first plane. A file that is there all the
+                # same holds planes whose record was lost (it is kept in the temp folder): it is not replaced
+                # by an empty one, unless it is what an earlier attempt of this very job left.
+                if os.path.exists(output_path):
+                    if not self._began_stack:
+                        raise JobCannotSucceed(
+                            f"{output_path} exists, but the record of the planes written to it "
+                            f"({metadata_path}) is missing. Not replacing it with an empty stack."
+                        )
+                    os.remove(output_path)
+                self._began_stack = True
                 metadata = ome_tiff_writer.initialize_metadata(self.acquisition_info, info, image)
                 target_dtype = np.dtype(metadata[ome_tiff_writer.DTYPE_KEY])
-                if os.path.exists(output_path):
-                    os.remove(output_path)
                 tifffile.imwrite(
                     output_path,
                     shape=tuple(metadata[ome_tiff_writer.SHAPE_KEY]),
@@ -325,7 +581,7 @@ class SaveOMETiffJob(Job):
             else:
                 expected_shape = tuple(metadata[ome_tiff_writer.SHAPE_KEY])
                 if expected_shape[-2:] != image.shape[-2:]:
-                    raise ValueError("Image dimensions do not match existing OME memmap stack")
+                    raise JobCannotSucceed("Image dimensions do not match existing OME memmap stack")
                 # acquisition_info is guaranteed non-None here (validated in run())
                 if not metadata.get(ome_tiff_writer.CHANNEL_NAMES_KEY) and self.acquisition_info.channel_names:
                     metadata[ome_tiff_writer.CHANNEL_NAMES_KEY] = self.acquisition_info.channel_names
@@ -338,20 +594,14 @@ class SaveOMETiffJob(Job):
             channel_index = int(info.configuration_idx)
             shape = tuple(metadata[ome_tiff_writer.SHAPE_KEY])
             if not (0 <= time_point < shape[0]):
-                raise ValueError("Time point index out of range for OME stack")
+                raise JobCannotSucceed("Time point index out of range for OME stack")
             if not (0 <= z_index < shape[1]):
-                raise ValueError("Z index out of range for OME stack")
+                raise JobCannotSucceed("Z index out of range for OME stack")
             if not (0 <= channel_index < shape[2]):
-                raise ValueError("Channel index out of range for OME stack")
+                raise JobCannotSucceed("Channel index out of range for OME stack")
 
-            stack = tifffile.memmap(output_path, dtype=target_dtype, mode="r+")
-            if stack.shape != shape:
-                stack.shape = shape
-            try:
-                stack[time_point, z_index, channel_index, :, :] = image_to_store
-                stack.flush()
-            finally:
-                del stack
+            plane_index = (time_point * shape[1] + z_index) * shape[2] + channel_index
+            ome_tiff_writer.write_plane(output_path, shape, target_dtype, plane_index, image_to_store)
 
             metadata = ome_tiff_writer.update_plane_metadata(metadata, info)
             index_key = f"{time_point}-{channel_index}-{z_index}"
@@ -369,10 +619,26 @@ class SaveOMETiffJob(Job):
 
             if is_complete:
                 # Finalize OME-XML and clean up temporary files
+                if self._description_before is not None:  # of an attempt that failed part-way
+                    ome_tiff_writer.restore_description(output_path, self._description_before)
+                    self._description_before = None
                 with tifffile.TiffFile(output_path) as tif:
                     current_xml = tif.ome_metadata
                 ome_xml = ome_tiff_writer.augment_ome_xml(current_xml, metadata)
-                tifffile.tiffcomment(output_path, ome_xml.encode("utf-8"))
+                # tifffile changes the description's tag and writes the new text behind the file's end, in
+                # two steps. A failure between them leaves a tag that leads nowhere, and no later attempt can
+                # then find the description to replace.
+                self._description_before = ome_tiff_writer.read_description_state(output_path)
+                try:
+                    tifffile.tiffcomment(output_path, ome_xml.encode("utf-8"))
+                except BaseException:
+                    try:
+                        ome_tiff_writer.restore_description(output_path, self._description_before)
+                        self._description_before = None
+                    except Exception:
+                        pass  # the next attempt does it
+                    raise
+                self._description_before = None
                 if os.path.exists(metadata_path):
                     os.remove(metadata_path)
 
@@ -596,7 +862,7 @@ class SaveZarrJob(Job):
 
     def run(self) -> ZarrWriteResult:
         if self.zarr_writer_info is None:
-            raise ValueError(
+            raise JobCannotSucceed(
                 "SaveZarrJob.run() requires zarr_writer_info but it is None. "
                 "This job must be dispatched via JobRunner.dispatch(), which injects zarr_writer_info. "
                 "If running directly, set job.zarr_writer_info before calling run()."
@@ -737,8 +1003,6 @@ class SaveZarrJob(Job):
             self._zarr_writers[writer_key] = writer
             if is_hcs:
                 mode_str = "HCS 5D"
-                # Write HCS plate and well metadata
-                self._write_hcs_metadata_if_needed(region_id, fov)
             elif is_6d:
                 mode_str = f"non-HCS 6D (fov_count={fov_count})"
             else:
@@ -746,11 +1010,21 @@ class SaveZarrJob(Job):
             self._log.info(f"Initialized zarr writer ({mode_str}): {output_path}")
 
         writer = self._zarr_writers[writer_key]
+        if is_hcs:
+            # Plate and well metadata, once each. Asked with every frame and not only where the writer is
+            # made: a write of them that failed is then made again with the frame.
+            self._write_hcs_metadata_if_needed(region_id, fov)
 
         # Write frame
         t = info.time_point or 0
         c = info.configuration_idx
         z = info.z_index
+
+        sizes = self.zarr_writer_info
+        if not (0 <= t < sizes.t_size and 0 <= c < sizes.c_size and 0 <= z < sizes.z_size):
+            raise JobCannotSucceed(
+                f"Frame t={t}, c={c}, z={z} is outside the dataset (t {sizes.t_size}, c {sizes.c_size}, z {sizes.z_size})"
+            )
 
         if is_hcs or not use_6d_fov:
             # 5D write
@@ -771,8 +1045,30 @@ class HangForeverJob(Job):
         return True  # noqa
 
 
-class ThrowImmediatelyJobException(RuntimeError):
-    pass
+class ThrowImmediatelyJobException(JobCannotSucceed, RuntimeError):
+    """Stands for a bug in a job: it is not run again."""
+
+
+@dataclass
+class FailsThenSavesJob(Job):
+    """Debugging job: the disk refuses the save ``failures`` times, then takes it. With ``while_exists``, it
+    refuses for as long as that file is there instead."""
+
+    failures: int = 2
+    while_exists: Optional[str] = None
+    wrote: Optional[str] = None  # a file to create on success, for a test to see that it saved
+
+    def run(self) -> bool:
+        if self.while_exists is not None:
+            if os.path.exists(self.while_exists):
+                raise OSError(errno.ENOSPC, "No space left on device (FailsThenSavesJob)")
+        elif self.failures > 0:
+            self.failures -= 1
+            raise OSError(errno.ENOSPC, "No space left on device (FailsThenSavesJob)")
+        if self.wrote is not None:
+            with open(self.wrote, "w"):
+                pass
+        return True
 
 
 class ThrowImmediatelyJob(Job):
@@ -780,8 +1076,32 @@ class ThrowImmediatelyJob(Job):
         raise ThrowImmediatelyJobException("ThrowImmediatelyJob threw")
 
 
+@dataclass(frozen=True)
+class SaveStatus:
+    """Where a job runner stands with its saves, as the main process sees it (JobRunner.save_status)."""
+
+    # "idle": waiting for a job. "saving": running one. "retrying": the job failed and is being made again
+    # (the first few times). "held": it keeps failing, and is made again every few seconds, without end.
+    state: str = "idle"
+    attempts: int = 0  # of the job being saved
+    failing_since: Optional[float] = None  # time.time() of the job's first failed attempt
+    last_progress: float = 0.0  # time.time() when a job last finished or an attempt last ended
+    error: str = ""  # the last failed attempt, in one line
+    path: str = ""  # where the job saves
+    pending: int = 0  # jobs dispatched and not finished, the one being saved included
+    alive: bool = True  # the runner's process
+    # With jobs pending: the seconds since something last happened (a job was dispatched, begun, finished, or
+    # an attempt failed). Large while "saving": the save does not return (a drive that hangs). Large while
+    # "idle": a job never arrived. 0.0 with nothing pending.
+    no_progress_s: float = 0.0
+
+
+_SAVE_STATES = ("idle", "saving", "retrying", "held")
+
+
 class JobRunner(multiprocessing.Process):
     MAIN_PROCESS_GONE_GRACE_S = 5.0  # well above _input_timeout, after which an idle run() notices by itself
+    _STATUS_TEXT_BYTES = 1024
 
     def __init__(
         self,
@@ -810,6 +1130,9 @@ class JobRunner(multiprocessing.Process):
         self._input_timeout = 1.0
         self._output_queue: multiprocessing.Queue = multiprocessing.Queue()
         self._shutdown_event: multiprocessing.Event = multiprocessing.Event()
+        # The same word, for the wait between two attempts of a held save. Without a lock: a runner that is
+        # killed in that wait (the acquisition was stopped) must not hold one, or shutdown() blocks on it.
+        self._stop_retrying = multiprocessing.Value("b", 0, lock=False)
         self._ready_event: multiprocessing.Event = multiprocessing.Event()  # Signals subprocess is ready
         # Track jobs in flight (dispatched but not yet completed)
         self._pending_count = multiprocessing.Value("i", 0)
@@ -819,6 +1142,11 @@ class JobRunner(multiprocessing.Process):
         # Which job (counted from 1, in the order they were dispatched) was the first that failed; 0: none did.
         # Written by the runner's process only, before it takes the job off the pending count.
         self._first_failed_job = multiprocessing.Value("i", 0, lock=False)
+        # For save_status(): [state, attempts, time of the job's first failure, time of the last progress],
+        # and the last error and the path as text. Written by the runner's process under the array's lock.
+        self._status = multiprocessing.Array("d", [0.0, 0.0, 0.0, time.time()])
+        self._status_text = multiprocessing.Array("c", self._STATUS_TEXT_BYTES, lock=False)
+        self._destination_marker: Optional[str] = None
 
         # Backpressure tracking (shared with BackpressureController)
         self._bp_pending_jobs = bp_pending_jobs
@@ -851,6 +1179,13 @@ class JobRunner(multiprocessing.Process):
                     "When using ZARR_V3 saving, initialize JobRunner with a ZarrWriterInfo instance."
                 )
             job.zarr_writer_info = self._zarr_writer_info
+
+        # Which job this is, for the runner's process to notice one that never reached it (the queue pickles
+        # on a thread of its own, and a job that cannot be pickled there is dropped without a word).
+        job.sequence = self._dispatched_count + 1
+        job.bytes_before = getattr(self, "_dispatched_bytes", 0)
+        job.destination_marker = self._destination_marker
+        self._last_dispatch_time = time.time()
 
         # Calculate image bytes for backpressure tracking
         image_bytes = 0
@@ -888,6 +1223,7 @@ class JobRunner(multiprocessing.Process):
                 )
             raise original_exc
         self._dispatched_count += 1  # after the pending count: finished_up_to() then errs on the side of "not yet"
+        self._dispatched_bytes = getattr(self, "_dispatched_bytes", 0) + image_bytes
         return True
 
     def jobs_dispatched(self) -> int:
@@ -934,9 +1270,66 @@ class JobRunner(multiprocessing.Process):
     def output_queue(self) -> multiprocessing.Queue:
         return self._output_queue
 
+    def set_destination_marker(self, marker: Optional[str]) -> None:
+        """A file that is in the acquisition's folder now. Each job checks that it is still there before it
+        saves (check_destination). Like set_acquisition_info: before the first dispatch()."""
+        self._destination_marker = marker
+
+    def pending_count(self) -> int:
+        """Jobs dispatched and not finished. 0 once the runner is shut down. Does not wait for ever for the
+        lock: a runner's process that was killed holding it never lets go."""
+        pending = self._pending_count
+        if pending is None:
+            return 0
+        lock = pending.get_lock()
+        if not lock.acquire(timeout=1.0):
+            return pending.get_obj().value
+        try:
+            return pending.value
+        finally:
+            lock.release()
+
+    def save_status(self) -> SaveStatus:
+        """Where the runner stands with its saves. For the main process; cheap enough to ask before each image."""
+        try:
+            alive = self.exitcode is None
+        except Exception:
+            alive = False
+        lock = self._status.get_lock()
+        locked = lock.acquire(timeout=1.0)
+        try:
+            state, attempts, failing_since, last_progress = self._status.get_obj()[:]
+            text = bytes(self._status_text.value)
+        finally:
+            if locked:
+                lock.release()
+        error, _, path = text.decode("utf-8", "replace").partition("\n")
+        pending = self.pending_count()
+        last_event = max(last_progress, getattr(self, "_last_dispatch_time", 0.0))
+        return SaveStatus(
+            state=_SAVE_STATES[int(state)] if 0 <= int(state) < len(_SAVE_STATES) else "idle",
+            attempts=int(attempts),
+            failing_since=failing_since or None,
+            last_progress=last_progress,
+            error=error,
+            path=path,
+            pending=pending,
+            alive=alive,
+            no_progress_s=max(0.0, time.time() - last_event) if pending > 0 else 0.0,
+        )
+
+    def _set_status(self, state: str, attempts: int = 0, failing_since: float = 0.0, error: str = "", path: str = ""):
+        """In the runner's process."""
+        text = f"{error}\n{path}".encode("utf-8", "replace")[: self._STATUS_TEXT_BYTES - 1]
+        with self._status.get_lock():
+            self._status[0] = _SAVE_STATES.index(state)
+            self._status[1] = attempts
+            self._status[2] = failing_since
+            self._status[3] = time.time()
+            self._status_text.value = text
+
     def has_pending(self):
-        with self._pending_count.get_lock():
-            return self._pending_count.value > 0
+        return self.pending_count() > 0
 
     def wait_ready(self, timeout_s: float = 5.0) -> bool:
         """Wait for the subprocess to signal it's ready to process jobs.
@@ -977,6 +1370,7 @@ class JobRunner(multiprocessing.Process):
         # Guard against double shutdown
         if self._shutdown_event is None:
             return
+        self._stop_retrying.value = 1
         self._shutdown_event.set()
         # Send sentinel to wake up worker blocked on queue.get()
         try:
@@ -1034,6 +1428,84 @@ class JobRunner(multiprocessing.Process):
         except Exception as e:
             self._log.error(f"Error finalizing zarr writers during shutdown: {e}")
 
+    def _stop_wait(self, seconds: float) -> bool:
+        """Wait between two attempts of a save. True when the retries are to stop: the runner is shut down,
+        or the main process is gone (nobody is left to see the save through)."""
+        deadline = time.monotonic() + seconds
+        while True:
+            # Not _shutdown_event, neither wait() nor is_set(): a held runner is killed when the acquisition
+            # is stopped, and an Event whose waiter was killed, or whose lock was held, blocks whoever sets it
+            # next, for ever (the main process, in shutdown()).
+            if self._stop_retrying.value or self._main_process_gone:
+                return True
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return False
+            time.sleep(min(left, 0.1))
+
+    def _run_until_saved(self, job: Job):
+        """Run the job; when the disk or the network drive refuses it, run it again until it is saved
+        (run_with_retry). The job stays the one being run all the while: it is still pending, nothing behind
+        it is saved before it, and its image is kept here. Raises when the job cannot succeed, or when the
+        runner is shut down while the job still fails: it then counts as failed."""
+        settings = getattr(job, "save_settings", None)
+        waits = tuple(getattr(settings, "retry_waits_s", ()) or ())
+        interval = float(getattr(settings, "hold_retry_interval_s", 10.0) or 10.0)
+        info = getattr(job, "capture_info", None)
+        path = str(getattr(info, "save_directory", "") or "")
+        marker = getattr(job, "destination_marker", None)
+        failing_since = [0.0]
+        attempts = [0]
+
+        def run():
+            attempts[0] += 1
+            if attempts[0] == 1:
+                self._set_status("saving", 1, path=path)
+            check_destination(marker)
+            return job.run()
+
+        def on_attempt_failed(attempt: int, held: bool, error: BaseException) -> None:
+            if not failing_since[0]:
+                failing_since[0] = time.time()
+            self._set_status(
+                "held" if held else "retrying", attempt, failing_since[0], describe_save_error(error), path
+            )
+            # Every attempt at first; a held save once a minute or so, not every few seconds for hours.
+            every = max(1, int(60.0 / max(interval, 0.1)))
+            if not held or (attempt - len(waits)) % every == 1 or every == 1:
+                self._log.warning(
+                    f"Job {job.job_id}: attempt {attempt} failed ({describe_save_error(error)}); "
+                    + (f"held, trying again every {interval:g} s" if held else "trying again")
+                )
+
+        result = run_with_retry(run, waits, interval, self._stop_wait, on_attempt_failed)
+        if attempts[0] > 1:
+            self._log.info(
+                f"Job {job.job_id} saved at attempt {attempts[0]}, "
+                f"{time.time() - failing_since[0]:.1f} s after its first failure."
+            )
+        return result
+
+    def _jobs_never_arrived(self, first: int, count: int, image_bytes: int) -> None:
+        """Jobs ``first`` .. ``first + count - 1`` were dispatched and never came out of the queue. Their
+        images (``image_bytes`` in all) are lost; they count as failed, and are taken off the counts of what
+        is pending."""
+        self._log.error(
+            f"{count} job(s) from number {first} never arrived: their images are not saved. "
+            "(A job that cannot be sent to this process is dropped by the queue.)"
+        )
+        if self._first_failed_job.value == 0:
+            self._first_failed_job.value = first
+        with self._pending_count.get_lock():
+            self._pending_count.value -= count
+        if self._bp_pending_jobs is not None:
+            with self._bp_pending_jobs.get_lock():
+                self._bp_pending_jobs.value = max(0, self._bp_pending_jobs.value - count)
+            with self._bp_pending_bytes.get_lock():
+                self._bp_pending_bytes.value = max(0, self._bp_pending_bytes.value - max(0, image_bytes))
+            if self._bp_capacity_event is not None:
+                self._bp_capacity_event.set()
+
     def run(self):
         main_process = multiprocessing.parent_process()  # None when run() is called in the main process
         if main_process is not None:
@@ -1085,18 +1557,29 @@ class JobRunner(multiprocessing.Process):
         self._ready_event.set()
 
         jobs_taken = 0
+        bytes_taken = 0  # the image bytes of the jobs taken off the queue, and of those known to be lost
         while not self._shutdown_event.is_set() and not self._main_process_gone:
             job = None
             try:
                 t_wait_start = time.perf_counter()
-                job = self._input_queue.get(timeout=self._input_timeout)
+                try:
+                    job = self._input_queue.get(timeout=self._input_timeout)
+                except queue.Empty:  # only the queue's own: a job that raises it has failed like any other
+                    continue
                 self._running_job = True
                 t_got_job = time.perf_counter()
 
                 # None is a shutdown sentinel - skip processing and check shutdown flag
                 if job is None:
                     continue
+                sequence = getattr(job, "sequence", 0)
+                bytes_before = getattr(job, "bytes_before", 0)
+                if sequence > jobs_taken + 1:
+                    self._jobs_never_arrived(jobs_taken + 1, sequence - jobs_taken - 1, bytes_before - bytes_taken)
+                    jobs_taken = sequence - 1
                 jobs_taken += 1
+                image = getattr(getattr(job, "capture_image", None), "image_array", None)
+                bytes_taken = bytes_before + (image.nbytes if image is not None else 0)
 
                 self._log.info(f"Running job {job.job_id} (waited {(t_got_job - t_wait_start)*1000:.1f}ms in queue)...")
 
@@ -1104,7 +1587,7 @@ class JobRunner(multiprocessing.Process):
                 set_worker_operation(job.__class__.__name__)
 
                 t_run_start = time.perf_counter()
-                result = job.run()
+                result = self._run_until_saved(job)
                 t_run_end = time.perf_counter()
 
                 # Only queue non-None results (some jobs return None when their work is suppressed)
@@ -1119,10 +1602,12 @@ class JobRunner(multiprocessing.Process):
                     self._log.debug(
                         f"Job {job.job_id} returned None in {(t_run_end - t_run_start)*1000:.1f}ms, not queuing."
                     )
-            except queue.Empty:
-                pass
             except Exception as e:
-                if job:
+                if job is None:
+                    # The queue could not hand over a job (it could not be unpickled). The next job's number
+                    # shows that one is missing.
+                    self._log.exception("A job could not be read from the queue.")
+                else:
                     if self._first_failed_job.value == 0:
                         self._first_failed_job.value = jobs_taken
                     self._log.exception(f"Job {job.job_id} failed! Returning exception result.")
@@ -1135,6 +1620,8 @@ class JobRunner(multiprocessing.Process):
                 # Clear operation context after job completes
                 self._running_job = False
                 set_worker_operation("")
+                if job is not None:
+                    self._set_status("idle")
                 # Decrement pending count when job completes (success, None result, or exception)
                 if job is not None:
                     with self._pending_count.get_lock():

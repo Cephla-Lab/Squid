@@ -258,6 +258,9 @@ class QtMultiPointController(MultiPointController, QObject):
     # Laser engine gate signals — emitted around per-timepoint blocking waits.
     signal_laser_engine_waiting = Signal(list)  # list[str] of channel keys being waited on
     signal_laser_engine_ready = Signal()
+    # The acquisition waits for a save that does not go through, and no longer does.
+    signal_saving_held = Signal(object)  # control.core.multi_point_utils.SavingHeld
+    signal_saving_resumed = Signal(float)  # seconds waited
 
     def __init__(
         self,
@@ -293,6 +296,8 @@ class QtMultiPointController(MultiPointController, QObject):
                 signal_zarr_frame_written=self._signal_zarr_frame_written_fn,
                 signal_laser_engine_waiting=self._signal_laser_engine_waiting_fn,
                 signal_laser_engine_ready=self._signal_laser_engine_ready_fn,
+                signal_saving_held=self._signal_saving_held_fn,
+                signal_saving_resumed=self._signal_saving_resumed_fn,
             ),
             scan_coordinates=scan_coordinates,
             laser_autofocus_controller=laser_autofocus_controller,
@@ -903,6 +908,12 @@ class QtMultiPointController(MultiPointController, QObject):
 
     def _signal_laser_engine_ready_fn(self):
         self.signal_laser_engine_ready.emit()
+
+    def _signal_saving_held_fn(self, held):
+        self.signal_saving_held.emit(held)
+
+    def _signal_saving_resumed_fn(self, seconds_waited: float):
+        self.signal_saving_resumed.emit(seconds_waited)
 
     # -------------------------------------------------------------------------
     # Helper methods for Zarr FOV path building
@@ -2128,6 +2139,9 @@ class HighContentScreeningGui(QMainWindow):
         # Laser engine readiness gate — modal progress dialog while waiting at timepoint boundaries.
         self.multipointController.signal_laser_engine_waiting.connect(self._show_laser_engine_dialog)
         self.multipointController.signal_laser_engine_ready.connect(self._hide_laser_engine_dialog)
+        # A save that does not go through: a window while the acquisition waits for it.
+        self.multipointController.signal_saving_held.connect(self._show_saving_held)
+        self.multipointController.signal_saving_resumed.connect(self._hide_saving_held)
 
         # RAM monitor widget connections - use controller signals which fire AFTER memory monitor is created
         self.multipointController.signal_acquisition_start.connect(self._connect_ram_monitor_widget)
@@ -2497,6 +2511,21 @@ class HighContentScreeningGui(QMainWindow):
         box.destroyed.connect(lambda _=None: setattr(self, "_live_warning_box", None))
         self._live_warning_box = box
         box.show()
+
+    def _show_saving_held(self, held) -> None:
+        """The acquisition waits for a save that does not go through (a full disk, a drive that is gone)."""
+        from control.widgets_saving_held import SavingHeldDialog
+
+        dialog = getattr(self, "_saving_held_dialog", None)
+        if dialog is None:
+            dialog = SavingHeldDialog(self.multipointController.request_abort_aquisition, self)
+            self._saving_held_dialog = dialog
+        dialog.show_held(held)
+
+    def _hide_saving_held(self, seconds_waited: float = 0.0) -> None:
+        dialog = getattr(self, "_saving_held_dialog", None)
+        if dialog is not None:
+            dialog.resumed()
 
     def _show_laser_engine_dialog(self, channel_keys: list) -> None:
         """Show a non-cancelable modal progress dialog while the worker waits

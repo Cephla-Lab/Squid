@@ -1042,7 +1042,15 @@ SIMULATE_FLUIDICS = False  # Fluidics system (syringe pump, valves, TEC, flow se
 ACQUISITION_THROTTLING_ENABLED = True
 ACQUISITION_MAX_PENDING_JOBS = 10  # Max jobs in flight before throttling
 ACQUISITION_MAX_PENDING_MB = 2000.0  # Max pending MB before throttling
-ACQUISITION_THROTTLE_TIMEOUT_S = 30.0  # Max wait time when throttled
+ACQUISITION_THROTTLE_TIMEOUT_S = 30.0  # While throttled, a warning is logged each time this has passed
+
+# A save that fails (the disk is full, the network drive is gone) is made again after each of these waits [s].
+# When it still fails the acquisition is paused before the next FOV and the save is made again every
+# SAVE_HOLD_RETRY_INTERVAL_S, for as long as it takes; the acquisition goes on by itself when it succeeds.
+SAVE_RETRY_WAITS_S = [0.5, 2.0, 5.0]
+SAVE_HOLD_RETRY_INTERVAL_S = 10.0
+# With jobs waiting and none finished for this long, the user is told that saving makes no progress.
+SAVE_NO_PROGRESS_AFTER_S = 120.0
 
 CAMERA_SN = {"ch 1": "SN1", "ch 2": "SN2"}  # for multiple cameras, to be overwritten in the configuration file
 

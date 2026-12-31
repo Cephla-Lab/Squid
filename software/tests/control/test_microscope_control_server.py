@@ -675,6 +675,17 @@ def test_acquisition_status_reports_progress_while_a_run_is_in_progress():
     }
 
 
+def test_acquisition_status_tells_how_saving_stands():
+    """A script that watches a run must be able to tell a run that waits for its disk from one that hangs."""
+    server, controller = _server_with_a_real_shaped_controller()
+    saving = {"state": "held", "since": 1766600000.0, "error": "OSError: [Errno 28] No space", "images_waiting": 7}
+    controller.acquisition_in_progress.return_value = True
+    controller.acquisition_progress.return_value = {"current_timepoint": 1, "total_timepoints": 1}
+    controller.acquisition_saving_status.return_value = saving
+
+    assert server._cmd_get_acquisition_status()["saving"] == saving
+
+
 def test_acquisition_status_has_no_progress_when_nothing_runs():
     server, controller = _server_with_a_real_shaped_controller()
     controller.acquisition_in_progress.return_value = False

@@ -149,6 +149,19 @@ def check_space_available_with_error_dialog(
     return True
 
 
+def check_multi_page_tiff_with_error_dialog(
+    multi_point_controller: MultiPointController, logger: logging.Logger
+) -> bool:
+    """False, with a dialog, when the acquisition's multi-page TIFF files would pass the 4 GB that one can hold.
+    The MultiPointController must be configured, as for the checks above."""
+    problem = multi_point_controller.multi_page_tiff_problem()
+    if problem:
+        logger.error(problem)
+        error_dialog(problem, title="Too Large for Multi-page TIFF")
+        return False
+    return True
+
+
 def check_ram_available_with_error_dialog(
     multi_point_controller: MultiPointController,
     logger: logging.Logger,
@@ -1992,8 +2005,8 @@ class PreferencesDialog(QDialog):
         )
         self.throttle_timeout_spinbox.setSuffix(" s")
         self.throttle_timeout_spinbox.setToolTip(
-            "Maximum time to wait when throttled before reporting a warning.\n"
-            "If disk I/O cannot keep up within this time, acquisition logs a warning."
+            "How long the acquisition waits for the saves before it logs a warning (and again each time\n"
+            "this has passed). It keeps waiting: the images taken are in memory until they are saved."
         )
         throttle_layout.addRow("Throttle Timeout:", self.throttle_timeout_spinbox)
 
@@ -8306,6 +8319,10 @@ class FlexibleMultiPointWidget(AcquisitionYAMLDropMixin, _ApplyChannelOffsetMixi
                 error_dialog(problem)
                 self.btn_startAcquisition.setChecked(False)
                 return
+            # Before the acquisition's folder is made: a refused one leaves none behind
+            if not check_multi_page_tiff_with_error_dialog(self.multipointController, self._log):
+                self.btn_startAcquisition.setChecked(False)
+                return
             self.multipointController.start_new_experiment(self.lineEdit_experimentID.text())
 
             if self.checkbox_skipSaving.isChecked():
@@ -10692,6 +10709,10 @@ class WellplateMultiPointWidget(
             problem = self.configure_controller_from_ui()
             if problem:
                 QMessageBox.warning(self, "Warning", problem)
+                self.btn_startAcquisition.setChecked(False)
+                return
+            # Before the acquisition's folder is made: a refused one leaves none behind
+            if not check_multi_page_tiff_with_error_dialog(self.multipointController, self._log):
                 self.btn_startAcquisition.setChecked(False)
                 return
             self.multipointController.start_new_experiment(self.lineEdit_experimentID.text())

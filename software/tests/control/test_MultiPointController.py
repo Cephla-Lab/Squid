@@ -1218,3 +1218,94 @@ def test_closing_waits_for_the_done_files_that_the_acquisition_writes_itself(tmp
         assert tt.finished_event.wait(30)
         mpc.close()
         assert (tmp_path / "closed" / ".done").exists()
+
+
+def _multi_page_tiff_controller(monkeypatch):
+    """A controller that saves as multi-page TIFF, with one channel, and the most z-levels one file holds."""
+    from control.core.job_processing import MULTI_PAGE_TIFF_MAX_BYTES, multi_page_tiff_file_bytes
+
+    monkeypatch.setattr(control._def, "FILE_SAVING_OPTION", control._def.FileSavingOption.MULTI_PAGE_TIFF)
+    monkeypatch.setattr(control._def, "TIFF_COMPRESSION_LEVEL", 0)
+    scope, tt, mpc = _controller_with_tracker()
+    channels = [m.name for m in mpc.liveController.get_channels(scope.objective_store.current_objective)]
+    mpc.set_selected_configurations(channels[:1])
+    most = MULTI_PAGE_TIFF_MAX_BYTES // multi_page_tiff_file_bytes(1, mpc.get_image_bytes())
+    assert most > 1
+    mpc.set_NZ(most)
+    return scope, mpc, channels, most
+
+
+@pytest.mark.parametrize("pixel_format", ["MONO8", "MONO12", "MONO16"])
+def test_the_image_size_counted_is_that_of_a_frame_of_the_camera(pixel_format):
+    """What the multi-page TIFF check counts with: a save job writes the camera's frame as it is."""
+    import squid.config
+
+    scope = control.microscope.Microscope.build_from_global_config(True)
+    try:
+        mpc = ts.get_test_multi_point_controller(microscope=scope)
+        scope.camera.set_pixel_format(squid.config.CameraPixelFormat[pixel_format])
+        scope.camera.send_trigger()
+        assert mpc.get_image_bytes() == scope.camera.read_frame().nbytes
+    finally:
+        scope.close()
+
+
+def test_an_acquisition_whose_multi_page_tiff_files_would_pass_4_gb_is_refused_at_the_start(monkeypatch):
+    """Such a file cannot be larger than 4 GB. The run used to end at the image that got there, in its first FOV."""
+    scope, mpc, channels, most = _multi_page_tiff_controller(monkeypatch)
+    try:
+        assert mpc.multi_page_tiff_problem() is None, "the most z-levels that fit are accepted"
+
+        mpc.set_NZ(most + 1)
+        start = scope.stage.get_pos()
+        assert mpc.run_acquisition() is False
+        assert mpc.last_end_reason == "failed_to_start"
+        assert scope.stage.get_pos() == start
+        refusal = mpc.last_start_refusal
+        assert "cannot be larger than 4 GB" in refusal and f"{most + 1:,} z-levels x 1 channels" in refusal
+        assert "File Saving Format" in refusal, "what to change"
+        assert "\n" not in refusal, "one line for a script"
+        assert "compress" not in refusal, "compression is off"
+    finally:
+        scope.close()
+
+
+def test_the_channels_count_towards_the_size_of_a_multi_page_tiff_file(monkeypatch):
+    """A FOV's file holds z-levels x channels images."""
+    scope, mpc, channels, most = _multi_page_tiff_controller(monkeypatch)
+    try:
+        mpc.set_selected_configurations(channels[:2])
+        assert "x 2 channels" in mpc.multi_page_tiff_problem()
+        mpc.set_NZ(most // 2)
+        assert mpc.multi_page_tiff_problem() is None
+    finally:
+        scope.close()
+
+
+def test_compression_is_not_counted_on_for_the_size_of_a_multi_page_tiff_file(monkeypatch):
+    """How far the images compress is not known before they are taken, so the refusal stands, and says so."""
+    scope, mpc, channels, most = _multi_page_tiff_controller(monkeypatch)
+    try:
+        mpc.set_NZ(most + 1)
+        monkeypatch.setattr(control._def, "TIFF_COMPRESSION_LEVEL", 6)
+        assert "TIFF compression is not counted on" in mpc.multi_page_tiff_problem()
+    finally:
+        scope.close()
+
+
+@pytest.mark.parametrize("saving", ["INDIVIDUAL_IMAGES", "OME_TIFF", "ZARR_V3", "skipped"])
+def test_only_multi_page_tiff_is_refused_for_its_file_size(monkeypatch, saving):
+    """The other formats have no 4 GB limit (OME-TIFF becomes BigTIFF by itself), and nothing is written when
+    saving is skipped."""
+    scope, mpc, channels, most = _multi_page_tiff_controller(monkeypatch)
+    try:
+        mpc.set_NZ(most + 1)
+        assert mpc.multi_page_tiff_problem()
+        if saving == "skipped":
+            mpc.set_skip_saving(True)
+        else:
+            monkeypatch.setattr(control._def, "FILE_SAVING_OPTION", control._def.FileSavingOption[saving])
+        assert mpc.multi_page_tiff_problem() is None
+        assert mpc.validate_acquisition_settings() is True
+    finally:
+        scope.close()

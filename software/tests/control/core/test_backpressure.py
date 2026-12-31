@@ -19,6 +19,7 @@ from control.core.backpressure import (
     create_backpressure_values,
 )
 from control.core.job_processing import (
+    JobCannotSucceed,
     Job,
     JobRunner,
     JobImage,
@@ -75,14 +76,14 @@ class SlowJob(Job):
 
 @dataclass
 class FailingJob(Job):
-    """A job that raises an exception after a delay."""
+    """A job that raises an exception after a delay, of the kind that the runner does not run the job again after."""
 
     duration_s: float = 0.1
     error_message: str = "Intentional test failure"
 
     def run(self):
         time.sleep(self.duration_s)
-        raise RuntimeError(self.error_message)
+        raise JobCannotSucceed(self.error_message)
 
 
 def make_failing_job(duration_s: float = 0.1, size_bytes: int = 10000) -> FailingJob:

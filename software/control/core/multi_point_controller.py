@@ -17,6 +17,7 @@ import pandas as pd
 from control import utils, utils_acquisition
 import control._def
 from control.core.auto_focus_controller import AutoFocusController
+from control.core.job_processing import MULTI_PAGE_TIFF_MAX_BYTES, multi_page_tiff_file_bytes
 from control.core.mosaic_tile_store import BLOCK, count_blocks, tile_origin
 from control.core.mosaic_utils import pixels_to_cover
 from control.core.multi_point_utils import (
@@ -484,6 +485,28 @@ class MultiPointController:
         # are then those of the run before it.
         return progress if self.multiPointWorker is worker else None
 
+    def _acquisition_folder_marker(self) -> Optional[str]:
+        """The file that start_new_experiment() put into this acquisition's folder, if it did (its path, whether
+        or not the file can be seen right now: a drive that is gone already is waited for)."""
+        marker = getattr(self, "_destination_marker", None)
+        try:
+            expected = os.path.join(self.base_path, self.experiment_ID, "acquisition parameters.json")
+        except TypeError:  # no experiment yet
+            return None
+        return marker if marker == expected else None
+
+    def acquisition_saving_status(self) -> Optional[Dict[str, object]]:
+        """How the running acquisition's saving stands (MultiPointWorker.saving_status), or None when none is
+        running."""
+        worker = self.multiPointWorker  # read once, as in acquisition_progress
+        if worker is None or not self.acquisition_in_progress():
+            return None
+        try:
+            return worker.saving_status()
+        except Exception:
+            self._log.exception("Could not read how saving stands.")
+            return None
+
     def acquisition_in_progress(self):
         if self.thread and self.thread.is_alive() and self.multiPointWorker:
             return True
@@ -655,6 +678,9 @@ class MultiPointController:
         f = open(os.path.join(self.base_path, self.experiment_ID) + "/acquisition parameters.json", "w")
         f.write(json.dumps(acquisition_parameters))
         f.close()
+        # The acquisition checks for this file before it writes anything: it tells the acquisition's folder
+        # from an empty one that a dropped network drive left in its place.
+        self._destination_marker = os.path.join(self.base_path, self.experiment_ID, "acquisition parameters.json")
 
     def set_selected_configurations(self, selected_configurations_name):
         self.selected_configurations = []
@@ -738,6 +764,50 @@ class MultiPointController:
         non_image_file_size = 100 * 1024
 
         return size_per_image * self.get_acquisition_image_count() + non_image_file_size
+
+    def get_image_bytes(self) -> int:
+        """Bytes of one image as the camera delivers it with its current settings: what a save writes for it
+        when it does not compress."""
+        pixel_format = self.camera.get_pixel_format()
+        width, height = self.camera.get_crop_size()
+        if width is None or height is None:
+            width, height = self.camera.get_resolution()
+        samples = 1
+        if squid.abc.CameraPixelFormat.is_color_format(pixel_format):
+            samples = 4 if pixel_format == squid.abc.CameraPixelFormat.RGB32 else 3
+        return width * height * samples * (1 if pixel_format.bit_depth <= 8 else 2)
+
+    def multi_page_tiff_problem(self) -> Optional[str]:
+        """Why this acquisition cannot be saved as multi-page TIFF, or None.
+
+        Multi-page TIFF keeps the images of one FOV at one time point (z-levels x channels) in one file, and
+        such a file cannot be larger than 4 GB. A run that got there used to end at that image, with the files
+        of its first FOV short. So it is refused before it starts, when the settings can still be changed.
+
+        The size counted is that of the images as the camera delivers them, also with TIFF compression on: how
+        far the images will compress is not known before they are taken.
+        """
+        if control._def.FILE_SAVING_OPTION != control._def.FileSavingOption.MULTI_PAGE_TIFF or self.skip_saving:
+            return None
+        channels = len(self.selected_configurations)
+        pages = self.NZ * channels
+        image_bytes = self.get_image_bytes()
+        file_bytes = multi_page_tiff_file_bytes(pages, image_bytes)
+        if file_bytes <= MULTI_PAGE_TIFF_MAX_BYTES:
+            return None
+        problem = (
+            f"Multi-page TIFF cannot hold this acquisition. It puts the {pages:,} images of a FOV ({self.NZ:,} "
+            f"z-levels x {channels} channels, {image_bytes / 1024**2:.1f} MB each) in one file of "
+            f"{file_bytes / 1024**3:.1f} GB, and such a file cannot be larger than 4 GB.\n\n"
+            "Take fewer z-levels or channels, or choose another File Saving Format in Settings > Preferences: "
+            "OME-TIFF, OME-Zarr or individual images."
+        )
+        if control._def.TIFF_COMPRESSION_LEVEL > 0:
+            problem += (
+                "\n\nTIFF compression is not counted on: how far the images will compress is not known before "
+                "they are taken."
+            )
+        return problem
 
     def get_estimated_mosaic_ram_bytes(self) -> int:
         """
@@ -1135,6 +1205,7 @@ class MultiPointController:
                     slack_notifier=self._slack_notifier,
                     prewarmed_job_runner=prewarmed_runner,
                     prewarmed_bp_values=prewarmed_bp_values,
+                    destination_marker=self._acquisition_folder_marker(),
                     run_state_writer=self._run_state_writer,
                 )
             except Exception:
@@ -1357,13 +1428,19 @@ class MultiPointController:
         acquisition_folder = os.path.join(self.base_path, self.experiment_ID)
         # The folder's .done waits until the last images are saved and the processes that save them have
         # ended: another program may upload the folder and take it away on seeing it.
-        images_saved = done_future()
+        # Until the worker says so they do not count as saved: no .done, which could make another program
+        # take the folder away.
+        images_saved = done_future(False)
         try:
             asked = self.multiPointWorker.all_images_saved() if self.multiPointWorker is not None else None
             if isinstance(asked, Future):
                 images_saved = asked
+            else:
+                self._log.error(
+                    "The acquisition could not say whether its images are saved; they do not count as saved."
+                )
         except Exception:
-            self._log.exception("Could not ask when the acquisition's images are saved; not waiting for them.")
+            self._log.exception("Could not ask when the acquisition's images are saved; they do not count as saved.")
         done_file_taken = False
         try:
             done_file_taken = self.callbacks.take_acquisition_done_file(acquisition_folder, images_saved) is True
@@ -1436,6 +1513,11 @@ class MultiPointController:
             if problem:
                 self._log.error(problem)
                 return False
+        problem = self.multi_page_tiff_problem()
+        if problem:
+            self._log.error(problem)
+            self.last_start_refusal = " ".join(problem.split())  # what a script is told, in one line
+            return False
         return True
 
     def get_plate_view(self) -> np.ndarray:
