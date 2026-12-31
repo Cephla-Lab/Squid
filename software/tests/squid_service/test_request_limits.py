@@ -506,7 +506,9 @@ def test_the_paths_that_need_no_token_are_open_to_a_read_that_brings_nothing(ser
 
     assert asked("GET") == 200
     assert asked("GET", [(b"content-length", b"0")]) == 200  # an empty body announced is no body
-    assert asked("HEAD") == 405  # "not served", which is true, and not "needs a token", which a GET does not
+    # Not "needs a token", which a GET does not either. What it is instead is the web framework's own answer to a
+    # HEAD on a GET path: "not served" (405) from an older FastAPI, served (200) from a newer one.
+    assert asked("HEAD") in (200, 405)
 
 
 def test_with_the_token_the_request_is_waited_for(service):
