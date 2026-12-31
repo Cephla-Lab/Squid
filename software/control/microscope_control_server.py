@@ -890,7 +890,10 @@ class MicroscopeControlServer:
     @schema_method
     def _cmd_get_acquisition_status(self) -> Dict[str, Any]:
         """Get the status of the current acquisition. While one runs: the time point (of how many), the FOVs
-        done in it (of how many), and the images acquired so far."""
+        done in it (of how many), the images acquired so far, and how saving stands: saving.state is "ok",
+        "retrying" (a save failed and is being made again), "held" (it keeps failing: the acquisition waits
+        and goes on by itself when the save succeeds; saving.error says why, saving.since from when) or
+        "no_progress" (a save has not returned). saving.images_waiting are taken and not saved yet."""
         if not self.multipoint_controller:
             raise RuntimeError("MultiPointController not available")
 
@@ -907,6 +910,9 @@ class MicroscopeControlServer:
         # current_timepoint, total_timepoints, fovs_done, total_fovs, images_acquired
         if progress is not None:
             result.update(progress)
+            saving = self.multipoint_controller.acquisition_saving_status()
+            if isinstance(saving, dict):
+                result["saving"] = saving
 
         # Add experiment info if available
         if self.multipoint_controller.experiment_ID:

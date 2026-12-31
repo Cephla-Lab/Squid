@@ -22,7 +22,7 @@ Ownership Model:
 import multiprocessing
 import time
 from dataclasses import dataclass
-from typing import Optional, Tuple
+from typing import Callable, Optional, Tuple
 
 import squid.logging
 
@@ -202,8 +202,14 @@ class BackpressureController:
 
         return jobs_over or bytes_over
 
-    def wait_for_capacity(self) -> bool:
-        """Wait until capacity available or timeout. Returns True if got capacity."""
+    def wait_for_capacity(self, keep_waiting: Optional[Callable[[], bool]] = None) -> bool:
+        """Wait until capacity available or timeout. Returns True if got capacity.
+
+        With ``keep_waiting`` there is no timeout: it is asked about ten times a second, and the wait goes on
+        for as long as it answers True (False is then returned when it answers False). The acquisition waits
+        this way: going on after a timeout takes more images than the save process has room for, and they are
+        all in memory. The timeout is then how often it is logged that the wait still lasts.
+        """
         if self._warn_if_closed("wait_for_capacity"):
             return True  # Don't block on closed controller
         if not self._enabled or not self.should_throttle():
@@ -215,8 +221,19 @@ class BackpressureController:
         )
 
         deadline = time.monotonic() + self._timeout_s
+        waited_s = 0.0
         while self.should_throttle():
-            if time.monotonic() > deadline:
+            if keep_waiting is not None:
+                if not keep_waiting():
+                    return False
+                if time.monotonic() > deadline:
+                    waited_s += self._timeout_s
+                    deadline = time.monotonic() + self._timeout_s
+                    log.warning(
+                        f"Saving cannot keep up: waiting for {waited_s:.0f} s to take the next image "
+                        f"(jobs={self.get_pending_jobs()}/{self._max_jobs}, MB={self.get_pending_mb():.1f})"
+                    )
+            elif time.monotonic() > deadline:
                 log.warning(f"Backpressure timeout after {self._timeout_s}s, continuing")
                 return False
             # Capture reference to avoid race with close()

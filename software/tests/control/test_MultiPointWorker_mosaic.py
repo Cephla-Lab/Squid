@@ -542,8 +542,9 @@ def test_a_real_job_runner_keeps_count_across_processes():
 
 
 def test_a_save_that_failed_leaves_its_folder_without_a_done_file(tmp_path):
-    """The disk is full or the network drive is gone: the job has run, and its image is not there. Neither its
-    time point's folder nor the acquisition's is marked as complete. The time point before it is."""
+    """A save failed for good (its job cannot succeed; one that the disk refuses is made again instead, see the
+    next test): the job has run, and its image is not there. Neither its time point's folder nor the
+    acquisition's is marked as complete. The time point before it is."""
     from control.core.job_processing import JobRunner, ThrowImmediatelyJob
 
     runner = JobRunner()
@@ -567,6 +568,44 @@ def test_a_save_that_failed_leaves_its_folder_without_a_done_file(tmp_path):
     w._conclude_image_saving([])
     assert w.all_images_saved().result(10) is False, "still known when the runner is shut down"
     assert not (tmp_path / "1" / ".done").exists()
+
+
+def test_a_save_that_the_disk_refused_and_then_took_leaves_its_folder_with_a_done_file(tmp_path):
+    """The disk is full or the network drive is gone: the save is made again until it goes through. Meanwhile
+    the job has not run, so the folder's .done waits; afterwards nothing is missing, and it is written."""
+    from control.core.job_processing import FailsThenSavesJob, JobRunner, SaveSettings
+
+    quick = SaveSettings(retry_waits_s=(0.01, 0.01), hold_retry_interval_s=0.05)
+    disk_full = tmp_path / "disk_full"
+    disk_full.write_text("")
+    runner = JobRunner()
+    runner.start()
+    try:
+        assert runner.wait_ready(30)
+        w = _worker_with_runner(tmp_path, runner)
+        futures = []
+        w.callbacks.take_timepoint_done_file = lambda time_point, folder, saved: futures.append(saved) or False
+        refused = FailsThenSavesJob(
+            capture_info=None, capture_image=None, save_settings=quick, while_exists=str(disk_full)
+        )
+        runner.dispatch(refused)
+        runner.dispatch(_SavesAnImage(capture_info=None, capture_image=None))
+        w.run_single_time_point()
+        assert _wait(lambda: runner.save_status().state == "held", 30)
+        import time
+
+        time.sleep(0.3)  # many attempts
+        assert not runner.finished_up_to(2) and not runner.saved_up_to(1), "it has not run: it is being made again"
+        assert not futures[0].done() and not (tmp_path / "0" / ".done").exists()
+
+        disk_full.unlink()  # room again
+        assert futures[0].result(30) is True, "saved at a later attempt: nothing is missing"
+        assert runner.saved_up_to(2)
+        assert _wait(lambda: (tmp_path / "0" / ".done").exists(), 30)
+    finally:
+        runner.shutdown(timeout_s=5.0)
+    w._conclude_image_saving([])
+    assert w.all_images_saved().result(10) is True
 
 
 def test_a_save_in_the_camera_callback_that_failed_counts_as_well(tmp_path):

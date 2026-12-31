@@ -13,7 +13,7 @@ import numpy as np
 import pytest
 
 import squid.abc
-from control.core.job_processing import Job, JobRunner, JobResult, JobImage, CaptureInfo
+from control.core.job_processing import Job, JobCannotSucceed, JobRunner, JobResult, JobImage, CaptureInfo
 from control.models import AcquisitionChannel, CameraSettings, IlluminationSettings
 
 
@@ -75,9 +75,9 @@ class NoneResultJob(Job):
 
 @dataclass
 class FailingJob(Job):
-    """A job that raises an exception."""
+    """A job that raises an exception, of the kind that the runner does not run the job again after."""
 
-    exception: Optional[Exception] = field(default_factory=lambda: RuntimeError("Job failed intentionally"))
+    exception: Optional[Exception] = field(default_factory=lambda: JobCannotSucceed("Job failed intentionally"))
 
     def run(self):
         raise self.exception
@@ -107,7 +107,7 @@ def make_failing_job(exception: Exception = None) -> FailingJob:
     return FailingJob(
         capture_info=make_test_capture_info(),
         capture_image=make_test_job_image(),
-        exception=exception or RuntimeError("Job failed intentionally"),
+        exception=exception or JobCannotSucceed("Job failed intentionally"),
     )
 
 

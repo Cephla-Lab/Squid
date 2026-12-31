@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
 import tempfile
 import glob
 from datetime import datetime
-from typing import Any, Dict, List, Optional, TYPE_CHECKING
+from typing import Any, Dict, List, Optional, Tuple, TYPE_CHECKING
 
 import numpy as np
 import tifffile
@@ -60,8 +61,42 @@ def load_metadata(metadata_path: str) -> Optional[Dict[str, Any]]:
 
 
 def write_metadata(metadata_path: str, metadata: Dict[str, Any]) -> None:
-    with open(metadata_path, "w", encoding="utf-8") as metadata_file:
+    # Under another name first: a write that fails part-way must not leave half a record in place of the
+    # whole one (the stack's planes could then not be told from an empty stack's).
+    temp_path = metadata_path + ".tmp"
+    with open(temp_path, "w", encoding="utf-8") as metadata_file:
         json.dump(metadata, metadata_file)
+    os.replace(temp_path, metadata_path)
+
+
+def write_plane(output_path: str, shape: Tuple[int, ...], dtype: np.dtype, plane_index: int, plane: np.ndarray) -> None:
+    """Write one plane into the stack's file, at its place among the planes (counted in the order of the
+    stack's axes). With seek and write, not through a memory map: a drive that goes away under a map does not
+    raise an error that the save could be made again after."""
+    dtype = np.dtype(dtype)
+    with tifffile.TiffFile(output_path) as tif:
+        series = tif.series[0]
+        data_offset = series.dataoffset
+        byteorder = tif.byteorder
+        stored_dtype = np.dtype(series.dtype)
+        stored_size = int(np.prod(series.shape))
+    # What was read from the file does not fit the stack that this acquisition created. That is the disk's
+    # (a read that failed makes tifffile see fewer pages), so the save is made again and not given up.
+    if data_offset is None:
+        raise OSError(errno.EIO, "The stack's planes could not be read as one block", output_path)
+    if stored_size != int(np.prod(shape)) or stored_dtype.newbyteorder("=") != dtype.newbyteorder("="):
+        raise OSError(
+            errno.EIO,
+            f"The stack reads as {stored_size} values of {stored_dtype}, not the {shape} of {dtype} expected",
+            output_path,
+        )
+    data = np.ascontiguousarray(plane, dtype=dtype.newbyteorder(byteorder))
+    position = int(data_offset) + int(plane_index) * data.nbytes
+    with open(output_path, "r+b") as stack_file:
+        if position + data.nbytes > stack_file.seek(0, os.SEEK_END):
+            raise OSError(errno.EIO, "The stack's file is shorter than its planes", output_path)
+        stack_file.seek(position)
+        stack_file.write(data)
 
 
 def ome_base_name(info: "CaptureInfo") -> str:
@@ -379,3 +414,38 @@ def cleanup_stale_metadata_files() -> List[str]:
                 pass
 
     return removed
+
+
+DESCRIPTION_TAG = 270  # ImageDescription: holds the OME-XML
+
+
+def read_description_state(output_path: str) -> Tuple[int, bytes, int, bytes, int]:
+    """What rewriting the first page's description (tifffile.tiffcomment) changes in the file: the tag (its
+    place and bytes), the text it leads to (place and bytes), and the file's length. For restore_description."""
+    with tifffile.TiffFile(output_path) as tif:
+        tag = tif.pages.first.tags.get(DESCRIPTION_TAG)
+        if tag is None:
+            raise OSError(errno.EIO, "The stack's description could not be read", output_path)
+        tag_at, tag_size = int(tag.offset), int(tif.tiff.tagsize)
+        value_at, value_size = int(tag.valueoffset), int(tag.count)
+    with open(output_path, "rb") as stack_file:
+        stack_file.seek(tag_at)
+        entry = stack_file.read(tag_size)
+        stack_file.seek(value_at)
+        value = stack_file.read(value_size)
+        length = stack_file.seek(0, os.SEEK_END)
+    if len(entry) != tag_size or len(value) != value_size:
+        raise OSError(errno.EIO, "The stack's description could not be read whole", output_path)
+    return tag_at, entry, value_at, value, length
+
+
+def restore_description(output_path: str, state: Tuple[int, bytes, int, bytes, int]) -> None:
+    tag_at, entry, value_at, value, length = state
+    with open(output_path, "r+b") as stack_file:
+        if stack_file.seek(0, os.SEEK_END) < length:
+            raise OSError(errno.EIO, "The stack's file is shorter than before the save that failed", output_path)
+        stack_file.seek(tag_at)
+        stack_file.write(entry)
+        stack_file.seek(value_at)
+        stack_file.write(value)
+        stack_file.truncate(length)

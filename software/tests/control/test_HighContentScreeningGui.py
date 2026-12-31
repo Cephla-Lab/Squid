@@ -218,6 +218,24 @@ def test_live_and_snap_are_locked_while_an_acquisition_runs(qtbot, confirm_exit_
     assert live_widget.btn_snap.isEnabled()
 
 
+def test_a_save_that_is_held_shows_its_window_until_saving_goes_on(qtbot, confirm_exit_yes):
+    """The acquisition tells of the wait through the controller's callbacks, which the controller makes before
+    Qt has set it up."""
+    from control.core.multi_point_utils import SavingHeld, saving_held_message
+
+    win = _gui_with_live_started_from_the_button(qtbot)
+    held = SavingHeld(
+        "failing", time.time(), "[Errno 28] No space left on device", "D:/run/0", 3, "before the next FOV"
+    )
+    win.multipointController.callbacks.signal_saving_held(held)
+    dialog = win._saving_held_dialog
+    assert dialog.isVisible() and not dialog.isModal(), "the main window's Abort button stays in reach"
+    assert dialog.label.text() == saving_held_message(held)
+
+    win.multipointController.callbacks.signal_saving_resumed(12.0)
+    assert not dialog.isVisible()
+
+
 def test_the_laser_af_panels_are_locked_while_an_acquisition_runs(qtbot, confirm_exit_yes):
     """From preparing, like Live and Snap: the run reads the laser autofocus settings and owns the focus camera."""
     scope = control.microscope.Microscope.build_from_global_config(True)

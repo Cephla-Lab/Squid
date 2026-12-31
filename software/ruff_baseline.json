@@ -129,15 +129,11 @@
  "control/core/multi_point_worker.py": [
   "F403 `from control._def import *` used; unable to detect undefined names",
   "F541 f-string without any placeholders",
-  "F841 Local variable `result` is assigned to but never used",
   "F841 Local variable `stack_start` is assigned to but never used"
  ],
  "control/core/scan_coordinates.py": [
   "F841 Local variable `actual_scan_height_mm` is assigned to but never used",
   "F841 Local variable `actual_scan_width_mm` is assigned to but never used"
- ],
- "control/core/utils_ome_tiff_writer.py": [
-  "F401 `tifffile` imported but unused"
  ],
  "control/core_PDAF.py": [
   "F401 `squid.camera.utils` imported but unused",

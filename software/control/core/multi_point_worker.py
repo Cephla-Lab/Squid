@@ -1,3 +1,4 @@
+import dataclasses
 import math
 import os
 import queue
@@ -25,6 +26,9 @@ from control.core.multi_point_utils import (
     OverallProgressUpdate,
     RegionProgressUpdate,
     PlateViewInit,
+    SavingHeld,
+    format_duration,
+    saving_held_message,
     write_done_file_when,
 )
 from control.core.objective_store import ObjectiveStore
@@ -52,6 +56,8 @@ from control.core.job_processing import (
     JobImage,
     JobRunner,
     JobResult,
+    SaveStatus,
+    check_destination,
 )
 from control.core.mosaic_utils import (
     calculate_overlap_pixels,
@@ -92,6 +98,15 @@ class MultiPointWorker:
     # How long a job runner gets to exit at the end of a run, see _finish_jobs.
     RUNNER_SHUTDOWN_TIMEOUT_S = 30.0
 
+    # Set in __init__; here for a worker that is made without it (the tests make some so).
+    _output_incomplete = False
+    _saving_held: Optional[SavingHeld] = None
+    _saving_held_began = 0.0
+    _illumination_hold = None
+    _illumination_released_for_saving = False
+    _destination_marker: Optional[str] = None
+    _slack_notifier = None
+
     def __init__(
         self,
         scope: Microscope,
@@ -109,6 +124,7 @@ class MultiPointWorker:
         slack_notifier=None,
         prewarmed_job_runner: Optional[JobRunner] = None,
         prewarmed_bp_values: Optional["BackpressureValues"] = None,
+        destination_marker: Optional[str] = None,
         run_state_writer=None,
     ):
         self._log = squid.logging.get_logger(__class__.__name__)
@@ -297,7 +313,17 @@ class MultiPointWorker:
         self._image_save_waits: List[threading.Thread] = []
         self._all_images_saved: Future = Future()
         self._inline_job_failed = False  # a save job that ran in the camera callback raised
+        # Something the acquisition was to write is not there, and no job runner knows of it: an image that
+        # was never handed to its save jobs, a time point's coordinates. No .done from then on.
+        self._output_incomplete = False
         self._image_saving_concluding = False
+        # The acquisition waits for a save that does not go through (_show_saving_held)
+        self._saving_held: Optional[SavingHeld] = None
+        self._saving_held_began = 0.0
+        # The acquisition's claim on its light sources while a time point runs; given up for such a wait.
+        self._illumination_hold = None
+        self._illumination_released_for_saving = False
+        self._destination_marker: Optional[str] = None
         self._log.info(f"Acquisition.USE_MULTIPROCESSING = {Acquisition.USE_MULTIPROCESSING}")
 
         # Get the current log file path to share with subprocess workers
@@ -403,6 +429,20 @@ class MultiPointWorker:
                     # Subprocess starts warming up in background - don't block here
 
             self._job_runners.append((job_class, job_runner))
+        # A file that the acquisition's folder holds from its start. Before anything is written, it must still
+        # be there: a network drive that dropped can leave an empty folder in its place, and what is written
+        # there is not in the acquisition.
+        # ``destination_marker``: whoever made the folder says which file it put there. It is then expected even
+        # if it cannot be seen right now (the drive is gone already: the acquisition waits for it). Without
+        # that word the usual file counts, if it is there.
+        marker = os.path.join(str(self.experiment_path), "acquisition parameters.json") if self.experiment_path else ""
+        if destination_marker:
+            self._destination_marker = destination_marker
+        elif marker and os.path.isfile(marker):
+            self._destination_marker = marker
+        for _, job_runner in self._job_runners:
+            if job_runner is not None:
+                job_runner.set_destination_marker(self._destination_marker)
         self._abort_on_failed_job = abort_on_failed_jobs
         self._first_job_dispatched = False  # Track if we've waited for subprocess warmup
 
@@ -516,6 +556,15 @@ class MultiPointWorker:
             return "error" if self._abort_cause == "error" else "user_abort"
         if self._acquisition_error_count > 0:
             return "completed_with_errors"
+        # Asked of the count of what is saved, not only of the results that came back: the result of a last
+        # save that failed may not have arrived yet.
+        try:
+            runners = [runner for _, runner in getattr(self, "_job_runners", []) if runner is not None]
+            if not self._all_saved([(runner, runner.jobs_dispatched()) for runner in runners]):
+                return "completed_with_errors"
+        except Exception:
+            self._log.exception("Could not tell whether every image is saved.")
+            return "completed_with_errors"
         return "completed"
 
     def run(self):
@@ -562,7 +611,9 @@ class MultiPointWorker:
 
                 # The time point uses its channels (wakes the lines, keeps the 560 on, opens its mechanical shutter),
                 # released for the wait to the next one. The gate runs inside it, so it sees the shutter open.
-                with self.microscope.illumination_controller.use("acquisition", self._illumination_wavelengths):
+                # A wait for a save that does not go through gives it up meanwhile (_saving_wait_round).
+                self._take_illumination()
+                try:
                     # Gate on laser engine readiness for the channels this acquisition will fire.
                     # Re-checked every timepoint so dt-induced sleep gaps are handled.
                     if self._laser_engine is not None and self._laser_channels_needed:
@@ -572,6 +623,8 @@ class MultiPointWorker:
 
                     with self._timing.get_timer("run_single_time_point"):
                         self.run_single_time_point()
+                finally:
+                    self._release_illumination()
 
                 self.time_point = self.time_point + 1
                 if self.dt == 0:  # continous acquisition
@@ -709,14 +762,241 @@ class MultiPointWorker:
                 f"while waiting on channel(s) {channels}; aborting acquisition"
             )
 
+    def _take_illumination(self) -> None:
+        self._illumination_hold = self.microscope.illumination_controller.use(
+            "acquisition", self._illumination_wavelengths
+        )
+
+    def _release_illumination(self) -> None:
+        hold, self._illumination_hold = self._illumination_hold, None
+        if hold is not None:
+            hold.release()
+
+    # --- Waiting for a save. A save that the disk or the network drive refuses is made again by its job runner
+    # until it goes through (job_processing.run_with_retry): its image is not lost, but it and the images
+    # behind it stay in memory. So the acquisition takes no more images meanwhile. It waits before the next
+    # FOV, with its lights given up, tells the user, and goes on by itself when the save is through. Giving up
+    # on the save is stopping the acquisition. ---
+
+    SAVE_WAIT_POLL_S = 0.2
+
+    def _job_runner_statuses(self) -> List[SaveStatus]:
+        statuses = []
+        for _, job_runner in getattr(self, "_job_runners", []):
+            if job_runner is None:
+                continue
+            try:
+                status = job_runner.save_status()
+            except Exception:
+                continue  # shut down already
+            if isinstance(status, SaveStatus):
+                statuses.append(status)
+        return statuses
+
+    def _saving_held_now(self, where: str) -> Optional[SavingHeld]:
+        """The save that the acquisition has to wait for, if there is one."""
+        statuses = self._job_runner_statuses()
+        waiting = sum(status.pending for status in statuses)
+        for status in statuses:
+            if not status.alive:
+                continue
+            # An attempt that does not return (a drive that hangs): nothing has happened for long. Between two
+            # attempts of a held save the wait itself is that long at most, so it is added.
+            no_progress_after = control._def.SAVE_NO_PROGRESS_AFTER_S
+            if status.state != "saving":
+                no_progress_after += control._def.SAVE_HOLD_RETRY_INTERVAL_S + max(
+                    control._def.SAVE_RETRY_WAITS_S, default=0
+                )
+            if status.state != "idle" and status.no_progress_s > no_progress_after:
+                since = time.time() - status.no_progress_s
+                return SavingHeld("no_progress", since, status.error, status.path, waiting, where)
+            if status.state == "held":
+                since = status.failing_since or time.time()
+                return SavingHeld("failing", since, status.error, status.path, waiting, where)
+        return None
+
+    def saving_status(self) -> Dict[str, object]:
+        """How saving stands, for a caller on another thread (the control server)."""
+        held = self._saving_held
+        statuses = self._job_runner_statuses()
+        if held is not None:
+            state = "held" if held.reason == "failing" else "no_progress"
+        elif any(status.state in ("retrying", "held") for status in statuses):
+            state = "retrying"
+        else:
+            state = "ok"
+        return {
+            "state": state,
+            "since": held.since if held is not None else None,
+            "error": held.error if held is not None else "",
+            "images_waiting": sum(status.pending for status in statuses),
+        }
+
+    def _show_saving_held(self, held: Optional[SavingHeld], stopped: bool = False) -> None:
+        """Tell that the acquisition waits for a save, or (None) that it no longer does. Every wait calls this
+        each time round; something is told only when it changes."""
+        current = self._saving_held
+        if held is None:
+            if current is None:
+                return
+            self._saving_held = None
+            waited = format_duration(time.time() - self._saving_held_began)
+            if stopped:
+                self._log.error(
+                    f"The acquisition was stopped while it waited for a save ({waited}). "
+                    f"{current.images_waiting} image(s) were not saved."
+                )
+            else:
+                self._log.info(f"Saving works again after {waited}. The acquisition goes on.")
+                self._send_slack_message(f"Saving works again after {waited}. The acquisition goes on.")
+            try:
+                self.callbacks.signal_saving_resumed(time.time() - self._saving_held_began)
+            except Exception:
+                self._log.exception("signal_saving_resumed callback failed")
+            return
+        if current is None:
+            self._saving_held_began = time.time()
+            message = saving_held_message(held)
+            self._log.error("The acquisition waits for a save.\n" + message)
+            self._send_slack_message(":warning: The acquisition waits for a save.\n" + message)
+        elif current.reason == held.reason:
+            held = dataclasses.replace(held, since=current.since)
+        if held != current:
+            self._saving_held = held
+            try:
+                self.callbacks.signal_saving_held(held)
+            except Exception:
+                self._log.exception("signal_saving_held callback failed")
+
+    def _send_slack_message(self, text: str) -> None:
+        """Of a wait for a save, with the error notifications: who has those off is not told of it."""
+        if self._slack_notifier is None or not control._def.SlackNotifications.NOTIFY_ON_ERROR:
+            return
+        try:
+            self._slack_notifier.send_message(text)
+        except Exception as e:
+            self._log.warning(f"Failed to send Slack message: {e}")
+
+    def _job_runner_ended(self) -> bool:
+        """A job runner's process ended while the acquisition runs: what it was given is not saved, and
+        nothing more will be. The acquisition ends with an error."""
+        for job_class, job_runner in self._job_runners:
+            exitcode = getattr(job_runner, "exitcode", None)
+            if job_runner is not None and isinstance(exitcode, int):
+                self._log.error(
+                    f"The {job_class.__name__} job runner ended (exit code {exitcode}) while the acquisition "
+                    f"was running. Its images are not saved; ending the acquisition."
+                )
+                self._abort_due_to_error()
+                return True
+        return False
+
+    def _a_job_never_arrived(self) -> bool:
+        """A job runner sits idle with jobs pending, and has for long: a job was dropped on its way to it (the
+        queue drops a job that it cannot send). Its image is lost, and the room it takes in the queue's count
+        is never given back, so a wait for that room would never end. The acquisition ends with an error."""
+        for status in self._job_runner_statuses():
+            if status.alive and status.state == "idle" and status.pending > 0:
+                if status.no_progress_s > control._def.SAVE_NO_PROGRESS_AFTER_S:
+                    self._log.error(
+                        f"{status.pending} save job(s) were dispatched {status.no_progress_s:.0f} s ago and never "
+                        f"reached the job runner. Their images are not saved; ending the acquisition."
+                    )
+                    self._output_incomplete = True
+                    self._abort_due_to_error()
+                    return True
+        return False
+
+    def _saving_wait_round(self, where: str) -> bool:
+        """One round of a wait for the saves. False when there is nothing to wait for any more: the
+        acquisition was stopped, or a job runner ended. Otherwise tells of the save that is held, if one is,
+        and gives up the lights for it: the wait can last for hours, and the claim keeps a laser from idling."""
+        if self.abort_requested_fn() or self._job_runner_ended() or self._a_job_never_arrived():
+            return False
+        held = self._saving_held_now(where)
+        if held is not None and self._illumination_hold is not None:
+            self._release_illumination()
+            self._illumination_released_for_saving = True
+        self._show_saving_held(held)
+        self._run_state_beat()
+        return True
+
+    def _saving_wait_over(self) -> None:
+        """After the rounds of a wait: nothing is held any more, as far as the acquisition goes."""
+        stopped = bool(self.abort_requested_fn())
+        self._show_saving_held(None, stopped=stopped)
+        if self._illumination_released_for_saving:
+            self._illumination_released_for_saving = False
+            if not stopped:
+                self._take_illumination()
+                if getattr(self, "_laser_engine", None) is not None and self._laser_channels_needed:
+                    self._wait_for_laser_engine()  # the lasers may have idled off meanwhile
+
+    def _wait_while_saving_is_held(self) -> None:
+        """Before a FOV: do not go to it while a save is held. Nothing is half-way here: the stack of the last
+        FOV is undone, and the next one is focused anew."""
+        where = "before the next FOV"
+        if self._job_runner_ended() or self._a_job_never_arrived():
+            return  # the acquisition is ending
+        if self._saving_held_now(where) is None:
+            return
+        while self._saving_wait_round(where) and self._saving_held is not None:
+            time.sleep(self.SAVE_WAIT_POLL_S)
+        self._saving_wait_over()
+
+    def _keep_waiting_for_room_to_save(self) -> bool:
+        return self._saving_wait_round("inside a FOV, before its next image")
+
+    def _write_holding(self, what: str, path: str, write: Callable[[], None]) -> bool:
+        """Make a write of the acquisition's own (a folder, coordinates.csv) the way a job runner makes a save:
+        again when the disk refuses it, a few times at once and then every few seconds for as long as it
+        takes, the acquisition waiting meanwhile. False when the acquisition was stopped before it was made."""
+        waits = list(control._def.SAVE_RETRY_WAITS_S)
+        attempt = 0
+        failing_since = 0.0
+        try:
+            while True:
+                attempt += 1
+                try:
+                    check_destination(self._destination_marker)
+                    write()
+                    return True
+                except OSError as error:
+                    failing_since = failing_since or time.time()
+                    described = control.core.job_processing.describe_save_error(error)
+                    held = attempt > len(waits)
+                    wait_s = control._def.SAVE_HOLD_RETRY_INTERVAL_S if held else waits[attempt - 1]
+                    if not held:
+                        self._log.warning(f"Could not write {what} (attempt {attempt}): {described}; trying again")
+                    deadline = time.monotonic() + wait_s
+                    while time.monotonic() < deadline:
+                        if self.abort_requested_fn():
+                            self._log.error(f"Stopped before {what} could be written: {described}")
+                            return False
+                        if held:
+                            if self._illumination_hold is not None:
+                                self._release_illumination()
+                                self._illumination_released_for_saving = True
+                            waiting = sum(status.pending for status in self._job_runner_statuses())
+                            self._show_saving_held(
+                                SavingHeld("failing", failing_since, described, str(path), waiting, f"to write {what}")
+                            )
+                        self._run_state_beat()
+                        time.sleep(min(self.SAVE_WAIT_POLL_S, wait_s))
+        finally:
+            if attempt > 1:
+                self._saving_wait_over()
+
     def _wait_for_outstanding_callback_images(self):
         # If there are outstanding frames, wait for them to come in.
         self._log.info("Waiting for any outstanding frames.")
         if not self._ready_for_next_trigger.wait(self._frame_wait_timeout_s()):
             self._log.warning("Timed out waiting for the last outstanding frames at end of acquisition!")
+            self._output_incomplete = True  # triggered, and never handed to its save jobs: it is not saved
 
         if not self._image_callback_idle.wait(self._frame_wait_timeout_s()):
             self._log.warning("Timed out waiting for the last image to process!")
+            self._output_incomplete = True
 
         # No matter what, set the flags so things can continue
         self._ready_for_next_trigger.set()
@@ -728,16 +1008,21 @@ class MultiPointWorker:
         Unlike _wait_for_outstanding_callback_images this forces no flag: the next time point still relies on
         them. Both waits share one deadline. An abort ends the wait for a frame that may never come at once;
         a callback already in flight is still waited for, so that its image is not cut off.
+
+        False when the image had not been handed on by the end of the wait: it may still come, after the count
+        of the images to wait for was taken, so the time point's images do not count as saved.
         """
         deadline = time.monotonic() + self._frame_wait_timeout_s()
         while not self._ready_for_next_trigger.wait(0.05):
             if self.abort_requested_fn():
-                break
+                return False
             if time.monotonic() >= deadline:
                 self._log.warning("Timed out waiting for the last frame of the time point.")
-                return
+                return False
         if not self._image_callback_idle.wait(max(0.0, deadline - time.monotonic())):
             self._log.warning("Timed out waiting for the last image of the time point to process.")
+            return False
+        return True
 
     # --- When the images are saved. A folder's .done waits for it: another program may upload the folder and
     # take it away on seeing the .done, and the save jobs run behind the acquisition, in other processes. ---
@@ -752,9 +1037,9 @@ class MultiPointWorker:
         """Whether the jobs up to these marks ((runner, mark), ...) saved their images, and so did those that
         ran in the camera callback. After a save that failed no later time point counts as saved either: which
         folder its image is missing from is not kept."""
-        return not getattr(self, "_inline_job_failed", False) and all(
-            runner.saved_up_to(mark) for runner, mark in marks
-        )
+        if getattr(self, "_inline_job_failed", False) or self._output_incomplete:
+            return False
+        return all(runner.saved_up_to(mark) for runner, mark in marks)
 
     def _images_saved(self) -> Future:
         """A future that is done when every image handed to the save jobs so far is saved (True), or some never
@@ -861,31 +1146,53 @@ class MultiPointWorker:
         ]
 
         self._log.info(f"Waiting for jobs to finish on {len(active_runners)} job runners before shutting them down...")
-        timeout_time = time.time() + timeout_s
 
-        def timed_out():
-            return time.time() > timeout_time
+        def still_saving():
+            # A runner whose process has ended saves nothing more: it is not waited for.
+            return [
+                (job_class, job_runner)
+                for job_class, job_runner in active_runners
+                if job_runner.has_pending() and not isinstance(job_runner.exitcode, int)
+            ]
 
-        # Wait for all pending jobs across all runners (round-robin to avoid blocking on one)
-        while not timed_out():
-            any_pending = False
-            for job_class, job_runner in active_runners:
-                if job_runner.has_pending():
-                    any_pending = True
+        def abandon(runners, why: str) -> None:
+            for job_class, job_runner in runners:
+                self._log.error(f"{why} Pending jobs for {job_class.__name__} abandoned!!!")
+                job_runner.kill()
+
+        # Wait for the pending jobs of all runners. For as long as it takes while the acquisition was not
+        # stopped: on a slow disk, or one that refuses the saves for a while, the last images are saved late,
+        # and a wait that ends before them loses them. A stopped acquisition waits timeout_s (stopping it is
+        # the way to give up on a save that keeps failing), and so does one that broke off with an error.
+        where = "at its end, for its last images"
+        stop_deadline = None
+        while still_saving():
+            if self.abort_requested_fn() or getattr(self, "_run_state_fatal", False):
+                if stop_deadline is None:
+                    stop_deadline = time.time() + timeout_s
+                    self._show_saving_held(None, stopped=True)
+                if time.time() > stop_deadline:
+                    abandon(still_saving(), f"Timed out after {timeout_s} [s] waiting for jobs to finish.")
                     break
-            if not any_pending:
-                break
+            else:
+                never_arrived = []
+                for job_class, job_runner in still_saving():
+                    status = job_runner.save_status()
+                    if (
+                        isinstance(status, SaveStatus)
+                        and status.state == "idle"
+                        and status.no_progress_s > control._def.SAVE_NO_PROGRESS_AFTER_S
+                    ):
+                        never_arrived.append((job_class, job_runner))
+                if never_arrived:
+                    abandon(never_arrived, "A job was dispatched and never reached its job runner.")
+                else:
+                    self._show_saving_held(self._saving_held_now(where))
+                    self._run_state_beat()
             # Process any available results while waiting
             self._summarize_runner_outputs(drain_all=True)
             time.sleep(0.1)
-        else:
-            # Timed out - kill any runners that still have pending jobs
-            for job_class, job_runner in active_runners:
-                if job_runner.has_pending():
-                    self._log.error(
-                        f"Timed out after {timeout_s} [s] waiting for jobs to finish. Pending jobs for {job_class.__name__} abandoned!!!"
-                    )
-                    job_runner.kill()
+        self._show_saving_held(None, stopped=bool(self.abort_requested_fn()))
 
         # Drain results before shutdown
         self._summarize_runner_outputs(drain_all=True)
@@ -951,10 +1258,17 @@ class MultiPointWorker:
             self._log.debug("multipoint acquisition - time point " + str(self.time_point + 1))
 
             # for each time point, create a new folder
-            if self.experiment_path:
-                utils.ensure_directory_exists(str(self.experiment_path))
             current_path = os.path.join(self.experiment_path, f"{self.time_point:0{FILE_ID_PADDING}}")
-            utils.ensure_directory_exists(str(current_path))
+
+            def create_folders() -> None:
+                if self.experiment_path:
+                    utils.ensure_directory_exists(str(self.experiment_path))
+                utils.ensure_directory_exists(str(current_path))
+
+            if not self._write_holding("the time point's folder", current_path, create_folders):
+                # Stopped while the disk refused it. A write was given up: nothing counts as complete.
+                self._output_incomplete = True
+                return
 
             # create a dataframe to save coordinates
             self.initialize_coordinates_dataframe()
@@ -966,12 +1280,20 @@ class MultiPointWorker:
                 self.run_coordinate_acquisition(current_path)
 
             # finished region scan
-            self.coordinates_pd.to_csv(os.path.join(current_path, "coordinates.csv"), index=False, header=True)
+            coordinates_path = os.path.join(current_path, "coordinates.csv")
+            folder_complete = self._write_holding(
+                "coordinates.csv",
+                current_path,
+                lambda: self.coordinates_pd.to_csv(coordinates_path, index=False, header=True),
+            )
 
             # The last frame can still be in the camera callback. Let it finish, so that every image of this
             # time point has gone out before the time point is reported finished: the mosaic overview is
             # saved on that report.
-            self._wait_for_time_point_images()
+            if self._wait_for_time_point_images() is False:
+                folder_complete = False
+            if not folder_complete:
+                self._output_incomplete = True  # the acquisition's folder is not complete either
 
             # Send Slack timepoint notification via callback (allows main thread to capture screenshot)
             if self._slack_notifier is not None:
@@ -999,6 +1321,7 @@ class MultiPointWorker:
                     self._log.warning(f"Failed to send Slack timepoint notification: {e}")
 
             # The folder's .done waits until this time point's images are saved; the acquisition does not.
+            # (Without its last image handed on, or its coordinates, they do not count as saved: see above.)
             images_saved = self._images_saved()
             # Asked before the end of the time point is told, so that the .done can travel with it.
             done_file_taken = False
@@ -1180,7 +1503,9 @@ class MultiPointWorker:
             while True:
                 try:
                     job_result: JobResult = out_queue.get_nowait()
-                    none_failed = none_failed and self._summarize_job_result(job_result)
+                    # Summarized before the "and": after a first failure the later results were not looked at.
+                    succeeded = self._summarize_job_result(job_result)
+                    none_failed = none_failed and succeeded
                     had_results = True
                     if not drain_all:
                         break  # Only process one result per queue if not draining
@@ -1368,6 +1693,12 @@ class MultiPointWorker:
             self.total_scans = self.num_fovs * self.NZ * len(self.selected_configurations)
 
             for fov, coordinate_mm in enumerate(coordinates):
+                # A save that the disk refuses is made again until it goes through; wait here for it.
+                self._wait_while_saving_is_held()
+                if self.abort_requested_fn():  # stopped during the wait, or a job runner ended
+                    self.handle_acquisition_abort(current_path)
+                    return
+
                 # Just so the job result queues don't get too big, check and print a summary of intermediate results here
                 with self._timing.get_timer("job result summaries"):
                     result = self._summarize_runner_outputs()
@@ -1939,12 +2270,14 @@ class MultiPointWorker:
                 self._ready_for_next_trigger.set()
                 if not info:
                     self._log.error("In image callback, no current capture info! Something is wrong. Aborting.")
+                    self._output_incomplete = True
                     self._abort_due_to_error()
                     return
 
                 image = camera_frame.frame
                 if not camera_frame or image is None:
                     self._log.warning("image in frame callback is None. Something is really wrong, aborting!")
+                    self._output_incomplete = True
                     self._abort_due_to_error()
                     return
 
@@ -1969,24 +2302,22 @@ class MultiPointWorker:
                         self._first_job_dispatched = True
 
                     for job_class, job_runner in self._job_runners:
-                        job = self._create_job(job_class, info, image)
-                        if job is None:
-                            continue  # Skip if job creation returns None (e.g., downsampled views disabled for this image)
-                        if job_runner is not None:
-                            if not job_runner.dispatch(job):
-                                self._log.error("Failed to dispatch multiprocessing job!")
-                                self._abort_due_to_error()
-                                return
-                        else:
-                            try:
-                                # NOTE(imo): We don't have any way of people using results, so for now just
-                                # grab and ignore it.
-                                result = job.run()
-                            except Exception:
-                                self._inline_job_failed = True
-                                self._log.exception("Failed to execute job, abandoning acquisition!")
-                                self._abort_due_to_error()
-                                return
+                        try:
+                            job = self._create_job(job_class, info, image)
+                            dispatched = job is None or job_runner is None or job_runner.dispatch(job)
+                        except Exception:
+                            self._log.exception("Could not hand an image to its save job!")
+                            dispatched = False
+                        if not dispatched:
+                            # No job runner knows of this image, so their count of what is saved does not
+                            # tell that it is missing.
+                            self._output_incomplete = True
+                            self._log.error("Failed to dispatch multiprocessing job!")
+                            self._abort_due_to_error()
+                            return
+                        # job is None: skipped (e.g., downsampled views disabled for this image)
+                        if job is not None and job_runner is None and not self._run_job_here(job):
+                            return
 
                 height, width = image.shape[:2]
                 # with self._timing.get_timer("crop_image"):
@@ -2004,6 +2335,29 @@ class MultiPointWorker:
         finally:
             self._image_callback_idle.set()
 
+    def _run_job_here(self, job: Job) -> bool:
+        """Run a save job in the camera callback (without multiprocessing). A save that the disk refuses is
+        made again a few times; it cannot be held as a job runner holds it, because the camera's thread waits
+        here. False when it failed for good: the acquisition is abandoned."""
+        waits = list(control._def.SAVE_RETRY_WAITS_S)
+        attempt = 0
+        while True:
+            attempt += 1
+            try:
+                check_destination(self._destination_marker)
+                job.run()  # NOTE(imo): We don't have any way of people using results, so for now just ignore it.
+                return True
+            except Exception as error:
+                again = control.core.job_processing.is_retried(error) and attempt <= len(waits)
+                if again and not self.abort_requested_fn():
+                    self._log.warning(f"Failed to execute job (attempt {attempt}): {error!r}; trying again")
+                    time.sleep(waits[attempt - 1])
+                    continue
+                self._inline_job_failed = True
+                self._log.exception("Failed to execute job, abandoning acquisition!")
+                self._abort_due_to_error()
+                return False
+
     def _frame_wait_timeout_s(self):
         return (self.camera.get_total_frame_time() / 1e3) + 10
 
@@ -2015,10 +2369,6 @@ class MultiPointWorker:
 
         # trigger acquisition (including turning on the illumination) and read frame
         camera_illumination_time = self.camera.get_exposure_time()
-        if self.liveController.trigger_mode == TriggerMode.SOFTWARE:
-            self.liveController.turn_on_illumination()
-            self.wait_till_operation_is_completed()
-            camera_illumination_time = None
         # In HARDWARE mode with an NL5/AION (NL5_USE_DOUT), camera.send_trigger() below starts the confocal
         # scan through the camera's hardware trigger function. Do not also start one here: that second scan
         # gave every image an extra, untracked camera frame (black frames, channels mixed, aborts).
@@ -2032,12 +2382,22 @@ class MultiPointWorker:
         # Backpressure check AFTER previous frame dispatched, BEFORE next trigger
         # This is when we know the previous image's jobs have been dispatched (and counters incremented)
         if self._backpressure.should_throttle():
+            # Without a time limit: the images taken are all in memory until they are saved, and a save that
+            # the disk refuses is made again until it goes through. The wait ends when there is room, or when
+            # the acquisition is stopped.
             with self._timing.get_timer("backpressure.wait_for_capacity"):
-                got_capacity = self._backpressure.wait_for_capacity()
-                if not got_capacity:
-                    self._log.error(
-                        f"Backpressure timeout - disk I/O cannot keep up. Stats: {self._backpressure.get_stats()}"
-                    )
+                try:
+                    self._backpressure.wait_for_capacity(keep_waiting=self._keep_waiting_for_room_to_save)
+                finally:
+                    self._saving_wait_over()
+            if self.abort_requested_fn():
+                return
+
+        # The light comes on after the waits above, which can be long, and not before them.
+        if self.liveController.trigger_mode == TriggerMode.SOFTWARE:
+            self.liveController.turn_on_illumination()
+            self.wait_till_operation_is_completed()
+            camera_illumination_time = None
 
         with self._timing.get_timer("get_ready_for_trigger re-check"):
             # This should be a noop - we have the frame already.  Still, check!
@@ -2296,8 +2656,12 @@ class MultiPointWorker:
     def handle_acquisition_abort(self, current_path):
         # Undo any stranded per-channel offset before saving abort state
         self._reset_channel_z_offset()
-        # Save coordinates.csv
-        self.coordinates_pd.to_csv(os.path.join(current_path, "coordinates.csv"), index=False, header=True)
+        # Save coordinates.csv. Once, without waiting for a disk that refuses it: the acquisition is ending.
+        try:
+            check_destination(getattr(self, "_destination_marker", None))
+            self.coordinates_pd.to_csv(os.path.join(current_path, "coordinates.csv"), index=False, header=True)
+        except OSError as e:
+            self._log.error(f"Could not write coordinates.csv of the aborted time point: {e}")
         self.microcontroller.enable_joystick(True)
 
         self._wait_for_outstanding_callback_images()

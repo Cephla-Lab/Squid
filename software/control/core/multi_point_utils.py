@@ -199,6 +199,65 @@ class PlateViewInit:
     well_spacing_mm: Optional[Tuple[float, float]] = None
 
 
+@dataclass(frozen=True)
+class SavingHeld:
+    """The acquisition waits for a save that does not go through (signal_saving_held). The save is made again
+    every few seconds by its job runner, and the acquisition goes on by itself when it succeeds."""
+
+    # "failing": the save keeps failing (a full disk, a drive that is gone).
+    # "no_progress": the save has not returned (a drive that hangs).
+    reason: str
+    since: float  # time.time() of the first failed attempt, or of the start of the save that does not return
+    error: str  # the last failed attempt, in one line
+    path: str  # the folder being saved to
+    images_waiting: int  # taken and not saved yet: they are in memory
+    where: str  # where the acquisition waits, to complete "The acquisition waits ..."
+
+
+def saving_held_cause(held: SavingHeld) -> str:
+    """Why the save does not go through, in plain words, for the common cases."""
+    error = held.error.lower()
+    if held.reason == "no_progress":
+        return "a save has not returned (the drive may not be answering)"
+    if "no space left" in error or "errno 28" in error or "not enough space" in error or "disk full" in error:
+        return "the disk is full"
+    if "quota" in error:
+        return "the disk quota is used up"
+    if error.startswith(("filenotfounderror", "destinationmissing", "notadirectoryerror")) or "not_found" in error:
+        return "the folder or drive is not there"
+    if error.startswith("permissionerror") or "permission_denied" in error or "read-only" in error:
+        return "writing is not permitted (read-only, or the file is open in another program)"
+    return "saving fails"
+
+
+def format_duration(seconds: float) -> str:
+    seconds = max(0, int(seconds))
+    if seconds < 60:
+        return f"{seconds} s"
+    if seconds < 3600:
+        return f"{seconds // 60} min {seconds % 60:02d} s"
+    return f"{seconds // 3600} h {seconds % 3600 // 60:02d} min"
+
+
+def saving_held_message(held: SavingHeld, now: Optional[float] = None) -> str:
+    """What the user is told while the acquisition waits for a save."""
+    now = time.time() if now is None else now
+    since = time.strftime("%H:%M", time.localtime(held.since))
+    images = "1 image is" if held.images_waiting == 1 else f"{held.images_waiting} images are"
+    lines = [
+        (
+            f"Squid cannot save to {held.path}: {saving_held_cause(held)}."
+            if held.path
+            else f"Squid cannot save: {saving_held_cause(held)}."
+        ),
+        f"Waiting since {since} ({format_duration(now - held.since)}). {images} in memory, not saved yet.",
+        f"The acquisition waits {held.where}. Squid keeps trying to save and goes on by itself when it can.",
+    ]
+    if held.error:
+        lines.append(held.error)
+    return "\n".join(lines)
+
+
 @dataclass
 class MultiPointControllerFunctions:
     signal_acquisition_start: Callable[[AcquisitionParameters], None]
@@ -239,6 +298,12 @@ class MultiPointControllerFunctions:
     # The waiting callback receives the list of channel keys it's waiting on (e.g. ["470", "55x"]).
     signal_laser_engine_waiting: Callable[[List[str]], None] = lambda *a, **kw: None
     signal_laser_engine_ready: Callable[[], None] = lambda *a, **kw: None
+    # The acquisition waits for a save that does not go through. signal_saving_held comes when the wait begins
+    # and again whenever what there is to tell changes (the error, the number of images waiting);
+    # signal_saving_resumed(seconds_waited) when the wait is over, because saving works again or because the
+    # acquisition was stopped.
+    signal_saving_held: Callable[[SavingHeld], None] = lambda *a, **kw: None
+    signal_saving_resumed: Callable[[float], None] = lambda *a, **kw: None
 
 
 def done_future(value=True) -> Future:

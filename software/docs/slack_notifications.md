@@ -8,6 +8,7 @@ Send real-time notifications to Slack during acquisitions, including mosaic scre
 - **Timepoint complete** - Sends mosaic screenshot with stats (elapsed time, remaining time, images, FOVs, laser AF results)
 - **Acquisition finished** - Summary with total images, duration, and error count
 - **Error notifications** - Alerts when job failures occur during acquisition
+- **Waiting for the disk** - One message when the acquisition pauses because an image cannot be saved (the disk is full, the network drive is gone), with the reason, and one when saving works again and it goes on. Sent with the error notifications
 
 ## Setup
 
@@ -63,7 +64,7 @@ In the channel, type:
 | Option | Description |
 |--------|-------------|
 | Enable Slack Notifications | Master switch for all notifications |
-| Notify on errors | Send alert when job fails during acquisition |
+| Notify on errors | Send alert when job fails during acquisition, and when the acquisition pauses for a save that does not go through and when it goes on |
 | Notify on timepoint completion | Send message + mosaic after each timepoint |
 | Include mosaic snapshots | Attach screenshot with timepoint notifications |
 | Notify on acquisition start | Send message when acquisition begins |

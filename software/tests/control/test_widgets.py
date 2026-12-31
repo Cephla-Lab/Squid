@@ -39,6 +39,7 @@ def test_an_acquisition_the_mosaic_has_no_memory_for_does_not_start_in_performan
     mpc = MagicMock()
     mpc.acquisition_in_progress.return_value = False
     mpc.get_estimated_mosaic_ram_bytes.return_value = 8 * 1024**3
+    mpc.multi_page_tiff_problem.return_value = None
     fake = MagicMock()
     fake._log = logging.getLogger("test")
     fake.multipointController = mpc
@@ -55,6 +56,30 @@ def test_an_acquisition_the_mosaic_has_no_memory_for_does_not_start_in_performan
     fake.btn_startAcquisition.setChecked.assert_called_once_with(False)
     dialog.assert_called_once()
     assert "Target Pixel Size" in dialog.call_args.args[0], "what to change, now that Performance Mode is not it"
+
+
+@pytest.mark.parametrize(
+    "widget_class", [control.widgets.FlexibleMultiPointWidget, control.widgets.WellplateMultiPointWidget]
+)
+def test_an_acquisition_too_large_for_multi_page_tiff_does_not_start_and_leaves_no_folder(widget_class):
+    """Its files would pass the 4 GB that a multi-page TIFF can hold. Said in a dialog at Start, before the
+    acquisition's folder is made."""
+    mpc = MagicMock()
+    mpc.acquisition_in_progress.return_value = False
+    mpc.multi_page_tiff_problem.return_value = "Multi-page TIFF cannot hold this acquisition."
+    fake = MagicMock()
+    fake._log = logging.getLogger("test")
+    fake.multipointController = mpc
+    fake.location_list = [object()]
+    fake.configure_controller_from_ui.return_value = None
+
+    with patch("control.widgets.error_dialog") as dialog:
+        widget_class.toggle_acquisition(fake, True)
+
+    assert dialog.call_args.args[0] == "Multi-page TIFF cannot hold this acquisition."
+    mpc.start_new_experiment.assert_not_called()
+    mpc.run_acquisition.assert_not_called()
+    fake.btn_startAcquisition.setChecked.assert_called_once_with(False)
 
 
 def test_check_ram_available_with_error_dialog_sufficient_ram():
