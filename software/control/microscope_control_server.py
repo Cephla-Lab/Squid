@@ -1,4 +1,8 @@
 """
+DEPRECATED: superseded by the Squid Core Service REST API (squid_service/, port 8060)
+and the rewritten MCP bridge. Kept for one release for external TCP clients.
+See docs/core-service-api.md. No new commands should be added here.
+
 TCP Control Server for Squid Microscope
 
 This module provides a TCP socket server that runs inside the GUI process,
@@ -117,6 +121,27 @@ def save_keep_python_exec_enabled(ini_path: Optional[str], enabled: bool) -> boo
         {KEEP_PYTHON_EXEC_INI_KEY: bool(enabled)},
         "MCP python_exec on at every start (Settings > Keep MCP Python Exec Enabled Across Restarts)",
     )
+
+
+def starts_a_run(command: Callable) -> Callable:
+    """Decorator (below @schema_method) of a command that starts an acquisition.
+
+    The command holds the acquisition controller's start claim from its first line to its last: it replaces the
+    window's regions, channels and experiment long before its run_acquisition(), and for that span nobody can reserve
+    the microscope (the Core Service's reserve) and prepare a run of their own on the same controller. While it is
+    reserved for someone else the command is refused at once, with nothing changed. A new command that starts a run
+    needs this too."""
+
+    @functools.wraps(command)
+    def claimed(self, *args, **kwargs):
+        if not self.multipoint_controller:  # the command says so itself
+            return command(self, *args, **kwargs)
+        with self.multipoint_controller.preparing_a_start() as start:
+            if not start.allowed:
+                raise RuntimeError(f"Refused: {start.refusal}")
+            return command(self, *args, **kwargs)
+
+    return claimed
 
 
 def schema_method(func: Callable) -> Callable:
@@ -749,6 +774,7 @@ class MicroscopeControlServer:
         return result
 
     @schema_method
+    @starts_a_run
     def _cmd_run_acquisition(
         self,
         wells: str = Field(..., description="Well selection string (e.g., 'A1:B3' for range or 'A1,A2,B1' for list)"),
@@ -1030,6 +1056,7 @@ class MicroscopeControlServer:
         return available_channel_names
 
     @schema_method
+    @starts_a_run
     def _cmd_run_acquisition_from_yaml(
         self,
         yaml_path: str = Field(..., description="Path to acquisition.yaml file saved by the GUI"),

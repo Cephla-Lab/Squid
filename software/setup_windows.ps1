@@ -146,7 +146,7 @@ Invoke-Pip install "--upgrade" pip
 # See setup_22.04.sh for why each pin is there (napari/PyQt6 tested combination, mcp<2, no numpy<2).
 Invoke-Pip install pyqtgraph qtpy pyserial pandas imageio crc==1.3.0 lxml numpy tifffile scipy pyreadline3
 Invoke-Pip install opencv-python-headless opencv-contrib-python-headless
-Invoke-Pip install "napari[pyqt6]==0.7.1" "PyQt6==6.11.0" "PyQt6-Qt6==6.11.2" "PyQt6-sip==13.12.0" scikit-image dask_image ome_zarr tensorstore pytest pytest-qt pytest-xvfb gitpython matplotlib pydantic_xml pyvisa pyvisa-py pyusb hidapi filelock lxml_html_clean psutil "mcp<2" ndv xarray
+Invoke-Pip install "napari[pyqt6]==0.7.1" "PyQt6==6.11.0" "PyQt6-Qt6==6.11.2" "PyQt6-sip==13.12.0" scikit-image dask_image ome_zarr tensorstore pytest pytest-qt pytest-xvfb gitpython matplotlib pydantic_xml pyvisa pyvisa-py pyusb hidapi filelock lxml_html_clean psutil "mcp<2" ndv xarray fastapi uvicorn sse-starlette httpx
 
 # Optional: PI V-308 / C-414 focus stage (USE_PI_FOCUS_STAGE).
 try { Invoke-Pip install pipython } catch { Write-Warning "pipython install failed; continuing (only needed for USE_PI_FOCUS_STAGE)." }

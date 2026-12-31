@@ -7,6 +7,7 @@ import json
 import yaml
 import logging
 import sys
+import functools
 from functools import partial
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple, TYPE_CHECKING
@@ -1014,6 +1015,43 @@ class ConfigEditorBackwardsCompatible(ConfigEditor):
             # main_window may be None or already closed
             pass
         self.close()
+
+
+def claims_the_start(toggle_acquisition):
+    """Decorator of a tab's toggle_acquisition(pressed, ask_about_restart): a start holds the acquisition controller's
+    start claim from before its first question until its run_acquisition() has returned.
+
+    While the claim is held nobody can reserve the microscope (the Core Service's reserve): a question that stays open
+    for minutes would otherwise let an API client reserve and start a run, whose channels and experiment the tab then
+    replaces when the person answers. While the microscope is reserved for someone else the start is refused before
+    the tab changes anything. That is said with a warning, which the window's status bar shows, and never with a
+    message box: a workflow's start has nobody there to close one. Stop is never refused."""
+
+    @functools.wraps(toggle_acquisition)
+    def claimed(self, pressed, ask_about_restart=True):
+        if not pressed:
+            return toggle_acquisition(self, pressed, ask_about_restart)
+        with self.multipointController.preparing_a_start() as start:
+            if start.allowed:
+                return toggle_acquisition(self, pressed, ask_about_restart)
+            self._log.warning(f"Not started: {start.refusal}")
+            self.btn_startAcquisition.setChecked(False)
+
+    return claimed
+
+
+def claims_the_snap(on_snap_images):
+    """Decorator of a tab's on_snap_images(): as claims_the_start. The Start button is left as it is: it may read
+    Stop, for a run that was started over the API."""
+
+    @functools.wraps(on_snap_images)
+    def claimed(self):
+        with self.multipointController.preparing_a_start() as start:
+            if start.allowed:
+                return on_snap_images(self)
+            self._log.warning(f"Not started: {start.refusal}")
+
+    return claimed
 
 
 class AcquisitionYAMLDropMixin:
@@ -8227,6 +8265,7 @@ class FlexibleMultiPointWidget(AcquisitionYAMLDropMixin, _ApplyChannelOffsetMixi
         self.multipointController.set_selected_configurations(self.channel_sequence.ordered_selected_names())
         return None
 
+    @claims_the_start
     def toggle_acquisition(self, pressed, ask_about_restart=True):
         """ask_about_restart=False is for starts with nobody there to answer (workflows)."""
         self._log.debug(f"FlexibleMultiPointWidget.toggle_acquisition, {pressed=}")
@@ -8668,6 +8707,7 @@ class FlexibleMultiPointWidget(AcquisitionYAMLDropMixin, _ApplyChannelOffsetMixi
             self.dropdown_location_list.blockSignals(False)
             self._log.debug(self.location_list)
 
+    @claims_the_snap
     def on_snap_images(self):
         if not self.list_configurations.selectedItems():
             QMessageBox.warning(self, "Warning", "Please select at least one imaging channel")
@@ -9021,6 +9061,8 @@ class WellplateMultiPointWidget(
         self._last_update_time = 0
         self._last_x_mm = None
         self._last_y_mm = None
+        # True while a run is being started from outside the window: see hold_scan_regions_for_a_start
+        self._regions_held_for_a_start = False
 
         # Add state tracking for coordinates
         self.has_loaded_coordinates = False
@@ -10535,6 +10577,18 @@ class WellplateMultiPointWidget(
         elif self.scanCoordinates.has_regions():
             self.scanCoordinates.clear_regions()
 
+    @Slot(bool)
+    def hold_scan_regions_for_a_start(self, held: bool) -> None:
+        """Keep this tab from replacing the shared regions while a run is started from outside the window.
+
+        A starter outside the window (the Core Service) builds its run's regions in the shared ScanCoordinates and
+        then starts the run. This tab follows the stage: whenever the stage comes to rest it replaces the regions
+        with its own grid at that place (update_live_coordinates), unless a run is in progress, and a run is in
+        progress only once its thread is alive. The starter calls this on the window's thread and waits
+        (BlockingQueuedConnection): on return no replacement is under way and none follows until it lets go.
+        """
+        self._regions_held_for_a_start = held
+
     def update_live_coordinates(self, pos: squid.abc.Pos):
         if self.tab_widget and self.tab_widget.currentWidget() != self:
             return
@@ -10542,6 +10596,10 @@ class WellplateMultiPointWidget(
         # through the planned FOVs, and the orange planned-coordinate grid must stay fixed rather
         # than re-centering on the current position.
         if self.multipointController.acquisition_in_progress():
+            return
+        # Nor while a run is being started from outside the window: the regions are that run's, and until its thread
+        # is alive nothing above says so.
+        if self._regions_held_for_a_start:
             return
         # Don't update scan coordinates if we're navigating focus points. A temporary fix for focus map with glass slide.
         # This disables updating scanning grid when focus map is checked
@@ -10619,6 +10677,7 @@ class WellplateMultiPointWidget(
         self.multipointController.set_selected_configurations(self.channel_sequence.ordered_selected_names())
         return None
 
+    @claims_the_start
     def toggle_acquisition(self, pressed, ask_about_restart=True):
         """ask_about_restart=False is for starts with nobody there to answer (workflows)."""
         self._log.debug(f"WellplateMultiPointWidget.toggle_acquisition, {pressed=}")
@@ -10792,6 +10851,7 @@ class WellplateMultiPointWidget(
             self.base_path_is_set = True
             save_last_used_saving_path(save_dir_base)
 
+    @claims_the_snap
     def on_snap_images(self):
         if not self.list_configurations.selectedItems():
             QMessageBox.warning(self, "Warning", "Please select at least one imaging channel")

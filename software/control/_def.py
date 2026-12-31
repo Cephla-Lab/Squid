@@ -1977,6 +1977,50 @@ CONTROL_SERVER_PORT = 5050
 KEEP_MCP_PYTHON_EXEC_ENABLED = False
 ANTHROPIC_API_KEY = None  # Set via GUI (Settings > Set Anthropic API Key...)
 
+# Core Service (REST + SSE API) settings; overridable via [CORE_SERVICE] in the machine INI
+CORE_SERVICE_ENABLED = True
+CORE_SERVICE_HOST = "127.0.0.1"
+CORE_SERVICE_PORT = 8060
+CORE_SERVICE_AUTH_ENABLED = False
+CORE_SERVICE_AUTH_TOKEN = ""
+CORE_SERVICE_METHODS_DIR = "machine_configs/acquisition_methods"
+# Why the [CORE_SERVICE] section could not be read, when it could not. None of its settings is in use then, and the
+# service does not start: half of a section in use (a port that is no number, and the token below it never read)
+# would be a service without the protection the file asks for.
+CORE_SERVICE_CONFIG_ERROR = None
+
+
+def read_core_service_settings(config: ConfigParser) -> dict:
+    """The [CORE_SERVICE] section's settings, by the name of the variable each one sets (only those in the file).
+
+    Raises ValueError, naming the setting, for a value that cannot be read.
+    """
+
+    def flag(option: str) -> bool:
+        return config.get("CORE_SERVICE", option).lower() in ("true", "1", "yes")
+
+    def whole_number(option: str) -> int:
+        try:
+            return config.getint("CORE_SERVICE", option)
+        except ValueError as e:
+            raise ValueError(f"{option}: {e}") from e
+
+    readers = {
+        "enabled": ("CORE_SERVICE_ENABLED", flag),
+        "host": ("CORE_SERVICE_HOST", lambda option: config.get("CORE_SERVICE", option)),
+        "port": ("CORE_SERVICE_PORT", whole_number),
+        "auth_enabled": ("CORE_SERVICE_AUTH_ENABLED", flag),
+        # Read as it is written: the reader takes a % for the start of a reference, refused a token with one, and
+        # quoted the token from the % on in its error, which goes to the log.
+        "auth_token": ("CORE_SERVICE_AUTH_TOKEN", lambda option: config.get("CORE_SERVICE", option, raw=True)),
+        "methods_dir": ("CORE_SERVICE_METHODS_DIR", lambda option: config.get("CORE_SERVICE", option)),
+    }
+    return {
+        variable: read(option)
+        for option, (variable, read) in readers.items()
+        if config.has_option("CORE_SERVICE", option)
+    }
+
 
 # Slack Notifications - send real-time notifications during acquisition
 class SlackNotifications:
@@ -2255,6 +2299,16 @@ if CACHED_CONFIG_FILE_PATH and os.path.exists(CACHED_CONFIG_FILE_PATH):
                 )
     except Exception as e:
         log.warning(f"Failed to load Views settings from config: {e}")
+
+    # Load Core Service settings from config file
+    try:
+        _core_service_config = ConfigParser()
+        _core_service_config.read(CACHED_CONFIG_FILE_PATH)
+        if _core_service_config.has_section("CORE_SERVICE"):
+            globals().update(read_core_service_settings(_core_service_config))
+    except Exception as e:
+        CORE_SERVICE_CONFIG_ERROR = str(e)
+        log.error(f"The [CORE_SERVICE] settings could not be read ({e}): the Core Service will not start")
 
     # Load GENERAL settings from config file
     try:
