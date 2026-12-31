@@ -2084,6 +2084,22 @@ class HighContentScreeningGui(QMainWindow):
         if not enabled:
             self.imageDisplayTabs.setCurrentIndex(0)  # Live View
 
+    @Slot(bool)
+    def set_performance_mode(self, enabled: bool) -> None:
+        """Switch performance mode as a click on its button does, for a caller on another thread.
+
+        Called through a queued call to the window's thread (the Core Service). The button's setChecked() alone
+        changes only how the button looks: the window acts on the button's click.
+        """
+        try:  # called through BlockingQueuedConnection, where Qt would swallow an exception
+            if self.live_only_mode:
+                self.log.error("Performance mode was not set: the live-only window has none")
+                return
+            self.performanceModeToggle.setChecked(enabled)
+            self.togglePerformanceMode()
+        except Exception:
+            self.log.exception("Performance mode could not be set")
+
     def togglePerformanceMode(self):
         self.performance_mode = self.performanceModeToggle.isChecked()
         button_txt = "Disable" if self.performance_mode else "Enable"
