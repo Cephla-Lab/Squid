@@ -7549,6 +7549,17 @@ class WellSelectionWidget(QTableWidget):
         self.setStyleSheet(style)
 
 
+def _browse_start_dir(current_path: str) -> str:
+    """Folder a Browse dialog should open in: the path already shown, or its nearest existing parent."""
+    path = os.path.expanduser((current_path or "").strip())
+    while path and not os.path.isdir(path):
+        parent = os.path.dirname(path)
+        if parent == path:
+            return ""
+        path = parent
+    return path
+
+
 class FlexibleMultiPointWidget(AcquisitionYAMLDropMixin, _ApplyChannelOffsetMixin, _LaserAfPerStackMixin, QFrame):
 
     signal_acquisition_started = Signal(bool)  # true = started, false = finished
@@ -8176,7 +8187,9 @@ class FlexibleMultiPointWidget(AcquisitionYAMLDropMixin, _ApplyChannelOffsetMixi
 
     def set_saving_dir(self):
         dialog = QFileDialog()
-        save_dir_base = dialog.getExistingDirectory(None, "Select Folder")
+        save_dir_base = dialog.getExistingDirectory(
+            None, "Select Folder", _browse_start_dir(self.lineEdit_savingDir.text())
+        )
         if save_dir_base:  # Only update if user didn't cancel
             self.multipointController.set_base_path(save_dir_base)
             self.lineEdit_savingDir.setText(save_dir_base)
@@ -10785,7 +10798,9 @@ class WellplateMultiPointWidget(
 
     def set_saving_dir(self):
         dialog = QFileDialog()
-        save_dir_base = dialog.getExistingDirectory(None, "Select Folder")
+        save_dir_base = dialog.getExistingDirectory(
+            None, "Select Folder", _browse_start_dir(self.lineEdit_savingDir.text())
+        )
         if save_dir_base:  # Only update if user didn't cancel
             self.multipointController.set_base_path(save_dir_base)
             self.lineEdit_savingDir.setText(save_dir_base)
