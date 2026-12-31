@@ -71,15 +71,17 @@ class TestDelegate:
 
     def test_selected_row_of_an_unfocused_list_has_readable_text(self, qtbot):
         # A list without keyboard focus paints its selection in the Inactive colours while the window is active.
-        # Windows dark mode: Active HighlightedText is black (for the accent), the Inactive highlight near-black.
+        # Windows dark mode: Active HighlightedText is black (for the accent) and the Inactive highlight near-black,
+        # so text in the active group's colour was black on near-black. Marker colours tell the two groups apart in
+        # the pixels, whatever shade the style paints the selection in (Linux shades it).
         lw = _list(qtbot, ["Fluorescence 405 nm Ex", "b"], selected_rows=[0])
         fusion = QStyleFactory.create("Fusion")  # paints the selection from the palette, on every platform
         lw.setStyle(fusion)
         palette = QPalette(lw.palette())
-        palette.setColor(QPalette.Active, QPalette.Highlight, QColor("#a94dc1"))
-        palette.setColor(QPalette.Active, QPalette.HighlightedText, QColor("#000000"))
+        palette.setColor(QPalette.Active, QPalette.Highlight, QColor("#3050c0"))
+        palette.setColor(QPalette.Active, QPalette.HighlightedText, QColor("#ff0000"))  # the wrong group: red
         palette.setColor(QPalette.Inactive, QPalette.Highlight, QColor("#1e1e1e"))
-        palette.setColor(QPalette.Inactive, QPalette.HighlightedText, QColor("#ffffff"))
+        palette.setColor(QPalette.Inactive, QPalette.HighlightedText, QColor("#00ff00"))  # the row's group: green
         palette.setColor(QPalette.Mid, QColor("#808080"))  # the block's separator line, not whatever was left
         delegate = ChannelOrderDelegate(lw)
         opt = QStyleOptionViewItem()
@@ -98,10 +100,9 @@ class TestDelegate:
         finally:
             painter.end()
         image = pixmap.toImage()
-        # Inside the row, where the text is: the edges hold the separator line and any outline the style draws.
-        lightness = [QColor(image.pixel(x, y)).lightness() for x in range(2, 258) for y in range(2, 20)]
-        assert min(lightness) >= QColor("#1e1e1e").lightness()  # no black text
-        assert max(lightness) > 200  # white text
+        pixels = [QColor(image.pixel(x, y)) for x in range(260) for y in range(22)]
+        assert not [c for c in pixels if c.red() > c.green() + 60]  # nothing in the active group's text colour
+        assert len([c for c in pixels if c.green() > c.red() + 60]) > 20  # the text, in the row's group
 
     def test_paint_runs_without_error(self, qtbot):
         lw = _list(qtbot, ["a", "b", "c"], selected_rows=[0, 1])
