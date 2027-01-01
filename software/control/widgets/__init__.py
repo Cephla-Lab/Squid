@@ -107,6 +107,7 @@ from control.lighting import LightSourceType
 import control.theme as theme
 from control.widgets.focus_map import FocusMapWidget as FocusMapWidget  # still offered as widgets.FocusMapWidget
 from control.widgets_homing import confirm_nosepiece_lowered
+from control.widgets_windows_update import confirm_despite_windows_restart
 from PIL import Image, ImageDraw, ImageFont
 
 
@@ -8226,7 +8227,8 @@ class FlexibleMultiPointWidget(AcquisitionYAMLDropMixin, _ApplyChannelOffsetMixi
         self.multipointController.set_selected_configurations(self.channel_sequence.ordered_selected_names())
         return None
 
-    def toggle_acquisition(self, pressed):
+    def toggle_acquisition(self, pressed, ask_about_restart=True):
+        """ask_about_restart=False is for starts with nobody there to answer (workflows)."""
         self._log.debug(f"FlexibleMultiPointWidget.toggle_acquisition, {pressed=}")
         if self.base_path_is_set == False:
             self.btn_startAcquisition.setChecked(False)
@@ -8237,6 +8239,10 @@ class FlexibleMultiPointWidget(AcquisitionYAMLDropMixin, _ApplyChannelOffsetMixi
             error_dialog("Please select at least one imaging channel first")
             return
         if pressed:
+            if ask_about_restart and not confirm_despite_windows_restart(self):
+                self.btn_startAcquisition.setChecked(False)
+                return
+
             if self.multipointController.acquisition_in_progress():
                 self._log.warning("Acquisition in progress or aborting, cannot start another yet.")
                 self.btn_startAcquisition.setChecked(False)
@@ -10613,7 +10619,8 @@ class WellplateMultiPointWidget(
         self.multipointController.set_selected_configurations(self.channel_sequence.ordered_selected_names())
         return None
 
-    def toggle_acquisition(self, pressed):
+    def toggle_acquisition(self, pressed, ask_about_restart=True):
+        """ask_about_restart=False is for starts with nobody there to answer (workflows)."""
         self._log.debug(f"WellplateMultiPointWidget.toggle_acquisition, {pressed=}")
         if not self.base_path_is_set:
             self.btn_startAcquisition.setChecked(False)
@@ -10626,6 +10633,10 @@ class WellplateMultiPointWidget(
             return
 
         if pressed:
+            if ask_about_restart and not confirm_despite_windows_restart(self):
+                self.btn_startAcquisition.setChecked(False)
+                return
+
             if self.multipointController.acquisition_in_progress():
                 self._log.warning("Acquisition in progress or aborting, cannot start another yet.")
                 self.btn_startAcquisition.setChecked(False)

@@ -6,6 +6,8 @@ the public API for CI and offline development.
 
 from __future__ import annotations
 
+import functools
+import threading
 import time
 from typing import Optional, Tuple
 
@@ -25,6 +27,7 @@ POSITIONS_PER_REV = NIMOTION_TURRET_SLOTS  # 90 degrees per objective
 MICROSTEP_REG_VALUE = 4  # 2^4 = 16 microsteps; register takes effect after power cycle
 # 90 degrees of turret travel in motor pulses (2200); drives with a different microstep are rejected in __init__.
 PULSES_PER_SLOT = int(MOTOR_STEPS_PER_REV * 2**MICROSTEP_REG_VALUE * GEAR_RATIO / POSITIONS_PER_REV)
+PULSES_PER_REV = PULSES_PER_SLOT * POSITIONS_PER_REV  # 8800 at microstep 16
 POSITION_TOLERANCE_PULSES = 50
 # Upper bound for backlash compensation, in turret degrees. Real gear backlash is a
 # small fraction of a degree; anything larger indicates a misconfigured .ini.
@@ -41,23 +44,28 @@ REG_MICROSTEP = 0x001A
 REG_STATUS_WORD = 0x001F  # input-register side; holding side at this address is unrelated
 REG_CURRENT_POSITION = 0x0021
 REG_DI_FUNCTION = 0x002C
+REG_DI_POLARITY = 0x002E  # bit n inverts input DI(n+1); bit 0 = DI1
 REG_RUN_MODE = 0x0039
 REG_SET_ZERO = 0x0047
 REG_CONTROL_WORD = 0x0051
-REG_DIRECTION = 0x0052  # 0=reverse, 1=forward; also sets the sign of relative moves
+REG_DIRECTION = 0x0052  # 0=reverse, 1=forward
 REG_TARGET_POSITION = 0x0053
-REG_TARGET_SPEED = 0x0055
 REG_MAX_SPEED = 0x005B
-REG_MIN_SPEED = 0x005D
+REG_MIN_SPEED = 0x005D  # the drive's start speed: every move and every homing phase begins here
 REG_ACCEL = 0x005F
 REG_DECEL = 0x0061
+REG_HOMING_OFFSET = 0x0069  # pulses; mechanical origin = zero + offset
+REG_HOMING_METHOD = 0x006B  # CiA 402 methods 17..30 (switch based), 31 = internal
+REG_HOMING_SEARCH_SPEED = 0x006C  # Step/s, the fast approach to the switch
+REG_HOMING_ZERO_SPEED = 0x006E  # Step/s, the slow creep that finds the switch edge
+REG_HOMING_ACCEL = 0x0070  # Step/s^2
+REG_ZERO_RETURN = 0x0072  # 1: after the edge is found, run back to it and stop there
 REG_CLEAR_ERROR_STORAGE = 0x0073
 
 # Batch status snapshot (FC 0x04 input registers 0x17..0x26, same block SingleMotor
 # polls): value offsets within the 16-register read.
 STATUS_BLOCK_START = 0x0017
 STATUS_BLOCK_COUNT = 16
-_OFS_DI = 1  # 0x18: raw DI level, bit0 = DI1
 _OFS_STATUS_WORD = 8  # 0x1F
 _OFS_POSITION = 10  # 0x21..0x22, INT32
 _OFS_ALARM = 15  # 0x26
@@ -68,8 +76,6 @@ CW_STARTUP = 0x0006
 CW_ENABLE = 0x0007
 CW_RUN_ABSOLUTE = 0x000F
 CW_TRIGGER_ABSOLUTE = 0x001F
-CW_RUN_RELATIVE = 0x004F
-CW_TRIGGER_RELATIVE = 0x005F
 CW_CLEAR_FAULT = 0x0080
 
 # Magic values
@@ -79,7 +85,7 @@ SET_ZERO_MAGIC = 0x535A
 
 # Run modes
 MODE_POSITION = 1
-MODE_SPEED = 2
+MODE_HOMING = 3
 
 # Status word bits
 STATUS_BIT_FAULT = 1 << 3
@@ -111,34 +117,107 @@ EXPECTED_CURRENT_RUN = 95  # ~3 A (see above)
 # as a limit switch: the turret is a disc with no travel limits, and a limit-mapped
 # sensor faults FF0E whenever a normal move passes it (the pre-2026-07-24 scheme).
 DI1_FUNCTION_ORIGIN_SWITCH = 3
+DI_POLARITY_DI1_MASK = 0x0001  # REG_DI_POLARITY bit 0
 
-# Software homing (ported from SingleMotor HomeSearch, 2026-07-24, params revised
-# 2026-07-28): sweep toward the sensor in velocity mode while polling the DI level,
-# decel-stop on trigger, back off until the switch releases, then fine-step back to
-# the trigger edge and SET_ZERO there. The driver's built-in homing modes are no
-# longer used — the sensed window is only ~50 pulses wide and the sweep speed/poll
-# period pair below guarantees the window cannot be crossed between two polls
-# (52 ms crossing >= 2.6 poll periods). HOMING_POLL_S is a *period* with the Modbus
-# round trip inside it (SingleMotor polls from a 20 ms timer), not a gap after each
-# read: a gap would stretch the period to 20 ms + round trip and roughly double the
-# detection lag. Worst-case overshoot past the trigger edge is then stop distance 29 +
-# detection lag 20 = 49 pulses < HOMING_BACKOFF_STEP, so a single backoff jog normally
-# clears the window (the backoff loop is only a fallback). The overshoot varies per
-# machine and per sweep direction: a turret that coasts further comes to rest past the
-# window's FAR edge with the switch already reading released, and the unconditional
-# first jog in _backoff_off_sensor is what pulls it back. _fine_search_to_edge
-# approaches the same edge either way, so the home reference is unaffected (the
-# trigger edge is hit on the way in, never on the way out).
-HOMING_SWEEP_SPEED = 60  # Step/s, velocity-mode sweep toward the sensor (x16 = 960 pulses/s)
-HOMING_POLL_S = 0.02  # DI poll period during the sweep (the read is inside it, see above)
-HOMING_STOP_SETTLE_S = 0.4  # settle after the sweep decel-stop
-HOMING_BACKOFF_STEP = 60  # pulses per backoff jog (release the switch)
-HOMING_FINE_STEP = 2  # pulses per fine-search jog; sets home repeatability (+/-2)
-HOMING_MAX_TRAVEL = 10000  # pulses; > one turret revolution (8800 at microstep 16)
-HOMING_FINE_TRAVEL_LIMIT = 200  # backoff 60 + window 50 + margin; bounds a bad trigger
-HOMING_JOG_SPEED = 60  # Step/s; max speed is temporarily lowered to this for jogs
-HOMING_FINE_ACCEL = 50  # Step/s^2; accel is temporarily lowered for the fine search
-HOMING_SETTLE_MARGIN_S = 0.3  # fixed margin on top of the per-jog travel-time estimate
+# Homing is run by the drive on the origin switch (CiA 402 "home switch" methods, 2026-10).
+# Method 21: fast search in the physical negative direction until the switch goes active,
+# decelerate, reverse, creep positive at the zero speed until it releases, then (zero
+# return) run back to that edge and stop on it. Method 19 is the mirror image, used when
+# the motor is wired the other way round so that the logical-negative search stays
+# physical-positive.
+#
+# Method 19 does NOT mirror method 21 on the drive (field traces, 2026-12-21, inverted unit):
+# the search stops just past the switch window and the drive re-bases its counter there (the
+# window then reads +6..+80 in the new frame on every homing, at search speeds from ~1300 to
+# 2400 pulses/s), with no creep; with zero return on it then runs back to the zero of the
+# counter it STARTED with, not to the switch. From a counter that was already zeroed at the
+# switch that is the reference again (stops at -12..-14 from the 10x and 20x slots, searches of
+# 3869 and 6069), but a counter that no longer matches the turret - turned by hand while
+# de-energized, or zeroed where it stood - sends it back by the mismatch (stops at 129 / 579 /
+# 578 / 6046 after searches of ~120 / 548 / 578 / 6031 from a counter of zero; -269 and 372
+# after a hand turn from the 10x slot), and zeroing there kept the mismatch. With zero return
+# off it stays on the re-base point (counter 0). So method 19 runs with zero return off
+# (zero_return_for), and home() moves back to the re-base point if the drive stops a little off
+# it. Method 21 is unchanged: on the bench unit its zero return ends on the edge (+62) from a
+# counter that matched the turret. Its return after a hand turn has NOT been measured, and the
+# wrapped search (8848, HOMING_EDGE_COUNTER_MAX) says it too returns in the frame it started
+# in: an offset inside the band below would be zeroed in.
+#
+# Method 19 has TWO re-base points, and which one it lands on depends on where the search
+# started (counter traces, 2026-12-21). A search that reaches the window at speed runs through
+# it and stops dead where the switch releases on the far side: that is the reference (0). A
+# homing that starts inside the window (+10, +40), or so close before it that the search is
+# still slow when it gets there (+75, +90: it stops inside the window), creeps back out of the
+# near side and re-bases THERE, about 60 pulses from the reference - further than the turret's
+# detent pulls a slot in (+-30 pulses seat on the same image, +-45 do not), so every slot was
+# off after it. home() therefore homes twice on method 19: the first pass finds the switch from
+# wherever the turret stands, the second starts HOMING_APPROACH_STANDOFF_PULSES before it and
+# always arrives at full speed.
+#
+# The drive samples the switch in firmware, so the search can run at
+# the full move speed: the ~50-pulse sensor window takes 21 ms to cross at 150 Step/s and
+# the host is not in the loop. (The 2026-07..09 host-driven sweep/backoff/fine-search was
+# paced by Modbus round trips, which capped the sweep at 60 Step/s, and it de-energized
+# and re-energized the motor on every 2-pulse jog of the fine search.)
+HOMING_METHOD_SEARCH_NEGATIVE = 21
+HOMING_METHOD_SEARCH_POSITIVE = 19
+# Search speed and acceleration are a tuned pair (bench 2026-10-09, six start positions): the
+# search overshoots the ~50-pulse window by v^2/2a = 2400^2 / (2 x 16000) ~= 180 pulses and the
+# creep re-enters it on the way back. They equal the move set's values on purpose (150 Step/s is
+# the speed slot moves run at without losing steps) but are deliberately not aliased to them:
+# a move-speed change must not silently change the bench-verified homing profile. The drive
+# caps the search at REG_MAX_SPEED: with 250 written here and max speed 150, homing time and
+# edge counter were identical to 150 (bench 2026-10-10), so a faster search needs the move max
+# speed raised with it, which is a step-loss question for the slot moves first.
+HOMING_SEARCH_SPEED = 150  # Step/s
+HOMING_ZERO_SPEED = 20  # Step/s; the creep that finds the edge (320 pulses/s at microstep 16)
+HOMING_ACCEL = 1000  # Step/s^2
+HOMING_OFFSET_PULSES = 0  # the slot-1 correction lives in OBJECTIVE_TURRET_OFFSET_PULSES, not here
+ZERO_RETURN_ENABLED = 1  # method 21: the drive returns to the switch edge and stops on it
+ZERO_RETURN_DISABLED = 0  # method 19: the drive's return runs back toward the start, see above
+# Every homing phase starts at the drive's start speed (REG_MIN_SPEED), so the creep cannot be
+# slower than it: a higher EXPECTED_MIN_SPEED needs a new HOMING_ZERO_SPEED, not a silent change.
+assert HOMING_ZERO_SPEED >= EXPECTED_MIN_SPEED
+# A switch the drive never sees (polarity, wiring, a dead sensor) must not spin the turret for the
+# whole timeout: the homing wait raises once a leg of the homing has travelled more than one
+# revolution, added up poll by poll. The drive's homing has at most two legs, each under a
+# revolution plus the switch window: the search to the switch and, when the search wrapped through
+# the switch, the return to the edge after the re-base at the crossing (a whole revolution the
+# drive travels for real, bench 2026-10-11: 8168 + 8839 pulses from a start just past the switch).
+# A re-base smaller than HOMING_REBASE_JUMP_PULSES is not told apart from travel, so a leg can
+# read up to two such jumps longer than it was (the jump, and method 21's return by as much).
+HOMING_MAX_TRAVEL = 11000  # pulses per leg
+# A counter change beyond this between two polls is the drive re-basing its counter at the switch,
+# not travel: the search moves about 160 pulses per poll at full speed (2400 pulses/s, a poll every
+# ~66 ms), the re-base jumps by wherever the counter stood at the switch - any amount when the
+# counter did not match the turret (turned by hand: a 3600-pulse jump after an 8000-pulse search
+# used to be added to the travel and refused). It starts the second leg.
+HOMING_REBASE_JUMP_PULSES = 1000
+# ... unless the time since the last good read explains it as travel: a status read that timed
+# out and was retried arrives 0.5 s late, 1200 pulses further on at search speed. A change within
+# this factor of what the search speed covers in that time is counted as travel, so a late read
+# cannot reset a runaway search's count.
+HOMING_TRAVEL_SPEED_MARGIN = 1.5
+# At the end of a homing the drive has re-based its counter at the switch: method 21 stops on the
+# edge, 62-63 pulses from a slot and about -10 from inside the switch window (bench 2026-10-10),
+# a revolution more when the search wrapped through the switch (8848, bench 2026-10-11); method 19
+# stops on the re-base point (0, or 8800 wrapped) with zero return off. The check therefore
+# compares the counter modulo a revolution (_wrap_to_revolution) and must stay wide enough for
+# both signs. A counter further out was not left by a homing that ended at the switch: the drive
+# did not run its homing (still at a slot position: run mode / homing registers), or it ran back
+# by a counter mismatch (the field readings with method 19 and zero return on, up to 1713,
+# 2026-12-21). Zeroing there would plant a wrong zero.
+HOMING_EDGE_COUNTER_MAX = 500  # pulses
+# Method 19's second pass starts this far before the switch (see HOMING_METHOD_SEARCH_NEGATIVE):
+# the search needs 180 pulses to reach full speed (2400^2 / (2 x 16000)) and the first pass can
+# be 60 pulses off, so 1000 leaves it at full speed for most of the approach.
+HOMING_APPROACH_STANDOFF_PULSES = 1000
+# Method 19's reference is a point of the counter, so the move back to it (when the second pass
+# stopped off it) must end ON it: the slot-move tolerance (POSITION_TOLERANCE_PULSES) is wider
+# than what the turret's detent pulls in.
+HOMING_REFERENCE_TOLERANCE_PULSES = 2
+# How long the counter may take to read zero after an acknowledged SET_ZERO.
+SET_ZERO_CONFIRM_S = 0.5
 
 # Polling
 POLL_INTERVAL_S = 0.05
@@ -150,9 +229,9 @@ POLL_INTERVAL_S = 0.05
 MOVE_START_GRACE_S = 0.8
 # At accel=1000/max_speed=150, a worst-case 3-slot move stays well inside 30s.
 DEFAULT_MOVE_TIMEOUT_S = 30.0
-# Software homing worst case: sweep up to one revolution at 960 pulses/s plus tens of
-# ~0.3s fine/backoff jogs. Matches SingleMotor's 120s watchdog.
-DEFAULT_HOME_TIMEOUT_S = 120.0
+# Drive homing worst case: a full revolution at the search speed (8800 pulses at 2400
+# pulses/s = 3.7 s) plus the creep and the zero return.
+DEFAULT_HOME_TIMEOUT_S = 30.0
 
 # Settle time after a control-word transition before the next write.
 CONTROL_WORD_SETTLE_S = 0.1
@@ -177,6 +256,33 @@ INIT_PARAMS = [
 # corrective write would let the next start pass the check while the drive still runs the
 # old scale. tools/turret_setup.py writes them, saves to EEPROM and asks for the power cycle.
 POWER_CYCLE_PARAMS = [(REG_MICROSTEP, MICROSTEP_REG_VALUE, "microstep", {})]
+
+
+def zero_return_for(*, direction_inverted: bool) -> int:
+    """The drive's zero-return setting for the homing method this machine uses: on for method 21
+    (returns to the edge), off for method 19 (would run back toward the start; see
+    HOMING_METHOD_SEARCH_NEGATIVE)."""
+    return ZERO_RETURN_DISABLED if direction_inverted else ZERO_RETURN_ENABLED
+
+
+def homing_params(*, direction_inverted: bool, di_invert: bool) -> list:
+    """The per-machine rows of the factory table: the drive's homing setup and the DI1
+    polarity. Same shape as INIT_PARAMS; applied and persisted together with it."""
+    method = HOMING_METHOD_SEARCH_POSITIVE if direction_inverted else HOMING_METHOD_SEARCH_NEGATIVE
+    return [
+        (REG_HOMING_METHOD, method, "homing_method", {}),
+        (REG_HOMING_SEARCH_SPEED, HOMING_SEARCH_SPEED, "homing_search_speed", {"is_32bit": True}),
+        (REG_HOMING_ZERO_SPEED, HOMING_ZERO_SPEED, "homing_zero_speed", {"is_32bit": True}),
+        (REG_HOMING_ACCEL, HOMING_ACCEL, "homing_accel", {"is_32bit": True}),
+        (REG_HOMING_OFFSET, HOMING_OFFSET_PULSES, "homing_offset", {"is_32bit": True, "signed": True}),
+        (REG_ZERO_RETURN, zero_return_for(direction_inverted=direction_inverted), "zero_return", {}),
+        (
+            REG_DI_POLARITY,
+            DI_POLARITY_DI1_MASK if di_invert else 0,
+            "DI1_polarity",
+            {"mask": DI_POLARITY_DI1_MASK},
+        ),
+    ]
 
 
 def read_register_value(
@@ -237,6 +343,13 @@ def clear_drive_alarm(modbus: ModbusRTUClient, slave_id: int) -> None:
     modbus.write_register(slave_id, REG_CLEAR_ERROR_STORAGE, CLEAR_ERROR_STORAGE_MAGIC)
 
 
+def _wrap_to_revolution(pulses: int) -> int:
+    """The counter modulo one turret revolution, in (-half, half]: where the drive stands on
+    the turret, whichever revolution its counter is in."""
+    half = PULSES_PER_REV // 2
+    return (pulses + half) % PULSES_PER_REV - half
+
+
 def prepare_for_parameter_writes(modbus: ModbusRTUClient, slave_id: int) -> None:
     """Clear any latched fault and force SWITCH_ON_DISABLED.
 
@@ -293,6 +406,31 @@ def find_port(serial_number: str) -> str:
     return matches[0]
 
 
+class TurretBusyError(RuntimeError):
+    """A homing, reset or objective change is already running on another thread."""
+
+
+def _exclusive(method):
+    """One turret operation at a time. An objective change runs on a worker thread while the GUI
+    stays live, so Utils > Reset Objective Turret (or another caller) can arrive mid-rotation:
+    two operations would interleave their drive commands (mode, target, enable) and both move Z.
+    The second caller is refused rather than queued, since what it would do next depends on how
+    the first ended. Re-entrant, because reset() calls home() and move_to_objective()."""
+
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        if not self._busy.acquire(blocking=False):
+            raise TurretBusyError(
+                "The objective turret is busy (homing, resetting or changing objective): try again when it has finished"
+            )
+        try:
+            return method(self, *args, **kwargs)
+        finally:
+            self._busy.release()
+
+    return wrapper
+
+
 class ObjectiveTurret4PosControllerSimulation:
     """In-memory stand-in for ObjectiveTurret4PosController.
 
@@ -318,17 +456,20 @@ class ObjectiveTurret4PosControllerSimulation:
         from control._def import OBJECTIVE_TURRET_POSITIONS
 
         self._is_open = True
+        self._busy = threading.RLock()
         self._current_objective: Optional[str] = None
         self._positions = dict(positions) if positions is not None else dict(OBJECTIVE_TURRET_POSITIONS)
         self._stage = stage
         logger.info("Simulated turret opened (sn=%s)", serial_number)
 
+    @_exclusive
     def home(self, timeout_s: float = DEFAULT_HOME_TIMEOUT_S) -> None:
         self._require_open()
         self._retract_z_if_possible()  # a turret only homes with Z retracted; Z stays there (see the real twin)
         self._current_objective = None
         logger.info("Simulated turret homed")
 
+    @_exclusive
     def reset(self, objective_name: Optional[str] = None, timeout_s: float = DEFAULT_HOME_TIMEOUT_S) -> None:
         """Mirror of the real twin's reset: clear, enable, home, rotate back, restore Z last."""
         self._require_open()
@@ -345,6 +486,7 @@ class ObjectiveTurret4PosControllerSimulation:
         self._require_open()
         logger.info("Simulated turret enabled")
 
+    @_exclusive
     def move_to_objective(
         self, objective_name: str, timeout_s: float = DEFAULT_MOVE_TIMEOUT_S, restore_z: bool = True
     ) -> None:
@@ -387,6 +529,10 @@ class ObjectiveTurret4PosControllerSimulation:
     @property
     def is_open(self) -> bool:
         return self._is_open
+
+    @property
+    def homing_unfinished(self) -> bool:
+        return False  # a simulated drive never leaves a homing hanging (see the real twin)
 
     def _require_open(self) -> None:
         if not self._is_open:
@@ -464,23 +610,30 @@ class ObjectiveTurret4PosController:
             backlash_deg if backlash_deg is not None else OBJECTIVE_TURRET_BACKLASH_DEG
         )
         # Direction inversion for motor models wired with the opposite phase order.
-        # Applied only at the register boundary (move targets, jog signs, sweep
-        # direction bit, position readbacks); everything above works in logical
-        # coordinates, so calibration/backlash/homing logic is inversion-agnostic.
+        # Applied only at the register boundary (move targets, position readbacks,
+        # the choice of the mirror-image drive homing method); everything above works
+        # in logical coordinates, so calibration/backlash logic is inversion-agnostic.
         inverted = direction_inverted if direction_inverted is not None else OBJECTIVE_TURRET_DIRECTION_INVERTED
         if not isinstance(inverted, bool):
             raise ValueError(f"OBJECTIVE_TURRET_DIRECTION_INVERTED must be a boolean, got {inverted!r}")
         self._direction_inverted = inverted
         # Origin-switch (DI1) polarity inversion for changers whose sensor triggers
-        # on the opposite logic level (SingleMotor 2026-08-12). Applied only to the
-        # DI trigger verdict in the status snapshot; the homing state machine,
-        # direction logic and calibration all stay in the same logical frame.
+        # on the opposite logic level (SingleMotor 2026-08-12). Written to the drive's
+        # DI polarity register with the factory set: the drive runs the homing, so it
+        # has to see the switch with the right logic. Nothing is flipped host-side.
         di_inv = di_invert if di_invert is not None else OBJECTIVE_TURRET_DI_INVERT
         if not isinstance(di_inv, bool):
             raise ValueError(f"OBJECTIVE_TURRET_DI_INVERT must be a boolean, got {di_inv!r}")
         self._di_invert = di_inv
         self._stage = stage
         self._current_objective: Optional[str] = None
+        # Set while a homing is under way and left set when it fails: the counter is then not the
+        # turret's position, and slot moves are refused until a homing succeeds.
+        self._homing_failed = False
+        # Set when this connection rewrote the drive's homing setup (method, polarity, zero
+        # return): the counter was planted under the old setup. Cleared by the next homing.
+        self._homing_setup_rewritten = False
+        self._busy = threading.RLock()
         self._is_open = False
 
         port = find_port(serial_number)
@@ -537,81 +690,164 @@ class ObjectiveTurret4PosController:
             self._modbus.disconnect()
             raise
 
+    @_exclusive
     def home(self, timeout_s: float = DEFAULT_HOME_TIMEOUT_S) -> None:
-        """Software homing, ported from SingleMotor HomeSearch.start_homing.
+        """Home on the origin switch with the drive's own homing mode, zero the counter at
+        the switch reference, and clamp there with holding torque.
 
-        sweep -> backoff -> fine-search, then SET_ZERO at the sensor's trigger edge
-        and clamp at home with holding torque. The driver's built-in homing modes
-        are not used. Repeatability is +/-HOMING_FINE_STEP pulses (hardware-measured
-        0-pulse deviation between runs).
+        The drive runs the search (and, for method 21, the creep and the return to the edge)
+        from the registers set up by homing_params(); the host starts it and waits for it to
+        stop (see HOMING_METHOD_SEARCH_NEGATIVE). Method 19 (inverted machines) runs with zero
+        return off and stops on the drive's re-base point. It homes twice: the first pass finds
+        the switch from wherever the turret stands, the second starts a fixed distance before it,
+        so the reference never depends on where the homing started (see
+        HOMING_METHOD_SEARCH_NEGATIVE). If the second pass stopped a little off the re-base
+        point, the host moves back to it (the nearest whole revolution of the counter) before
+        zeroing. A stop further than HOMING_EDGE_COUNTER_MAX from the reference raises and
+        nothing is zeroed.
 
-        A turret only homes with Z retracted: the sweep can be most of a revolution,
-        which carries every objective past the sample, so Z goes to
-        OBJECTIVE_RETRACTED_POS_MM first (as for a slot move) and STAYS there. Homing
-        ends at the sensor reference, where no slot is in position and a longer
-        objective can stand under the axis, so restoring another objective's focus
-        height here could drive it into the sample; the caller restores Z once the
-        selected objective is back in position (see reset()). After a failed homing the
-        turret's position is unknown and nothing should approach the sample either.
+        A turret only homes with Z retracted: the search can be a full revolution, which
+        carries every objective past the sample, so Z goes to OBJECTIVE_RETRACTED_POS_MM
+        first (as for a slot move) and STAYS there. Homing ends at the sensor reference,
+        where no slot is in position and a longer objective can stand under the axis, so
+        restoring another objective's focus height here could drive it into the sample;
+        the caller restores Z once the selected objective is back in position (see
+        reset()). After a failed homing the turret's position is unknown and nothing
+        should approach the sample either.
         """
         self._require_open()
+        # From here until the homing succeeds the turret's position is unknown: no objective is
+        # "current" (a failed reset must not leave the old one selectable without a move), and
+        # slot moves are refused.
+        self._current_objective = None
+        self._homing_failed = True
         self._retract_z_if_possible()
-        deadline = time.monotonic() + timeout_s
-        # Parameter writes require the disabled state.
-        self._write_control(CW_DISABLE)
-        # Zero the counter at the start so the sweep travel bound is relative to it.
-        self._write_holding(REG_SET_ZERO, SET_ZERO_MAGIC)
-        # Temporarily lower max speed for backoff/fine jog precision; restore after.
-        orig_max_speed = self._modbus.read_register_32bit(self._slave_id, REG_MAX_SPEED)
-        orig_accel = self._modbus.read_register_32bit(self._slave_id, REG_ACCEL)
-        accel_lowered = False
-        if orig_max_speed != HOMING_JOG_SPEED:
-            self._modbus.write_register_32bit(self._slave_id, REG_MAX_SPEED, HOMING_JOG_SPEED)
-        restore_error: Optional[Exception] = None
+        started = time.monotonic()
+        deadline = started + timeout_s  # one deadline for the whole homing, however many steps
+
+        def left() -> float:
+            # Asked before every step: a step must not send its trigger once the time is up.
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"Timed out after {timeout_s:.1f}s before the turret homing finished")
+            return remaining
+
+        # The start sequence is inside the try: a lost reply to the trigger write may still have
+        # started the homing, and a failed start must end with the motor disabled like a move.
         try:
-            di1, _, _, alarm = self._read_status_snapshot()
-            self._check_alarm(alarm)
-            if not di1:  # off the sensor -> sweep to it; already in the window skips straight to backoff
-                self._sweep_to_sensor(deadline)
-            self._backoff_off_sensor(deadline)
-            # Fine search only: lower the acceleration to soften the microstep approach
-            # to the trigger edge (SingleMotor 2026-07-28); restored in the finally.
-            if orig_accel != HOMING_FINE_ACCEL:
-                self._write_control(CW_DISABLE)  # parameter writes require the disabled state
-                self._modbus.write_register_32bit(self._slave_id, REG_ACCEL, HOMING_FINE_ACCEL)
-                accel_lowered = True
-            self._fine_search_to_edge(deadline)
-            # At the trigger edge: establish the home reference.
-            self._write_holding(REG_SET_ZERO, SET_ZERO_MAGIC)
-            time.sleep(0.05)
-        finally:
-            # Stop before restoring parameters (writes are rejected while enabled). Restores
-            # are best-effort here so cleanup never masks the fault/timeout that got us here;
-            # after a successful run a failed restore is raised below instead of being
-            # swallowed, which would leave every later move at homing speed/acceleration.
-            self._deenergize()
-            restores = [
-                (REG_MAX_SPEED, orig_max_speed, orig_max_speed != HOMING_JOG_SPEED),
-                (REG_ACCEL, orig_accel, accel_lowered),
-            ]
-            for addr, value, needed in restores:
-                if not needed:
-                    continue
+            edge_counter = self._run_drive_homing(left())
+            if self._direction_inverted:
+                # Method 19: that pass may have re-based on the near side of the window (a start
+                # inside it or just before it). Back off and home again, at full speed this time.
+                rebase = edge_counter - _wrap_to_revolution(edge_counter)
                 try:
-                    self._modbus.write_register_32bit(self._slave_id, addr, value)
-                except Exception as exc:
-                    logger.warning("Failed to restore register 0x%04X to %d after homing: %s", addr, value, exc)
-                    restore_error = restore_error or exc
-        if restore_error is not None:
-            raise RuntimeError(
-                "Homed, but could not restore the drive's max speed/acceleration; moves would run at homing "
-                "speed. Check the drive and home again."
-            ) from restore_error
+                    self._run_absolute_move(rebase + HOMING_APPROACH_STANDOFF_PULSES, left())
+                    edge_counter = self._run_drive_homing(left())
+                    # The reference is the drive's re-base point, a whole revolution of the counter.
+                    edge = _wrap_to_revolution(edge_counter)
+                    if edge != 0:
+                        rebase = edge_counter - edge
+                        logger.warning(
+                            "Turret homing stopped at %d, not on the drive's re-base point %d (zero return "
+                            "on?): moving back to it before zeroing",
+                            edge_counter,
+                            rebase,
+                        )
+                        self._run_absolute_move(rebase, left())
+                        stopped = self.current_position_pulses
+                        if abs(stopped - rebase) > HOMING_REFERENCE_TOLERANCE_PULSES:
+                            raise RuntimeError(
+                                f"The move back to the turret's homing reference stopped at {stopped} pulses, not "
+                                f"at {rebase} (within {HOMING_REFERENCE_TOLERANCE_PULSES}): not zeroing there"
+                            )
+                except Exception:
+                    # The moves put the drive in position mode, but the counter is not a finished
+                    # homing's (after the standoff it is the first pass's, possibly on the wrong
+                    # side of the window): a restart must home.
+                    self._mark_homing_unfinished()
+                    raise
+            # The drive is on the switch reference: make that the counter's zero. A write that
+            # fails is marked like a zero that does not read back: after a correction move the
+            # drive is in position mode, and a restart must not trust the counter.
+            try:
+                self._write_holding(REG_SET_ZERO, SET_ZERO_MAGIC)
+                self._confirm_zeroed()
+            except Exception:
+                self._mark_homing_unfinished()
+                raise
+        finally:
+            self._deenergize()
         # Success: hold the turret at home with torque until the next move.
         self._hold_position_clamp()
-        self._current_objective = None
-        logger.info("Homed at sensor edge (repeatability +/-%d pulses)", HOMING_FINE_STEP)
+        self._homing_failed = False
+        self._homing_setup_rewritten = False
+        logger.info(
+            "Homed by the drive in %.1f s (drive stopped at counter %d before SET_ZERO)",
+            time.monotonic() - started,
+            edge_counter,
+        )
 
+    def _run_drive_homing(self, timeout_s: float) -> int:
+        """Start the drive's homing, wait for it to stop and return the counter it stopped at.
+        Raises when that is not at the switch reference (see HOMING_EDGE_COUNTER_MAX)."""
+        counter_before = self.current_position_pulses
+        self._write_control(CW_DISABLE)
+        self._write_holding(REG_RUN_MODE, MODE_HOMING)
+        self._write_control(CW_STARTUP)
+        self._write_control(CW_ENABLE)
+        self._write_control(CW_RUN_ABSOLUTE)
+        self._write_control(CW_TRIGGER_ABSOLUTE)
+        edge_counter = self._wait_until_stopped(
+            timeout_s, "homing", max_travel_pulses=HOMING_MAX_TRAVEL, idle_from_pulses=counter_before
+        )
+        # The drive stops at the switch reference; its counter reads the distance from the
+        # re-base point, plus a whole revolution when the search wrapped through the switch.
+        edge = _wrap_to_revolution(edge_counter)
+        if abs(edge) > HOMING_EDGE_COUNTER_MAX:
+            raise RuntimeError(
+                f"Homing ended with the counter at {edge_counter} pulses ({edge} modulo a revolution), not "
+                f"at the switch reference (within {HOMING_EDGE_COUNTER_MAX}): the drive did not run its "
+                "homing, or ran back from the switch (run mode / homing registers / zero return?)"
+            )
+        return edge_counter
+
+    def _confirm_zeroed(self) -> None:
+        """Read the counter back after SET_ZERO. The write is acknowledged before it is applied,
+        so an acknowledged write is not yet a zeroed counter: a drive that kept its counter (63
+        at a method-21 stop) would put every slot that far off, beyond what the detent absorbs.
+
+        Enforced on method 19 only, where it was run on hardware (2026-12-22; that drive already
+        stops at counter 0, a whole revolution more after a wrapped search). On method 21 a
+        counter that does not read zero in time is logged and the homing goes on as it did
+        before this check existed: how long that drive takes to apply SET_ZERO has not been
+        measured, and a check that is too impatient would fail every homing on those machines.
+        Make it an error there once a non-inverted unit has shown the counter at zero in time."""
+        deadline = time.monotonic() + SET_ZERO_CONFIRM_S
+        while True:
+            time.sleep(0.05)
+            counter = self.current_position_pulses
+            if abs(counter) <= HOMING_REFERENCE_TOLERANCE_PULSES:
+                return
+            if time.monotonic() >= deadline:
+                message = (
+                    f"The turret drive's counter reads {counter} pulses {SET_ZERO_CONFIRM_S} s after SET_ZERO, not 0"
+                )
+                if self._direction_inverted:
+                    raise RuntimeError(f"{message}: the zero was not set")
+                logger.warning("%s (not enforced on a non-inverted turret: homing continues)", message)
+                return
+
+    def _mark_homing_unfinished(self) -> None:
+        """Leave the drive in homing mode with the motor off, so that homing_unfinished says the
+        counter is not to be trusted. Best-effort, like _deenergize: it runs while another error
+        is on its way out."""
+        self._deenergize()
+        try:
+            self._write_holding(REG_RUN_MODE, MODE_HOMING)
+        except Exception as exc:
+            logger.warning("Failed to mark the turret homing as unfinished: %s", exc)
+
+    @_exclusive
     def reset(self, objective_name: Optional[str] = None, timeout_s: float = DEFAULT_HOME_TIMEOUT_S) -> None:
         """The operator's reset (GUI Utils -> Reset Objective Turret): clear a fault, re-enable,
         re-home so the position tracker matches the physical slot, rotate back to
@@ -633,21 +869,40 @@ class ObjectiveTurret4PosController:
         self._write_control(CW_STARTUP)
         self._write_control(CW_ENABLE)
 
+    @_exclusive
     def move_to_objective(
         self, objective_name: str, timeout_s: float = DEFAULT_MOVE_TIMEOUT_S, restore_z: bool = True
     ) -> None:
         self._require_open()
+        if self._homing_failed:
+            raise RuntimeError(
+                "The turret's last homing did not finish, so its position is unknown: reset it "
+                "(Utils > Reset Objective Turret) before selecting an objective"
+            )
         if _is_alias_for_current(self._current_objective, objective_name, self._positions):
             self._current_objective = objective_name
             return
 
+        # An unknown name fails here, before Z moves or the selection clears: nothing has turned.
+        _resolve_position(objective_name, self._positions)
         captured_z = self._retract_z_if_possible()
+        # Until the rotation ends the slot is unknown: a failed rotation must not leave the old
+        # objective as current (selecting it again would return without moving).
+        self._current_objective = None
         try:
             self._rotate_to(objective_name, timeout_s)
-            self._current_objective = objective_name
-        finally:
-            if restore_z:
-                self._restore_z_if_captured(captured_z)
+        except Exception:
+            # The turret may stand between slots, or with another objective under the axis: Z
+            # does not go back to the focus height. The next successful change or reset moves Z
+            # from where it is now, so the height is logged for the operator.
+            if restore_z and captured_z is not None:
+                logger.warning(
+                    "Rotation to %s failed: Z stays retracted (it was at %.4f mm)", objective_name, captured_z
+                )
+            raise
+        self._current_objective = objective_name
+        if restore_z:
+            self._restore_z_if_captured(captured_z)
 
     def clear_alarm(self) -> None:
         clear_drive_alarm(self._modbus, self._slave_id)
@@ -677,6 +932,30 @@ class ObjectiveTurret4PosController:
     def current_position_pulses(self) -> int:
         raw = self._modbus.read_input_register_32bit(self._slave_id, REG_CURRENT_POSITION, signed=True)
         return -raw if self._direction_inverted else raw
+
+    @property
+    def homing_unfinished(self) -> bool:
+        """Whether the drive is still in its homing mode, i.e. the last homing never completed
+        through the host: home() switches the drive back to position mode (the clamp) only
+        after SET_ZERO. A host that died or timed out mid-homing leaves the drive to finish the
+        search alone, with the counter re-based at the switch in the drive's own frame (45-66
+        pulses from the host's zero on the bench, 2026-10-10), or stops it part-way; either way
+        the counter is not the host's, and a software restart must home before trusting it.
+        Between method 19's two passes the standoff move runs in position mode: a failed move
+        is put back in homing mode (_mark_homing_unfinished). Accepted gap: a host that dies
+        during that move (about half a second), a second pass whose first writes fail, or a mark
+        that cannot be written leaves position mode with the first pass's counter, and a
+        --skip-init restart then trusts it. It is wrong (by about 60 pulses) only if that first
+        pass started inside the switch window or within ~110 pulses before it; a normal start
+        or Utils > Reset Objective Turret homes again. Homing every inverted machine on every
+        restart would close it, at several seconds per settings restart.
+
+        Also true when this connection rewrote the drive's homing setup from the machine .ini
+        (an inversion flag changed, or the drive came from another setup): the counter was
+        planted by a homing under the old setup - mirrored, if the direction flag changed."""
+        if self._homing_setup_rewritten:
+            return True
+        return self._modbus.read_register(self._slave_id, REG_RUN_MODE) == MODE_HOMING
 
     @property
     def current_objective(self) -> Optional[str]:
@@ -735,121 +1014,29 @@ class ObjectiveTurret4PosController:
         self._write_control(CW_ENABLE)
         self._write_control(CW_RUN_ABSOLUTE)
         self._write_control(CW_TRIGGER_ABSOLUTE)
-        self._wait_for_position(target_pulses, timeout_s)
+        self._wait_until_stopped(timeout_s, f"move to {target_pulses} pulses", target_pulses=target_pulses)
 
-    # --- software homing internals ---
+    # --- status polling ---
 
     def _read_status_snapshot(self) -> tuple:
-        """One batched input-register read -> (di1_triggered, status_word, position, alarm).
+        """One batched input-register read -> (status_word, position, alarm).
 
-        A single FC 0x04 frame keeps the poll loops tight and the values consistent with
-        each other (same block SingleMotor polls); used by homing and the move wait."""
+        A single FC 0x04 frame keeps the poll loop tight and the values consistent with
+        each other (same block SingleMotor polls)."""
         vals = self._modbus.read_input_registers(self._slave_id, STATUS_BLOCK_START, STATUS_BLOCK_COUNT)
-        di1 = bool(vals[_OFS_DI] & 1)
-        if self._di_invert:
-            di1 = not di1
         position = (vals[_OFS_POSITION] << 16) | vals[_OFS_POSITION + 1]
         if position >= 0x80000000:
             position -= 0x100000000
         if self._direction_inverted:
             position = -position
-        return di1, vals[_OFS_STATUS_WORD], position, vals[_OFS_ALARM]
+        return vals[_OFS_STATUS_WORD], position, vals[_OFS_ALARM]
 
     @staticmethod
-    def _check_alarm(alarm: int) -> None:
+    def _check_alarm(alarm: int, what: str) -> None:
         # Fail fast: an alarm (undervoltage etc.) interrupts motion, so waiting for
         # the timeout would only hide the cause.
         if alarm != 0:
-            raise RuntimeError(f"Drive alarm 0x{alarm:04X} during homing")
-
-    @staticmethod
-    def _check_deadline(deadline: float, phase: str) -> None:
-        if time.monotonic() > deadline:
-            raise TimeoutError(f"Homing timed out during {phase}")
-
-    def _sweep_to_sensor(self, deadline: float) -> None:
-        """Velocity-mode sweep toward the sensor, polling the DI level; decel-stop on
-        trigger. The sweep-speed/poll-period pairing guarantees the ~50-pulse sensor
-        window cannot be skipped between two polls."""
-        self._write_control(CW_DISABLE)
-        self._write_holding(REG_RUN_MODE, MODE_SPEED)
-        self._write_holding(REG_DIRECTION, self._physical_direction(0))  # logical negative, toward the sensor
-        self._modbus.write_register_32bit(self._slave_id, REG_TARGET_SPEED, HOMING_SWEEP_SPEED)
-        self._write_control(CW_STARTUP)
-        self._write_control(CW_ENABLE)
-        self._write_control(CW_RUN_ABSOLUTE)
-        try:
-            while True:
-                poll_started = time.monotonic()
-                self._check_deadline(deadline, "sweep")
-                di1, _, position, alarm = self._read_status_snapshot()
-                self._check_alarm(alarm)
-                if di1:
-                    return
-                if abs(position) > HOMING_MAX_TRAVEL:
-                    raise RuntimeError("Homing sweep found no sensor within one revolution (direction/wiring?)")
-                time.sleep(max(0.0, HOMING_POLL_S - (time.monotonic() - poll_started)))  # fixed period
-        finally:
-            self._write_control(CW_ENABLE)  # decelerate-stop
-            time.sleep(HOMING_STOP_SETTLE_S)
-
-    def _jog(self, pulses: int) -> None:
-        """Relative move: direction from REG_DIRECTION, REG_TARGET_POSITION takes the
-        positive magnitude only (a negative value is rejected as invalid). Settle is
-        time-based because short jogs do not reliably assert the RUNNING bit.
-        `pulses` is logical; inversion negates it before the direction/magnitude split."""
-        if self._direction_inverted:
-            pulses = -pulses
-        self._write_control(CW_DISABLE)
-        self._write_holding(REG_RUN_MODE, MODE_POSITION)
-        self._write_holding(REG_DIRECTION, 1 if pulses >= 0 else 0)
-        self._modbus.write_register_32bit(self._slave_id, REG_TARGET_POSITION, abs(pulses))
-        self._write_control(CW_STARTUP)
-        self._write_control(CW_ENABLE)
-        self._write_control(CW_RUN_RELATIVE)
-        self._write_control(CW_TRIGGER_RELATIVE)
-        jog_pps = HOMING_JOG_SPEED * self._microstep
-        time.sleep(abs(pulses) / jog_pps * 1.3 + HOMING_SETTLE_MARGIN_S)
-
-    def _backoff_off_sensor(self, deadline: float) -> None:
-        """Back away (positive direction) until the switch releases.
-
-        The first jog is unconditional and precedes the read, matching SingleMotor
-        HomeSearch, whose backoff phase always steps before re-reading the switch.
-        Normally the leg starts inside the window (the sweep only returns on a
-        trigger, and home() only skips the sweep when the switch already reads
-        triggered), so one HOMING_BACKOFF_STEP jog carries the turret out past the
-        near edge. When the decel-stop coast punched through the window's FAR edge
-        instead, that same jog steps back toward the window, so the loop re-enters
-        it and still exits past the near edge: _fine_search_to_edge approaches the
-        same edge and the home reference does not shift. The recovery is bounded: a
-        punch-through deeper than HOMING_BACKOFF_STEP plus the window width (~110
-        pulses) leaves the first read released with the turret still beyond the far
-        edge, and the fine search then walks away from the sensor until it overruns
-        (SingleMotor has the same bound).
-        """
-        while True:
-            self._check_deadline(deadline, "backoff")
-            self._jog(+HOMING_BACKOFF_STEP)
-            di1, _, _, alarm = self._read_status_snapshot()
-            self._check_alarm(alarm)
-            if not di1:
-                return
-
-    def _fine_search_to_edge(self, deadline: float) -> None:
-        """Approach the sensor again in HOMING_FINE_STEP jogs until it triggers; that
-        quantized edge is the home reference."""
-        travel = 0
-        while True:
-            self._check_deadline(deadline, "fine search")
-            self._jog(-HOMING_FINE_STEP)
-            travel += HOMING_FINE_STEP
-            di1, _, _, alarm = self._read_status_snapshot()
-            self._check_alarm(alarm)
-            if di1:
-                return
-            if travel > HOMING_FINE_TRAVEL_LIMIT:
-                raise RuntimeError("Homing fine search overran the sensor window (trigger signal wiring?)")
+            raise RuntimeError(f"Drive alarm 0x{alarm:04X} during {what}")
 
     def _hold_position_clamp(self) -> None:
         """Re-enable to OPERATION_ENABLED in position mode without a trigger bit: no
@@ -870,11 +1057,41 @@ class ObjectiveTurret4PosController:
         return calibrate_register(self._modbus, self._slave_id, addr, expected, label, **kwargs)[2]
 
     def _calibrate_init_params(self) -> bool:
-        """Bring every factory parameter in line with INIT_PARAMS; return whether a
-        write happened (i.e. whether the set should be persisted to EEPROM)."""
+        """Bring every factory parameter (INIT_PARAMS plus this machine's homing rows) in
+        line; return whether a write happened (i.e. whether the set should be persisted
+        to EEPROM)."""
         changed = False
         for addr, expected, label, kwargs in INIT_PARAMS:
             changed = self._calibrate_one(addr, expected, label, **kwargs) or changed
+        # The per-machine rows come from the .ini and win over whatever the drive carried (a
+        # polarity or method set on the drive by another tool is overwritten and persisted),
+        # so a rewrite is said out loud rather than buried in the per-register INFO lines.
+        rows = homing_params(direction_inverted=self._direction_inverted, di_invert=self._di_invert)
+        stale = False
+        for addr, expected, label, kwargs in rows:
+            current, desired, _ = calibrate_register(
+                self._modbus, self._slave_id, addr, expected, label, write=False, **kwargs
+            )
+            stale = stale or current != desired
+        if stale:
+            # The counter was planted under the setup about to be replaced. The mark goes on the
+            # drive first, and not best-effort: a process that exits between the rewrite and the
+            # homing leaves a drive whose registers match, so only the mark tells the next
+            # --skip-init start to home.
+            self._write_control(CW_DISABLE)
+            self._write_holding(REG_RUN_MODE, MODE_HOMING)
+        rewritten = []
+        for addr, expected, label, kwargs in rows:
+            if self._calibrate_one(addr, expected, label, **kwargs):
+                rewritten.append(label)
+        if rewritten:
+            changed = True
+            self._homing_setup_rewritten = True
+            logger.warning(
+                "Turret drive homing setup rewritten from the machine .ini and persisted: %s "
+                "(OBJECTIVE_TURRET_DIRECTION_INVERTED / OBJECTIVE_TURRET_DI_INVERT decide the method and polarity)",
+                ", ".join(rewritten),
+            )
         return changed
 
     def _write_control(self, value: int) -> None:
@@ -900,29 +1117,74 @@ class ObjectiveTurret4PosController:
         if status_word & STATUS_BIT_FAULT:
             raise RuntimeError(f"Motor reported fault (status word=0x{status_word:04X})")
 
-    def _wait_for_position(self, target_pulses: int, timeout_s: float) -> None:
-        # No leading sleep: seen_running gates the stall check and, with MOVE_START_GRACE_S,
-        # the completion verdict, so polling can begin before the motor asserts RUNNING.
+    def _wait_until_stopped(
+        self,
+        timeout_s: float,
+        what: str,
+        target_pulses: Optional[int] = None,
+        max_travel_pulses: Optional[int] = None,
+        idle_from_pulses: Optional[int] = None,
+    ) -> int:
+        """Poll the status snapshot until the drive is idle; return the position read then.
+
+        No leading sleep: seen_running gates the stall check and, with MOVE_START_GRACE_S,
+        the completion verdict, so polling can begin before the motor asserts RUNNING. A
+        fault bit or an alarm code raises at once. With `target_pulses`, idle only counts
+        inside POSITION_TOLERANCE_PULSES of it, and an idle drive that was seen running
+        but is not there has stopped short. With `max_travel_pulses`, a leg of the motion
+        that has travelled further than that, added up poll by poll, raises (a homing search
+        that never finds the switch; see HOMING_MAX_TRAVEL for the legs). With `idle_from_pulses`
+        (a homing, which has no target to be at; the counter read before the trigger), a drive
+        that stayed idle through the start grace without ever showing RUNNING and with its
+        counter still there did not start: that raises instead of counting as done. A creep too
+        short to be seen running still re-bases the counter, so it is not taken for that."""
         started = time.monotonic()
         deadline = started + timeout_s
         seen_running = False
         last_pos: Optional[int] = None
+        last_read = started
+        travelled = 0
+        search_speed_pps = HOMING_SEARCH_SPEED * self._microstep
         while time.monotonic() < deadline:
-            _, status, last_pos, _ = self._read_status_snapshot()
+            status, pos, alarm = self._read_status_snapshot()
             self._check_fault(status)
-            running = bool(status & STATUS_BIT_RUNNING)
-            in_tolerance = abs(last_pos - target_pulses) <= POSITION_TOLERANCE_PULSES
+            self._check_alarm(alarm, what)
+            # The drive re-bases its counter at the switch once the search reaches it (see
+            # HOMING_EDGE_COUNTER_MAX): a jump between two polls is that re-base, not travel, and
+            # what follows is the return leg, bounded on its own. A runaway search never re-bases
+            # and adds up past a revolution.
+            # Only a change larger than the search could have travelled since the last good read
+            # is one (see HOMING_TRAVEL_SPEED_MARGIN: a late read looks like a jump too).
+            now = time.monotonic()
+            if last_pos is not None:
+                delta = abs(pos - last_pos)
+                reachable = search_speed_pps * (now - last_read) * HOMING_TRAVEL_SPEED_MARGIN
+                rebased = delta >= HOMING_REBASE_JUMP_PULSES and delta > reachable
+                travelled = 0 if rebased else travelled + delta
+            last_pos = pos
+            last_read = now
+            if max_travel_pulses is not None and travelled > max_travel_pulses:
+                raise RuntimeError(
+                    f"The {what} found no sensor within one revolution ({travelled} pulses travelled): "
+                    "direction, wiring or switch polarity?"
+                )
+            at_target = target_pulses is None or abs(last_pos - target_pulses) <= POSITION_TOLERANCE_PULSES
 
-            if running:
+            if status & STATUS_BIT_RUNNING:
                 seen_running = True
-            elif in_tolerance and (seen_running or time.monotonic() - started >= MOVE_START_GRACE_S):
-                return  # idle at the target, and not just a pre-RUNNING idle frame
-            elif seen_running and not in_tolerance:
+            elif at_target and (seen_running or time.monotonic() - started >= MOVE_START_GRACE_S):
+                if idle_from_pulses is not None and not seen_running and last_pos == idle_from_pulses:
+                    raise RuntimeError(
+                        f"The drive did not start the {what}: idle for {MOVE_START_GRACE_S} s with the counter "
+                        f"unchanged at {last_pos} pulses (run mode / homing registers?)"
+                    )
+                return last_pos  # idle at the target, and not just a pre-RUNNING idle frame
+            elif seen_running and not at_target:
                 raise RuntimeError(
                     f"Motor stopped at {last_pos} pulses, target {target_pulses} "
                     f"(tolerance ±{POSITION_TOLERANCE_PULSES})"
                 )
             time.sleep(POLL_INTERVAL_S)
         raise TimeoutError(
-            f"Move to {target_pulses} pulses timed out after {timeout_s:.1f}s " f"(last position={last_pos})"
+            f"Timed out after {timeout_s:.1f}s waiting for the {what} to finish (last position={last_pos})"
         )

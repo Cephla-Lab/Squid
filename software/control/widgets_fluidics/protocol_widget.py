@@ -43,6 +43,7 @@ from control.core.fluidics_protocol.runner import ProtocolRunner
 from control.models.fluidics_protocol import load_protocol
 from control.widgets_fluidics import state
 from control.widgets_fluidics.dialogs import PreflightDialog, RecoveryDialog
+from control.widgets_windows_update import confirm_despite_windows_restart
 from control.widgets_fluidics.runner_bridge import RunnerEventBridge
 
 _ACTIVE_STATES = (RunnerState.RUNNING, RunnerState.PAUSE_REQUESTED, RunnerState.PAUSED, RunnerState.HELD)
@@ -286,6 +287,8 @@ class FluidicsProtocolWidget(QFrame):
         ]
         if PreflightDialog([], summary, self).exec_() != QDialog.Accepted:
             return
+        if not confirm_despite_windows_restart(self):
+            return
         try:
             run_dir = manifest_io.create_run_dir(save_to, run_name)
         except (ValueError, FileExistsError, OSError) as e:
@@ -348,6 +351,8 @@ class FluidicsProtocolWidget(QFrame):
             )
         except Exception as e:
             QMessageBox.warning(self, "Cannot resume", str(e))
+            return
+        if not confirm_despite_windows_restart(self):
             return
         # The editor must show the protocol the run is riding: highlights and the
         # run-lock apply to it, not to whatever protocol happened to be open.

@@ -5,6 +5,7 @@ import queue
 import os
 import threading
 import time
+import traceback
 import json
 from datetime import datetime
 from contextlib import contextmanager
@@ -130,6 +131,9 @@ class JobResult(Generic[T]):
     job_id: str
     result: Optional[T]
     exception: Optional[Exception]
+    # The traceback of `exception` as text, from the process the job ran in: an exception loses its traceback on
+    # the way through the output queue.
+    exception_traceback: Optional[str] = None
 
 
 # Timeout in seconds for acquiring file locks during OME-TIFF writing
@@ -982,6 +986,15 @@ class JobRunner(multiprocessing.Process):
             self._log.error(f"Error finalizing zarr writers during shutdown: {e}")
 
     def run(self):
+        main_process = multiprocessing.parent_process()  # None when run() is called in the main process
+        if main_process is not None:
+            # A forked subprocess inherits the log files of the acquisition (and of the protocol run) under way
+            # when it was started. A pre-warmed one is started for the NEXT acquisition, so its lines do not
+            # belong in them, and would still land there after those runs ended. The main process logs each
+            # failed job, with its traceback, into the files of the acquisition the job belongs to
+            # (MultiPointWorker._summarize_job_result).
+            squid.logging.remove_added_file_handlers()
+
         # Configure logging in subprocess - the squid.logging module sets up console logging
         # on import, but we need to ensure it's properly initialized in this process.
         # Default to INFO for stdout in the worker, and allow overriding via
@@ -1014,8 +1027,7 @@ class JobRunner(multiprocessing.Process):
         self._running_job = False
         self._loop_ended = threading.Event()
         self._cleanup_claim = threading.Lock()  # taken once, by the thread that closes the zarr files and exits
-        main_process = multiprocessing.parent_process()
-        if main_process is not None:  # None when run() is called in the main process
+        if main_process is not None:
             threading.Thread(
                 target=self._end_with_main_process, args=(main_process,), daemon=True, name="EndWithMainProcess"
             ).start()
@@ -1061,7 +1073,11 @@ class JobRunner(multiprocessing.Process):
             except Exception as e:
                 if job:
                     self._log.exception(f"Job {job.job_id} failed! Returning exception result.")
-                    self._output_queue.put_nowait(JobResult(job_id=job.job_id, result=None, exception=e))
+                    self._output_queue.put_nowait(
+                        JobResult(
+                            job_id=job.job_id, result=None, exception=e, exception_traceback=traceback.format_exc()
+                        )
+                    )
             finally:
                 # Clear operation context after job completes
                 self._running_job = False

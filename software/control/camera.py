@@ -132,6 +132,8 @@ class DefaultCamera(AbstractCamera):
 
         self._in_trigger = False
         self._last_trigger_timestamp = 0
+        # True from a software trigger until the next read_camera_frame(): see the late reader there.
+        self._software_trigger_unread = False
 
         # To modify the current frame, you must hold the frame lock.
         self._frame_lock = threading.Lock()
@@ -387,22 +389,36 @@ class DefaultCamera(AbstractCamera):
             return None
 
         total_exposure_time_ms = self._exposure_time_ms + self._strobe_delay_us / 1000.0
-
-        # Reuse the cached frame only if it is fresh AND was captured at or after the most recent
-        # trigger: a pre-trigger frame breaks trigger->read workflows (e.g. the laser-AF
-        # measure -> piezo move -> verify loop, where a stale pre-move frame reverts a correct
-        # focus move). In continuous mode no per-read trigger is sent, so every frame passes.
-        cached_frame = self._current_frame
-        if (
-            cached_frame
-            and cached_frame.timestamp >= self._last_trigger_timestamp
-            and time.time() - cached_frame.timestamp <= total_exposure_time_ms / 1000.0
-        ):
-            return cached_frame
-
         # The camera api isn't really fast, so it is easy to time out waiting for a frame and its processing.  So
         # for the timeout, we add a flat 100 ms to account for that.
         timeout_period_s = (4 * total_exposure_time_ms + 100) / 1000.0
+
+        # One view of the last trigger for the whole read, the flag before the time. send_trigger() writes the time
+        # first, so a trigger sent from another thread meanwhile can only rule the cached frame out: its later
+        # time never makes an earlier frame count as just triggered.
+        first_read_after_software_trigger = self._software_trigger_unread
+        self._software_trigger_unread = False
+        last_trigger_timestamp = self._last_trigger_timestamp
+
+        # Reuse the cached frame only if it was captured at or after the most recent trigger: a
+        # pre-trigger frame breaks trigger->read workflows (e.g. the laser-AF measure -> piezo move
+        # -> verify loop, where a stale pre-move frame reverts a correct focus move). In continuous
+        # mode no per-read trigger is sent, so every frame passes.
+        cached_frame = self._current_frame
+        if cached_frame and cached_frame.timestamp >= last_trigger_timestamp:
+            now = time.time()
+            if now - cached_frame.timestamp <= total_exposure_time_ms / 1000.0:
+                return cached_frame
+            # The late reader: the frame of a short exposure can arrive, and stop being fresh, before a caller
+            # that was held up after send_trigger() gets here. In software trigger mode only send_trigger()
+            # makes the camera expose, so this frame is the one the caller asked for, and no other is coming:
+            # waiting for the next frame would time out with the frame in hand. It is taken by the first read
+            # after the trigger only, and only within the time that read would have waited for it.
+            # Hardware triggers also reach the camera straight from the microcontroller (contrast AF), unseen
+            # here, so in that mode a frame that is no longer fresh cannot be told from an earlier trigger's.
+            if first_read_after_software_trigger and now - last_trigger_timestamp <= timeout_period_s:
+                return cached_frame
+
         timeout_time_s = time.time() + timeout_period_s
 
         while time.time() < timeout_time_s:
@@ -464,6 +480,7 @@ class DefaultCamera(AbstractCamera):
             self._camera.TriggerSource.set(gx.GxTriggerSourceEntry.SOFTWARE)
         elif acquisition_mode == CameraAcquisitionMode.CONTINUOUS:
             self._camera.TriggerMode.set(gx.GxSwitchEntry.OFF)
+        self._software_trigger_unread = False
 
         # Force re-calc of exposure time to account for strobe, etc.
         self.set_exposure_time(self.get_exposure_time())
@@ -486,6 +503,7 @@ class DefaultCamera(AbstractCamera):
 
         current_acquisition_mode = self.get_acquisition_mode()
         self._last_trigger_timestamp = time.time()
+        self._software_trigger_unread = current_acquisition_mode == CameraAcquisitionMode.SOFTWARE_TRIGGER
         if current_acquisition_mode == CameraAcquisitionMode.HARDWARE_TRIGGER:
             self._hw_trigger_fn(illumination_time)
         elif current_acquisition_mode == CameraAcquisitionMode.SOFTWARE_TRIGGER:

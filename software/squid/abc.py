@@ -650,11 +650,13 @@ class AbstractCamera(metaclass=abc.ABCMeta):
     def is_color(self) -> bool:
         """True iff the camera's current pixel format produces colour images.
 
-        Mirrors the shape used by legacy concrete cameras (FLIR, IDS, TIS)
-        which expose ``is_color`` as a plain attribute. Surfacing it here
-        keeps callers like core_volumetric_imaging / core_PDAF working on
-        any AbstractCamera-derived class (incl. SimulatedCamera) without
-        falling through __getattr__ placeholders.
+        Read-only and derived from get_pixel_format(), so a subclass must not
+        assign ``is_color`` (the FLIR driver did, and could not be constructed).
+        The legacy IDS and TIS drivers are not AbstractCamera subclasses and keep
+        their own plain attribute. Surfacing it here keeps callers like
+        core_volumetric_imaging / core_PDAF working on any AbstractCamera-derived
+        class (incl. SimulatedCamera) without falling through __getattr__
+        placeholders.
         """
         return CameraPixelFormat.is_color_format(self.get_pixel_format())
 

@@ -15,22 +15,32 @@ from control.objective_turret_controller import (
     CW_ENABLE,
     CW_STARTUP,
     CW_RUN_ABSOLUTE,
+    CW_TRIGGER_ABSOLUTE,
     DI1_FUNCTION_ORIGIN_SWITCH,
     EXPECTED_CURRENT_OVERLOAD,
     EXPECTED_CURRENT_RUN,
     EXPECTED_MAX_SPEED,
     EXPECTED_MIN_SPEED,
-    HOMING_FINE_ACCEL,
-    HOMING_SWEEP_SPEED,
+    HOMING_ACCEL,
+    HOMING_METHOD_SEARCH_NEGATIVE,
+    HOMING_METHOD_SEARCH_POSITIVE,
+    HOMING_SEARCH_SPEED,
+    HOMING_ZERO_SPEED,
     MICROSTEP_REG_VALUE,
-    MODE_SPEED,
+    MODE_HOMING,
+    MODE_POSITION,
     REG_ACCEL,
     REG_CONTROL_WORD,
     REG_CURRENT_OVERLOAD,
     REG_CURRENT_POSITION,
     REG_CURRENT_RUN,
-    REG_DIRECTION,
     REG_DI_FUNCTION,
+    REG_DI_POLARITY,
+    REG_DIRECTION,
+    REG_HOMING_ACCEL,
+    REG_HOMING_METHOD,
+    REG_HOMING_SEARCH_SPEED,
+    REG_HOMING_ZERO_SPEED,
     REG_MAX_SPEED,
     REG_MICROSTEP,
     REG_MIN_SPEED,
@@ -38,12 +48,12 @@ from control.objective_turret_controller import (
     REG_SAVE_PARAMS,
     REG_SET_ZERO,
     REG_TARGET_POSITION,
-    REG_TARGET_SPEED,
+    REG_ZERO_RETURN,
     SAVE_PARAMS_MAGIC,
     SET_ZERO_MAGIC,
+    STATUS_BIT_FAULT,
     STATUS_BIT_RUNNING,
-    CW_TRIGGER_ABSOLUTE,
-    CW_TRIGGER_RELATIVE,
+    ZERO_RETURN_ENABLED,
 )
 
 
@@ -233,17 +243,22 @@ class _FakeModbus:
         self.writes = []  # (address, value) in order
         self._position = 0
         self.microstep_raw = MICROSTEP_REG_VALUE  # register value 4 -> 16 microsteps
-        # Scripted values consumed one per status-snapshot read; the last value repeats.
-        self.di_script = []
-        self._di = 0
+        # Scripted status words consumed one per status-snapshot read; the last value repeats.
         self.status_script = []
         self._status = None  # None until a status_script value has been consumed
         # Unscripted status behaves like the drive: RUNNING for one read after a move trigger.
         self._running_reads = 0
-        # Optional deterministic clock (any object with a `now` attribute) advanced by
-        # `snapshot_read_s` on every status-snapshot read.
-        self.clock = None
-        self.snapshot_read_s = 0.0
+        self.alarm = 0  # alarm code reported in every status snapshot
+        self.snapshot_reads = 0
+        # A homing re-bases the drive's counter at the switch (62-63 pulses on the bench) once
+        # the switch is found, i.e. on the read that reports the homing complete; `homes = False`
+        # models a drive that did not run its homing at all.
+        self._run_mode = None
+        self.homes = True
+        self.edge_counter = 63
+        self._rebase_pending = False
+        self.applies_set_zero = True  # False: a drive that acknowledges SET_ZERO and keeps its counter
+        self.holding = {}  # holding registers as last written; unwritten ones read 0
 
     def connect(self, port=None, baudrate=None):
         self.connected = True
@@ -256,10 +271,14 @@ class _FakeModbus:
         return self.connected
 
     def read_register(self, slave_id, address):
-        return self.microstep_raw if address == REG_MICROSTEP else 0
+        if address == REG_MICROSTEP:
+            return self.microstep_raw
+        if address == REG_RUN_MODE:
+            return self._run_mode or 0
+        return self.holding.get(address, 0)
 
     def read_register_32bit(self, slave_id, address, signed=False):
-        return 0
+        return self.holding.get(address, 0)
 
     def read_input_register_32bit(self, slave_id, address, signed=False):
         return self._position if address == REG_CURRENT_POSITION else 0
@@ -275,28 +294,35 @@ class _FakeModbus:
         return 0  # idle, no fault
 
     def read_input_registers(self, slave_id, address, count):
-        # Status snapshot (homing loops and the move wait): DI level at offset 1, status
-        # word at offset 8, and the commanded target as the live position at offsets 10..11
-        # so the move-complete tolerance check passes as soon as RUNNING clears.
-        if self.clock is not None:
-            self.clock.now += self.snapshot_read_s
-        if self.di_script:
-            self._di = self.di_script.pop(0)
+        # Status snapshot (homing wait and move wait): status word at offset 8, the
+        # commanded target as the live position at offsets 10..11 so the move-complete
+        # tolerance check passes as soon as RUNNING clears, alarm code at offset 15.
+        self.snapshot_reads += 1
         vals = [0] * count
-        vals[1] = self._di
         vals[8] = self._next_status_word()
+        if self._rebase_pending and not (vals[8] & STATUS_BIT_RUNNING):
+            self._position = self.edge_counter
+            self._rebase_pending = False
         pos = self._position & 0xFFFFFFFF
         vals[10] = (pos >> 16) & 0xFFFF
         vals[11] = pos & 0xFFFF
+        vals[15] = self.alarm
         return vals
 
     def write_register(self, slave_id, address, value):
         self.writes.append((address, value))
-        if address == REG_CONTROL_WORD and value in (CW_TRIGGER_ABSOLUTE, CW_TRIGGER_RELATIVE):
+        self.holding[address] = value
+        if address == REG_RUN_MODE:
+            self._run_mode = value
+        if address == REG_SET_ZERO and value == SET_ZERO_MAGIC and self.applies_set_zero:
+            self._position = 0
+        if address == REG_CONTROL_WORD and value == CW_TRIGGER_ABSOLUTE:
             self._running_reads = 1
+            self._rebase_pending = self._run_mode == MODE_HOMING and self.homes
 
     def write_register_32bit(self, slave_id, address, value, signed=False):
         self.writes.append((address, value))
+        self.holding[address] = value
         if address == REG_TARGET_POSITION:
             self._position = value
 
@@ -331,68 +357,7 @@ def test_move_to_objective_deenergizes_when_idle(monkeypatch):
     controller.close()
 
 
-def _fast_homing(monkeypatch):
-    """Zero out the real-time settle/poll sleeps so homing tests run instantly."""
-    monkeypatch.setattr(otc, "HOMING_SETTLE_MARGIN_S", 0.0)
-    monkeypatch.setattr(otc, "HOMING_STOP_SETTLE_S", 0.0)
-    monkeypatch.setattr(otc, "HOMING_POLL_S", 0.0)
-
-
-def test_home_zeroes_at_edge_and_clamps(monkeypatch):
-    controller, fake = _make_real_controller(monkeypatch)
-    _fast_homing(monkeypatch)
-    fake.writes.clear()
-    # Snapshot sequence: already in the window (1) -> the unconditional backoff jog
-    # carries it clear (0) -> first fine jog lands on the trigger edge (1).
-    fake.di_script = [1, 0, 1]
-    controller.home()
-    # SET_ZERO twice: once at start (travel bound) and once at the trigger edge.
-    assert [v for (a, v) in fake.writes if a == REG_SET_ZERO] == [SET_ZERO_MAGIC, SET_ZERO_MAGIC]
-    # Ends clamped at home (position-mode 0x06/0x07/0x0F, no trigger), not de-energized.
-    assert fake.control_word_writes()[-3:] == [CW_STARTUP, CW_ENABLE, CW_RUN_ABSOLUTE]
-    assert controller.current_objective is None
-    controller.close()
-
-
-def test_home_sweeps_in_velocity_mode_when_off_sensor(monkeypatch):
-    controller, fake = _make_real_controller(monkeypatch)
-    _fast_homing(monkeypatch)
-    fake.writes.clear()
-    # Off the window (0) -> sweep polls miss then hit (0, 1) -> the backoff jog
-    # carries it clear on the near side (0) -> fine jog hits the edge (1).
-    fake.di_script = [0, 0, 1, 0, 1]
-    controller.home()
-    assert (REG_RUN_MODE, MODE_SPEED) in fake.writes
-    assert (REG_DIRECTION, 0) in fake.writes  # sweep runs negative, toward the sensor
-    assert (REG_TARGET_SPEED, HOMING_SWEEP_SPEED) in fake.writes
-    controller.close()
-
-
-def test_home_lowers_accel_for_fine_search_and_restores(monkeypatch):
-    # The fine search runs at HOMING_FINE_ACCEL to soften the microstep approach to
-    # the trigger edge; the original acceleration (fake reads 0) is restored after.
-    controller, fake = _make_real_controller(monkeypatch)
-    _fast_homing(monkeypatch)
-    fake.writes.clear()
-    fake.di_script = [1, 0, 1]
-    controller.home()
-    accel_writes = [v for (a, v) in fake.writes if a == REG_ACCEL]
-    assert accel_writes == [HOMING_FINE_ACCEL, 0]
-    controller.close()
-
-
-def test_home_timeout_leaves_motor_deenergized(monkeypatch):
-    controller, fake = _make_real_controller(monkeypatch)
-    _fast_homing(monkeypatch)
-    fake.di_script = [0]  # sensor never triggers; fake position never exceeds travel
-    with pytest.raises(TimeoutError):
-        controller.home(timeout_s=0.2)
-    # Failure cleanup: stopped and de-energized, NOT left clamped.
-    assert fake.control_word_writes()[-1] == CW_DISABLE
-    controller.close()
-
-
-# --- a turret only homes with Z retracted ---
+# --- Z retract around a homing (PR #702's rule: a turret only homes with Z retracted) ---
 
 
 def test_sim_home_retracts_z_and_leaves_it_there(monkeypatch):
@@ -467,9 +432,7 @@ def test_home_retracts_z_before_touching_the_drive_and_leaves_it_retracted(monke
     fake = _FakeModbus()
     stage = _StageOnTheWire(fake, z_mm=3.5)
     controller, fake = _make_real_controller(monkeypatch, fake=fake, stage=stage)
-    _fast_homing(monkeypatch)
     fake.writes.clear()
-    fake.di_script = [1, 0, 1]
     controller.home()
     assert fake.writes[0] == ("Z", OBJECTIVE_RETRACTED_POS_MM)  # before the first register write
     assert fake.control_word_writes()[-3:] == [CW_STARTUP, CW_ENABLE, CW_RUN_ABSOLUTE]  # ends clamped at home
@@ -484,11 +447,9 @@ def test_reset_restores_z_only_after_the_rotation_back(monkeypatch):
     fake = _FakeModbus()
     stage = _StageOnTheWire(fake, z_mm=3.5)
     controller, fake = _make_real_controller(monkeypatch, fake=fake, stage=stage)
-    _fast_homing(monkeypatch)
     controller.move_to_objective("10x")
     fake.writes.clear()
     stage.z_moves.clear()
-    fake.di_script = [1, 0, 1]
     controller.reset("10x")
     assert fake.writes[0] == ("Z", OBJECTIVE_RETRACTED_POS_MM)
     assert fake.writes[-1] == ("Z", 3.5)
@@ -504,50 +465,100 @@ def test_reset_restores_z_only_after_the_rotation_back(monkeypatch):
 def test_home_failure_leaves_z_retracted(monkeypatch):
     # The turret's position is unknown after a failed homing: Z must not come back to the sample.
     monkeypatch.setattr(control._def, "HOMING_ENABLED_Z", True)
+    _deterministic_clock(monkeypatch)
     stage = FakeStage(z_mm=3.5)
     controller, fake = _make_real_controller(monkeypatch, stage=stage)
-    _fast_homing(monkeypatch)
-    fake.di_script = [0]
+    fake.status_script = [STATUS_BIT_RUNNING]  # the last scripted word repeats: never finishes
     with pytest.raises(TimeoutError):
-        controller.home(timeout_s=0.2)
+        controller.home(timeout_s=1.0)
     assert stage.z_moves == [OBJECTIVE_RETRACTED_POS_MM]
     controller.close()
 
 
-class _RestoreRejectingModbus(_FakeModbus):
-    """Once armed, accepts the temporary homing max-speed write (60) but rejects restoring the original (0)."""
+def test_a_failed_rotation_leaves_z_retracted_and_no_objective_current(monkeypatch):
+    # A rotation that times out or faults can leave the turret between slots, or with another
+    # objective under the axis: Z must not come back to the focus height, and the objective that
+    # was selected before is no longer where the turret is.
+    monkeypatch.setattr(control._def, "HOMING_ENABLED_Z", True)
+    stage = FakeStage(z_mm=3.5)
+    controller, fake = _make_real_controller(monkeypatch, stage=stage)
+    controller.move_to_objective("10x")
+    assert stage.z_moves == [OBJECTIVE_RETRACTED_POS_MM, 3.5]
+    stage.z_moves.clear()
 
-    reject_restore = False
+    def failing_rotation(objective_name, timeout_s):
+        raise TimeoutError("turret did not reach the slot")
 
-    def write_register_32bit(self, slave_id, address, value, signed=False):
-        if self.reject_restore and address == REG_MAX_SPEED and value != otc.HOMING_JOG_SPEED:
-            raise ModbusError("write rejected")
-        super().write_register_32bit(slave_id, address, value, signed)
-
-
-def test_home_raises_when_parameter_restore_fails_after_a_successful_run(monkeypatch):
-    # Silently returning would leave every later move at homing speed / acceleration.
-    controller, fake = _make_real_controller(monkeypatch, fake=_RestoreRejectingModbus())
-    fake.reject_restore = True
-    fake.writes.clear()
-    _fast_homing(monkeypatch)
-    fake.di_script = [1, 0, 1]
-    with pytest.raises(RuntimeError, match="restore"):
-        controller.home()
-    assert fake.control_word_writes()[-1] == CW_DISABLE  # not clamped
-    assert [v for (a, v) in fake.writes if a == REG_ACCEL] == [HOMING_FINE_ACCEL, 0]  # accel restore still attempted
-    controller.close()
-
-
-def test_home_failure_is_not_masked_by_a_failing_restore(monkeypatch):
-    controller, fake = _make_real_controller(monkeypatch, fake=_RestoreRejectingModbus())
-    fake.reject_restore = True
-    _fast_homing(monkeypatch)
-    fake.di_script = [0]  # sensor never triggers
+    monkeypatch.setattr(controller, "_rotate_to", failing_rotation)
     with pytest.raises(TimeoutError):
-        controller.home(timeout_s=0.2)
-    assert fake.control_word_writes()[-1] == CW_DISABLE
+        controller.move_to_objective("20x")
+    assert stage.z_moves == [OBJECTIVE_RETRACTED_POS_MM]  # retracted, not restored
+    assert controller.current_objective is None
+
+    # Selecting the objective it came from must rotate, not return as "already there".
+    monkeypatch.undo()
+    monkeypatch.setattr(control._def, "HOMING_ENABLED_Z", True)
+    fake.writes.clear()
+    controller.move_to_objective("10x")
+    assert any(address == REG_TARGET_POSITION for (address, _) in fake.writes)
+    assert controller.current_objective == "10x"
     controller.close()
+
+
+def test_an_unknown_objective_name_moves_nothing(monkeypatch):
+    # The name is resolved before Z retracts or the selection clears: the turret has not turned,
+    # so Z stays at the focus height and the current objective stays current.
+    monkeypatch.setattr(control._def, "HOMING_ENABLED_Z", True)
+    stage = FakeStage(z_mm=3.5)
+    controller, fake = _make_real_controller(monkeypatch, stage=stage)
+    controller.move_to_objective("10x")
+    stage.z_moves.clear()
+    fake.writes.clear()
+    with pytest.raises(KeyError):
+        controller.move_to_objective("no such objective")
+    assert stage.z_moves == []
+    assert fake.writes == []
+    assert controller.current_objective == "10x"
+    controller.close()
+
+
+@pytest.mark.parametrize("second", ["reset", "home", "move_to_objective"])
+def test_a_second_turret_operation_is_refused_while_one_runs(monkeypatch, second):
+    # The GUI runs an objective change on a worker thread and stays live, so a reset can arrive
+    # mid-rotation. Two operations would interleave drive commands and both move Z.
+    import threading
+
+    controller, fake = _make_real_controller(monkeypatch)
+    in_rotation, release = threading.Event(), threading.Event()
+    real_rotate = controller._rotate_to
+
+    def slow_rotation(objective_name, timeout_s):
+        in_rotation.set()
+        assert release.wait(5)
+        real_rotate(objective_name, timeout_s)
+
+    monkeypatch.setattr(controller, "_rotate_to", slow_rotation)
+    worker = threading.Thread(target=controller.move_to_objective, args=("10x",))
+    worker.start()
+    assert in_rotation.wait(5)
+    writes_before = list(fake.writes)
+    args = {"reset": ("10x",), "home": (), "move_to_objective": ("20x",)}[second]
+    with pytest.raises(otc.TurretBusyError):
+        getattr(controller, second)(*args)
+    assert fake.writes == writes_before  # the refused call sent nothing to the drive
+    release.set()
+    worker.join(5)
+    assert controller.current_objective == "10x"
+    controller.close()
+
+
+def test_reset_may_home_and_rotate_within_its_own_claim(monkeypatch):
+    # reset() calls home() and move_to_objective() on the same thread: the claim is re-entrant.
+    sim = _make_sim()
+    sim.reset("10x")
+    assert sim.current_objective == "10x"
+    sim.home()  # and it is released afterwards
+    sim.close()
 
 
 class _FakeTime:
@@ -573,32 +584,204 @@ def _deterministic_clock(monkeypatch):
     return clock
 
 
-def test_sweep_polls_on_a_fixed_period_with_the_read_inside_it(monkeypatch):
-    # A full HOMING_POLL_S gap *after* each read would double the detection lag (see HOMING_POLL_S).
-    clock = _deterministic_clock(monkeypatch)
+# --- homing: the drive runs it (origin-switch method), the host waits ---
+
+
+def test_home_runs_the_drive_homing_mode_then_zeroes_and_clamps(monkeypatch):
     controller, fake = _make_real_controller(monkeypatch)
-    monkeypatch.setattr(otc, "HOMING_SETTLE_MARGIN_S", 0.0)
-    fake.clock = clock
-    fake.snapshot_read_s = 0.015  # each snapshot read eats 15 ms of the 20 ms period
-    # off sensor -> three sweep misses -> hit -> backoff jog clears -> fine jog hits the edge
-    fake.di_script = [0, 0, 0, 0, 1, 0, 1]
+    fake.writes.clear()
     controller.home()
-    remainder = otc.HOMING_POLL_S - fake.snapshot_read_s
-    assert len([s for s in clock.sleeps if abs(s - remainder) < 1e-9]) == 3  # one per missed poll
-    assert not [s for s in clock.sleeps if abs(s - otc.HOMING_POLL_S) < 1e-9]  # never a full-period gap
+    # Homing mode is selected while disabled, then the 0x0F -> 0x1F start the manual
+    # prescribes; no velocity sweep, no relative jogs.
+    assert fake.writes.index((REG_RUN_MODE, MODE_HOMING)) > fake.writes.index((REG_CONTROL_WORD, CW_DISABLE))
+    cws = fake.control_word_writes()
+    assert cws[:5] == [CW_DISABLE, CW_STARTUP, CW_ENABLE, CW_RUN_ABSOLUTE, CW_TRIGGER_ABSOLUTE]
+    # The counter is zeroed once, after the drive has returned to the switch edge.
+    assert [v for (a, v) in fake.writes if a == REG_SET_ZERO] == [SET_ZERO_MAGIC]
+    assert fake.writes.index((REG_SET_ZERO, SET_ZERO_MAGIC)) > fake.writes.index(
+        (REG_CONTROL_WORD, CW_TRIGGER_ABSOLUTE)
+    )
+    # Ends clamped at home in position mode (0x06/0x07/0x0F, no trigger), not de-energized.
+    assert cws[-3:] == [CW_STARTUP, CW_ENABLE, CW_RUN_ABSOLUTE]
+    assert fake.writes.index((REG_RUN_MODE, MODE_POSITION)) > fake.writes.index((REG_RUN_MODE, MODE_HOMING))
+    assert controller.current_objective is None
     controller.close()
 
 
-def test_sweep_polls_back_to_back_when_the_read_outlasts_the_period(monkeypatch):
+def test_home_does_not_touch_the_move_speed_or_acceleration(monkeypatch):
+    # The software homing lowered max speed / accel for its jogs and had to restore them
+    # afterwards; the drive's homing has its own speed registers, so a home must leave
+    # the move set alone.
+    controller, fake = _make_real_controller(monkeypatch)
+    fake.writes.clear()
+    controller.home()
+    assert not [a for (a, _v) in fake.writes if a in (REG_MAX_SPEED, REG_ACCEL)]
+    controller.close()
+
+
+def test_home_waits_for_running_to_clear(monkeypatch):
     clock = _deterministic_clock(monkeypatch)
     controller, fake = _make_real_controller(monkeypatch)
-    monkeypatch.setattr(otc, "HOMING_SETTLE_MARGIN_S", 0.0)
-    fake.clock = clock
-    fake.snapshot_read_s = 0.03  # slower than the period: poll again immediately
-    fake.di_script = [0, 0, 0, 0, 1, 0, 1]
+    fake.status_script = [STATUS_BIT_RUNNING, STATUS_BIT_RUNNING, STATUS_BIT_RUNNING, 0]
     controller.home()
-    assert clock.sleeps.count(0.0) == 3  # the three misses; _FakeTime rejects negative sleeps
-    assert not [s for s in clock.sleeps if abs(s - otc.HOMING_POLL_S) < 1e-9]
+    assert fake.snapshot_reads == 4  # three RUNNING polls, then the idle word that ends the wait
+    assert clock.now < otc.MOVE_START_GRACE_S
+    controller.close()
+
+
+def test_home_holds_the_idle_verdict_until_running_seen_or_grace(monkeypatch):
+    # A short creep (switch already active) can finish before the drive ever shows RUNNING:
+    # an idle word is only accepted as done after MOVE_START_GRACE_S, as for moves.
+    clock = _deterministic_clock(monkeypatch)
+    controller, fake = _make_real_controller(monkeypatch)
+    fake.status_script = [0]
+    controller.home()
+    assert clock.now >= otc.MOVE_START_GRACE_S
+    assert fake.control_word_writes()[-3:] == [CW_STARTUP, CW_ENABLE, CW_RUN_ABSOLUTE]
+    controller.close()
+
+
+@pytest.mark.parametrize("inverted", [False, True], ids=["method-21", "method-19"])
+@pytest.mark.parametrize("counter", [0, 63, 400])
+def test_home_raises_when_the_drive_never_starts_its_homing(monkeypatch, inverted, counter):
+    # An idle drive whose counter happens to stand within the edge band of a whole revolution used
+    # to pass for homed after the start grace, and was zeroed where the turret stood. A homing that
+    # ran either showed RUNNING or changed the counter (the re-base).
+    _deterministic_clock(monkeypatch)
+    controller, fake = _make_real_controller(monkeypatch, direction_inverted=inverted)
+    fake.homes = False
+    fake._position = -counter if inverted else counter  # the fake holds the physical counter
+    fake.status_script = [0]  # never RUNNING
+    with pytest.raises(RuntimeError, match="did not start the homing"):
+        controller.home()
+    assert (REG_SET_ZERO, SET_ZERO_MAGIC) not in fake.writes
+    assert fake.target_position_writes() == []
+    assert fake.control_word_writes()[-1] == CW_DISABLE
+    controller.close()
+
+
+def test_a_failed_homing_leaves_no_objective_selectable_until_a_homing_succeeds(monkeypatch):
+    # After a failed reset("10x") the controller still called 10x current: selecting it returned
+    # without a move, and selecting another slot moved on a counter that may be wrong (and put the
+    # drive in position mode, clearing the unfinished mark).
+    controller, fake = _make_real_controller(monkeypatch)
+    controller.home()
+    controller.move_to_objective("10x")
+    fake.alarm = 0xFF0E
+    with pytest.raises(RuntimeError, match="alarm"):
+        controller.reset("10x")
+    fake.alarm = 0
+    assert controller.current_objective is None
+    moves_before = len(fake.target_position_writes())
+    for name in ("10x", "20x"):
+        with pytest.raises(RuntimeError, match="Reset Objective Turret"):
+            controller.move_to_objective(name)
+    assert len(fake.target_position_writes()) == moves_before
+    controller.reset("10x")  # a homing that succeeds lifts it
+    assert controller.current_objective == "10x"
+    controller.close()
+
+
+def test_the_homing_timeout_covers_every_step_together(monkeypatch):
+    # Method 19 runs two passes and up to two moves: each used to get the whole timeout, so a
+    # homing could take four times it. Every step now gets what is left of one deadline.
+    clock = _deterministic_clock(monkeypatch)
+    controller, fake = _make_real_controller(monkeypatch, direction_inverted=True)
+    budgets = []
+
+    def wait(timeout_s, what, target_pulses=None, **_kwargs):
+        budgets.append(timeout_s)
+        clock.now += 2.0  # every step takes 2 s
+        return target_pulses if target_pulses is not None else 0
+
+    monkeypatch.setattr(controller, "_wait_until_stopped", wait)
+    controller.home(timeout_s=5.0)
+    assert budgets[0] == pytest.approx(5.0, abs=0.7)  # first pass (control-word settles come off it)
+    assert budgets[1] <= budgets[0] - 2.0 + 1e-6  # the standoff move
+    assert budgets[2] <= budgets[1] - 2.0 + 1e-6  # the second pass
+    controller.close()
+
+
+def test_a_search_after_a_hand_turn_is_not_refused_for_its_rebase(monkeypatch):
+    # Counter 4400 with the turret elsewhere: an 8000-pulse search ends with the counter at -3600
+    # and the drive re-bases by 3600. That jump is not travel (it was added to the 8000 and the
+    # homing refused as a runaway when only jumps over half a revolution counted as a re-base).
+    fake = _ScriptedCounterModbus(list(range(4400, -3600, -160)) + [-3600, 63])
+    controller, _ = _make_real_controller(monkeypatch, fake=fake, direction_inverted=False)
+    controller.home()
+    assert (REG_SET_ZERO, SET_ZERO_MAGIC) in fake.writes
+    controller.close()
+
+
+@pytest.mark.parametrize("stopped_short_by, zeroed", [(0, True), (2, True), (45, False)])
+def test_the_move_back_to_the_reference_must_end_on_it(monkeypatch, stopped_short_by, zeroed):
+    # The slot-move tolerance (50 pulses) is wider than what the detent pulls in (+-45 pulses do
+    # not seat on the same image): a correction that stops 45 pulses short must not be zeroed.
+    class _ShortMove(_FakeModbus):
+        def write_register_32bit(self, slave_id, address, value, signed=False):
+            super().write_register_32bit(slave_id, address, value, signed=signed)
+            if address == REG_TARGET_POSITION and value == 0:  # the correction, not the standoff
+                self._position = value + stopped_short_by
+
+    controller, fake = _make_real_controller(monkeypatch, fake=_ShortMove(), direction_inverted=True)
+    fake.edge_counter = -129  # second pass stopped off the re-base point
+    if zeroed:
+        controller.home()
+    else:
+        with pytest.raises(RuntimeError, match="homing reference"):
+            controller.home()
+        assert fake._run_mode == MODE_HOMING  # the correction ran in position mode: marked for a restart
+    assert ((REG_SET_ZERO, SET_ZERO_MAGIC) in fake.writes) is zeroed
+    controller.close()
+
+
+def test_home_timeout_leaves_motor_deenergized(monkeypatch):
+    _deterministic_clock(monkeypatch)
+    controller, fake = _make_real_controller(monkeypatch)
+    fake.status_script = [STATUS_BIT_RUNNING]  # the last scripted word repeats: never finishes
+    with pytest.raises(TimeoutError):
+        controller.home(timeout_s=1.0)
+    # Failure cleanup: stopped and de-energized, NOT zeroed, NOT left clamped.
+    assert fake.control_word_writes()[-1] == CW_DISABLE
+    assert (REG_SET_ZERO, SET_ZERO_MAGIC) not in fake.writes
+    controller.close()
+
+
+def test_home_raises_on_a_drive_alarm(monkeypatch):
+    # An alarm (undervoltage etc.) interrupts the homing; waiting for the timeout would
+    # only hide the cause.
+    controller, fake = _make_real_controller(monkeypatch)
+    fake.alarm = 0xFF0E
+    with pytest.raises(RuntimeError, match="alarm"):
+        controller.home()
+    assert fake.control_word_writes()[-1] == CW_DISABLE
+    controller.close()
+
+
+def test_home_raises_on_the_fault_bit(monkeypatch):
+    controller, fake = _make_real_controller(monkeypatch)
+    fake.status_script = [STATUS_BIT_FAULT]
+    with pytest.raises(RuntimeError, match="fault"):
+        controller.home()
+    assert fake.control_word_writes()[-1] == CW_DISABLE
+    controller.close()
+
+
+def test_init_calibrates_the_drive_homing_params(monkeypatch):
+    # Fake reads 0 everywhere, so every non-zero homing register must be written, and
+    # before the EEPROM save so it persists with the rest of the factory set.
+    controller, fake = _make_real_controller(monkeypatch)
+    writes = fake.writes
+    save = writes.index((REG_SAVE_PARAMS, SAVE_PARAMS_MAGIC))
+    for row in [
+        (REG_HOMING_METHOD, HOMING_METHOD_SEARCH_NEGATIVE),
+        (REG_HOMING_SEARCH_SPEED, HOMING_SEARCH_SPEED),
+        (REG_HOMING_ZERO_SPEED, HOMING_ZERO_SPEED),
+        (REG_HOMING_ACCEL, HOMING_ACCEL),
+        (REG_ZERO_RETURN, ZERO_RETURN_ENABLED),
+    ]:
+        assert row in writes
+        assert writes.index(row) < save
     controller.close()
 
 
@@ -827,33 +1010,13 @@ def test_inverted_position_readback_returns_logical(monkeypatch):
     controller.close()
 
 
-def test_inverted_home_flips_sweep_and_fine_jog_direction_bits(monkeypatch):
+def test_inverted_direction_selects_the_mirror_homing_method(monkeypatch):
+    # The drive's homing methods fix the search direction physically. Method 21 searches
+    # in the physical negative direction; on a motor wired the other way round the
+    # logical-negative search is physical-positive, which is method 19.
     controller, fake = _make_real_controller(monkeypatch, direction_inverted=True)
-    _fast_homing(monkeypatch)
-    fake.writes.clear()
-    # Off the window (0) -> sweep polls miss then hit (0, 1) -> the backoff jog
-    # carries it clear on the near side (0) -> fine jog hits the edge (1).
-    fake.di_script = [0, 0, 1, 0, 1]
-    controller.home()
-    assert (REG_RUN_MODE, MODE_SPEED) in fake.writes
-    # Sweep is logical-negative -> physical bit 1; backoff +60 -> bit 0; fine jog
-    # -2 -> bit 1.
-    assert [v for (a, v) in fake.writes if a == REG_DIRECTION] == [1, 0, 1]
-    controller.close()
-
-
-def test_inverted_backoff_jog_flips_direction_keeps_magnitude(monkeypatch):
-    controller, fake = _make_real_controller(monkeypatch, direction_inverted=True)
-    _fast_homing(monkeypatch)
-    fake.writes.clear()
-    # In the window (1) -> the unconditional backoff jog releases it (0) -> fine jog
-    # hits (1).
-    fake.di_script = [1, 0, 1]
-    controller.home()
-    # Backoff +60 -> physical bit 0; fine -2 -> physical bit 1. The relative-move
-    # register still only ever receives the positive magnitude.
-    assert [v for (a, v) in fake.writes if a == REG_DIRECTION] == [0, 1]
-    assert (otc.REG_TARGET_POSITION, otc.HOMING_BACKOFF_STEP) in fake.writes
+    assert (REG_HOMING_METHOD, HOMING_METHOD_SEARCH_POSITIVE) in fake.writes
+    assert (REG_HOMING_METHOD, HOMING_METHOD_SEARCH_NEGATIVE) not in fake.writes
     controller.close()
 
 
@@ -910,63 +1073,55 @@ def test_sim_accepts_direction_inverted_kwarg():
 
 # --- DI polarity inversion (opposite-logic origin switches) ---
 #
-# With di_invert the raw DI level flips meaning: 1 = released, 0 = inside the
-# sensor window (the exact inverse of the default logic). The scripts below are
-# raw levels; the flipped verdicts drive the same state machine as the
-# non-inverted homing tests.
+# The drive runs the homing, so it has to see the switch with the right polarity: the
+# option is applied to the drive's DI polarity register (0x2E, bit 0 = DI1) at connect
+# and persisted with the factory set. Nothing is flipped host-side any more.
 
 
-def test_di_invert_home_from_inside_window_uses_inverted_levels(monkeypatch):
-    # Raw [0, 1, 0] -> verdicts [1, 0, 1]: inside -> the backoff jog releases it ->
-    # fine jog hits the edge. Same flow as the default-polarity case: no velocity
-    # sweep, SET_ZERO at start and at the trigger edge, clamped at home.
+def test_di_invert_sets_the_drive_polarity_bit_for_di1(monkeypatch):
     controller, fake = _make_real_controller(monkeypatch, di_invert=True, direction_inverted=False)
-    _fast_homing(monkeypatch)
-    fake.writes.clear()
-    fake.di_script = [0, 1, 0]
-    controller.home()
-    assert (REG_RUN_MODE, MODE_SPEED) not in fake.writes
-    assert [v for (a, v) in fake.writes if a == REG_SET_ZERO] == [SET_ZERO_MAGIC, SET_ZERO_MAGIC]
-    assert fake.control_word_writes()[-3:] == [CW_STARTUP, CW_ENABLE, CW_RUN_ABSOLUTE]
+    assert (REG_DI_POLARITY, 0x0001) in fake.writes
+    assert fake.writes.index((REG_DI_POLARITY, 0x0001)) < fake.writes.index((REG_SAVE_PARAMS, SAVE_PARAMS_MAGIC))
     controller.close()
 
 
-def test_di_invert_home_sweeps_when_released_level_high(monkeypatch):
-    # Raw level 1 = released -> the sweep starts; the sweep direction bit stays the
-    # same (logical negative, toward the sensor) — only the trigger verdict flips.
-    controller, fake = _make_real_controller(monkeypatch, di_invert=True, direction_inverted=False)
-    _fast_homing(monkeypatch)
-    fake.writes.clear()
-    # released -> sweep polls miss then trigger (0) -> the backoff jog releases it
-    # (1) -> fine jog hits the edge (0).
-    fake.di_script = [1, 1, 0, 1, 0]
-    controller.home()
-    assert (REG_RUN_MODE, MODE_SPEED) in fake.writes
-    assert (REG_DIRECTION, 0) in fake.writes
-    assert (REG_TARGET_SPEED, HOMING_SWEEP_SPEED) in fake.writes
+class _PolarityPresetModbus(_FakeModbus):
+    """Reports a preset DI polarity register, so the DI1 bit must be merged, not overwritten."""
+
+    def __init__(self, polarity: int):
+        super().__init__()
+        self.polarity = polarity
+
+    def read_register(self, slave_id, address):
+        if address == REG_DI_POLARITY:
+            return self.polarity
+        return super().read_register(slave_id, address)
+
+
+def test_di_invert_preserves_the_other_inputs_polarity_bits(monkeypatch):
+    fake = _PolarityPresetModbus(0x0006)  # DI2 and DI3 inverted on this drive
+    controller, fake = _make_real_controller(monkeypatch, fake=fake, di_invert=True, direction_inverted=False)
+    assert (REG_DI_POLARITY, 0x0007) in fake.writes
     controller.close()
 
 
-def test_di_invert_backoff_jog_direction_unchanged(monkeypatch):
-    # Backoff still jogs positive (away from the sensor); the inversion applies to
-    # the trigger verdict only, never to the jog direction.
-    controller, fake = _make_real_controller(monkeypatch, di_invert=True, direction_inverted=False)
-    _fast_homing(monkeypatch)
-    fake.writes.clear()
-    fake.di_script = [0, 1, 0]
-    controller.home()
-    assert (otc.REG_TARGET_POSITION, otc.HOMING_BACKOFF_STEP) in fake.writes
+def test_default_polarity_clears_di1_and_keeps_the_rest(monkeypatch):
+    fake = _PolarityPresetModbus(0x0003)  # DI1 left inverted by an earlier setup, DI2 inverted
+    controller, fake = _make_real_controller(monkeypatch, fake=fake, di_invert=False, direction_inverted=False)
+    assert (REG_DI_POLARITY, 0x0002) in fake.writes
+    controller.close()
+
+
+def test_default_polarity_writes_nothing_on_a_clean_drive(monkeypatch):
+    controller, fake = _make_real_controller(monkeypatch, di_invert=False, direction_inverted=False)
+    assert REG_DI_POLARITY not in [a for (a, _v) in fake.writes]
     controller.close()
 
 
 def test_di_invert_falls_back_to_def_when_not_passed(monkeypatch):
     monkeypatch.setattr(control._def, "OBJECTIVE_TURRET_DI_INVERT", True)
     controller, fake = _make_real_controller(monkeypatch, direction_inverted=False)
-    _fast_homing(monkeypatch)
-    fake.writes.clear()
-    fake.di_script = [0, 0, 1, 0]  # raw 0 = inside the window under inverted logic
-    controller.home()
-    assert (REG_RUN_MODE, MODE_SPEED) not in fake.writes  # inside-window path taken
+    assert (REG_DI_POLARITY, 0x0001) in fake.writes
     controller.close()
 
 
@@ -989,3 +1144,487 @@ def test_sim_accepts_di_invert_kwarg():
     sim.move_to_objective("10x")
     assert sim.current_objective == "10x"
     sim.close()
+
+
+# --- review findings on the drive-side homing (2026-10-10) ---
+
+
+class _TriggerRejectingModbus(_FakeModbus):
+    """The homing trigger write fails on the wire (reply lost); every other write is recorded."""
+
+    def write_register(self, slave_id, address, value):
+        if address == REG_CONTROL_WORD and value == CW_TRIGGER_ABSOLUTE:
+            raise ModbusError("reply lost")
+        super().write_register(slave_id, address, value)
+
+
+def test_home_start_failure_deenergizes(monkeypatch):
+    # The drive may have accepted the trigger although the reply was lost: a failed start must
+    # end with the motor disabled, like a failed move, not with an unsupervised homing running.
+    controller, fake = _make_real_controller(monkeypatch, fake=_TriggerRejectingModbus())
+    with pytest.raises(ModbusError):
+        controller.home()
+    assert fake.control_word_writes()[-1] == CW_DISABLE
+    assert (REG_SET_ZERO, SET_ZERO_MAGIC) not in fake.writes
+    controller.close()
+
+
+class _RunawayModbus(_FakeModbus):
+    """The drive keeps searching: RUNNING forever and the counter moves one step per read."""
+
+    def __init__(self, step):
+        super().__init__()
+        self.step = step
+        self.status_script = [STATUS_BIT_RUNNING]
+
+    def read_input_registers(self, slave_id, address, count):
+        vals = super().read_input_registers(slave_id, address, count)
+        self._position += self.step
+        return vals
+
+
+@pytest.mark.parametrize("step", [-160, 160], ids=["negative", "positive"])  # a full-speed search per poll
+def test_home_raises_when_the_search_exceeds_one_revolution(monkeypatch, step):
+    # A switch the drive never sees (polarity, wiring, a dead sensor) must not spin the turret
+    # for the whole 30 s timeout: the counter is in every snapshot, so bound the travel.
+    _deterministic_clock(monkeypatch)
+    controller, fake = _make_real_controller(monkeypatch, fake=_RunawayModbus(step))
+    with pytest.raises(RuntimeError, match="one revolution"):
+        controller.home()
+    assert fake.control_word_writes()[-1] == CW_DISABLE
+    assert (REG_SET_ZERO, SET_ZERO_MAGIC) not in fake.writes
+    controller.close()
+
+
+@pytest.mark.parametrize("inverted", [False, True], ids=["method-21", "method-19"])
+@pytest.mark.parametrize("position", [6050, 1713, -2754], ids=["slot-3", "ran-back-1713", "ran-back-6046"])
+def test_home_raises_when_the_drive_did_not_stop_at_the_switch_reference(monkeypatch, inverted, position):
+    # The drive re-bases its counter at the switch and stops there (62-63 pulses on the bench with
+    # method 21, 0 with method 19). An idle drive still at a slot position did not run its homing,
+    # and one that ran back by a counter mismatch (1713, field 2026-12-21) is not at the switch:
+    # neither may be zeroed, nor moved "back" to a reference it never set.
+    controller, fake = _make_real_controller(monkeypatch, direction_inverted=inverted)
+    fake.homes = False
+    fake._position = position
+    with pytest.raises(RuntimeError, match="switch reference"):
+        controller.home()
+    assert (REG_SET_ZERO, SET_ZERO_MAGIC) not in fake.writes
+    assert fake.target_position_writes() == []
+    assert fake.control_word_writes()[-1] == CW_DISABLE
+    controller.close()
+
+
+def test_home_accepts_the_bench_edge_counter(monkeypatch):
+    controller, fake = _make_real_controller(monkeypatch)
+    fake.edge_counter = 63
+    controller.home()
+    assert (REG_SET_ZERO, SET_ZERO_MAGIC) in fake.writes
+    controller.close()
+
+
+def test_zero_return_is_off_only_for_the_mirror_method():
+    # Method 19 with zero return on runs back toward the start after the re-base (field traces
+    # 2026-12-21), so inverted machines home with it off; method 21 keeps the bench-verified return.
+    rows = {
+        inverted: {
+            addr: expected
+            for (addr, expected, _l, _k) in otc.homing_params(direction_inverted=inverted, di_invert=False)
+        }
+        for inverted in (False, True)
+    }
+    assert rows[False][REG_ZERO_RETURN] == ZERO_RETURN_ENABLED
+    assert rows[True][REG_ZERO_RETURN] == otc.ZERO_RETURN_DISABLED
+    assert rows[True][REG_HOMING_METHOD] == otc.HOMING_METHOD_SEARCH_POSITIVE
+
+
+def test_home_does_not_move_after_a_method_21_homing(monkeypatch):
+    # Method 21's zero return ends on the edge (+63 on the bench): zero there, no extra move.
+    controller, fake = _make_real_controller(monkeypatch, direction_inverted=False)
+    fake.edge_counter = 63
+    controller.home()
+    assert fake.target_position_writes() == []
+    assert (REG_SET_ZERO, SET_ZERO_MAGIC) in fake.writes
+    controller.close()
+
+
+def test_inverted_home_homes_twice_the_second_time_from_a_standoff(monkeypatch):
+    # Method 19 re-bases on the near side of the switch window, about 60 pulses from the reference,
+    # when the homing starts inside the window or just before it (counter traces 2026-12-21). So
+    # the first pass only finds the switch; the turret then backs off and the second pass arrives
+    # at full speed. Zero return off: both passes stop on the re-base point (counter 0), and the
+    # counter is zeroed once, after the second.
+    controller, fake = _make_real_controller(monkeypatch, direction_inverted=True)
+    fake.edge_counter = 0
+    fake.writes.clear()  # the connection itself marks a blank drive as unhomed (a MODE_HOMING write)
+    controller.home()
+    standoff = otc.HOMING_APPROACH_STANDOFF_PULSES
+    assert fake.target_position_writes() == [-standoff]  # physical = -logical on an inverted machine
+    homing_starts = [i for i, w in enumerate(fake.writes) if w == (REG_RUN_MODE, MODE_HOMING)]
+    i_standoff = fake.writes.index((REG_TARGET_POSITION, -standoff))
+    assert len(homing_starts) == 2 and homing_starts[0] < i_standoff < homing_starts[1]
+    assert fake.writes.count((REG_SET_ZERO, SET_ZERO_MAGIC)) == 1
+    assert fake.writes.index((REG_SET_ZERO, SET_ZERO_MAGIC)) > homing_starts[1]
+    controller.close()
+
+
+class _StandoffFailingModbus(_FakeModbus):
+    """A drive that raises an alarm as soon as it is given a move target."""
+
+    def write_register_32bit(self, slave_id, address, value, signed=False):
+        super().write_register_32bit(slave_id, address, value, signed=signed)
+        if address == REG_TARGET_POSITION:
+            self.alarm = 0xFF0E
+
+
+def test_a_failed_standoff_move_leaves_the_homing_unfinished(monkeypatch):
+    # The standoff move runs in position mode, and the first pass may have re-based on the wrong
+    # side of the window: if the move fails, a software restart must not trust that counter.
+    controller, fake = _make_real_controller(monkeypatch, fake=_StandoffFailingModbus(), direction_inverted=True)
+    fake.edge_counter = 0
+    with pytest.raises(RuntimeError, match="alarm"):
+        controller.home()
+    assert (REG_SET_ZERO, SET_ZERO_MAGIC) not in fake.writes
+    # On the drive itself, which is what the next process reads: this connection's own
+    # "setup rewritten" flag would make homing_unfinished true whatever the drive says.
+    assert fake._run_mode == MODE_HOMING
+    assert controller.homing_unfinished
+    assert fake.control_word_writes()[-1] == CW_DISABLE
+    controller.close()
+
+
+def test_the_standoff_lets_the_second_pass_reach_full_speed():
+    # 180 pulses of acceleration (2400^2 / (2 x 16000)) after a first pass that can be 60 off.
+    accel_pulses = (otc.HOMING_SEARCH_SPEED * 16) ** 2 / (2 * otc.HOMING_ACCEL * 16)
+    assert otc.HOMING_APPROACH_STANDOFF_PULSES >= 3 * (accel_pulses + 60)
+    assert otc.HOMING_APPROACH_STANDOFF_PULSES < otc.PULSES_PER_SLOT
+
+
+def test_method_21_homes_once(monkeypatch):
+    controller, fake = _make_real_controller(monkeypatch, direction_inverted=False)
+    fake.writes.clear()  # the connection itself marks a blank drive as unhomed (a MODE_HOMING write)
+    controller.home()
+    assert fake.writes.count((REG_RUN_MODE, MODE_HOMING)) == 1
+    controller.close()
+
+
+@pytest.mark.parametrize(
+    "stop, rebase",
+    [(129, 0), (372, 0), (8848, 8800), (-269, 0)],
+    ids=["ran-back-129", "ran-back-372", "wrapped", "short-of-the-rebase"],
+)
+def test_inverted_home_moves_back_to_the_rebase_point_before_zeroing(monkeypatch, stop, rebase):
+    # A method-19 drive that stopped a little off the re-base point (it ran back by a small counter
+    # mismatch: zero return on, field 2026-12-21) must not be zeroed where it stopped: move to the
+    # re-base point (the nearest whole revolution of the counter), then SET_ZERO. The first target
+    # is the standoff for the second pass, taken from the first pass's re-base point.
+    controller, fake = _make_real_controller(monkeypatch, direction_inverted=True)
+    fake.edge_counter = -stop  # the fake reports the physical counter; inverted means logical = -physical
+    controller.home()
+    assert fake.target_position_writes() == [-(rebase + otc.HOMING_APPROACH_STANDOFF_PULSES), -rebase]
+    i_target = len(fake.writes) - 1 - fake.writes[::-1].index((REG_TARGET_POSITION, -rebase))
+    assert fake.writes.index((REG_SET_ZERO, SET_ZERO_MAGIC)) > i_target
+    controller.close()
+
+
+def test_move_raises_on_a_drive_alarm(monkeypatch):
+    # The shared wait raises on an alarm code for moves too (previously only the fault bit).
+    controller, fake = _make_real_controller(monkeypatch)
+    fake.alarm = 0xFF0E
+    with pytest.raises(RuntimeError, match="alarm"):
+        controller.move_to_objective("10x")
+    assert fake.control_word_writes()[-1] == CW_DISABLE
+    controller.close()
+
+
+def test_homing_params_are_keyword_only():
+    # Two booleans swapped silently would select the mirror method by the polarity flag.
+    with pytest.raises(TypeError):
+        otc.homing_params(True, False)  # type: ignore[misc]
+    assert otc.homing_params(direction_inverted=False, di_invert=False)
+
+
+def test_zero_speed_is_not_below_the_start_speed():
+    # The drive's start speed (REG_MIN_SPEED) bounds every homing phase from below; a creep
+    # slower than it cannot happen, so raising EXPECTED_MIN_SPEED must be caught here.
+    assert otc.HOMING_ZERO_SPEED >= otc.EXPECTED_MIN_SPEED
+
+
+def test_init_warns_when_a_per_machine_homing_row_is_changed(monkeypatch):
+    # The .ini wins over whatever the drive carried (e.g. a polarity inverted on the drive by
+    # SingleMotor on a unit whose .ini still says False), so a changed row is said out loud.
+    warnings = []
+    monkeypatch.setattr(otc.logger, "warning", lambda msg, *args: warnings.append(msg % args))
+    controller, fake = _make_real_controller(monkeypatch, di_invert=True, direction_inverted=False)
+    assert any("DI1_polarity" in w and "homing_method" in w for w in warnings), warnings
+    controller.close()
+
+
+def test_init_does_not_warn_when_the_drive_already_matches(monkeypatch):
+    class _ConfiguredModbus(_FakeModbus):
+        def read_register(self, slave_id, address):
+            if address == REG_HOMING_METHOD:
+                return HOMING_METHOD_SEARCH_NEGATIVE
+            if address == REG_ZERO_RETURN:
+                return ZERO_RETURN_ENABLED
+            return super().read_register(slave_id, address)
+
+        def read_register_32bit(self, slave_id, address, signed=False):
+            return {
+                REG_HOMING_SEARCH_SPEED: HOMING_SEARCH_SPEED,
+                REG_HOMING_ZERO_SPEED: HOMING_ZERO_SPEED,
+                REG_HOMING_ACCEL: HOMING_ACCEL,
+            }.get(address, 0)
+
+    warnings = []
+    monkeypatch.setattr(otc.logger, "warning", lambda msg, *args: warnings.append(msg % args))
+    fake = _ConfiguredModbus()
+    fake.status_script = []
+    controller, fake = _make_real_controller(monkeypatch, fake=fake)
+    assert not [w for w in warnings if "homing" in w.lower()], warnings
+    controller.close()
+
+
+def test_home_after_a_failed_search_is_not_tripped_by_the_counter_rebase(monkeypatch):
+    # A search that found no switch leaves the counter beyond one revolution (-10080 here); on the
+    # retry the drive finds the switch and re-bases to 63. That jump is the re-base, not travel.
+    controller, fake = _make_real_controller(monkeypatch)
+    fake._position = -10080
+    controller.home()
+    assert (REG_SET_ZERO, SET_ZERO_MAGIC) in fake.writes
+    assert fake.control_word_writes()[-3:] == [CW_STARTUP, CW_ENABLE, CW_RUN_ABSOLUTE]
+    controller.close()
+
+
+# --- a homing the host never finished: the drive's run mode is the record ---
+
+
+def test_homing_unfinished_while_the_drive_is_still_in_homing_mode(monkeypatch):
+    # Bench 2026-10-10: a host killed after the trigger leaves the drive to finish the search on
+    # its own - still in homing mode, counter re-based at the switch (45 here), 45-66 pulses from
+    # where SET_ZERO would have put zero. home() only switches the drive back to position mode
+    # (the clamp) after SET_ZERO, so homing mode at reconnect means the counter is not the host's.
+    fake = _FakeModbus()
+    fake._run_mode = MODE_HOMING
+    fake._position = 45
+    controller, _ = _make_real_controller(monkeypatch, fake=fake)
+    assert controller.homing_unfinished is True
+    controller.home()
+    assert controller.homing_unfinished is False
+    controller.close()
+
+
+def test_homing_unfinished_after_a_homing_that_failed(monkeypatch):
+    _deterministic_clock(monkeypatch)
+    controller, fake = _make_real_controller(monkeypatch)
+    controller.home()
+    assert controller.homing_unfinished is False
+    fake.status_script = [STATUS_BIT_RUNNING]  # never finishes
+    with pytest.raises(TimeoutError):
+        controller.home(timeout_s=1.0)
+    assert controller.homing_unfinished is True
+    controller.close()
+
+
+# --- a search that wraps through the switch: the counter ends one revolution on ---
+
+
+class _ScriptedCounterModbus(_FakeModbus):
+    """The drive's counter follows a script, one value per status snapshot; RUNNING until the
+    script's last value, which then repeats as the stop."""
+
+    def __init__(self, counters):
+        super().__init__()
+        self.counters = list(counters)
+        self.homes = False  # the script is the counter, no re-base on top
+        self._running_now = True
+
+    def _next_status_word(self):
+        return STATUS_BIT_RUNNING if self._running_now else 0
+
+    def read_input_registers(self, slave_id, address, count):
+        self._running_now = len(self.counters) > 1
+        self._position = self.counters.pop(0) if self._running_now else self.counters[0]
+        return super().read_input_registers(slave_id, address, count)
+
+
+@pytest.mark.parametrize(
+    "counters",
+    [
+        # start past the switch: the search leg (8168), the re-base at the crossing, then the return
+        # leg of a whole revolution to the edge, travelled for real (bench trace, 60 ms polls)
+        [-605, -3000, -6000, -8773, 9, 1899, 4000, 6500, 8848],
+        [8859, -1259, 48],  # the retry from that state: re-bases at once
+        [-4658, -7000, -8837, 31, 3000, 5950, 8831],  # a restart homing from a cut-short search
+        [605, 3000, 6000, 8773, -9, -1899, -4000, -6500, -8848],  # the mirror search (method 19)
+    ],
+    ids=["wrapped", "retry-after-a-wrap", "wrapped-from-a-cut-search", "wrapped-mirror"],
+)
+def test_home_accepts_a_search_that_wraps_through_the_switch(monkeypatch, counters):
+    # Bench 2026-10-11: a search that reaches the switch after most of a revolution re-bases at the
+    # crossing and then travels a whole revolution more to the edge in the frame it started in, so
+    # it ends physically at the edge (image within 0.08 um of a from-slot homing) with the counter a
+    # revolution on (8848 = 8800 + 48) after close to two revolutions of travel. Neither the edge
+    # band nor the travel bound may raise on that.
+    fake = _ScriptedCounterModbus(counters)
+    controller, _ = _make_real_controller(monkeypatch, fake=fake)
+    controller.home()
+    assert (REG_SET_ZERO, SET_ZERO_MAGIC) in fake.writes
+    assert fake.control_word_writes()[-3:] == [CW_STARTUP, CW_ENABLE, CW_RUN_ABSOLUTE]
+    controller.close()
+
+
+def test_home_still_rejects_a_stop_away_from_the_edge_modulo_a_revolution(monkeypatch):
+    fake = _ScriptedCounterModbus([6050, 3000, 8800 + 1200])
+    controller, _ = _make_real_controller(monkeypatch, fake=fake)
+    with pytest.raises(RuntimeError, match="not at the switch reference"):
+        controller.home()
+    assert (REG_SET_ZERO, SET_ZERO_MAGIC) not in fake.writes
+    controller.close()
+
+
+def test_home_raises_when_the_return_leg_runs_away(monkeypatch):
+    # After the re-base the drive owes at most a revolution (plus the window) to the edge; a return
+    # leg that keeps going is bounded like the search leg.
+    fake = _ScriptedCounterModbus([-605, -8773, 9] + list(range(500, 13000, 500)))
+    controller, _ = _make_real_controller(monkeypatch, fake=fake)
+    with pytest.raises(RuntimeError, match="found no sensor within one revolution"):
+        controller.home()
+    assert (REG_SET_ZERO, SET_ZERO_MAGIC) not in fake.writes
+    controller.close()
+
+
+def test_home_fails_when_an_inverted_drive_keeps_its_counter_after_set_zero(monkeypatch):
+    # SET_ZERO is acknowledged before it is applied. A drive that acknowledges and keeps its counter
+    # (a whole revolution here, after a wrapped search) is not zeroed: the homing must fail, block
+    # slot moves, and leave the drive marked for a --skip-init restart.
+    controller, fake = _make_real_controller(monkeypatch, direction_inverted=True)
+    fake.edge_counter = -otc.PULSES_PER_REV  # physical; on the re-base point, a revolution out
+    fake.applies_set_zero = False
+    with pytest.raises(RuntimeError, match="after SET_ZERO"):
+        controller.home()
+    assert fake._run_mode == MODE_HOMING
+    assert controller.homing_unfinished is True
+    with pytest.raises(RuntimeError, match="Reset Objective Turret"):
+        controller.move_to_objective("10x")
+    fake.applies_set_zero = True
+    controller.home()
+    assert controller.homing_unfinished is False
+    controller.close()
+
+
+def test_a_non_inverted_drive_that_keeps_its_counter_after_set_zero_is_only_warned_about(monkeypatch, caplog):
+    # Method 21's SET_ZERO latency has not been measured on hardware: until it has, a counter that
+    # does not read zero in time must not fail every homing on those machines. It is logged, and
+    # the homing ends as it did before the readback existed.
+    controller, fake = _make_real_controller(monkeypatch, direction_inverted=False)
+    fake.applies_set_zero = False
+    with caplog.at_level("WARNING"):
+        controller.home()
+    assert any("after SET_ZERO" in record.getMessage() for record in caplog.records)
+    assert controller.homing_unfinished is False
+    assert fake.control_word_writes()[-3:] == [CW_STARTUP, CW_ENABLE, CW_RUN_ABSOLUTE]  # clamped at home
+    controller.move_to_objective("10x")
+    controller.close()
+
+
+def test_a_rewritten_homing_setup_counts_as_an_unfinished_homing(monkeypatch):
+    # The counter a restart would trust was planted by a homing under the drive's OLD setup. A
+    # connection that rewrites the method / polarity / zero return (an inversion flag changed in
+    # the .ini, a drive from another machine) must make a --skip-init start home.
+    fake = _FakeModbus()
+    controller, _ = _make_real_controller(monkeypatch, fake=fake)  # blank drive: every row is written
+    assert controller.homing_unfinished is True
+    controller.home()
+    assert controller.homing_unfinished is False
+    controller.close()
+
+    # Same drive, same .ini: nothing to rewrite, the counter is trusted.
+    controller, _ = _make_real_controller(monkeypatch, fake=fake)
+    assert controller.homing_unfinished is False
+    controller.close()
+
+    # Same drive, the direction flag flipped: the method row is rewritten, so it homes.
+    controller, _ = _make_real_controller(monkeypatch, fake=fake, direction_inverted=True)
+    assert controller.homing_unfinished is True
+    controller.close()
+
+
+def test_late_status_reads_do_not_reset_the_runaway_guard(monkeypatch):
+    # A status read that times out and is retried arrives about 0.5 s late, 1300 pulses further on
+    # at search speed: more than the re-base threshold. Counted as a re-base it reset the travel,
+    # and a dead switch with a flaky line span the turret until the 30 s deadline.
+    clock = _deterministic_clock(monkeypatch)
+
+    class _LateReads(_RunawayModbus):
+        def read_input_registers(self, slave_id, address, count):
+            if self.snapshot_reads % 50 == 49:  # every 50th poll takes 0.55 s to come back
+                clock.now += 0.55
+                self._position += 1300 - self.step
+            return super().read_input_registers(slave_id, address, count)
+
+    controller, fake = _make_real_controller(monkeypatch, fake=_LateReads(160))
+    with pytest.raises(RuntimeError, match="one revolution"):
+        controller.home()
+    assert clock.now < 10  # stopped by the travel, long before the deadline
+    assert (REG_SET_ZERO, SET_ZERO_MAGIC) not in fake.writes
+    controller.close()
+
+
+def test_no_homing_step_is_triggered_once_the_time_is_up(monkeypatch):
+    # Every step gets what is left of one deadline. With nothing left the step used to send its
+    # trigger and only then time out in the wait.
+    _deterministic_clock(monkeypatch)
+    controller, fake = _make_real_controller(monkeypatch)
+    fake.writes.clear()
+    with pytest.raises(TimeoutError):
+        controller.home(timeout_s=0.0)
+    assert CW_TRIGGER_ABSOLUTE not in fake.control_word_writes()
+    assert fake.control_word_writes()[-1] == CW_DISABLE
+    controller.close()
+
+
+def test_the_unhomed_mark_is_on_the_drive_before_its_homing_setup_is_rewritten(monkeypatch):
+    # A process that rewrites the setup and exits before it homes leaves registers that match the
+    # .ini: the next --skip-init start rewrites nothing, so only a mark on the drive tells it that
+    # the counter is from the old setup.
+    fake = _FakeModbus()
+    fake._run_mode = otc.MODE_POSITION  # a drive that finished a homing under its old setup
+    first, _ = _make_real_controller(monkeypatch, fake=fake)
+    i_mark = fake.writes.index((REG_RUN_MODE, MODE_HOMING))
+    assert i_mark < min(i for i, (address, _) in enumerate(fake.writes) if address == REG_HOMING_METHOD)
+    first.close()  # exits without homing
+
+    fake.writes.clear()
+    second, _ = _make_real_controller(monkeypatch, fake=fake)
+    assert (REG_RUN_MODE, MODE_HOMING) not in fake.writes  # nothing to rewrite this time
+    assert second.homing_unfinished is True
+    second.home()
+    second.close()
+
+    # A homed drive with a matching setup is trusted, and gets no mark.
+    fake.writes.clear()
+    third, _ = _make_real_controller(monkeypatch, fake=fake)
+    assert (REG_RUN_MODE, MODE_HOMING) not in fake.writes
+    assert third.homing_unfinished is False
+    third.close()
+
+
+def test_a_failed_set_zero_write_after_a_correction_leaves_the_homing_unfinished(monkeypatch):
+    # The correction move leaves the drive in position mode. If the SET_ZERO write then fails, the
+    # counter is not a finished homing's, and the next process must read homing mode on the drive.
+    class _ZeroRejecting(_FakeModbus):
+        def write_register(self, slave_id, address, value):
+            if address == REG_SET_ZERO:
+                raise ModbusError("reply lost")
+            super().write_register(slave_id, address, value)
+
+    controller, fake = _make_real_controller(monkeypatch, fake=_ZeroRejecting(), direction_inverted=True)
+    fake.edge_counter = -129  # second pass stopped off the re-base point: a correction move runs
+    with pytest.raises(ModbusError):
+        controller.home()
+    assert fake.target_position_writes()[-1] == 0  # the correction ran, in position mode
+    assert fake._run_mode == MODE_HOMING
+    assert fake.control_word_writes()[-1] == CW_DISABLE
+    with pytest.raises(RuntimeError, match="Reset Objective Turret"):
+        controller.move_to_objective("10x")
+    controller.close()

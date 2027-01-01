@@ -1485,7 +1485,71 @@ class TestZarrWriterEmptyDataset:
         assert "attributes" in zarr_json
         attrs = zarr_json["attributes"]
         assert "_squid" in attrs
-        assert attrs["_squid"]["acquisition_complete"] is True
+        # No planned plane was written, so the dataset is not complete.
+        assert attrs["_squid"]["acquisition_complete"] is False
+
+
+class TestCompleteMark:
+    """acquisition_complete says that every planned plane was written."""
+
+    @staticmethod
+    def _writer(path, shape):
+        from control.core.zarr_writer import ZarrAcquisitionConfig, ZarrWriter
+
+        writer = ZarrWriter(
+            ZarrAcquisitionConfig(output_path=str(path), shape=shape, dtype=np.uint16, pixel_size_um=1.0)
+        )
+        writer.initialize()
+        return writer
+
+    @staticmethod
+    def _marked_complete(path) -> bool:
+        with open(os.path.join(str(path), "zarr.json")) as f:
+            return json.load(f)["attributes"]["_squid"]["acquisition_complete"]
+
+    @staticmethod
+    def _planes(t_size, c_size, z_size):
+        return [(t, c, z) for t in range(t_size) for c in range(c_size) for z in range(z_size)]
+
+    def test_complete_when_every_plane_was_written(self, tmp_path):
+        writer = self._writer(tmp_path / "all.zarr", (2, 2, 2, 32, 32))
+        for t, c, z in self._planes(2, 2, 2):
+            writer.write_frame(np.full((32, 32), 7, dtype=np.uint16), t=t, c=c, z=z)
+        assert writer.planes_written == writer.planes_expected == 8
+        writer.finalize()
+        assert self._marked_complete(tmp_path / "all.zarr") is True
+
+    def test_not_complete_when_a_plane_is_missing(self, tmp_path):
+        writer = self._writer(tmp_path / "partial.zarr", (2, 2, 2, 32, 32))
+        for t, c, z in self._planes(2, 2, 2)[:-1]:
+            writer.write_frame(np.full((32, 32), 7, dtype=np.uint16), t=t, c=c, z=z)
+        writer.finalize()
+        assert self._marked_complete(tmp_path / "partial.zarr") is False
+
+    def test_a_plane_written_twice_counts_once(self, tmp_path):
+        writer = self._writer(tmp_path / "twice.zarr", (2, 2, 2, 32, 32))
+        planes = self._planes(2, 2, 2)[:-1]
+        for t, c, z in planes + planes[:1]:  # eight writes, seven different planes
+            writer.write_frame(np.full((32, 32), 7, dtype=np.uint16), t=t, c=c, z=z)
+        assert writer.planes_written == 7
+        writer.finalize()
+        assert self._marked_complete(tmp_path / "twice.zarr") is False
+
+    def test_6d_complete_needs_every_fov(self, tmp_path):
+        shape = (2, 1, 2, 1, 32, 32)  # FOV, T, C, Z, Y, X
+        one_fov = self._writer(tmp_path / "one_fov.zarr", shape)
+        for c in range(2):
+            one_fov.write_frame(np.full((32, 32), 7, dtype=np.uint16), t=0, c=c, z=0, fov=0)
+        one_fov.finalize()
+        assert self._marked_complete(tmp_path / "one_fov.zarr") is False
+
+        both_fovs = self._writer(tmp_path / "both_fovs.zarr", shape)
+        for fov in range(2):
+            for c in range(2):
+                both_fovs.write_frame(np.full((32, 32), 7, dtype=np.uint16), t=0, c=c, z=0, fov=fov)
+        assert both_fovs.planes_expected == 4
+        both_fovs.finalize()
+        assert self._marked_complete(tmp_path / "both_fovs.zarr") is True
 
 
 class TestZarrWriterDtypeAutoConversion:
