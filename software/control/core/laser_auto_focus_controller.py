@@ -94,8 +94,9 @@ class LaserAutofocusController(QObject):
         # (nan: none).
         self.last_displacement_um = float("nan")
         self.last_correlation = float("nan")
-        # The z search of the last move_to_target(): "" (none ran), "found" or "not found", and the z (um, as
-        # _z_um) where it found the spot (nan: not found, or none ran).
+        # The z search of the last move_to_target(): "" (none ran), "found", "not found" or "rejected" (every
+        # surface it went to failed the alignment check), and the z (um, as _z_um) where it saw the spot of the last
+        # surface it went to (nan: it went to none, or none ran).
         self.last_search = ""
         self.last_search_found_z_um = float("nan")
         # The kind of failure of the last move_to_target(), "" when it passed (or none ran). FAILURE_NO_SPOT: no spot

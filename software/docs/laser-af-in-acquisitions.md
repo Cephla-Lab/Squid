@@ -13,8 +13,8 @@ per-FOV laser AF has an empty `channel`; a Z First "AF per stack" row names the 
 | `x_mm`, `y_mm` | Stage position |
 | `z_before_um`, `z_after_um` | Focus height before and after: stage z, plus the piezo when laser AF moves the piezo (µm) |
 | `displacement_um` | The call's first measurement, where z was before any search (`nan`: no spot there) |
-| `z_search` | The z search for a lost spot (opt-in, the laser AF settings): empty when none ran, `found` or `not found` |
-| `z_search_found_um` | Where the search found the spot, in laser AF z: the piezo, else the stage (`nan`: not found) |
+| `z_search` | The z search for a lost spot (a laser AF setting of the objective): empty when none ran, `found`, `not found`, or `rejected` (every surface it went to failed the alignment check) |
+| `z_search_found_um` | Where the search saw the spot of the last surface it went to, in laser AF z: the piezo, else the stage (`nan`: it went to none) |
 | `correlation` | The alignment check of the last move (`nan`: not reached) |
 | `ok` | Laser AF succeeded |
 | `target_um` | The region's laser AF offset |
@@ -31,8 +31,8 @@ z(x, y) of the reference plane (`z_after_um - target_um` of the FOVs where laser
 | `residual_rms_um` | RMS of the FOVs about the fit |
 | `model`, `n_points` | `quadratic`; `plane` or `constant` when the FOVs cannot hold a quadratic (fewer than 6, or in a line) |
 
-After a search `z_after_um` is where z ended: at the target when the move from where the spot was found succeeded,
-back at `z_before_um` when the search found nothing or the move then failed.
+After a search `z_after_um` is where z ended: at the target when the search ended on a surface that passed the
+alignment check, back at `z_before_um` otherwise.
 
 Comparing `centre_z_um` and `dome_um` between the rounds of a fluidics protocol shows how the coverslip moved.
 
