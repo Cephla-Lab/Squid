@@ -7,7 +7,7 @@ the laser AF of an acquisition work on it. The optics are in `squid/laser_af_opt
 - **The sample is in focus where z is when the focus camera first takes an image with the AF laser on.** It stays there,
   for every objective. It rises by 0.5 µm for each mm along x, so an acquisition has something to correct.
 - Move z up: the spot moves to the right, gets wider and fades. Down: to the left.
-- The second spot is the other face of the coverslip (glass to air or to the immersion medium). Water is above the
+- The second spot is the other surface of the coverslip (glass to air or to the immersion medium). Water is above the
   coverslip.
 - The image is dark while the AF laser is off. A measurement during live view leaves the laser off, as on a microscope.
 

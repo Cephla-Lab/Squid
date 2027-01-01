@@ -26,8 +26,8 @@ def _spots(name, z_um=0.0, optics=OPTICS):
     [("2x", 97), ("4x", 24.3), ("10x", 3.86), ("20x", 0.948), ("40x", 0.218), ("50x", 0.129), ("60x", 0.124)],
 )
 def test_how_far_the_spot_moves(name, um_per_pixel):
-    sample_face = _spots(name, 1.0)[0]
-    assert PIXEL_UM / sample_face.x_um == pytest.approx(um_per_pixel, rel=0.01)
+    sample_surface = _spots(name, 1.0)[0]
+    assert PIXEL_UM / sample_surface.x_um == pytest.approx(um_per_pixel, rel=0.01)
 
 
 @pytest.mark.parametrize("immersion, um_per_pixel", [("water", 0.124), ("silicone oil", 0.133), ("oil", 0.146)])
@@ -44,7 +44,7 @@ def test_the_tube_lens_changes_it():
 @pytest.mark.parametrize(
     "name, z_um, x_px, width_x_px, width_y_px, peak",
     [
-        # from a full diffraction calculation of the same optics, one face, 2 mm beam offset
+        # from a full diffraction calculation of the same optics, one surface, 2 mm beam offset
         ("10x", 0, 0, 23, 23, 1),
         ("10x", 100, 25.9, 27, 27, 0.764),
         ("20x", 25, 26.4, 26, 27, 0.748),
@@ -71,20 +71,20 @@ def test_against_the_diffraction_calculation(name, z_um, x_px, width_x_px, width
     "name, x_px, peak",
     [("2x", 1, 11), ("10x", 29, 8), ("20x", 117, 1.5), ("40x", 483, 0.09), ("50x", 776, 0.04), ("60x", 1157, 0.0013)],
 )
-def test_the_other_face_of_the_coverslip(name, x_px, peak):
-    """Beside the sample face, and how bright against it. 0.43 % and 4.2 % of the light come back from them, so the
-    other face is the brighter one until it is out of focus."""
-    sample_face, other_face = _spots(name)
-    assert (sample_face.x_um, sample_face.peak) == (0, 1)
-    assert other_face.x_um / PIXEL_UM == pytest.approx(x_px, abs=0.6)
-    assert other_face.peak == pytest.approx(peak, rel=0.25)
+def test_the_other_surface_of_the_coverslip(name, x_px, peak):
+    """Beside the sample surface, and how bright against it. 0.43 % and 4.2 % of the light come back from them, so the
+    other surface is the brighter one until it is out of focus."""
+    sample_surface, other_surface = _spots(name)
+    assert (sample_surface.x_um, sample_surface.peak) == (0, 1)
+    assert other_surface.x_um / PIXEL_UM == pytest.approx(x_px, abs=0.6)
+    assert other_surface.peak == pytest.approx(peak, rel=0.25)
 
 
 @pytest.mark.parametrize("name, lower_by_um", [("10x", 112), ("20x", 111), ("40x", 105), ("50x", 100), ("60x", 144)])
-def test_the_z_at_which_the_other_face_is_where_the_sample_face_was(name, lower_by_um):
+def test_the_z_at_which_the_other_surface_is_where_the_sample_surface_was(name, lower_by_um):
     per_um = _spots(name, 1.0)[0].x_um
-    other_face = _spots(name, -lower_by_um)[1]
-    assert abs(other_face.x_um / per_um) < 1
+    other_surface = _spots(name, -lower_by_um)[1]
+    assert abs(other_surface.x_um / per_um) < 1
 
 
 def test_no_light_comes_back_when_the_beam_misses_the_opening_of_the_objective():
@@ -95,11 +95,11 @@ def test_no_light_comes_back_when_the_beam_misses_the_opening_of_the_objective()
     assert reflections(LaserAFOptics(beam_offset_mm=3.2), Objective(60, 1.2, 180, "air"), 0) == []
 
 
-def test_total_reflection_at_the_sample_face():
-    """A beam steeper than water takes: all of it comes back from the sample face."""
-    sample_face, other_face = reflections(LaserAFOptics(beam_offset_mm=4.1), Objective(60, 1.45, 180, "oil"), 0)
-    assert sample_face.peak == 1
-    assert other_face.peak < 1e-4
+def test_total_reflection_at_the_sample_surface():
+    """A beam steeper than water takes: all of it comes back from the sample surface."""
+    sample_surface, other_surface = reflections(LaserAFOptics(beam_offset_mm=4.1), Objective(60, 1.45, 180, "oil"), 0)
+    assert sample_surface.peak == 1
+    assert other_surface.peak < 1e-4
 
 
 class TestScene:

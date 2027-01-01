@@ -1,5 +1,5 @@
 """Laser autofocus on the simulated focus camera: Squid's own controller, on a simulated microscope that shows the two
-faces of a coverslip (squid/laser_af_optics.py)."""
+surfaces of a coverslip (squid/laser_af_optics.py)."""
 
 import csv
 import math
@@ -121,8 +121,8 @@ class TestLaserAFWorks:
         assert laser_af._z_um() == pytest.approx(in_focus_um, abs=0.5)
 
 
-class TestTheWrongFace:
-    """Laser autofocus goes to the other face of the coverslip, and its check passes.
+class TestTheWrongSurface:
+    """Laser autofocus goes to the other surface of the coverslip, and its check passes.
 
     These tests record what Squid does TODAY, on the simulation. It is not what Squid should do: the separate fix turns
     them round, so that the move ends in focus or fails. Nobody has seen it on a rig yet.
@@ -132,7 +132,7 @@ class TestTheWrongFace:
         "objective, start_um, end_um", [("20x", -30, -111), ("20x", -60, -111), ("40x", -60, -105)]
     )
     def test_from_below_focus(self, build, stage_only, objective, start_um, end_um):
-        """The sample face is too faint beside the other face, which Squid takes for it (the leftmost spot)."""
+        """The sample surface is too faint beside the other surface, which Squid takes for it (the leftmost spot)."""
         laser_af = _laser_af(build(), objective)
         in_focus_um = laser_af._z_um()
         _move_um(laser_af, start_um)
@@ -141,8 +141,8 @@ class TestTheWrongFace:
         assert laser_af._z_um() - in_focus_um == pytest.approx(end_um, abs=3)
 
     def test_of_the_z_search(self, build, stage_only):
-        """Focus is 80 um above the start and the search looks 50 um up, so it never sees the sample face. It looks
-        200 um down, where the other face is."""
+        """Focus is 80 um above the start and the search looks 50 um up, so it never sees the sample surface. It looks
+        200 um down, where the other surface is."""
         laser_af = _laser_af(build(), "60x", search_for_spot=True)
         in_focus_um = laser_af._z_um()
         _move_um(laser_af, -80)
