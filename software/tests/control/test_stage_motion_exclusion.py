@@ -170,20 +170,22 @@ def test_a_start_refused_by_the_start_blocker_gives_the_stage_back(scope):
     assert scope.stage_motion.holder is None
 
 
-def test_a_start_from_outside_a_protocol_run_is_refused_and_claims_nothing(scope):
+def test_a_start_from_outside_a_protocol_run_is_refused_and_claims_nothing(scope, monkeypatch):
     """From a fluidics protocol's Start to its end no other acquisition starts: between two imaging rounds nothing
     holds the stage, and a start from a tab or the control server went ahead."""
     mpc, finished = _acquisition(scope)
     asked = []
     mpc.start_blocker = lambda: asked.append("start_blocker")  # on a Z lift system this one claims the lift
     mpc.protocol_run_blocker = lambda: PROTOCOL_RUN
+    take = scope.stage_motion.take
+    monkeypatch.setattr(scope.stage_motion, "take", lambda reason: asked.append("the stage") or take(reason))
 
     assert mpc.run_acquisition() is False
 
     assert mpc.last_start_refusal == PROTOCOL_RUN
     assert mpc.last_end_reason == "failed_to_start"
     assert scope.stage_motion.holder is None
-    assert asked == []  # refused before anything was claimed for it
+    assert asked == []  # refused before anything was claimed for it, the stage included, also for a moment
     assert finished.is_set()  # the starter's own button is released
     assert mpc.thread is None or not mpc.thread.is_alive()
 
