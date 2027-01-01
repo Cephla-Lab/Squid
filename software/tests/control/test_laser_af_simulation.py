@@ -2,6 +2,7 @@
 faces of a coverslip (squid/laser_af_optics.py)."""
 
 import csv
+import math
 import shutil
 import time
 from pathlib import Path
@@ -10,6 +11,7 @@ import pytest
 
 import control._def
 import control.microscope
+import control.utils
 import squid.camera.utils
 import squid.config
 import tests.control.test_stubs as ts
@@ -35,8 +37,13 @@ def profile_dir(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def build(profile_dir):
+def build(profile_dir, monkeypatch):
     scopes = []
+    # These move whatever they build: nothing real, also in a checkout set up for a microscope. A Prior stage has no
+    # simulation, and simulated=False builds what is not set to be simulated.
+    for name in ("USE_PRIOR_STAGE", "USE_PI_FOCUS_STAGE", "ENABLE_SPINNING_DISK_CONFOCAL", "RUN_FLUIDICS"):
+        monkeypatch.setattr(control._def, name, False)
+    monkeypatch.setattr(control._def, "SIMULATE_FILTER_WHEEL", True)
 
     def build(simulated=True):
         scope = control.microscope.Microscope.build_from_global_config(simulated, skip_init=True)
@@ -66,7 +73,7 @@ def _laser_af(scope, objective, **settings):
     """The controller, initialized and with its reference where z is."""
     scope.set_objective(objective)
     laser_af = ts.get_test_laser_autofocus_controller(scope)
-    laser_af.set_laser_af_properties(settings)
+    laser_af.set_laser_af_properties({"search_for_spot": False, **settings})
     assert laser_af.initialize_auto()
     assert laser_af.set_reference()
     return laser_af
@@ -102,7 +109,7 @@ class TestLaserAFWorks:
         laser_af = _laser_af(build(), "60x")
         for um in (30, -60):
             _move_um(laser_af, um)
-            assert laser_af.measure_displacement() != laser_af.measure_displacement()  # nan: no spot
+            assert math.isnan(laser_af.measure_displacement())  # no spot
             assert not laser_af.move_to_target(0)
 
     def test_the_z_search_finds_focus_below(self, build, stage_only):
@@ -122,7 +129,7 @@ class TestTheWrongFace:
     """
 
     @pytest.mark.parametrize(
-        "objective, start_um, end_um", [("20x", -30, -111), ("20x", -60, -111), ("40x", -40, -105)]
+        "objective, start_um, end_um", [("20x", -30, -111), ("20x", -60, -111), ("40x", -60, -105)]
     )
     def test_from_below_focus(self, build, stage_only, objective, start_um, end_um):
         """The sample face is too faint beside the other face, which Squid takes for it (the leftmost spot)."""
@@ -323,6 +330,27 @@ class TestOnlyTheFocusCameraIsSimulated:
         assert moves == []
         assert _files(profile_dir, DARK) == {}
 
+    def test_dark_also_for_settings_that_take_anything_for_a_spot(self, scope, monkeypatch):
+        scope.set_objective("20x")
+        laser_af = ts.get_test_laser_autofocus_controller(scope)
+        laser_af.set_laser_af_properties({"search_for_spot": True})
+        monkeypatch.setattr(control.utils, "LASER_AF_MIN_SPOT_SNR", 1)
+        moves = []
+        for name in ("move_z", "move_z_to"):
+            monkeypatch.setattr(scope.stage, name, lambda *args, **kwargs: moves.append(args))
+        for _ in range(5):
+            assert not laser_af.initialize_auto()
+            assert not laser_af.set_reference()
+        assert moves == []
+
+    def test_it_is_decided_from_how_the_microscope_was_built(self, build, monkeypatch):
+        asked = []
+        monkeypatch.setattr(control.microscope, "_z_is_simulated", lambda simulated: asked.append(simulated))
+        for name in ("CAMERA", "MICROCONTROLLER", "OBJECTIVE_CHANGER", "LASER_AF_CAMERA"):
+            monkeypatch.setattr(control._def, f"SIMULATE_{name}", True)
+        build(simulated=False)
+        assert asked == [False]
+
     @pytest.mark.parametrize(
         "flags, all_simulated, expected",
         [
@@ -377,6 +405,12 @@ class TestMachineSettings:
 
 def test_a_simulated_microscope_has_this_camera(build):
     assert isinstance(build().addons.camera_focus, SimulatedFocusCamera)
+
+
+def test_another_repository_keeps_the_simulated_settings_apart(build, tmp_path):
+    scope = build()
+    scope.config_repo = ConfigRepository(base_path=tmp_path)
+    assert scope.config_repo.laser_af_folder == SIMULATED
 
 
 def test_the_repository_reads_and_writes_the_real_settings_unless_told(tmp_path):

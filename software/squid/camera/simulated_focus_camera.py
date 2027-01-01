@@ -19,10 +19,11 @@ _FULL_SCALE = 255
 
 
 class SimulatedFocusCamera(SimulatedCamera):
-    """A monochrome 8 bit camera. Its frames are dark until connect()."""
+    """A monochrome 8 bit camera. Until connect() its frames are black, without noise: then there is nothing in them
+    that any setting of the spot detection could take for a spot."""
 
     def __init__(self, config: CameraConfig):
-        self._reflections: Callable[[], List[Spot]] = lambda: []
+        self._reflections: Optional[Callable[[], List[Spot]]] = None
         self._sensor = (
             int(control._def.SIMULATED_LASER_AF_SENSOR_WIDTH),
             int(control._def.SIMULATED_LASER_AF_SENSOR_HEIGHT),
@@ -73,11 +74,16 @@ class SimulatedFocusCamera(SimulatedCamera):
         self._current_frame = CameraFrame(
             frame_id=self._frame_id,
             timestamp=time.time(),
-            frame=self._process_raw_frame(self._draw(self._reflections())),
+            frame=self._process_raw_frame(
+                self._black() if self._reflections is None else self._draw(self._reflections())
+            ),
             frame_format=self.get_frame_format(),
             frame_pixel_format=self.get_pixel_format(),
         )
         self._propogate_frame(self._current_frame)
+
+    def _black(self) -> np.ndarray:
+        return np.zeros((self._roi[3], self._roi[2]), dtype=np.uint8)
 
     def _draw(self, spots: List[Spot]) -> np.ndarray:
         left, top, width, height = self._roi

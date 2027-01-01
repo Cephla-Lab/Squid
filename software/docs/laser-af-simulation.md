@@ -25,14 +25,15 @@ The immersion medium comes from the objectives editor (Settings > Advanced > Obj
 
 The objective is perfect and the beam is a clean Gaussian. The two reflections are added as brightness, without fringes.
 There is no stray light and no other sample. The image of the main camera does not change with z.
+On a system with a sample lift, the spot follows the focus stage and not the lift.
 
 ## Settings
 
 The laser AF settings of a simulation are saved in the profile's `laser_af_configs_simulated` folder. Those of the real
 microscope, in `laser_af_configs`, are neither read nor changed.
 
-The beam offset is in Settings > Preferences > Development, and applies from the next image. Initialize again after a
-change. All values can be set in the machine .ini; these are the defaults:
+The beam offset is in Settings > Preferences > Development, and applies from the next image. All values can be set in
+the machine .ini. Initialize again after a change of any of them. These are the defaults:
 
 ```ini
 [SIMULATION]
@@ -50,5 +51,5 @@ simulated_laser_af_sensor_height = 2064
 
 ## With real hardware
 
-`simulate_laser_af_camera = true` simulates the focus camera alone. When z is real, its image stays dark and laser
+`simulate_laser_af_camera = true` simulates the focus camera alone. When z is real, its image stays black and laser
 autofocus finds no spot: an invented spot must not move a real stage.

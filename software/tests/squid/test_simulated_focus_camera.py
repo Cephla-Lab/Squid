@@ -43,17 +43,24 @@ def test_the_shipped_focus_camera(camera):
     assert low <= 0.8 <= high  # the shipped exposure
 
 
+def _level(frame):
+    """Of the spot in the middle of the sensor, without the noise of a single pixel."""
+    return frame[1031:1034, 1543:1546].mean() - 1
+
+
 def test_dark_until_it_is_connected(camera):
     frame = _frame(camera)
     assert frame.shape == (2064, 3088) and frame.dtype == np.uint8
-    assert frame.max() <= 4 and 0.5 < frame.mean() < 1.5
+    assert frame.max() == 0  # no noise: nothing that could be taken for a spot
+    camera.connect(lambda: [])
+    assert 1 <= _frame(camera).max() <= 4
 
 
 def test_a_spot_in_the_middle(camera):
     camera.connect(lambda: [IN_FOCUS])
     frame = _frame(camera)
     assert _brightest(frame) == pytest.approx((1544, 1032), abs=2)
-    assert frame.max() == pytest.approx(0.6 * 255, abs=8)
+    assert _level(frame) == pytest.approx(0.6 * 255, rel=0.05)
 
 
 def test_a_spot_beside_it(camera):
@@ -79,11 +86,11 @@ def test_a_crop_that_is_not_on_the_sensor_is_not_taken(camera):
 
 def test_brightness_follows_the_exposure_and_the_gain_up_to_full_scale(camera):
     camera.connect(lambda: [IN_FOCUS])
-    at_default = _frame(camera).max()
+    at_default = _level(_frame(camera))
     camera.set_exposure_time(control._def.FOCUS_CAMERA_EXPOSURE_TIME_MS / 2)
-    assert _frame(camera).max() == pytest.approx(at_default / 2, rel=0.1)
+    assert _level(_frame(camera)) == pytest.approx(at_default / 2, rel=0.03)
     camera.set_analog_gain(control._def.FOCUS_CAMERA_ANALOG_GAIN + 6)  # dB
-    assert _frame(camera).max() == pytest.approx(at_default, rel=0.1)
+    assert _level(_frame(camera)) == pytest.approx(at_default, rel=0.03)
     camera.set_exposure_time(control._def.FOCUS_CAMERA_EXPOSURE_TIME_MS * 5)
     assert _frame(camera).max() == 255
 

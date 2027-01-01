@@ -2425,9 +2425,10 @@ class PreferencesDialog(QDialog):
         return spinbox, physical_label, row
 
     def _sim_laser_af_beam_offset_changed(self) -> bool:
-        """More than the box rounds a value written by hand."""
-        running_mm = control._def.SIMULATED_LASER_AF_BEAM_OFFSET_MM
-        return abs(self.sim_laser_af_beam_offset_spinbox.value() - running_mm) > 0.0051
+        """By the user, and not because the box cannot show a value written by hand."""
+        box = self.sim_laser_af_beam_offset_spinbox
+        shown_mm = min(max(control._def.SIMULATED_LASER_AF_BEAM_OFFSET_MM, box.minimum()), box.maximum())
+        return abs(box.value() - shown_mm) > 0.0051
 
     def _widefield_limit(self) -> float:
         """The widefield laser limit: the ini's own number, which the box may show rounded, until the box is changed."""

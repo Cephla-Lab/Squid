@@ -1807,3 +1807,14 @@ class TestSimulatedLaserAFBeamOffset:
         dialog.sim_laser_af_beam_offset_spinbox.setValue(2.0)
         assert dialog._apply_settings()
         assert sample_config.get(*self.KEY) == "2"
+
+    def test_a_value_by_hand_that_the_box_cannot_show_is_not_written_over(
+        self, qtbot, sample_config, temp_config_file, monkeypatch
+    ):
+        monkeypatch.setattr(control._def, "SIMULATED_LASER_AF_BEAM_OFFSET_MM", 0.05)
+        dialog = control.widgets.PreferencesDialog(sample_config, temp_config_file)
+        qtbot.addWidget(dialog)
+        assert dialog._get_changes() == []
+        assert dialog._apply_settings()
+        assert not sample_config.has_option(*self.KEY)
+        assert control._def.SIMULATED_LASER_AF_BEAM_OFFSET_MM == 0.05

@@ -739,6 +739,7 @@ class Microscope:
 
         # Centralized config management (assigning through the property below also
         # hands the same repository to the illumination controller).
+        self._config_repo: Optional[ConfigRepository] = None
         self.config_repo = ConfigRepository()
         if isinstance(self.addons.camera_focus, SimulatedFocusCamera):
             self._connect_simulated_focus_camera(self.addons.camera_focus)
@@ -789,6 +790,9 @@ class Microscope:
     def config_repo(self, repo: ConfigRepository) -> None:
         # One shared cache: keep the illumination controller reading the same
         # repository so GUI-saved config edits take effect without a restart.
+        if self._config_repo is not None:
+            # A simulation keeps its laser AF settings apart from the real ones, also in another repository
+            repo.laser_af_folder = self._config_repo.laser_af_folder
         self._config_repo = repo
         self.illumination_controller.config_repo = repo
 
