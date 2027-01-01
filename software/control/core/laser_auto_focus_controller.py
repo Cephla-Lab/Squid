@@ -547,7 +547,7 @@ class LaserAutofocusController(QObject):
             ]
 
         below_um = positions(-1, lowest_um)
-        near_steps = int((_SEARCH_NEAR_UM + 1e-6) // step_um)  # with the same rounding as the positions
+        near_steps = int(_SEARCH_NEAR_UM // step_um)  # exact: the step has one decimal (LaserAFConfig)
         return [(-1, below_um[:near_steps]), (1, positions(1, highest_um)), (-1, below_um[near_steps:])]
 
     def _search_and_move_to_target(self, target_um: float) -> float:
@@ -576,6 +576,7 @@ class LaserAutofocusController(QObject):
             self.laser_af_properties.search_step_um + _SEARCH_ACCEPT_MARGIN_UM, self.laser_af_properties.laser_af_range
         )
         rejected_um: List[float] = []  # where the reference plane of each surface that failed the check is, in z
+        not_reached_um: List[float] = []  # and of each surface z stopped short of: the end of the stage's travel
         self._log.info(f"Starting the z search for the laser spot, at {[positions for _, positions in sweeps_um]} um")
         self.last_search = "not found"  # also when a move of the search raises
 
@@ -612,17 +613,29 @@ class LaserAutofocusController(QObject):
                         "the limits of the search, not taken"
                     )
                     continue
-                if any(abs(surface_um - seen_um) <= _SEARCH_SAME_SURFACE_UM for seen_um in rejected_um):
+                if any(
+                    abs(surface_um - seen_um) <= _SEARCH_SAME_SURFACE_UM for seen_um in rejected_um + not_reached_um
+                ):
                     self._log.info(
                         f"Z search: the spot at {position_um:.1f} um is of the surface at {surface_um:.1f} um, "
-                        "which failed the alignment check, not taken"
+                        "which failed the alignment check or was not reached, not taken"
                     )
                     continue
 
                 self._log.info(f"Z search: spot found at {position_um:.1f} um, displacement {displacement_um:.1f} um")
-                self.last_search_found_z_um = self._z_um()
+                seen_from_um = self._z_um()
                 # to the position that was held against the limits, not by the distance to it
                 self._move_z_to(surface_um + target_um, searching=True)
+                if abs(self._z_um() - (surface_um + target_um)) > _Z_REACHED_TOLERANCE_UM:
+                    # as after a step of the search: the spot here can pass the check with z short of the surface
+                    self._log.warning(
+                        f"Z search: z stopped at {self._z_um():.1f} um on the way to the surface at "
+                        f"{surface_um:.1f} um, not taken"
+                    )
+                    not_reached_um.append(surface_um)
+                    continue
+                # what the record keeps is of a surface the search reached, also when a later move raises
+                self.last_search_found_z_um = seen_from_um
                 aligned, correlation = self._alignment_of(*self._read_alignment_frame())
                 self.last_correlation = correlation
                 self.signal_cross_correlation.emit(correlation)

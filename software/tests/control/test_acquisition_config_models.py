@@ -737,6 +737,11 @@ class TestLaserAFConfig:
         with pytest.raises(ValidationError):
             LaserAFConfig(search_step_um=step_um)
 
+    def test_laser_af_config_keeps_a_tenth_of_a_um_of_the_search_step(self):
+        """What the panel shows, so that Apply saves the step it loaded."""
+        assert LaserAFConfig(search_step_um=50 / 3).search_step_um == 16.7
+        assert LaserAFConfig(search_step_um=2.5).search_step_um == 2.5
+
     def test_laser_af_config_refuses_a_machine_default_of_the_search_step_outside_1_to_50_um(self, monkeypatch):
         """The machine's default (its .ini) is checked like a saved value: a profile is not made with it."""
         import control._def as _def

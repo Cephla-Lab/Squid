@@ -226,6 +226,7 @@ def make_controller(monkeypatch):
                 "spot_detection_mode": SpotDetectionMode.SINGLE,
                 "laser_af_averaging_n": 1,
                 "laser_af_range": 30.0,
+                "search_step_um": 10.0,  # not the machine's default, which its .ini may change
                 "search_range_down_um": 30.0,
                 "search_range_up_um": 20.0,
                 **settings,
@@ -575,6 +576,11 @@ def test_a_rejected_surface_does_not_end_the_search(make_searching_controller):
     assert controller.last_search == "found"
     # the rejected surface is seen from 140, 130 and 120, and gone to once
     assert sum(abs(position_um - 128.0) < 0.5 for position_um in hardware.frame_positions_um) == 1
+    # what the call leaves is of the surface it ended on, seen from 180, not of the one it rejected
+    assert controller.last_search_found_z_um == 180.0
+    assert controller.last_correlation > 0.95
+    assert controller.last_failure == ""
+    assert not hardware.laser_is_on
 
 
 def test_the_search_keeps_a_rejected_surface_for_the_record(make_searching_controller):
@@ -597,15 +603,146 @@ def test_the_af_laser_is_on_at_every_frame_of_a_search_after_a_rejected_surface(
     assert not hardware.laser_is_on
 
 
-def test_the_search_does_not_go_to_a_surface_above_its_upper_limit(make_searching_controller):
-    """From the top position, 200, the surface at 212 is 12 um away: near enough to take, and above the limit."""
-    controller, hardware = make_searching_controller(good_um=[212.0])
+@pytest.mark.parametrize("surface_um", [212.0, 205.0])
+def test_the_search_does_not_go_to_a_surface_above_its_upper_limit(make_searching_controller, surface_um):
+    """From the top position, 200, the surface is 12 or 5 um away: near enough to take, and above the limit."""
+    controller, hardware = make_searching_controller(good_um=[surface_um])
 
     assert not controller.move_to_target(0.0)
 
     assert hardware.highest_um == 200.0
     assert controller.last_search == "not found"
     assert hardware.position == pytest.approx(START_Z_UM)
+
+
+def test_the_search_does_not_go_to_a_surface_below_its_lower_limit(make_searching_controller):
+    """From the lowest position, 120, the surface at 110 is 10 um away: near enough to take, and below the limit."""
+    controller, hardware = make_searching_controller(good_um=[110.0], search_range_down_um=30.0)
+
+    assert not controller.move_to_target(0.0)
+
+    assert min(hardware.frame_positions_um) == 120.0
+    assert controller.last_search == "not found"
+
+
+def test_the_search_does_not_go_to_a_surface_a_hair_out_of_the_travel_of_the_piezo(make_searching_controller):
+    """The surface reads 0.5 um below the end of the piezo's travel: within the 1 um of a limit, and still a
+    position the piezo does not take."""
+    controller, hardware = make_searching_controller(good_um=[-0.5], start_z_um=25.0)
+
+    assert not controller.move_to_target(0.0)
+
+    assert min(hardware.frame_positions_um) == 5.0
+    assert controller.last_search == "not found"
+    assert hardware.position == pytest.approx(25.0)
+
+
+def test_the_search_holds_the_target_not_the_surface_against_its_limits(make_searching_controller):
+    """The surface at 199.5 is within the upper limit, 200; the target 5 um above it is not."""
+    controller, hardware = make_searching_controller(good_um=[199.5])
+
+    assert not controller.move_to_target(5.0)
+
+    assert hardware.highest_um == 200.0
+
+
+def test_a_surface_8_um_from_a_rejected_one_is_another_surface(make_searching_controller):
+    """From 140 the search goes to the surface at 136, which fails the check. The one at 128, seen from 130, is
+    more than 5 um from it: gone to."""
+    controller, hardware = make_searching_controller()
+
+    def frame_at(z_um):
+        if 132.0 < z_um < 145.0:
+            return wide_spot_frame(REFERENCE_X_PX + (z_um - 136.0) / PIXEL_TO_UM)
+        if 108.0 <= z_um <= 132.0:
+            return spot_frame(REFERENCE_X_PX + (z_um - 128.0) / PIXEL_TO_UM)
+        return BLANK
+
+    hardware.frame_at = frame_at
+
+    assert controller.move_to_target(0.0)
+
+    assert hardware.position == pytest.approx(128.0)
+
+
+def test_a_rejected_surface_that_reads_3_um_off_from_the_next_position_is_not_gone_to_again(
+    make_searching_controller,
+):
+    """The surface that failed the check at 128 reads as at 125 from the positions below 135, as a spot far from
+    the reference does: within 5 um, the same surface."""
+    controller, hardware = make_searching_controller()
+
+    def frame_at(z_um):
+        surface_um = 128.0 if z_um >= 135.0 else 125.0
+        return wide_spot_frame(REFERENCE_X_PX + (z_um - surface_um) / PIXEL_TO_UM) if 105.0 < z_um < 145.0 else BLANK
+
+    hardware.frame_at = frame_at
+
+    assert not controller.move_to_target(0.0)
+
+    assert controller.last_search == "rejected"
+    # the only frame off the 10 um positions is the one of the alignment check at the surface
+    assert [z_um for z_um in hardware.frame_positions_um if z_um % 10] == [pytest.approx(128.0, abs=0.5)]
+
+
+def test_the_search_does_not_end_on_a_surface_the_stage_stopped_short_of(make_searching_controller, monkeypatch):
+    """The stage's travel ends 1.6 um below the surface at 1040. The spot there is 4 pixels from the reference and
+    passes the alignment check, but z is not at the surface: the search does not end there, and records no surface
+    as gone to."""
+    monkeypatch.setattr(sys.modules[__name__], "PIXEL_TO_UM", 0.4)
+    controller, hardware = make_searching_controller(
+        good_um=[1040.0], with_piezo=False, start_z_um=1000.0, stage_travel_um=(0.0, 1038.4)
+    )
+
+    assert not controller.move_to_target(0.0)
+
+    assert controller.last_search == "not found"
+    assert math.isnan(controller.last_search_found_z_um)
+    assert hardware.position == pytest.approx(1000.0)
+
+
+def test_z_returns_with_the_long_wait_when_a_move_of_a_search_raises_far_from_the_start(make_controller):
+    """The jump from the last position near below, 100, fails 2 um on: the return to 150 is a long move."""
+    controller, hardware = make_controller(
+        [BLANK], search_for_spot=True, search_range_down_um=200.0, search_range_up_um=50.0
+    )
+
+    def frame_at(z_um):
+        if z_um == 100.0:
+            hardware.fail_next_move_after_um = 2.0
+        return BLANK
+
+    hardware.frame_at = frame_at
+
+    with pytest.raises(TimeoutError):
+        controller.move_to_target(0.0)
+
+    assert hardware.position == pytest.approx(START_Z_UM)
+    assert hardware.events[-2:] == [("move", 48.0), LONG_SETTLE]
+
+
+@pytest.mark.parametrize("step_um, wait", [(30.0, SETTLE), (31.0, LONG_SETTLE)])
+def test_the_long_wait_is_for_a_move_of_a_search_of_more_than_30_um(make_controller, step_um, wait):
+    controller, hardware = make_controller(
+        [BLANK], search_for_spot=True, search_step_um=step_um, search_range_down_um=2 * step_um, search_range_up_um=0.0
+    )
+
+    controller.move_to_target(0.0)
+
+    moves = [index for index, event in enumerate(hardware.events) if event[0] == "move"]
+    assert [hardware.events[index][1] for index in moves] == [-step_um, -step_um, 2 * step_um]
+    assert [hardware.events[index + 1] for index in moves] == [wait, wait, LONG_SETTLE]
+
+
+def test_a_piezo_delay_of_the_machine_longer_than_the_long_wait_is_kept(make_controller, monkeypatch):
+    monkeypatch.setattr(control._def, "MULTIPOINT_PIEZO_DELAY_MS", 300)
+    controller, hardware = make_controller(
+        [BLANK], search_for_spot=True, search_range_down_um=200.0, search_range_up_um=50.0
+    )
+
+    controller.move_to_target(0.0)
+
+    assert {event for event in hardware.events if event[0] == "sleep"} == {("sleep", 0.3)}
 
 
 def test_the_search_of_a_stage_goes_to_a_surface_by_its_position(make_searching_controller):
@@ -674,22 +811,6 @@ def test_the_piezo_waits_longer_after_a_long_move_to_the_surface_the_search_foun
     assert controller.last_search_found_z_um == 110.0
     to_the_surface = hardware.events.index(("move", pytest.approx(-35.0)))
     assert hardware.events[to_the_surface + 1] == LONG_SETTLE
-
-
-def test_the_first_part_of_the_search_counts_a_step_that_ends_50_um_below(make_controller):
-    """Three steps of a third of 50 um end 50 um below the start, within rounding: all three are in the first
-    part, before the positions above."""
-    controller, hardware = make_controller(
-        [BLANK], search_for_spot=True, search_step_um=50 / 3, search_range_down_um=100.0, search_range_up_um=50.0
-    )
-
-    assert not controller.move_to_target(0.0)
-
-    third = 50 / 3
-    near_below = [150 - third, 150 - 2 * third, 100.0]
-    above = [150 + third, 150 + 2 * third, 200.0]
-    far_below = [150 - 4 * third, 150 - 5 * third, 50.0]
-    assert hardware.frame_positions_um == pytest.approx([150.0] + near_below + above + far_below)
 
 
 def test_the_step_is_saved_with_the_profile(make_controller):
@@ -1157,6 +1278,17 @@ def test_the_panel_shows_a_search_step_of_a_tenth_of_a_um_as_it_is(settings_widg
     assert widget.spinboxes["search_step_um"].value() == 2.5
 
 
+def test_apply_saves_the_search_step_of_the_panel_to_the_profile(make_controller, qtbot):
+    controller, hardware = make_controller([BLANK], with_profile=True, search_step_um=5.0)
+    widget = LaserAutofocusSettingWidget(MagicMock(), MagicMock(), controller)
+    qtbot.addWidget(widget)
+
+    widget.spinboxes["search_step_um"].setValue(7.5)
+    widget.update_threshold_settings()
+
+    assert hardware.saved_profiles[-1].search_step_um == 7.5
+
+
 def test_the_search_step_of_the_panel_is_1_to_50_um(settings_widget):
     """A step of 0 would never end, and the search looks 50 um below first: one position there at the least."""
     widget, _ = settings_widget
@@ -1167,7 +1299,7 @@ def test_the_search_step_of_the_panel_is_1_to_50_um(settings_widget):
 
 def _change_the_search_settings_and_the_success_window(widget):
     widget.search_for_spot_checkbox.setChecked(False)
-    widget.spinboxes["search_step_um"].setValue(4.0)
+    widget.spinboxes["search_step_um"].setValue(4.5)
     widget.spinboxes["search_range_down_um"].setValue(90.0)
     widget.spinboxes["search_range_up_um"].setValue(15.0)
     widget.spinboxes["displacement_success_window_pixels"].setValue(250.0)
@@ -1190,7 +1322,7 @@ def test_search_settings_and_success_window_are_applied_without_reinitialization
     _change_the_search_settings_and_the_success_window(widget)
     widget.update_threshold_settings()
 
-    assert _search_settings_and_success_window(controller) == (False, 4.0, 90.0, 15.0, 250.0)
+    assert _search_settings_and_success_window(controller) == (False, 4.5, 90.0, 15.0, 250.0)
     assert controller.is_initialized
 
 
@@ -1201,4 +1333,4 @@ def test_search_settings_and_success_window_are_applied_on_initialize(settings_w
     _change_the_search_settings_and_the_success_window(widget)
     widget.apply_and_initialize()
 
-    assert _search_settings_and_success_window(controller) == (False, 4.0, 90.0, 15.0, 250.0)
+    assert _search_settings_and_success_window(controller) == (False, 4.5, 90.0, 15.0, 250.0)

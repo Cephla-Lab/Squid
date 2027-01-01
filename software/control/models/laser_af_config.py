@@ -9,7 +9,7 @@ import base64
 from typing import List, Optional
 
 import numpy as np
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 import control._def as _def
 from control._def import SpotDetectionMode
@@ -61,7 +61,7 @@ class LaserAFConfig(BaseModel):
         ge=1,
         le=50,
         validate_default=True,  # the machine's default comes from its .ini
-        description="How far apart the positions of the search are, in um (1 to 50, as in the panel)",
+        description="How far apart the positions of the search are, in um (1 to 50, to 0.1, as in the panel)",
     )
     search_range_down_um: float = Field(
         default_factory=lambda: float(_def.LASER_AF_SEARCH_RANGE_DOWN_UM),
@@ -136,6 +136,12 @@ class LaserAFConfig(BaseModel):
         if isinstance(data, dict) and "displacement_success_window_um" in data:
             data = {key: value for key, value in data.items() if key != "displacement_success_window_um"}
         return data
+
+    @field_validator("search_step_um")
+    @classmethod
+    def _keep_a_tenth_of_a_um_of_the_search_step(cls, step_um: float) -> float:
+        """What the panel shows, so that Apply saves the step it loaded."""
+        return round(step_um, 1)
 
     def get_spot_detection_mode(self) -> SpotDetectionMode:
         """Get the SpotDetectionMode enum value."""

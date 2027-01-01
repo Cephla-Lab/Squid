@@ -562,9 +562,11 @@ without it.
 it in z. A saved profile keeps the setting it has. An objective with nothing saved starts with it on when its NA is
 above 1.0 (an immersion objective), and from `LASER_AF_SEARCH_FOR_SPOT` (off) otherwise.
 
-- It steps z by `search_step_um` (10 µm; 1 to 50 µm, in the panel and in a profile), nearest first on both sides:
-  down to 50 µm below where the move started, then up to `search_range_up_um` above it, then the rest of the way down
-  to `search_range_down_um` below it. Up is toward the sample. With a piezo, the limits end at the piezo's travel.
+- It steps z by `search_step_um` (10 µm; 1 to 50 µm, to 0.1 µm, in the panel and in a profile), nearest first on
+  both sides: down to 50 µm below where the move started, then up to `search_range_up_um` above it, then the rest of
+  the way down to `search_range_down_um` below it. Up is toward the sample. With a piezo, the limits end at the
+  piezo's travel. The 50 µm is where the positions are: from the last of them a spot is taken up to a step and 4 µm
+  further down, before the search looks above.
 - The positions are counted from where the move started, and none is past a limit. A surface between two positions
   is at most half a step from one, so the spot must still be detected half a step from focus. When a range is not a
   whole number of steps, the last position is short of the limit by what is left, and a surface at the limit is that
@@ -576,6 +578,7 @@ above 1.0 (an immersion objective), and from `LASER_AF_SEARCH_FOR_SPOT` (off) ot
   that surface again.
 - It does not go to a spot whose surface is outside its limits, so z does not end above the upper limit (a surface
   read within 1 µm of a limit counts as at it).
+- A surface that a stage stops short of, at the end of its travel, is not the end of the search either.
 - If no surface passes the check, z returns to where the move started and the move fails.
 
 Reading the displacement (Measure Displacement, and the capture of a channel or region offset) never searches. A release
