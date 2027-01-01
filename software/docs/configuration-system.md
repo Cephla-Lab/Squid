@@ -480,6 +480,8 @@ Note: Filter wheel selection is resolved via `hardware_bindings.yaml` based on c
 
 ### laser_af_configs/{objective}.yaml
 
+A simulated focus camera has a folder of its own beside this one, see [laser-af-simulation.md](laser-af-simulation.md).
+
 Laser autofocus configuration per objective. Contains calibration data and detection parameters.
 
 Where the settings come from:
