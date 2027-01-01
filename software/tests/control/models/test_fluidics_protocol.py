@@ -7,6 +7,7 @@ from control.models.fluidics_protocol import (
     SettingsBlock,
     expand_rounds,
     folder_problems,
+    folder_problems_by_row,
     imaging_folder,
     load_protocol,
     parse_port_list,
@@ -164,6 +165,66 @@ def test_folder_problems():
     assert any("collides" in m for m in problems)
     assert any("bad/name" in m for m in problems)
     assert any("no folder" in m for m in problems)
+
+
+def _imaging_rows(*round_and_folder, **more):
+    rows = [{"type": "imaging", "round": r, "name": "image", "folder": f, **more} for r, f in round_and_folder]
+    return ProtocolFile(name="demo", sequences=rows)
+
+
+@pytest.mark.parametrize("label", ["../x", "day 1/2", "/data/x", "a/../../x"])
+def test_a_round_label_that_is_a_path_is_a_folder_problem(label):
+    # The folder is {round}_{folder}: only the folder name was checked, so the label "../x" put a round's pictures
+    # beside the run's folder ("x_image" next to it), and "day 1/2" in a folder "day 1" inside it.
+    problems = folder_problems_by_row(_imaging_rows(("R01", "image"), (label, "image")))
+
+    assert list(problems) == [1]
+    assert label in problems[1] and "round label" in problems[1]
+
+
+@pytest.mark.parametrize("label", ["Round 1 (DAPI)", "R1+R2", "..", "wash.2", None])
+def test_a_round_label_that_makes_one_folder_name_is_no_problem(label):
+    assert folder_problems(_imaging_rows(("R01", "image"), (label, "scan"))) == []
+
+
+@pytest.mark.parametrize(
+    "rows, flagged",
+    [
+        ((("R01", "image"), ("R01", "image_attempt2")), 1),  # the second row is the first row's second attempt
+        ((("R01", "image_attempt3"), ("R01", "image")), 0),  # whichever comes first in the protocol
+        ((("R01_x", "attempt2"), ("R01", "x")), 0),  # the folders are compared, not the folder names
+        (((None, "scan"), (None, "scan_attempt12")), 1),
+    ],
+)
+def test_a_folder_that_a_repeated_attempt_of_another_row_would_get_is_a_problem(rows, flagged):
+    # A step that is run again saves to {folder}_attempt{n}. A row whose own folder has that name was no problem:
+    # the attempt then found a folder that was not its own, or the row found its folder taken by the attempt.
+    problems = folder_problems_by_row(_imaging_rows(*rows))
+
+    assert list(problems) == [flagged]
+    other = 1 - flagged
+    assert f"row {other + 1}" in problems[flagged] and "attempt" in problems[flagged]
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [
+        (("R01", "image_attempt2"),),  # nobody's attempt
+        (("R01", "image"), ("R02", "image_attempt2")),  # another round's folder
+        (("R01", "image"), ("R01", "image_attempt1")),  # a first attempt has no suffix
+        (("R01", "image"), ("R01", "image_attempt02")),  # not a name an attempt gets
+        (("R01", "image"), ("R01", "image_attempt2b")),
+    ],
+)
+def test_a_folder_that_no_attempt_would_get_is_no_problem(rows):
+    assert folder_problems(_imaging_rows(*rows)) == []
+
+
+def test_a_row_that_is_not_run_takes_no_attempt_folder():
+    protocol = _imaging_rows(("R01", "image"), ("R01", "image_attempt2"))
+    protocol.sequences[0]["include"] = False
+
+    assert folder_problems(protocol) == []
 
 
 def test_imaging_folder_is_round_prefixed():
