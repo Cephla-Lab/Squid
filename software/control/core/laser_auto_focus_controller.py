@@ -20,6 +20,11 @@ from squid.abc import AbstractCamera, AbstractStage
 import squid.logging
 
 
+# The two kinds of failure of move_to_target(), for its caller to tell apart (last_failure). With no spot, focus is
+# lost by more than the spot's view; a spot that is not accepted is near focus.
+FAILURE_NO_SPOT = "no spot"
+FAILURE_SPOT_NOT_ACCEPTED = "spot not accepted"
+
 # The z search of an autofocus move steps by this much, and takes a spot within a step and the margin of the reference.
 _SEARCH_STEP_UM = 10
 _SEARCH_ACCEPT_MARGIN_UM = 4
@@ -90,6 +95,11 @@ class LaserAutofocusController(QObject):
         # _z_um) where it found the spot (nan: not found, or none ran).
         self.last_search = ""
         self.last_search_found_z_um = float("nan")
+        # The kind of failure of the last move_to_target(), "" when it passed (or none ran). FAILURE_NO_SPOT: no spot
+        # where the move started, and no search that ended on one; also a call without a reference, and one that
+        # raised. FAILURE_SPOT_NOT_ACCEPTED: a spot where the move started, out of the laser AF range or failing
+        # the alignment check.
+        self.last_failure = ""
         # The last focus-camera frame read since the last move_to_target() began (None: that call read none), for
         # records. Only move_to_target clears it; self.image is also cleared there.
         self.last_frame = None
@@ -638,22 +648,26 @@ class LaserAutofocusController(QObject):
         self.image = self.last_frame = None
         self.last_displacement_um = self.last_correlation = self.last_search_found_z_um = float("nan")
         self.last_search = ""
+        # What a call that raises leaves, also when its return of z raises: the kind is set once z is back.
+        self.last_failure = FAILURE_NO_SPOT
         if not self.laser_af_properties.has_reference:
             self._log.warning("Cannot move to target - reference not set")
             return False
 
         start_z_um = self._z_um()
         try:
-            succeeded = self._measure_and_move_to_target(target_um)
+            failure = self._measure_and_move_to_target(target_um)
         except Exception:
             self._return_z_after_an_error(start_z_um)
             raise
-        if not succeeded:
+        if failure:
             # The acquisition goes on from here when autofocus fails.
             self._move_z_to(start_z_um, searching=bool(self.last_search))
-        return succeeded
+        self.last_failure = failure
+        return not failure
 
-    def _measure_and_move_to_target(self, target_um: float) -> bool:
+    def _measure_and_move_to_target(self, target_um: float) -> str:
+        """Returns "" when z is at the target and the alignment check passed there, else the kind of failure."""
         search_target_um = target_um if self.laser_af_properties.search_for_spot else None
         current_displacement_um = self._measure_displacement(search_target_um)
         self._log.info(f"Current laser AF displacement: {current_displacement_um:.1f} μm")
@@ -661,17 +675,17 @@ class LaserAutofocusController(QObject):
         if self.last_search:
             # A search ran: it has gone to the target and checked the alignment there, or it found no spot that
             # passes the check.
-            return self.last_search == "found"
+            return "" if self.last_search == "found" else FAILURE_NO_SPOT
 
         if math.isnan(current_displacement_um):
             self._log.error("Cannot move to target: failed to measure current displacement")
-            return False
+            return FAILURE_NO_SPOT
 
         if abs(current_displacement_um) > self.laser_af_properties.laser_af_range:
             self._log.warning(
                 f"Measured displacement ({current_displacement_um:.1f} μm) is unreasonably large, using previous z position"
             )
-            return False
+            return FAILURE_SPOT_NOT_ACCEPTED
 
         self._move_z_and_settle(target_um - current_displacement_um)
 
@@ -681,9 +695,9 @@ class LaserAutofocusController(QObject):
         self.signal_cross_correlation.emit(correlation)
         if not cc_result:
             self._log.warning("Cross correlation check failed - spots not well aligned")
-            return False
+            return FAILURE_SPOT_NOT_ACCEPTED
         self._log.info("Cross correlation check passed - spots are well aligned")
-        return True
+        return ""
 
     def _move_z(self, um_to_move: float) -> None:
         if self.piezo is not None:

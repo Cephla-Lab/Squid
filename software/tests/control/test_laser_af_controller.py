@@ -11,7 +11,11 @@ import pytest
 
 import control._def
 from control._def import SpotDetectionMode
-from control.core.laser_auto_focus_controller import LaserAutofocusController
+from control.core.laser_auto_focus_controller import (
+    FAILURE_NO_SPOT,
+    FAILURE_SPOT_NOT_ACCEPTED,
+    LaserAutofocusController,
+)
 from control.models import LaserAFConfig
 from control.piezo import PiezoStage
 from control.widgets import LaserAutofocusSettingWidget
@@ -531,6 +535,100 @@ def test_laser_is_off_after_a_move_fails_during_the_search(make_controller):
         controller.move_to_target(0.0)
 
     assert not hardware.laser_is_on
+
+
+# --- which kind of failure a call ended in ---
+
+
+def test_a_call_that_passes_has_no_failure(make_controller):
+    controller, _ = make_controller([AT_REFERENCE])
+    assert controller.last_failure == ""
+    assert controller.set_reference()
+
+    assert controller.move_to_target(0.0)
+    assert controller.last_failure == ""
+
+
+@pytest.mark.parametrize("search_for_spot", [False, True])
+def test_a_call_that_sees_no_spot_fails_with_no_spot(make_controller, search_for_spot):
+    controller, _ = make_controller([BLANK], search_for_spot=search_for_spot)
+
+    assert not controller.move_to_target(0.0)
+    assert controller.last_failure == FAILURE_NO_SPOT
+
+
+def test_a_search_that_ends_on_no_surface_fails_with_no_spot_though_it_saw_one(make_searching_controller):
+    controller, _ = make_searching_controller(wrong_shape_um=[128.0])
+
+    assert not controller.move_to_target(0.0)
+    assert (controller.last_search, controller.last_failure) == ("rejected", FAILURE_NO_SPOT)
+
+
+def test_a_spot_out_of_the_laser_af_range_fails_with_spot_not_accepted(make_controller):
+    forty_um_from_the_reference = spot_frame(REFERENCE_X_PX + 40 / PIXEL_TO_UM)
+    controller, _ = make_controller([AT_REFERENCE, forty_um_from_the_reference], laser_af_range=30.0)
+    assert controller.set_reference()
+
+    assert not controller.move_to_target(0.0)
+    assert controller.last_failure == FAILURE_SPOT_NOT_ACCEPTED
+
+
+def test_a_spot_that_fails_the_alignment_check_fails_with_spot_not_accepted(make_controller):
+    five_um_from_the_reference = spot_frame(REFERENCE_X_PX + 5 / PIXEL_TO_UM)
+    not_aligned = spot_frame(REFERENCE_X_PX + 15)
+    controller, _ = make_controller([AT_REFERENCE, five_um_from_the_reference, not_aligned])
+    assert controller.set_reference()
+
+    assert not controller.move_to_target(0.0)
+    assert controller.last_failure == FAILURE_SPOT_NOT_ACCEPTED
+
+
+def test_a_call_that_raises_fails_with_no_spot_though_it_saw_one(make_controller):
+    five_um_from_the_reference = spot_frame(REFERENCE_X_PX + 5 / PIXEL_TO_UM)
+    controller, hardware = make_controller([AT_REFERENCE, five_um_from_the_reference])
+    assert controller.set_reference()
+    hardware.move_error = TimeoutError("piezo did not respond")
+
+    with pytest.raises(TimeoutError):
+        controller.move_to_target(0.0)
+    assert controller.last_failure == FAILURE_NO_SPOT
+
+
+def test_a_call_whose_return_to_the_start_raises_fails_with_no_spot(make_controller):
+    """The spot was not accepted, and then z could not be returned: where z is, is not known."""
+    five_um_from_the_reference = spot_frame(REFERENCE_X_PX + 5 / PIXEL_TO_UM)
+    not_aligned = spot_frame(REFERENCE_X_PX + 15)
+    controller, hardware = make_controller([AT_REFERENCE, five_um_from_the_reference, not_aligned])
+    assert controller.set_reference()
+
+    def frame_and_then_moves_that_fail():
+        frame = hardware.next_frame()
+        if frame is not_aligned:
+            hardware.move_error = TimeoutError("piezo did not respond")
+        return frame
+
+    controller.get_new_frame = frame_and_then_moves_that_fail
+
+    with pytest.raises(TimeoutError):
+        controller.move_to_target(0.0)
+    assert controller.last_failure == FAILURE_NO_SPOT
+
+
+def test_a_call_without_a_reference_fails_with_no_spot(make_controller):
+    controller, _ = make_controller([AT_REFERENCE], has_reference=False)
+
+    assert not controller.move_to_target(0.0)
+    assert controller.last_failure == FAILURE_NO_SPOT
+
+
+def test_a_call_that_passes_clears_the_failure_of_the_call_before(make_controller):
+    controller, _ = make_controller([AT_REFERENCE, BLANK, AT_REFERENCE])
+    assert controller.set_reference()
+    assert not controller.move_to_target(0.0)
+    assert controller.last_failure == FAILURE_NO_SPOT
+
+    assert controller.move_to_target(0.0)
+    assert controller.last_failure == ""
 
 
 # --- the piezo settles before a frame is read ---
