@@ -280,6 +280,42 @@ def test_the_search_looks_near_below_then_above_then_far_below(make_controller):
     assert hardware.position == pytest.approx(START_Z_UM)
 
 
+def test_the_search_steps_by_the_step_of_the_profile(make_controller):
+    """With a step of 20 um the positions are 20 um apart: two of them within the 50 um near below, two up to the
+    upper limit, then the rest of the way down."""
+    controller, hardware = make_controller(
+        [BLANK], search_for_spot=True, search_step_um=20.0, search_range_down_um=200.0, search_range_up_um=50.0
+    )
+
+    assert not controller.move_to_target(0.0)
+
+    near_below = [130.0, 110.0]
+    above = [170.0, 190.0]
+    far_below = [90.0, 70.0, 50.0, 30.0, 10.0]  # the piezo's travel ends at 0
+    assert hardware.frame_positions_um == [150.0] + near_below + above + far_below
+    assert hardware.position == pytest.approx(START_Z_UM)
+
+
+def test_a_smaller_step_gives_more_positions_within_the_same_limits(make_controller):
+    controller, hardware = make_controller(
+        [BLANK], search_for_spot=True, search_step_um=5.0, search_range_down_um=20.0, search_range_up_um=10.0
+    )
+
+    assert not controller.move_to_target(0.0)
+
+    assert hardware.frame_positions_um == [150.0, 145.0, 140.0, 135.0, 130.0, 155.0, 160.0]
+
+
+def test_a_step_that_is_not_a_whole_number_of_um_is_stepped_as_it_is(make_controller):
+    controller, hardware = make_controller(
+        [BLANK], search_for_spot=True, search_step_um=2.5, search_range_down_um=5.0, search_range_up_um=5.0
+    )
+
+    assert not controller.move_to_target(0.0)
+
+    assert hardware.frame_positions_um == [150.0, 147.5, 145.0, 152.5, 155.0]
+
+
 def test_a_stage_stopped_at_the_end_of_its_travel_is_not_sent_there_again(make_controller):
     """The stage stops at 970 in the sweep near below. The sweep far below is the same way: it is not run."""
     controller, hardware = make_controller(
@@ -580,6 +616,17 @@ def test_the_search_of_a_stage_goes_to_a_surface_by_its_position(make_searching_
     assert controller.move_to_target(0.0)
 
     assert hardware.position == pytest.approx(1040.0, abs=1e-6)
+
+
+def test_the_search_takes_a_spot_within_its_own_step_and_the_margin(make_searching_controller):
+    """With a step of 20 um, the spot seen 18 um off at 110 is the surface between two positions: gone to from there.
+    A search that took only what a 10 um step takes would pass over it, and find it from 90."""
+    controller, hardware = make_searching_controller(good_um=[92.0], search_step_um=20.0)
+
+    assert controller.move_to_target(0.0)
+
+    assert hardware.position == pytest.approx(92.0)
+    assert controller.last_search_found_z_um == 110.0
 
 
 def test_the_search_passes_over_a_spot_out_of_the_laser_af_range(make_searching_controller):
@@ -998,7 +1045,9 @@ def test_settings_applied_without_reinitialization_keep_the_reference_of_the_pro
 
 @pytest.fixture
 def settings_widget(make_controller, qtbot):
-    controller, _ = make_controller([BLANK], search_for_spot=True, search_range_down_um=120.0, search_range_up_um=40.0)
+    controller, _ = make_controller(
+        [BLANK], search_for_spot=True, search_step_um=5.0, search_range_down_um=120.0, search_range_up_um=40.0
+    )
     widget = LaserAutofocusSettingWidget(MagicMock(), MagicMock(), controller)
     qtbot.addWidget(widget)
     return widget, controller
@@ -1007,21 +1056,37 @@ def settings_widget(make_controller, qtbot):
 def test_search_settings_show_the_saved_values(settings_widget):
     widget, controller = settings_widget
     assert widget.search_for_spot_checkbox.isChecked()
+    assert widget.spinboxes["search_step_um"].value() == 5.0
     assert widget.spinboxes["search_range_down_um"].value() == 120.0
     assert widget.spinboxes["search_range_up_um"].value() == 40.0
 
     controller.laser_af_properties = controller.laser_af_properties.model_copy(
-        update={"search_for_spot": False, "search_range_down_um": 80.0, "search_range_up_um": 10.0}
+        update={
+            "search_for_spot": False,
+            "search_step_um": 20.0,
+            "search_range_down_um": 80.0,
+            "search_range_up_um": 10.0,
+        }
     )
     widget.update_values()
 
     assert not widget.search_for_spot_checkbox.isChecked()
+    assert widget.spinboxes["search_step_um"].value() == 20.0
     assert widget.spinboxes["search_range_down_um"].value() == 80.0
     assert widget.spinboxes["search_range_up_um"].value() == 10.0
 
 
+def test_the_search_step_of_the_panel_is_1_to_50_um(settings_widget):
+    """A step of 0 would never end, and the search looks 50 um below first: one position there at the least."""
+    widget, _ = settings_widget
+    step = widget.spinboxes["search_step_um"]
+
+    assert (step.minimum(), step.maximum()) == (1.0, 50.0)
+
+
 def _change_the_search_settings_and_the_success_window(widget):
     widget.search_for_spot_checkbox.setChecked(False)
+    widget.spinboxes["search_step_um"].setValue(4.0)
     widget.spinboxes["search_range_down_um"].setValue(90.0)
     widget.spinboxes["search_range_up_um"].setValue(15.0)
     widget.spinboxes["displacement_success_window_pixels"].setValue(250.0)
@@ -1031,6 +1096,7 @@ def _search_settings_and_success_window(controller):
     properties = controller.laser_af_properties
     return (
         properties.search_for_spot,
+        properties.search_step_um,
         properties.search_range_down_um,
         properties.search_range_up_um,
         properties.displacement_success_window_pixels,
@@ -1043,7 +1109,7 @@ def test_search_settings_and_success_window_are_applied_without_reinitialization
     _change_the_search_settings_and_the_success_window(widget)
     widget.update_threshold_settings()
 
-    assert _search_settings_and_success_window(controller) == (False, 90.0, 15.0, 250.0)
+    assert _search_settings_and_success_window(controller) == (False, 4.0, 90.0, 15.0, 250.0)
     assert controller.is_initialized
 
 
@@ -1054,4 +1120,4 @@ def test_search_settings_and_success_window_are_applied_on_initialize(settings_w
     _change_the_search_settings_and_the_success_window(widget)
     widget.apply_and_initialize()
 
-    assert _search_settings_and_success_window(controller) == (False, 90.0, 15.0, 250.0)
+    assert _search_settings_and_success_window(controller) == (False, 4.0, 90.0, 15.0, 250.0)

@@ -1112,9 +1112,11 @@ LASER_AF_SAVE_RECORD = False
 # experiment folder): one BMP per call (a TIFF when the focus camera is not 8-bit), about 0.4 MB for a 1536 x 256 crop.
 LASER_AF_SAVE_FRAMES = False
 
-# An autofocus move that finds no spot can look for it in z, in 10 um steps: the lower limit first, then the upper.
-# Up is toward the sample, so the upper limit is the shorter one.
+# An autofocus move that finds no spot can look for it in z, a step at a time: 50 um down first, then up to the upper
+# limit, then down to the lower one. Up is toward the sample, so the upper limit is the shorter one. These are the
+# values of an objective that has no laser AF settings saved; each is a laser AF setting of the objective.
 LASER_AF_SEARCH_FOR_SPOT = False
+LASER_AF_SEARCH_STEP_UM = 10
 LASER_AF_SEARCH_RANGE_DOWN_UM = 200
 LASER_AF_SEARCH_RANGE_UP_UM = 50
 

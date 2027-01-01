@@ -349,7 +349,7 @@ class TestConfigRepositoryProfileConfigs:
         assert config.spot_detection_mode == SpotDetectionMode.MULTI_LEFT
         assert (config.x_offset, config.pixel_to_um, config.x_reference) == (776.0, 0.2, 760.0)
         assert config.search_for_spot is False
-        assert (config.search_range_down_um, config.search_range_up_um) == (200.0, 50.0)
+        assert (config.search_step_um, config.search_range_down_um, config.search_range_up_um) == (10.0, 200.0, 50.0)
 
         repo_with_profile.save_laser_af_config("default", "20x", config)
 
@@ -358,6 +358,7 @@ class TestConfigRepositoryProfileConfigs:
         assert "displacement_success_window_um" not in saved
         assert saved["displacement_success_window_pixels"] == 300.0
         assert saved["search_for_spot"] is False
+        assert saved["search_step_um"] == 10.0
         reopened = ConfigRepository(base_path=temp_dir)
         reopened.set_profile("default")
         assert reopened.get_laser_af_config("20x").spot_detection_mode == SpotDetectionMode.MULTI_LEFT

@@ -716,6 +716,7 @@ class TestLaserAFConfig:
         assert config.focus_camera_analog_gain == float(_def.FOCUS_CAMERA_ANALOG_GAIN)
         assert config.displacement_success_window_pixels == float(_def.DISPLACEMENT_SUCCESS_WINDOW_PIXELS)
         assert config.search_for_spot is _def.LASER_AF_SEARCH_FOR_SPOT
+        assert config.search_step_um == float(_def.LASER_AF_SEARCH_STEP_UM) == 10.0
         assert config.search_range_down_um == float(_def.LASER_AF_SEARCH_RANGE_DOWN_UM)
         assert config.search_range_up_um == float(_def.LASER_AF_SEARCH_RANGE_UP_UM)
         assert config.spot_crop_size == _def.SPOT_CROP_SIZE
@@ -728,6 +729,12 @@ class TestLaserAFConfig:
         assert config.filter_sigma == _def.LASER_AF_FILTER_SIGMA
         assert config.initialize_crop_width == _def.LASER_AF_INITIALIZE_CROP_WIDTH
         assert config.initialize_crop_height == _def.LASER_AF_INITIALIZE_CROP_HEIGHT
+
+    @pytest.mark.parametrize("step_um", [0, -10])
+    def test_laser_af_config_refuses_a_search_step_that_is_not_above_zero(self, step_um):
+        """A search with such a step would have no next position."""
+        with pytest.raises(ValidationError):
+            LaserAFConfig(search_step_um=step_um)
 
     def test_laser_af_config_custom_values(self):
         """Test LaserAFConfig with custom values."""

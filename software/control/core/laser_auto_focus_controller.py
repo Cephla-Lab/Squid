@@ -25,8 +25,7 @@ import squid.logging
 FAILURE_NO_SPOT = "no spot"
 FAILURE_SPOT_NOT_ACCEPTED = "spot not accepted"
 
-# The z search of an autofocus move steps by this much, and takes a spot within a step and the margin of the reference.
-_SEARCH_STEP_UM = 10
+# The z search of an autofocus move takes a spot within a step (a laser AF setting) and this margin of the reference.
 _SEARCH_ACCEPT_MARGIN_UM = 4
 # The search looks this far below where it starts, then above, then further below.
 _SEARCH_NEAR_UM = 50
@@ -537,16 +536,18 @@ class LaserAutofocusController(QObject):
         near below the start, then above up to the upper limit, then the rest of the way down to the lower limit.
         The positions are a step apart, nearest first. A surface just above is so found before one far below."""
 
+        step_um = self.laser_af_properties.search_step_um
+
         def positions(direction: int, limit_um: float) -> List[float]:
             # a step that ends within rounding of the limit ends on the limit, and none ends past it
-            steps = int((abs(limit_um - start_um) + 1e-6) // _SEARCH_STEP_UM)
-            stepped = (start_um + direction * _SEARCH_STEP_UM * i for i in range(1, steps + 1))
+            steps = int((abs(limit_um - start_um) + 1e-6) // step_um)
+            stepped = (start_um + direction * step_um * i for i in range(1, steps + 1))
             return [
                 max(position_um, limit_um) if direction < 0 else min(position_um, limit_um) for position_um in stepped
             ]
 
         below_um = positions(-1, lowest_um)
-        near_steps = _SEARCH_NEAR_UM // _SEARCH_STEP_UM
+        near_steps = int(_SEARCH_NEAR_UM // step_um)
         return [(-1, below_um[:near_steps]), (1, positions(1, highest_um)), (-1, below_um[near_steps:])]
 
     def _search_and_move_to_target(self, target_um: float) -> float:
@@ -571,7 +572,9 @@ class LaserAutofocusController(QObject):
         start_um = self._z_um()
         lowest_um, highest_um = self._search_limits_um(start_um)
         sweeps_um = self._search_sweeps_um(start_um, lowest_um, highest_um)
-        nearest_um = min(_SEARCH_STEP_UM + _SEARCH_ACCEPT_MARGIN_UM, self.laser_af_properties.laser_af_range)
+        nearest_um = min(
+            self.laser_af_properties.search_step_um + _SEARCH_ACCEPT_MARGIN_UM, self.laser_af_properties.laser_af_range
+        )
         rejected_um: List[float] = []  # where the reference plane of each surface that failed the check is, in z
         self._log.info(f"Starting the z search for the laser spot, at {[positions for _, positions in sweeps_um]} um")
         self.last_search = "not found"  # also when a move of the search raises

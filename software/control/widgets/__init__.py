@@ -3943,12 +3943,13 @@ class LaserAutofocusSettingWidget(QWidget):
         self._add_spinbox(settings_layout, "Laser AF Range (μm):", "laser_af_range", 1, 1000, 1)
         self.search_for_spot_checkbox = QCheckBox("Search in Z when Spot Not Found")
         self.search_for_spot_checkbox.setToolTip(
-            "When an autofocus move finds no spot, step z in 10 μm steps to look for it: 50 μm down first, then up "
-            "to the upper limit, then down to the lower one. Up is toward the sample. On for a new profile of an "
+            "When an autofocus move finds no spot, step z by the search step to look for it: 50 μm down first, then "
+            "up to the upper limit, then down to the lower one. Up is toward the sample. On for a new profile of an "
             "objective with an NA above 1."
         )
         self.search_for_spot_checkbox.setChecked(self.laserAutofocusController.laser_af_properties.search_for_spot)
         settings_layout.addWidget(self.search_for_spot_checkbox)
+        self._add_spinbox(settings_layout, "Search Step (μm):", "search_step_um", 1, 50, 0, 1)
         self._add_spinbox(settings_layout, "Search Range Down (μm):", "search_range_down_um", 0, 1000, 0, 10)
         self._add_spinbox(settings_layout, "Search Range Up (μm):", "search_range_up_um", 0, 1000, 0, 10)
         self.update_threshold_button = QPushButton("Apply without Re-initialization")
@@ -4199,6 +4200,7 @@ class LaserAutofocusSettingWidget(QWidget):
             "correlation_threshold": self.spinboxes["correlation_threshold"].value(),
             "laser_af_range": self.spinboxes["laser_af_range"].value(),
             "search_for_spot": self.search_for_spot_checkbox.isChecked(),
+            "search_step_um": self.spinboxes["search_step_um"].value(),
             "search_range_down_um": self.spinboxes["search_range_down_um"].value(),
             "search_range_up_um": self.spinboxes["search_range_up_um"].value(),
         }

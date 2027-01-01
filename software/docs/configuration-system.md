@@ -516,6 +516,7 @@ laser_af_averaging_n: 3
 spot_detection_mode: multi_right
 displacement_success_window_pixels: 300.0
 search_for_spot: false
+search_step_um: 10.0
 search_range_down_um: 200.0
 search_range_up_um: 50.0
 
@@ -561,11 +562,14 @@ without it.
 it in z. A saved profile keeps the setting it has. An objective with nothing saved starts with it on when its NA is
 above 1.0 (an immersion objective), and from `LASER_AF_SEARCH_FOR_SPOT` (off) otherwise.
 
-- It steps z by 10 µm, nearest first on both sides: down to 50 µm below where the move started, then up to
-  `search_range_up_um` above it, then the rest of the way down to `search_range_down_um` below it. Up is toward the
-  sample. With a piezo, the limits end at the piezo's travel.
-- At a position where a spot is within 14 µm of the reference, and within `laser_af_range`, it finishes the move and
-  runs the alignment check there. If the check passes, the move has succeeded.
+- It steps z by `search_step_um` (10 µm; 1 to 50 µm in the panel), nearest first on both sides: down to 50 µm below
+  where the move started, then up to `search_range_up_um` above it, then the rest of the way down to
+  `search_range_down_um` below it. Up is toward the sample. With a piezo, the limits end at the piezo's travel.
+- A surface is at most half a step from a position, so the step must be no more than twice the distance from focus
+  at which the spot is still detected.
+- At a position where a spot is within a step and 4 µm of the reference (14 µm with the 10 µm step), and within
+  `laser_af_range`, it finishes the move and runs the alignment check there. If the check passes, the move has
+  succeeded.
 - If the check fails, that surface is not the one the reference was set on: the search goes on, and does not go to
   that surface again.
 - It does not go to a spot whose surface is outside its limits, so z never ends above the upper limit.

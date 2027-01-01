@@ -56,6 +56,11 @@ class LaserAFConfig(BaseModel):
         default_factory=lambda: _def.LASER_AF_SEARCH_FOR_SPOT,
         description="Search for the spot in z when an autofocus move does not find it",
     )
+    search_step_um: float = Field(
+        default_factory=lambda: float(_def.LASER_AF_SEARCH_STEP_UM),
+        gt=0,
+        description="How far apart the positions of the search are, in um",
+    )
     search_range_down_um: float = Field(
         default_factory=lambda: float(_def.LASER_AF_SEARCH_RANGE_DOWN_UM),
         ge=0,
