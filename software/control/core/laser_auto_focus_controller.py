@@ -23,6 +23,8 @@ import squid.logging
 # The z search of an autofocus move steps by this much, and takes a spot within a step and the margin of the reference.
 _SEARCH_STEP_UM = 10
 _SEARCH_ACCEPT_MARGIN_UM = 4
+# The search looks this far below where it starts, then above, then further below.
+_SEARCH_NEAR_UM = 50
 # z has reached a position when it reads this close to it. A stage that stops at the end of its travel does not.
 _Z_REACHED_TOLERANCE_UM = 1.0
 # Rows that the crop region has beyond the y window, above and below. Spot detection refuses a spot closer than
@@ -490,15 +492,23 @@ class LaserAutofocusController(QObject):
         x, _ = centroid
         return (x - self.laser_af_properties.x_reference) * self.laser_af_properties.pixel_to_um
 
-    def _search_positions_um(self) -> Tuple[List[float], List[float]]:
-        """Where the search looks, below and above where z is, nearest first: a step apart, down to the lower limit
-        and up to the upper one. A piezo cannot leave its travel, so its limits end there."""
+    def _search_limits_um(self) -> Tuple[float, float]:
+        """The lowest and the highest z of a search that starts where z is. A piezo cannot leave its travel, so its
+        limits end there."""
         start_um = self._z_um()
         lowest_um = start_um - self.laser_af_properties.search_range_down_um
         highest_um = start_um + self.laser_af_properties.search_range_up_um
         if self.piezo is not None:
             lowest_um = max(lowest_um, 0.0)
             highest_um = min(highest_um, self.piezo.range_um)
+        return lowest_um, highest_um
+
+    def _search_sweeps_um(self) -> List[Tuple[int, List[float]]]:
+        """Where the search looks, as (direction, positions) in the order they are visited: near below where z is,
+        then above up to the upper limit, then the rest of the way down to the lower limit. The positions are a
+        step apart, nearest first. A surface just above is so found before one far below."""
+        start_um = self._z_um()
+        lowest_um, highest_um = self._search_limits_um()
 
         def positions(direction: int, limit_um: float) -> List[float]:
             # a step that ends within rounding of the limit ends on the limit, and none ends past it
@@ -508,7 +518,9 @@ class LaserAutofocusController(QObject):
                 max(position_um, limit_um) if direction < 0 else min(position_um, limit_um) for position_um in stepped
             ]
 
-        return positions(-1, lowest_um), positions(1, highest_um)
+        below_um = positions(-1, lowest_um)
+        near_steps = _SEARCH_NEAR_UM // _SEARCH_STEP_UM
+        return [(-1, below_um[:near_steps]), (1, positions(1, highest_um)), (-1, below_um[near_steps:])]
 
     def _search_for_spot_in_z(self) -> float:
         """Look for the spot at the positions of _search_positions_um, below first. The AF laser must already be on.
@@ -520,11 +532,14 @@ class LaserAutofocusController(QObject):
             float: the displacement in um measured where the search stopped, or float('nan') when no position has
                 such a spot. z stays where the search ended.
         """
-        below_um, above_um = self._search_positions_um()
-        self._log.info(f"Starting the z search for the laser spot, at {below_um + above_um} um")
+        sweeps_um = self._search_sweeps_um()
+        self._log.info(f"Starting the z search for the laser spot, at {[positions for _, positions in sweeps_um]} um")
         self.last_search = "not found"  # also when a move of the search raises
 
-        for positions_um in (below_um, above_um):
+        stopped = set()  # the directions in which z stopped short of a position: the end of the stage's travel
+        for direction, positions_um in sweeps_um:
+            if direction in stopped:
+                continue
             for position_um in positions_um:
                 self._move_z_to(position_um)
                 if abs(self._z_um() - position_um) > _Z_REACHED_TOLERANCE_UM:
@@ -532,6 +547,7 @@ class LaserAutofocusController(QObject):
                         f"Z search: z stopped at {self._z_um():.1f} um on the way to {position_um:.1f} um, "
                         "not searching further that way"
                     )
+                    stopped.add(direction)
                     break
 
                 result = self._get_laser_spot_centroid()

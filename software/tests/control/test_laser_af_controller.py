@@ -177,7 +177,7 @@ def test_move_to_target_does_not_search_with_the_setting_off(make_controller):
     assert hardware.moves_um == []
 
 
-def test_the_search_goes_down_to_its_lower_limit_then_up_to_its_upper_limit(make_controller):
+def test_a_search_with_a_lower_limit_within_the_near_distance_goes_down_then_up(make_controller):
     controller, hardware = make_controller(
         [BLANK], search_for_spot=True, search_range_down_um=30.0, search_range_up_um=20.0
     )
@@ -187,6 +187,44 @@ def test_the_search_goes_down_to_its_lower_limit_then_up_to_its_upper_limit(make
     # the frame where the move starts, then 10 um steps: 30 um down, 20 um up
     assert hardware.frame_positions_um == [150.0, 140.0, 130.0, 120.0, 160.0, 170.0]
     assert hardware.position == pytest.approx(START_Z_UM)
+
+
+def test_the_search_looks_near_below_then_above_then_far_below(make_controller):
+    """A surface just above is found before one far below: 50 um down, then up to the upper limit, then the rest
+    of the way down."""
+    controller, hardware = make_controller(
+        [BLANK], search_for_spot=True, search_range_down_um=200.0, search_range_up_um=50.0
+    )
+
+    assert not controller.move_to_target(0.0)
+
+    near_below = [140.0, 130.0, 120.0, 110.0, 100.0]
+    above = [160.0, 170.0, 180.0, 190.0, 200.0]
+    far_below = [90.0, 80.0, 70.0, 60.0, 50.0, 40.0, 30.0, 20.0, 10.0, 0.0]  # the piezo's travel ends at 0
+    assert hardware.frame_positions_um == [150.0] + near_below + above + far_below
+    assert hardware.position == pytest.approx(START_Z_UM)
+
+
+def test_a_stage_stopped_at_the_end_of_its_travel_is_not_sent_there_again(make_controller):
+    """The stage stops at 970 in the sweep near below. The sweep far below is the same way: it is not run."""
+    controller, hardware = make_controller(
+        [BLANK],
+        with_piezo=False,
+        start_z_um=1000.0,
+        stage_travel_um=(970.0, 5000.0),
+        search_for_spot=True,
+        search_range_down_um=200.0,
+        search_range_up_um=50.0,
+    )
+
+    assert not controller.move_to_target(0.0)
+
+    assert hardware.frame_positions_um.count(970.0) == 1
+    assert hardware.frame_positions_um[-1] == 1050.0
+    last_frame = max(index for index, event in enumerate(hardware.events) if event[0] == "frame")
+    # after the last position above, the only move is the return to where the call started
+    assert [event[1] for event in hardware.events[last_frame + 1 :] if event[0] == "move"] == [-50.0]
+    assert hardware.position == pytest.approx(1000.0)
 
 
 def test_the_search_stays_within_the_travel_of_the_piezo(make_controller):
