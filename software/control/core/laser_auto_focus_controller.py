@@ -547,7 +547,7 @@ class LaserAutofocusController(QObject):
             ]
 
         below_um = positions(-1, lowest_um)
-        near_steps = int(_SEARCH_NEAR_UM // step_um)
+        near_steps = int((_SEARCH_NEAR_UM + 1e-6) // step_um)  # with the same rounding as the positions
         return [(-1, below_um[:near_steps]), (1, positions(1, highest_um)), (-1, below_um[near_steps:])]
 
     def _search_and_move_to_target(self, target_um: float) -> float:

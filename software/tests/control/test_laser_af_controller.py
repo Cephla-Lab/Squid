@@ -2,6 +2,7 @@
 
 import itertools
 import math
+import sys
 import time
 import types
 from unittest.mock import MagicMock
@@ -629,6 +630,76 @@ def test_the_search_takes_a_spot_within_its_own_step_and_the_margin(make_searchi
     assert controller.last_search_found_z_um == 110.0
 
 
+@pytest.mark.parametrize("surface_um, found_from_um", [(126.5, 140.0), (125.5, 130.0)])
+def test_the_margin_of_a_spot_the_search_takes_is_4_um(make_searching_controller, surface_um, found_from_um):
+    """With the 10 um step: 13.5 um off at 140 is taken there, 14.5 um off is not, and is taken from 130."""
+    controller, hardware = make_searching_controller(good_um=[surface_um])
+
+    assert controller.move_to_target(0.0)
+
+    assert controller.last_search_found_z_um == found_from_um
+
+
+def test_a_smaller_step_takes_a_spot_within_less(make_searching_controller):
+    """With a step of 5 um, the spot seen 13 um off at 135 is not taken, though the 10 um step would take it: the
+    surface is gone to from 130, 8 um off."""
+    controller, hardware = make_searching_controller(good_um=[122.0], search_step_um=5.0)
+
+    assert controller.move_to_target(0.0)
+
+    assert controller.last_search_found_z_um == 130.0
+
+
+def test_the_search_goes_to_the_target_from_the_surface_it_found(make_searching_controller):
+    """The frame of the alignment check is read at the target, 2 um above the surface at 190. (That check compares
+    with the reference at its own place, as without a search, so it fails away from it: what the call returns is
+    not looked at here.)"""
+    controller, hardware = make_searching_controller(good_um=[190.0])
+
+    controller.move_to_target(2.0)
+
+    assert any(z_um == pytest.approx(192.0) for z_um in hardware.frame_positions_um)
+
+
+def test_the_piezo_waits_longer_after_a_long_move_to_the_surface_the_search_found(
+    make_searching_controller, monkeypatch
+):
+    """With a step of 40 um the spot seen at 110 is 35 um off, within this profile's laser AF range: the move to
+    its surface is a long one."""
+    monkeypatch.setattr(sys.modules[__name__], "VIEW_UM", 40.0)
+    controller, hardware = make_searching_controller(good_um=[75.0], search_step_um=40.0, laser_af_range=100.0)
+
+    assert controller.move_to_target(0.0)
+
+    assert controller.last_search_found_z_um == 110.0
+    to_the_surface = hardware.events.index(("move", pytest.approx(-35.0)))
+    assert hardware.events[to_the_surface + 1] == LONG_SETTLE
+
+
+def test_the_first_part_of_the_search_counts_a_step_that_ends_50_um_below(make_controller):
+    """Three steps of a third of 50 um end 50 um below the start, within rounding: all three are in the first
+    part, before the positions above."""
+    controller, hardware = make_controller(
+        [BLANK], search_for_spot=True, search_step_um=50 / 3, search_range_down_um=100.0, search_range_up_um=50.0
+    )
+
+    assert not controller.move_to_target(0.0)
+
+    third = 50 / 3
+    near_below = [150 - third, 150 - 2 * third, 100.0]
+    above = [150 + third, 150 + 2 * third, 200.0]
+    far_below = [150 - 4 * third, 150 - 5 * third, 50.0]
+    assert hardware.frame_positions_um == pytest.approx([150.0] + near_below + above + far_below)
+
+
+def test_the_step_is_saved_with_the_profile(make_controller):
+    controller, hardware = make_controller([AT_REFERENCE], with_profile=True, search_step_um=5.0)
+
+    assert controller.set_reference()
+
+    assert hardware.saved_profiles[-1].search_step_um == 5.0
+
+
 def test_the_search_passes_over_a_spot_out_of_the_laser_af_range(make_searching_controller):
     """13 um off at 140 is more than this profile's laser AF range: not gone to, and not counted as rejected, so
     the next position, 3 um off, takes it."""
@@ -1074,6 +1145,16 @@ def test_search_settings_show_the_saved_values(settings_widget):
     assert widget.spinboxes["search_step_um"].value() == 20.0
     assert widget.spinboxes["search_range_down_um"].value() == 80.0
     assert widget.spinboxes["search_range_up_um"].value() == 10.0
+
+
+def test_the_panel_shows_a_search_step_of_a_tenth_of_a_um_as_it_is(settings_widget):
+    """Apply saves what the box shows: a step of 2.5 um shown as 3 would be saved as 3."""
+    widget, controller = settings_widget
+    controller.laser_af_properties = controller.laser_af_properties.model_copy(update={"search_step_um": 2.5})
+
+    widget.update_values()
+
+    assert widget.spinboxes["search_step_um"].value() == 2.5
 
 
 def test_the_search_step_of_the_panel_is_1_to_50_um(settings_widget):

@@ -3949,7 +3949,7 @@ class LaserAutofocusSettingWidget(QWidget):
         )
         self.search_for_spot_checkbox.setChecked(self.laserAutofocusController.laser_af_properties.search_for_spot)
         settings_layout.addWidget(self.search_for_spot_checkbox)
-        self._add_spinbox(settings_layout, "Search Step (μm):", "search_step_um", 1, 50, 0, 1)
+        self._add_spinbox(settings_layout, "Search Step (μm):", "search_step_um", 1, 50, 1, 1)
         self._add_spinbox(settings_layout, "Search Range Down (μm):", "search_range_down_um", 0, 1000, 0, 10)
         self._add_spinbox(settings_layout, "Search Range Up (μm):", "search_range_up_um", 0, 1000, 0, 10)
         self.update_threshold_button = QPushButton("Apply without Re-initialization")

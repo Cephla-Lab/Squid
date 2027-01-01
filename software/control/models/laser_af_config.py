@@ -58,8 +58,10 @@ class LaserAFConfig(BaseModel):
     )
     search_step_um: float = Field(
         default_factory=lambda: float(_def.LASER_AF_SEARCH_STEP_UM),
-        gt=0,
-        description="How far apart the positions of the search are, in um",
+        ge=1,
+        le=50,
+        validate_default=True,  # the machine's default comes from its .ini
+        description="How far apart the positions of the search are, in um (1 to 50, as in the panel)",
     )
     search_range_down_um: float = Field(
         default_factory=lambda: float(_def.LASER_AF_SEARCH_RANGE_DOWN_UM),
