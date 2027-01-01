@@ -69,6 +69,8 @@ class Hardware:
 
     def __init__(self, frames, start_z_um=START_Z_UM, stage_travel_um=None):
         self.events = []
+        # the events, and the switching of the AF laser between them
+        self.log = []
         self.laser_is_on = False
         self.position = start_z_um
         self.move_error = None
@@ -86,6 +88,8 @@ class Hardware:
         self.frame_at = None
         self.dark_frames = 0
         self.highest_um = start_z_um  # the highest z of any move
+        # what the stage adds to its position each time it is read, in um: a stage that reads a hair differently
+        self.readback_noise_um = itertools.repeat(0.0)
         self.callbacks_enabled = True
 
     @property
@@ -102,11 +106,17 @@ class Hardware:
         """Where z was at each frame."""
         return [event[1] for event in self.events if event[0] == "frame"]
 
+    def record(self, event):
+        self.events.append(event)
+        self.log.append(event)
+
     def turn_on_AF_laser(self):
         self.laser_is_on = True
+        self.log.append(("laser", True))
 
     def turn_off_AF_laser(self):
         self.laser_is_on = False
+        self.log.append(("laser", False))
 
     def wait_till_operation_is_completed(self):
         pass
@@ -121,7 +131,7 @@ class Hardware:
             self.position += self.fail_next_move_after_um
             self.fail_next_move_after_um = None
             raise TimeoutError("the stage did not finish its move")
-        self.events.append(("move", round(position_um - self.position, 6)))
+        self.record(("move", round(position_um - self.position, 6)))
         self.position = round(position_um, 6)
         self.highest_um = max(self.highest_um, self.position)
 
@@ -144,7 +154,7 @@ class Hardware:
         pass
 
     def next_frame(self):
-        self.events.append(("frame", self.position))
+        self.record(("frame", self.position))
         if self.frame_at is None:
             return next(self._frames)
         if not self.laser_is_on:
@@ -154,7 +164,7 @@ class Hardware:
 
     # the stage of a controller without a piezo
     def get_pos(self):
-        return types.SimpleNamespace(z_mm=self.position / 1000)
+        return types.SimpleNamespace(z_mm=(self.position + next(self.readback_noise_um)) / 1000)
 
     def move_z(self, mm):
         self.move_z_to((self.position + self.relative_move_error_um) / 1000 + mm)
@@ -179,7 +189,7 @@ def make_controller(monkeypatch):
         **settings,
     ):
         hardware = Hardware(frames, start_z_um, stage_travel_um)
-        monkeypatch.setattr(time, "sleep", lambda seconds: hardware.events.append(("sleep", seconds)))
+        monkeypatch.setattr(time, "sleep", lambda seconds: hardware.record(("sleep", seconds)))
         # a profile that has nothing saved for the objective yet, or no profile at all
         hardware.profile_repo = MagicMock(current_profile="default" if with_profile else None)
         hardware.profile_repo.get_laser_af_config.return_value = None
@@ -348,6 +358,25 @@ def test_the_search_of_a_stage_that_stops_at_the_end_of_its_travel_keeps_its_lim
     assert (min(hardware.frame_positions_um), max(hardware.frame_positions_um)) == (900.0, 1050.0)
     assert hardware.frame_positions_um.count(900.0) == 1
     assert hardware.position == pytest.approx(1000.0)
+
+
+def test_the_search_of_a_stage_whose_reading_varies_keeps_all_its_steps(make_controller):
+    """The stage reads its position a hair differently each time. The positions and the limits of the search are
+    counted from one reading: from two, the step that ends on a limit can fall just outside it."""
+    controller, hardware = make_controller(
+        [BLANK],
+        with_piezo=False,
+        start_z_um=1000.0,
+        search_for_spot=True,
+        search_range_down_um=200.0,
+        search_range_up_um=50.0,
+    )
+    hardware.readback_noise_um = itertools.cycle([0.0, 0.001])
+
+    assert not controller.move_to_target(0.0)
+
+    assert min(hardware.frame_positions_um) == pytest.approx(800.0, abs=0.01)
+    assert max(hardware.frame_positions_um) == pytest.approx(1050.0, abs=0.01)
 
 
 def test_z_returns_to_where_the_move_started_when_a_move_of_the_stage_fails_part_way(make_controller):
@@ -542,6 +571,17 @@ def test_the_search_does_not_go_to_a_surface_above_its_upper_limit(make_searchin
     assert hardware.position == pytest.approx(START_Z_UM)
 
 
+def test_the_search_of_a_stage_goes_to_a_surface_by_its_position(make_searching_controller):
+    """The search goes to the position it held against its limits, not by the distance to it: a relative move of
+    this stage lands off."""
+    controller, hardware = make_searching_controller(good_um=[1040.0], with_piezo=False, start_z_um=1000.0)
+    hardware.relative_move_error_um = 0.4
+
+    assert controller.move_to_target(0.0)
+
+    assert hardware.position == pytest.approx(1040.0, abs=1e-6)
+
+
 def test_the_search_passes_over_a_spot_out_of_the_laser_af_range(make_searching_controller):
     """13 um off at 140 is more than this profile's laser AF range: not gone to, and not counted as rejected, so
     the next position, 3 um off, takes it."""
@@ -727,6 +767,30 @@ def test_the_piezo_waits_longer_after_the_long_moves_of_a_search(make_controller
         (150.0, LONG_SETTLE),
     ]
     assert all(wait == SETTLE for moved_um, wait in waits if abs(moved_um) <= 30)
+
+
+@pytest.mark.parametrize("search_for_spot", [False, True])
+def test_a_call_that_does_not_search_switches_the_af_laser_and_moves_as_before(make_controller, search_for_spot):
+    """The AF laser is on for the frame of the measurement and for the frame of the alignment check, and off for
+    the move between them."""
+    five_um_from_the_reference = spot_frame(REFERENCE_X_PX + 5 / PIXEL_TO_UM)
+    frames = [AT_REFERENCE, five_um_from_the_reference, AT_REFERENCE]
+    controller, hardware = make_controller(frames, search_for_spot=search_for_spot)
+    assert controller.set_reference()
+    hardware.log.clear()
+
+    assert controller.move_to_target(0.0)
+
+    assert hardware.log == [
+        ("laser", True),
+        ("frame", START_Z_UM),
+        ("laser", False),
+        ("move", -5.0),
+        SETTLE,
+        ("laser", True),
+        ("frame", START_Z_UM - 5.0),
+        ("laser", False),
+    ]
 
 
 @pytest.mark.parametrize("search_for_spot", [False, True])

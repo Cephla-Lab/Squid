@@ -522,10 +522,9 @@ class LaserAutofocusController(QObject):
         x, _ = centroid
         return (x - self.laser_af_properties.x_reference) * self.laser_af_properties.pixel_to_um
 
-    def _search_limits_um(self) -> Tuple[float, float]:
-        """The lowest and the highest z of a search that starts where z is. A piezo cannot leave its travel, so its
+    def _search_limits_um(self, start_um: float) -> Tuple[float, float]:
+        """The lowest and the highest z of a search that starts at start_um. A piezo cannot leave its travel, so its
         limits end there."""
-        start_um = self._z_um()
         lowest_um = start_um - self.laser_af_properties.search_range_down_um
         highest_um = start_um + self.laser_af_properties.search_range_up_um
         if self.piezo is not None:
@@ -533,12 +532,10 @@ class LaserAutofocusController(QObject):
             highest_um = min(highest_um, self.piezo.range_um)
         return lowest_um, highest_um
 
-    def _search_sweeps_um(self) -> List[Tuple[int, List[float]]]:
-        """Where the search looks, as (direction, positions) in the order they are visited: near below where z is,
-        then above up to the upper limit, then the rest of the way down to the lower limit. The positions are a
-        step apart, nearest first. A surface just above is so found before one far below."""
-        start_um = self._z_um()
-        lowest_um, highest_um = self._search_limits_um()
+    def _search_sweeps_um(self, start_um: float, lowest_um: float, highest_um: float) -> List[Tuple[int, List[float]]]:
+        """Where a search that starts at start_um looks, as (direction, positions) in the order they are visited:
+        near below the start, then above up to the upper limit, then the rest of the way down to the lower limit.
+        The positions are a step apart, nearest first. A surface just above is so found before one far below."""
 
         def positions(direction: int, limit_um: float) -> List[float]:
             # a step that ends within rounding of the limit ends on the limit, and none ends past it
@@ -553,7 +550,7 @@ class LaserAutofocusController(QObject):
         return [(-1, below_um[:near_steps]), (1, positions(1, highest_um)), (-1, below_um[near_steps:])]
 
     def _search_and_move_to_target(self, target_um: float) -> float:
-        """Look for the spot at the positions of _search_sweeps_um, and go to the target displacement from the first
+        """Look for the spot at the positions of _search_sweeps_um, counted from where z is, and go to the target displacement from the first
         one whose spot passes the alignment check. The AF laser must already be on, and it stays on.
 
         A spot within a step and a margin of the reference, and within the laser AF range, is gone to: the move of
@@ -569,8 +566,11 @@ class LaserAutofocusController(QObject):
             float: the displacement in um of the spot that passed the check, measured where the search found it, or
                 float('nan'). z stays where the search ended.
         """
-        sweeps_um = self._search_sweeps_um()
-        lowest_um, highest_um = self._search_limits_um()
+        # One reading of where z is, for the positions and for the limits: a stage does not read the same twice, and
+        # the step that ends on a limit must not fall outside it.
+        start_um = self._z_um()
+        lowest_um, highest_um = self._search_limits_um(start_um)
+        sweeps_um = self._search_sweeps_um(start_um, lowest_um, highest_um)
         nearest_um = min(_SEARCH_STEP_UM + _SEARCH_ACCEPT_MARGIN_UM, self.laser_af_properties.laser_af_range)
         rejected_um: List[float] = []  # where the reference plane of each surface that failed the check is, in z
         self._log.info(f"Starting the z search for the laser spot, at {[positions for _, positions in sweeps_um]} um")
@@ -618,7 +618,8 @@ class LaserAutofocusController(QObject):
 
                 self._log.info(f"Z search: spot found at {position_um:.1f} um, displacement {displacement_um:.1f} um")
                 self.last_search_found_z_um = self._z_um()
-                self._move_z_and_settle(target_um - displacement_um)
+                # to the position that was held against the limits, not by the distance to it
+                self._move_z_to(surface_um + target_um, searching=True)
                 aligned, correlation = self._alignment_of(*self._read_alignment_frame())
                 self.last_correlation = correlation
                 self.signal_cross_correlation.emit(correlation)
