@@ -14,9 +14,12 @@ import re
 import tempfile
 from datetime import datetime
 from pathlib import Path
-from typing import List, Optional, Union
+from typing import List, Optional, Tuple, Union
 
+import squid.logging
 from control.models.fluidics_run import RunManifest
+
+_log = squid.logging.get_logger(__name__)
 
 MANIFEST_NAME = "run_manifest.json"
 PROTOCOL_COPY_NAME = "protocol.yaml"
@@ -70,6 +73,17 @@ def write_manifest(run_dir: PathLike, manifest: RunManifest) -> Path:
     return path
 
 
+def close_run_past_last_step(manifest: RunManifest) -> None:
+    """Write the end of a run whose process stopped after its last step and before the end was written.
+
+    Nothing is run for it. The end is dated at the record's last write, which is when the last step was passed.
+    An OSError means the end is not on disk: the run is still unfinished, and is offered again."""
+    if manifest.is_terminal or not manifest.passed_last_step:
+        raise ValueError(f"Run '{manifest.run_name}' is not a run that stopped after its last step")
+    closed = manifest.model_copy(update={"status": "finished", "ended_at": manifest.heartbeat_at})
+    write_manifest(manifest.run_dir, closed)
+
+
 def read_manifest(run_dir: PathLike) -> RunManifest:
     with open(Path(run_dir) / MANIFEST_NAME, "r", encoding="utf-8") as f:
         return RunManifest.model_validate_json(f.read())
@@ -103,23 +117,52 @@ def pid_alive(pid: int) -> bool:
     return True
 
 
+def folder_identity(folder: PathLike) -> Optional[Tuple[int, int]]:
+    """Which folder on the disk a path leads to now, or None when it leads to none.
+
+    Two paths lead to one folder when this is equal for both. A path that leads to another folder later, because
+    a link on the way was pointed elsewhere or the folder was replaced, gives another answer."""
+    try:
+        found = os.stat(folder)
+    except (OSError, ValueError):  # nothing there; or what was given is no path (a damaged record)
+        return None
+    return (found.st_dev, found.st_ino)
+
+
+def _is_this_folder(recorded: str, folder: Path) -> bool:
+    try:
+        return os.path.samefile(recorded, folder)
+    except (OSError, ValueError):  # the recorded folder is not there; or what is recorded is no path
+        return False
+
+
+def unfinished_run_in(folder: PathLike) -> Optional[RunManifest]:
+    """The record of the run in `folder` when that run can be offered for recovery, else None.
+
+    It can be offered when its record can be read, is not terminal, was written by a process that is gone, and
+    names this folder. A run folder that was copied or moved still names the folder it was written in, and
+    everything done for a run is done in the folder its record names: such a record is about another folder."""
+    folder = Path(folder)
+    try:
+        if not (folder / MANIFEST_NAME).is_file():
+            return None
+        manifest = read_manifest(folder)
+    except Exception:  # a folder that cannot be looked into, a record that cannot be read
+        return None
+    if manifest.is_terminal or pid_alive(manifest.pid):
+        return None
+    if not _is_this_folder(manifest.run_dir, folder):
+        _log.warning(f"The run record in {folder} names another folder ({manifest.run_dir}): it is not offered")
+        return None
+    return manifest
+
+
 def find_unfinished_runs(base_dir: PathLike) -> List[RunManifest]:
-    """Runs under base_dir whose manifest is non-terminal and whose writer process is gone, newest first."""
+    """The runs under base_dir that can be offered for recovery (unfinished_run_in), newest first."""
     base = Path(base_dir)
     if not base.is_dir():
         return []
-    found: List[RunManifest] = []
-    for child in base.iterdir():
-        manifest_path = child / MANIFEST_NAME
-        if not manifest_path.is_file():
-            continue
-        try:
-            manifest = read_manifest(child)
-        except Exception:
-            continue
-        if manifest.is_terminal or pid_alive(manifest.pid):
-            continue
-        found.append(manifest)
+    found = [manifest for manifest in map(unfinished_run_in, base.iterdir()) if manifest is not None]
     return sorted(found, key=lambda man: man.started_at, reverse=True)
 
 

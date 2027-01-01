@@ -479,9 +479,15 @@ def test_protocol_started_and_finished_drive_the_parent_outcome(store, recorder,
     [p] = store.load()
     assert p.outcome == "running" and len(p.rounds) == 2
 
+    before = time.time()
     recorder.protocol_finished(str(run_dir), "stopped")
     [p] = store.load()
-    assert p.outcome == "aborted" and p.reason == "stopped" and p.ended_at is not None
+    assert p.outcome == "aborted" and p.reason == "stopped" and before <= p.ended_at <= time.time()
+
+    # An end written after the fact (the run's process stopped before it wrote its end) is dated when the run ended.
+    recorder.protocol_finished(str(run_dir), "finished", 1725100000.0)
+    [p] = store.load()
+    assert p.outcome == "complete" and p.reason == "finished" and p.ended_at == 1725100000.0
 
 
 def test_map_protocol_outcome():

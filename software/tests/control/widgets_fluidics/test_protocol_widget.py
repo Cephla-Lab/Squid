@@ -1,3 +1,4 @@
+import shutil
 import threading
 import time
 from types import SimpleNamespace
@@ -151,6 +152,7 @@ def test_recovery_reopens_a_crashed_run_held(qtbot, widget):
     w, fluidics, imaging, save_to = widget
     w.start_run()
     assert wait_until(lambda: w.runner.outcome is not None, timeout=15)
+    assert w.runner.wait(15)  # its last write is on disk: it cannot land on the record written below
     run_dir = next(save_to.glob("liver_*"))
     crashed = manifest_io.read_manifest(run_dir)
     crashed.status = "running"
@@ -170,6 +172,242 @@ def test_recovery_reopens_a_crashed_run_held(qtbot, widget):
     assert w.runner.hold.reason == "recovered"
     w.runner.hold_action(protocol_widget_module.HoldAction.END)
     assert wait_until(lambda: w.runner.outcome == "stopped", timeout=15)
+
+
+def _a_run_that_stopped_after_its_last_step(w, save_to):
+    """Run the protocol to its end, then put its record back to what the last step's own write leaves on disk
+    before the end of the run is written."""
+    w.start_run()
+    assert w.runner.wait(15)  # the end is on disk: a later write of this runner cannot replace the record below
+    run_dir = next(save_to.glob("liver_*"))
+    crashed = manifest_io.read_manifest(run_dir)
+    crashed.status = "running"
+    crashed.ended_at = None
+    crashed.pid = 2**22 - 7
+    crashed.cursor.step, crashed.cursor.attempt, crashed.cursor.sequence = None, 0, None
+    manifest_io.write_manifest(run_dir, crashed)
+    return run_dir, crashed
+
+
+def test_recovery_of_a_run_past_its_last_step_closes_it_and_starts_nothing(qtbot, widget):
+    # The GUI stopped after the last step was passed and before the run's end was written. Accepting the offer
+    # must not start the protocol from its first step: the end is written, and nothing else happens.
+    w, fluidics, imaging, save_to = widget
+    run_dir, crashed = _a_run_that_stopped_after_its_last_step(w, save_to)
+    first_runner = w.runner
+    fluidics_starts, imaging_requests = len(fluidics.starts), len(imaging.requests)
+    used_before = dict(w._since_init_ul)
+    w.protocol_tab.set_protocol(ProtocolFile(name="being edited"))
+    w.protocol_tab._dirty = True
+    ends, runner_ends = [], []
+    w.signal_run_closed.connect(lambda folder, outcome, ended_at: ends.append((folder, outcome, ended_at)))
+    w.signal_run_finished.connect(lambda folder, outcome: runner_ends.append((folder, outcome)))
+
+    w.offer_recovery()
+
+    assert w.runner is first_runner and not w.is_run_active()  # no runner was made for it
+    assert len(fluidics.starts) == fluidics_starts and len(imaging.requests) == imaging_requests
+    closed = manifest_io.read_manifest(run_dir)
+    assert closed.status == "finished" and closed.ended_at == crashed.heartbeat_at
+    assert manifest_io.find_unfinished_runs(save_to) == []
+    # The acquisition history learns the end, dated when the run ended and not when it was closed.
+    assert ends == [(str(run_dir), "finished", crashed.heartbeat_at)] and runner_ends == []
+    # What a person was doing is left alone: the protocol in the editor with its unsaved changes, and the
+    # reagent count since Initialize (the run used its reagents before this start of Squid).
+    assert w.protocol_tab.protocol.name == "being edited" and w.protocol_tab._dirty
+    assert w._since_init_ul == used_before
+
+
+def test_a_record_that_changed_under_the_recovery_dialog_starts_nothing(qtbot, widget, quiet_dialogs, monkeypatch):
+    # The dialog said "nothing is left to run". While it was open the record became that of a run that has not
+    # begun (an older copy put back). What is done must be what the dialog said: nothing is started.
+    w, fluidics, imaging, save_to = widget
+    run_dir, crashed = _a_run_that_stopped_after_its_last_step(w, save_to)
+    first_runner = w.runner
+    fluidics_starts, imaging_requests = len(fluidics.starts), len(imaging.requests)
+
+    def accept_after_the_record_changed(dialog):
+        not_begun = crashed.model_copy(deep=True)
+        for step in not_begun.steps:
+            step.attempts, step.skipped = [], False
+        assert not not_begun.passed_last_step
+        manifest_io.write_manifest(run_dir, not_begun)
+        return QDialog.Accepted
+
+    monkeypatch.setattr(protocol_widget_module.RecoveryDialog, "exec_", accept_after_the_record_changed)
+    w.offer_recovery()
+
+    assert w.runner is first_runner and not w.is_run_active()
+    assert len(fluidics.starts) == fluidics_starts and len(imaging.requests) == imaging_requests
+    assert quiet_dialogs and "changed while this dialog was open" in quiet_dialogs[-1][1]
+    assert manifest_io.read_manifest(run_dir).status == "running"  # and nothing was written
+
+
+def _a_run_that_stopped_in_its_first_step(w, save_to):
+    w.start_run()
+    assert w.runner.wait(15)
+    run_dir = next(save_to.glob("liver_*"))
+    crashed = manifest_io.read_manifest(run_dir)
+    crashed.status = "running"
+    crashed.ended_at = None
+    crashed.pid = 2**22 - 7
+    crashed.cursor.step, crashed.cursor.attempt, crashed.cursor.sequence = 0, 1, 0
+    crashed.steps[0].attempts[0].outcome = None
+    manifest_io.write_manifest(run_dir, crashed)
+    return run_dir, crashed
+
+
+def _not_begun(crashed):
+    """The same run before its first step: a runner handed this record starts at the first step, with no hold."""
+    not_begun = crashed.model_copy(deep=True)
+    not_begun.cursor.step, not_begun.cursor.attempt, not_begun.cursor.sequence = None, 0, None
+    for step in not_begun.steps:
+        step.attempts, step.skipped = [], False
+    assert not not_begun.passed_last_step
+    return not_begun
+
+
+@pytest.mark.parametrize("changes_during", ["the recovery dialog", "the restart warning"])
+def test_a_resume_starts_nothing_when_the_record_is_no_longer_the_one_shown(
+    qtbot, widget, quiet_dialogs, monkeypatch, changes_during
+):
+    # The dialog said "held at step 1". Before the start, the record became that of a run that has not begun.
+    # Neither record has passed its last step, so a check of that alone sees no change; and the runner would
+    # write the record it was given over the newer one. The last look is after the last dialog.
+    w, fluidics, imaging, save_to = widget
+    run_dir, crashed = _a_run_that_stopped_in_its_first_step(w, save_to)
+    first_runner = w.runner
+    fluidics_starts, imaging_requests = len(fluidics.starts), len(imaging.requests)
+    w.protocol_tab.set_protocol(ProtocolFile(name="being edited"))
+    replacement = _not_begun(crashed)
+
+    def replace_the_record(answer):
+        def answered(*_args):
+            manifest_io.write_manifest(run_dir, replacement)
+            return answer
+
+        return answered
+
+    if changes_during == "the recovery dialog":
+        monkeypatch.setattr(protocol_widget_module.RecoveryDialog, "exec_", replace_the_record(QDialog.Accepted))
+    else:
+        monkeypatch.setattr(protocol_widget_module, "confirm_despite_windows_restart", replace_the_record(True))
+    w.offer_recovery()
+
+    assert w.runner is first_runner and not w.is_run_active()
+    assert len(fluidics.starts) == fluidics_starts and len(imaging.requests) == imaging_requests
+    assert quiet_dialogs and "changed while this dialog was open" in quiet_dialogs[-1][1]
+    assert w.protocol_tab.protocol.name == "being edited"  # the editor is replaced only for a run that starts
+    assert manifest_io.read_manifest(run_dir) == replacement  # and the newer record was not written over
+
+
+def test_a_resume_starts_nothing_when_only_the_place_inside_the_step_changed(qtbot, widget, quiet_dialogs, monkeypatch):
+    # The same step, one fluidics sequence further: a comparison of the step alone sees no change, and the runner
+    # would resume from the earlier sequence. The whole record is compared.
+    w, fluidics, imaging, save_to = widget
+    run_dir, crashed = _a_run_that_stopped_in_its_first_step(w, save_to)
+    first_runner = w.runner
+    fluidics_starts = len(fluidics.starts)
+    replacement = crashed.model_copy(deep=True)
+    replacement.cursor.sequence = 1
+    assert (replacement.cursor.step, replacement.passed_last_step) == (crashed.cursor.step, crashed.passed_last_step)
+
+    def accept_after_the_record_changed(dialog):
+        manifest_io.write_manifest(run_dir, replacement)
+        return QDialog.Accepted
+
+    monkeypatch.setattr(protocol_widget_module.RecoveryDialog, "exec_", accept_after_the_record_changed)
+    w.offer_recovery()
+
+    assert w.runner is first_runner and not w.is_run_active() and len(fluidics.starts) == fluidics_starts
+    assert quiet_dialogs and "changed while this dialog was open" in quiet_dialogs[-1][1]
+    assert manifest_io.read_manifest(run_dir) == replacement
+
+
+@pytest.mark.parametrize("save_to_is_the_link", [False, True], ids=["Save to the folder", "Save to the link"])
+@pytest.mark.parametrize("past_the_end", [True, False], ids=["a close", "a resume"])
+def test_nothing_is_done_when_the_recorded_folder_has_become_another_folder(
+    qtbot, widget, quiet_dialogs, monkeypatch, tmp_path, past_the_end, save_to_is_the_link
+):
+    # The run was started through a link to the Save to directory, so its record names the folder by the link.
+    # While the dialog is open the link is pointed at a backup with an identical copy of the run. The record read
+    # through the recorded path is then the same as before, and acting on that path would close or resume the
+    # backup's run. With Save to at the folder itself, the record there now names another folder. With Save to
+    # at the link, everything read through it is the backup's and agrees with itself: only which folder on the
+    # disk the run was found in tells the two apart.
+    w, fluidics, imaging, save_to = widget
+    link = tmp_path / "current"
+    link.symlink_to(save_to, target_is_directory=True)
+    w.save_to_edit.setText(str(link))
+    make = _a_run_that_stopped_after_its_last_step if past_the_end else _a_run_that_stopped_in_its_first_step
+    run_dir, crashed = make(w, save_to)
+    assert crashed.run_dir == str(link / run_dir.name)
+    if not save_to_is_the_link:
+        w.save_to_edit.setText(str(save_to))
+    first_runner = w.runner
+    fluidics_starts = len(fluidics.starts)
+    backup = tmp_path / "backup"
+
+    def accept_after_the_link_moved(dialog):
+        shutil.copytree(save_to, backup)
+        link.unlink()
+        link.symlink_to(backup, target_is_directory=True)
+        return QDialog.Accepted
+
+    monkeypatch.setattr(protocol_widget_module.RecoveryDialog, "exec_", accept_after_the_link_moved)
+    w.offer_recovery()
+
+    assert w.runner is first_runner and not w.is_run_active() and len(fluidics.starts) == fluidics_starts
+    assert quiet_dialogs and "changed while this dialog was open" in quiet_dialogs[-1][1]
+    as_it_was = crashed.model_dump()
+    assert manifest_io.read_manifest(run_dir).model_dump() == as_it_was
+    assert manifest_io.read_manifest(backup / run_dir.name).model_dump() == as_it_was
+
+
+@pytest.mark.parametrize("past_the_end", [True, False], ids=["a close", "a resume"])
+def test_a_run_found_through_a_link_with_another_name_is_recovered(
+    qtbot, widget, quiet_dialogs, monkeypatch, tmp_path, past_the_end
+):
+    # A folder of links to runs, each under a name of the lab's own: the run is found under a name that is not
+    # the last part of the path its record names. It is the same folder, and it is recovered as on master.
+    w, fluidics, imaging, save_to = widget
+    make = _a_run_that_stopped_after_its_last_step if past_the_end else _a_run_that_stopped_in_its_first_step
+    run_dir, crashed = make(w, save_to)
+    by_slide = tmp_path / "by slide"
+    by_slide.mkdir()
+    (by_slide / "slide 42").symlink_to(run_dir, target_is_directory=True)
+    w.save_to_edit.setText(str(by_slide))
+    first_runner = w.runner
+
+    w.offer_recovery()
+
+    assert not [text for _, text in quiet_dialogs if "changed while this dialog was open" in text]
+    if past_the_end:
+        assert manifest_io.read_manifest(run_dir).status == "finished"
+    else:
+        assert w.runner is not first_runner and w.runner.manifest.run_name == crashed.run_name
+        assert wait_until(lambda: w.runner.state == protocol_widget_module.RunnerState.HELD, timeout=15)
+        w.runner.hold_action(protocol_widget_module.HoldAction.END)
+        assert w.runner.wait(15)
+
+
+def test_a_close_that_cannot_be_written_is_said_and_the_run_stays_unfinished(qtbot, widget, quiet_dialogs, monkeypatch):
+    w, fluidics, imaging, save_to = widget
+    run_dir, crashed = _a_run_that_stopped_after_its_last_step(w, save_to)
+    ends = []
+    w.signal_run_closed.connect(lambda folder, outcome, ended_at: ends.append((folder, outcome, ended_at)))
+
+    def full_disk(path, data):
+        raise OSError("No space left on device")
+
+    monkeypatch.setattr(manifest_io, "atomic_write_json", full_disk)
+    w.offer_recovery()
+
+    assert quiet_dialogs and quiet_dialogs[-1][0] == "Cannot close the run"
+    assert "No space left on device" in quiet_dialogs[-1][1] and "offered again" in quiet_dialogs[-1][1]
+    assert ends == []
+    monkeypatch.undo()
+    assert [m.run_dir for m in manifest_io.find_unfinished_runs(save_to)] == [str(run_dir)]
 
 
 def test_display_tab_initializes_and_builds_the_port(qtbot, tmp_path, monkeypatch):
@@ -492,6 +730,7 @@ def test_after_a_gui_restart_the_held_panel_counts_from_when_the_run_went_held(q
     crashed = manifest_io.read_manifest(run_dir)
     w.runner.hold_action(protocol_widget_module.HoldAction.END)
     assert wait_until(lambda: w.runner.outcome == "stopped", timeout=15)
+    assert w.runner.wait(15)  # its last write is on disk: it cannot land on the record written below
     crashed.held_at = time.time() - (7 * 3600 + 32 * 60 + 10)
     crashed.pid = 2**22 - 7
     manifest_io.write_manifest(run_dir, crashed)

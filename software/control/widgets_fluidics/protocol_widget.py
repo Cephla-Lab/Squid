@@ -73,6 +73,8 @@ class FluidicsProtocolWidget(QFrame):
     signal_reagent_rows = Signal(list)  # rows for the Reagents table
     signal_run_started = Signal(str, str)  # run dir, run name: a runner was created and is starting
     signal_run_finished = Signal(str, str)  # run dir, the runner's outcome word (finished | stopped | failed)
+    # run dir, outcome word, when the run ended (epoch s): the end of a run was written after the fact, no runner ran
+    signal_run_closed = Signal(str, str, float)
     signal_size_changed = Signal()  # the run card or the HELD panel was shown or hidden: the tab must refit it
 
     REFRESH_MS = 500
@@ -334,30 +336,77 @@ class FluidicsProtocolWidget(QFrame):
                 QMessageBox.information(self, "Nothing to resume", "No unfinished runs under the Save to directory.")
             return
         manifest = runs[0]
+        found_in = manifest_io.folder_identity(manifest.run_dir)
         if RecoveryDialog(manifest, self).exec_() != QDialog.Accepted:
             return
         run_dir = manifest.run_dir
+        if manifest.passed_last_step:
+            if self._still_offered(manifest, found_in):
+                self._close_run_past_its_last_step(manifest)
+            return
         try:
             protocol = load_protocol(os.path.join(run_dir, manifest_io.PROTOCOL_COPY_NAME))
             resolved = resolve_protocol(protocol, run_dir, fluidics=self.fluidics_port)
-            fresh = manifest_io.read_manifest(run_dir)
             runner = self._new_runner(
                 resolved,
                 run_dir,
                 imaging=self.imaging_port,
                 fluidics=self.fluidics_port,
-                run_name=fresh.run_name,
-                manifest=fresh,
+                run_name=manifest.run_name,
+                manifest=manifest.model_copy(deep=True),  # the runner writes into its record; `manifest` stays as shown
             )
         except Exception as e:
             QMessageBox.warning(self, "Cannot resume", str(e))
             return
         if not confirm_despite_windows_restart(self):
             return
+        if not self._still_offered(manifest, found_in):  # the last thing before the start: no dialog after it
+            return
         # The editor must show the protocol the run is riding: highlights and the
         # run-lock apply to it, not to whatever protocol happened to be open.
         self.protocol_tab.set_protocol(protocol, os.path.join(run_dir, manifest_io.PROTOCOL_COPY_NAME))
         self._launch(runner, resolved)
+
+    def _still_offered(self, manifest, found_in) -> bool:
+        """True when the run the recovery dialog showed would be offered again, unchanged, from the same folder.
+
+        Everything done for a run is done in the folder its record names (`manifest.run_dir`), so that path is
+        what is asked: does it still lead to the folder on the disk it led to when the run was found
+        (`found_in`), and does the search's own question, asked of it, still give the record that was shown? One
+        question for everything that can have changed since: the record (a runner writes the record it was given
+        over the one on disk), the folder, the run's end, and whether its writer lives. What is done must be
+        what the dialog said: a run that is no longer offered as it was shown is not acted on."""
+        still = (
+            found_in is not None
+            and manifest_io.folder_identity(manifest.run_dir) == found_in
+            and manifest_io.unfinished_run_in(manifest.run_dir) == manifest
+        )
+        if not still:
+            QMessageBox.warning(
+                self,
+                "Cannot resume",
+                "The run's record or folder changed while this dialog was open. Nothing was started.\n"
+                'Press "Resume unfinished run…" to see the run as it is now.',
+            )
+        return still
+
+    def _close_run_past_its_last_step(self, manifest) -> None:
+        """Write the end of a run that has nothing left to run.
+
+        No runner is made for it: nothing can start, the editor keeps the protocol it has, and the reagents the
+        run used before this start of Squid are not counted as used since it."""
+        try:
+            manifest_io.close_run_past_last_step(manifest)
+        except OSError as e:
+            QMessageBox.warning(
+                self,
+                "Cannot close the run",
+                f"The end of run '{manifest.run_name}' could not be written:\n{e}\n\n"
+                "The run is still unfinished and will be offered again.",
+            )
+            return
+        self._log.info(f"Run '{manifest.run_name}' had passed its last step when it stopped: closed as finished")
+        self.signal_run_closed.emit(manifest.run_dir, "finished", manifest.heartbeat_at)
 
     def _new_runner(self, *args, **kwargs) -> ProtocolRunner:
         """A runner whose events arrive together with the runner that sent them.

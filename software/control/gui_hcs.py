@@ -2379,6 +2379,7 @@ class HighContentScreeningGui(QMainWindow):
         # Acquisition history: a protocol run is one Gallery entry, its imaging rounds nested under it.
         self.fluidicsProtocolWidget.signal_run_started.connect(self._on_protocol_run_started)
         self.fluidicsProtocolWidget.signal_run_finished.connect(self.historyRecorder.protocol_finished)
+        self.fluidicsProtocolWidget.signal_run_closed.connect(self.historyRecorder.protocol_finished)
         wire_fluidics(self.fluidicsDisplayTab, self.fluidicsProtocolWidget)
 
     def _confirm_end_fluidics_run(self, action: str) -> bool:

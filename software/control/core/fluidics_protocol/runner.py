@@ -266,7 +266,7 @@ class ProtocolRunner:
         index = 0
         resume_position: Optional[int] = None
         pending_hold: Optional[Hold] = None
-        if self._recovering and self._manifest.cursor.step is not None and not self._manifest.is_terminal:
+        if self._recovering and self._manifest.cursor.step is not None:
             index = self._manifest.cursor.step
             pending_hold = self._recovery_hold(index)
 
@@ -550,7 +550,15 @@ class ProtocolRunner:
 
     @staticmethod
     def _check_recovery_manifest(manifest: RunManifest, resolved: ResolvedProtocol, run_dir: Path) -> None:
-        """A manifest may only resume the protocol it recorded: same steps, same protocol.yaml."""
+        """A manifest may only resume the protocol it recorded: same steps, same protocol.yaml.
+
+        And only a run that has a step left. A runner starts at the first step when the record's cursor names
+        none, which is right before the first step and would run the whole protocol on the sample a second time
+        after the last one."""
+        if manifest.is_terminal:
+            raise ValueError(f"The run has ended ({manifest.status}); there is nothing to resume")
+        if manifest.passed_last_step:
+            raise ValueError("The run has passed its last step; it is closed as finished, not resumed")
         recorded = [(s.index, s.kind) for s in manifest.steps]
         current = [(s.index, s.kind) for s in resolved.steps]
         if recorded != current:
