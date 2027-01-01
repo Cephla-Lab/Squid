@@ -1516,6 +1516,7 @@ def read_objective_immersions_csv(file_path):
     immersions = {}
     with open(file_path, "r") as csvfile:
         for row in csv.DictReader(csvfile):
+            immersions.pop(row["name"], None)  # the last row of a name counts, as for its numbers
             medium = (row.get("immersion") or "").strip()
             if medium in _objectives_config.IMMERSIONS:
                 immersions[row["name"]] = medium
