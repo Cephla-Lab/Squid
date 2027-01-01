@@ -134,6 +134,15 @@ class Hardware:
     def set_region_of_interest(self, x, y, width, height):
         pass
 
+    def get_resolution(self):
+        return BLANK.shape[1], BLANK.shape[0]
+
+    def set_exposure_time(self, exposure_time_ms):
+        pass
+
+    def set_analog_gain(self, analog_gain):
+        pass
+
     def next_frame(self):
         self.events.append(("frame", self.position))
         if self.frame_at is None:
@@ -159,7 +168,16 @@ class Hardware:
 
 @pytest.fixture
 def make_controller(monkeypatch):
-    def make(frames, with_piezo=True, with_profile=False, start_z_um=START_Z_UM, stage_travel_um=None, **settings):
+    def make(
+        frames,
+        with_piezo=True,
+        with_profile=False,
+        start_z_um=START_Z_UM,
+        stage_travel_um=None,
+        objective_na=0.8,
+        new_profile=False,
+        **settings,
+    ):
         hardware = Hardware(frames, start_z_um, stage_travel_um)
         monkeypatch.setattr(time, "sleep", lambda seconds: hardware.events.append(("sleep", seconds)))
         # a profile that has nothing saved for the objective yet, or no profile at all
@@ -171,16 +189,24 @@ def make_controller(monkeypatch):
             # the real piezo, so that a move out of its travel raises here as it does on an instrument
             piezo = PiezoStage(hardware, {"OBJECTIVE_PIEZO_RANGE_UM": PIEZO_RANGE_UM})
             piezo.adopt_position(start_z_um)
+        objective_store = types.SimpleNamespace(
+            current_objective="the objective",
+            get_current_objective_info=lambda: {"magnification": 20.0, "NA": objective_na, "tube_lens_f_mm": 180.0},
+        )
         controller = LaserAutofocusController(
             microcontroller=hardware,
             camera=hardware,
             liveController=live_controller,
             stage=hardware,
             piezo=piezo,
-            objectiveStore=types.SimpleNamespace(current_objective="20x") if with_profile else None,
+            objectiveStore=objective_store if with_profile else None,
         )
-        controller.is_initialized = True
         controller.get_new_frame = hardware.next_frame
+        if new_profile:
+            # the settings the controller made itself, for an objective that has none saved
+            assert not settings
+            return controller, hardware
+        controller.is_initialized = True
         controller.laser_af_properties = LaserAFConfig(
             **{
                 "x_reference": REFERENCE_X_PX,
@@ -535,6 +561,44 @@ def test_laser_is_off_after_a_move_fails_during_the_search(make_controller):
         controller.move_to_target(0.0)
 
     assert not hardware.laser_is_on
+
+
+# --- the search is on for a new profile of an immersion objective ---
+
+
+@pytest.mark.parametrize("objective_na, searches", [(1.2, True), (1.0, False), (0.8, False)])
+def test_a_new_profile_has_the_search_on_for_an_objective_with_an_na_above_1(make_controller, objective_na, searches):
+    controller, hardware = make_controller([BLANK], with_profile=True, objective_na=objective_na, new_profile=True)
+    assert controller.laser_af_properties.search_for_spot is searches
+
+    controller.on_settings_changed()  # as when the objective changes to one with nothing saved
+    assert controller.laser_af_properties.search_for_spot is searches
+
+    controller.update_threshold_properties({})  # and it is saved as it is shown
+    assert hardware.saved_profiles[-1].search_for_spot is searches
+
+
+def test_the_default_of_the_machine_turns_the_search_on_for_every_objective(make_controller, monkeypatch):
+    monkeypatch.setattr(control._def, "LASER_AF_SEARCH_FOR_SPOT", True)
+    controller, _ = make_controller([BLANK], with_profile=True, objective_na=0.8, new_profile=True)
+
+    assert controller.laser_af_properties.search_for_spot is True
+
+
+def test_a_saved_profile_keeps_its_search_setting_on_an_objective_with_an_na_above_1(make_controller):
+    controller, hardware = make_controller([BLANK], with_profile=True, objective_na=1.2, new_profile=True)
+    hardware.profile_repo.get_laser_af_config.return_value = LaserAFConfig(search_for_spot=False)
+
+    controller.on_settings_changed()
+
+    assert controller.is_initialized  # the saved profile was taken
+    assert controller.laser_af_properties.search_for_spot is False
+
+
+def test_a_controller_without_an_objective_store_has_the_default_of_the_machine(make_controller):
+    controller, _ = make_controller([BLANK], new_profile=True)
+
+    assert controller.laser_af_properties.search_for_spot is control._def.LASER_AF_SEARCH_FOR_SPOT
 
 
 # --- which kind of failure a call ended in ---

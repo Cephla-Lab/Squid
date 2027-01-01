@@ -36,6 +36,9 @@ _SEARCH_SAME_SURFACE_UM = 5
 # than its delay after a step: the jumps between the three parts of the search, and the return from where it ended.
 _SEARCH_LONG_MOVE_UM = 30
 _SEARCH_LONG_MOVE_SETTLE_S = 0.2
+# An objective that has no settings saved starts with the z search on when its NA is above this: an immersion
+# objective (the objectives have no immersion medium to read). Its spot is lost within tens of um of focus.
+_SEARCH_ON_ABOVE_NA = 1.0
 # z has reached a position when it reads this close to it. A stage that stops at the end of its travel does not.
 _Z_REACHED_TOLERANCE_UM = 1.0
 # Rows that the crop region has beyond the y window, above and below. Spot detection refuses a spot closer than
@@ -78,7 +81,7 @@ class LaserAutofocusController(QObject):
         self.is_initialized = False
         self._full_sensor_view = False
 
-        self.laser_af_properties = LaserAFConfig()
+        self.laser_af_properties = self._new_profile_settings()
         self.reference_crop = None
 
         self.spot_spacing_pixels = None  # spacing between the spots from the two interfaces (unit: pixel)
@@ -189,6 +192,16 @@ class LaserAutofocusController(QObject):
                 self.laser_af_properties = self.laser_af_properties.model_copy(update={"has_reference": False})
 
         self._use_crop_region()
+
+    def _new_profile_settings(self) -> LaserAFConfig:
+        """The settings of an objective that has none saved: the defaults of the machine configuration, with the z
+        search on for an immersion objective. Saved settings are taken as they are (load_cached_configuration)."""
+        settings = LaserAFConfig()
+        if self.objectiveStore is None:
+            return settings
+        if self.objectiveStore.get_current_objective_info()["NA"] > _SEARCH_ON_ABOVE_NA:
+            settings = settings.model_copy(update={"search_for_spot": True})
+        return settings
 
     def load_cached_configuration(self):
         """Take the saved settings of the current objective, if the profile has any."""
@@ -827,7 +840,7 @@ class LaserAutofocusController(QObject):
         no reference: the settings of the one that was left are not its own.
         """
         self.is_initialized = False
-        self.laser_af_properties = LaserAFConfig()
+        self.laser_af_properties = self._new_profile_settings()
         self.reference_crop = None
         self.load_cached_configuration()
         if not self.is_initialized:
