@@ -31,6 +31,29 @@ def spot_frame(x_px):
 
 
 AT_REFERENCE = spot_frame(REFERENCE_X_PX)
+VIEW_UM = 20.0  # a surface further than this from where z is gives no spot
+
+
+def wide_spot_frame(x_px):
+    """A spot that is found where a spot of the reference's shape would be, and fails the shape check."""
+    x = np.arange(BLANK.shape[1])
+    y = np.arange(BLANK.shape[0])
+    across = np.exp(-((x - x_px) ** 2) / (2 * 25.0**2))
+    return np.round(255 * np.outer(np.exp(-((y - BLANK.shape[0] / 2) ** 2) / (2 * 25.0**2)), across)).astype(np.uint8)
+
+
+def surfaces(good_um=(), wrong_shape_um=()):
+    """Frames by where z is: a surface in focus at a height shows its spot (z - height) from the reference, while
+    it is in view. The surfaces of a test are far enough apart that one is in view at a time."""
+
+    def frame_at(z_um):
+        for heights_um, frame_of in ((good_um, spot_frame), (wrong_shape_um, wide_spot_frame)):
+            for height_um in heights_um:
+                if abs(z_um - height_um) <= VIEW_UM:
+                    return frame_of(REFERENCE_X_PX + (z_um - height_um) / PIXEL_TO_UM)
+        return BLANK
+
+    return frame_at
 
 
 class Hardware:
@@ -53,6 +76,11 @@ class Hardware:
         self.relative_move_error_um = 0.0
         # the last frame repeats
         self._frames = itertools.chain(frames, itertools.repeat(frames[-1]))
+        # frames by where z is (see surfaces) in place of the list, once set; a frame read with the AF laser off is
+        # then dark, and counted
+        self.frame_at = None
+        self.dark_frames = 0
+        self.highest_um = start_z_um  # the highest z of any move
         self.callbacks_enabled = True
 
     @property
@@ -90,6 +118,7 @@ class Hardware:
             raise TimeoutError("the stage did not finish its move")
         self.events.append(("move", round(position_um - self.position, 6)))
         self.position = round(position_um, 6)
+        self.highest_um = max(self.highest_um, self.position)
 
     def enable_callbacks(self, enabled):
         self.callbacks_enabled = enabled
@@ -102,7 +131,12 @@ class Hardware:
 
     def next_frame(self):
         self.events.append(("frame", self.position))
-        return next(self._frames)
+        if self.frame_at is None:
+            return next(self._frames)
+        if not self.laser_is_on:
+            self.dark_frames += 1
+            return BLANK
+        return self.frame_at(self.position)
 
     # the stage of a controller without a piezo
     def get_pos(self):
@@ -366,7 +400,9 @@ def test_z_returns_to_where_the_move_started_when_the_alignment_check_fails_afte
 
     assert not controller.move_to_target(0.0)
 
-    assert hardware.moves_um == [-10.0, -2.0, 12.0]
+    # the first moves: to the first position, and on to the spot it found there
+    assert hardware.moves_um[:2] == [-10.0, -2.0]
+    assert controller.last_search == "rejected"
     assert hardware.position == pytest.approx(START_Z_UM)
 
 
@@ -384,16 +420,106 @@ def test_z_returns_to_where_the_move_started_when_the_displacement_found_by_the_
 
 
 def test_z_returns_to_where_the_move_started_when_the_move_to_the_target_raises_after_a_search(make_controller):
-    """Here the search has taken the piezo to the end of its travel, and the move to the target is past it."""
+    """Here the move from the position where the search found the spot stops part way, and raises."""
     two_um_from_the_reference = spot_frame(REFERENCE_X_PX + 2 / PIXEL_TO_UM)
     frames = [AT_REFERENCE, BLANK, two_um_from_the_reference]
-    controller, hardware = make_controller(frames, start_z_um=10.0, search_for_spot=True)
+    controller, hardware = make_controller(frames, search_for_spot=True)
     assert controller.set_reference()
 
-    with pytest.raises(ValueError, match="outside valid range"):
+    def frame_and_then_a_move_that_fails():
+        frame = hardware.next_frame()
+        if frame is two_um_from_the_reference:
+            hardware.fail_next_move_after_um = -1.0
+        return frame
+
+    controller.get_new_frame = frame_and_then_a_move_that_fails
+
+    with pytest.raises(TimeoutError):
         controller.move_to_target(0.0)
 
-    assert hardware.position == pytest.approx(10.0)
+    assert hardware.position == pytest.approx(START_Z_UM)
+
+
+# --- the z search goes on after a surface that fails the shape check ---
+
+
+@pytest.fixture
+def make_searching_controller(make_controller):
+    """A controller with the reference set, the search on with its default limits (200 um down, 50 um up), and
+    frames that depend on where z is."""
+
+    def make(good_um=(), wrong_shape_um=(), **settings):
+        settings = {"search_for_spot": True, "search_range_down_um": 200.0, "search_range_up_um": 50.0, **settings}
+        controller, hardware = make_controller([AT_REFERENCE], **settings)
+        assert controller.set_reference()
+        hardware.events.clear()
+        hardware.frame_at = surfaces(good_um, wrong_shape_um)
+        return controller, hardware
+
+    return make
+
+
+def test_the_search_ends_on_a_surface_just_above_before_one_far_below(make_searching_controller):
+    controller, hardware = make_searching_controller(good_um=[200.0, 0.0])
+
+    assert controller.move_to_target(0.0)
+
+    assert hardware.position == pytest.approx(200.0)
+    assert (controller.last_search, controller.last_search_found_z_um) == ("found", 190.0)
+    assert min(hardware.frame_positions_um) == 100.0  # the sweep far below was not run
+
+
+def test_a_rejected_surface_does_not_end_the_search(make_searching_controller):
+    controller, hardware = make_searching_controller(wrong_shape_um=[128.0], good_um=[190.0])
+
+    assert controller.move_to_target(0.0)
+
+    assert hardware.position == pytest.approx(190.0)
+    assert controller.last_search == "found"
+    # the rejected surface is seen from 140, 130 and 120, and gone to once
+    assert sum(abs(position_um - 128.0) < 0.5 for position_um in hardware.frame_positions_um) == 1
+
+
+def test_the_search_keeps_a_rejected_surface_for_the_record(make_searching_controller):
+    controller, hardware = make_searching_controller(wrong_shape_um=[128.0])
+
+    assert not controller.move_to_target(0.0)
+
+    assert (controller.last_search, controller.last_search_found_z_um) == ("rejected", 140.0)
+    assert controller.last_correlation < controller.laser_af_properties.correlation_threshold
+    assert min(hardware.frame_positions_um) == 0.0  # it went on to its lower limit
+    assert hardware.position == pytest.approx(START_Z_UM)
+
+
+def test_the_af_laser_is_on_at_every_frame_of_a_search_after_a_rejected_surface(make_searching_controller):
+    controller, hardware = make_searching_controller(wrong_shape_um=[128.0])
+
+    assert not controller.move_to_target(0.0)
+
+    assert hardware.dark_frames == 0
+    assert not hardware.laser_is_on
+
+
+def test_the_search_does_not_go_to_a_surface_above_its_upper_limit(make_searching_controller):
+    """From the top position, 200, the surface at 212 is 12 um away: near enough to take, and above the limit."""
+    controller, hardware = make_searching_controller(good_um=[212.0])
+
+    assert not controller.move_to_target(0.0)
+
+    assert hardware.highest_um == 200.0
+    assert controller.last_search == "not found"
+    assert hardware.position == pytest.approx(START_Z_UM)
+
+
+def test_the_search_passes_over_a_spot_out_of_the_laser_af_range(make_searching_controller):
+    """13 um off at 140 is more than this profile's laser AF range: not gone to, and not counted as rejected, so
+    the next position, 3 um off, takes it."""
+    controller, hardware = make_searching_controller(good_um=[127.0], laser_af_range=5.0)
+
+    assert controller.move_to_target(0.0)
+
+    assert hardware.position == pytest.approx(127.0)
+    assert controller.last_search_found_z_um == 130.0
 
 
 def test_laser_is_off_after_a_move_fails_during_the_search(make_controller):

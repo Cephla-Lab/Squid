@@ -25,6 +25,8 @@ _SEARCH_STEP_UM = 10
 _SEARCH_ACCEPT_MARGIN_UM = 4
 # The search looks this far below where it starts, then above, then further below.
 _SEARCH_NEAR_UM = 50
+# A spot of a surface this close to one that failed the alignment check is that surface again: not gone to.
+_SEARCH_SAME_SURFACE_UM = 5
 # z has reached a position when it reads this close to it. A stage that stops at the end of its travel does not.
 _Z_REACHED_TOLERANCE_UM = 1.0
 # Rows that the crop region has beyond the y window, above and below. Spot detection refuses a spot closer than
@@ -451,14 +453,14 @@ class LaserAutofocusController(QObject):
         Returns:
             float: Displacement in micrometers, or float('nan') if measurement fails
         """
-        return self._measure_displacement(search_for_spot=False)
+        return self._measure_displacement()
 
-    def _measure_displacement(self, search_for_spot: bool) -> float:
-        """Measure the displacement, and with search_for_spot look in z for a spot that is not in view.
+    def _measure_displacement(self, search_target_um: Optional[float] = None) -> float:
+        """Measure the displacement. With search_target_um, when no spot is in view, look for it in z and go to that
+        displacement from the reference (see _search_and_move_to_target).
 
-        A search moves z and leaves it where it ends (see _search_for_spot_in_z): only move_to_target searches,
-        and it returns z when the move fails. last_displacement_um keeps the measurement where z was before any
-        search (nan: no spot there).
+        A search moves z and leaves it where it ends: only move_to_target searches, and it returns z when the move
+        fails. last_displacement_um keeps the measurement where z was before any search (nan: no spot there).
         """
         self.set_full_sensor_view(False)
 
@@ -477,8 +479,8 @@ class LaserAutofocusController(QObject):
                     displacement_um = self.last_displacement_um = self._displacement_um(result)
                 else:
                     self._log.error("Failed to detect laser spot during displacement measurement")
-                    if search_for_spot:
-                        displacement_um = self._search_for_spot_in_z()
+                    if search_target_um is not None:
+                        displacement_um = self._search_and_move_to_target(search_target_um)
         except _AFLaserOnTimeout:
             self._log.exception("Turning on AF laser timed out, failed to measure displacement.")
 
@@ -522,17 +524,27 @@ class LaserAutofocusController(QObject):
         near_steps = _SEARCH_NEAR_UM // _SEARCH_STEP_UM
         return [(-1, below_um[:near_steps]), (1, positions(1, highest_um)), (-1, below_um[near_steps:])]
 
-    def _search_for_spot_in_z(self) -> float:
-        """Look for the spot at the positions of _search_positions_um, below first. The AF laser must already be on.
+    def _search_and_move_to_target(self, target_um: float) -> float:
+        """Look for the spot at the positions of _search_sweeps_um, and go to the target displacement from the first
+        one whose spot passes the alignment check. The AF laser must already be on, and it stays on.
 
-        The search stops at the first position where a spot is within a step and a margin of the reference: the
-        autofocus move goes on from there. A spot further away is not the surface the reference was set on.
+        A spot within a step and a margin of the reference, and within the laser AF range, is gone to: the move of
+        the autofocus is finished from there, and the alignment check run. A surface that fails the check is not
+        the one the reference was set on: the search goes on, and does not go to that surface again from a later
+        position. A spot whose move would end outside the limits of the search is not gone to, so z never ends
+        above the upper limit.
+
+        last_search says how the search ended: "found" (z is at the target), "rejected" (every surface it went to
+        failed the check) or "not found" (it went to none).
 
         Returns:
-            float: the displacement in um measured where the search stopped, or float('nan') when no position has
-                such a spot. z stays where the search ended.
+            float: the displacement in um of the spot that passed the check, measured where the search found it, or
+                float('nan'). z stays where the search ended.
         """
         sweeps_um = self._search_sweeps_um()
+        lowest_um, highest_um = self._search_limits_um()
+        nearest_um = min(_SEARCH_STEP_UM + _SEARCH_ACCEPT_MARGIN_UM, self.laser_af_properties.laser_af_range)
+        rejected_um: List[float] = []  # where the reference plane of each surface that failed the check is, in z
         self._log.info(f"Starting the z search for the laser spot, at {[positions for _, positions in sweeps_um]} um")
         self.last_search = "not found"  # also when a move of the search raises
 
@@ -556,20 +568,53 @@ class LaserAutofocusController(QObject):
                     continue
 
                 displacement_um = self._displacement_um(result)
-                if abs(displacement_um) <= _SEARCH_STEP_UM + _SEARCH_ACCEPT_MARGIN_UM:
+                if not abs(displacement_um) <= nearest_um:
                     self._log.info(
-                        f"Z search: spot found at {position_um:.1f} um, displacement {displacement_um:.1f} um"
+                        f"Z search: the spot at {position_um:.1f} um is {displacement_um:.1f} um from the reference, "
+                        "not taken"
                     )
-                    self.last_search = "found"
-                    self.last_search_found_z_um = self._z_um()
-                    return displacement_um
-                self._log.info(
-                    f"Z search: the spot at {position_um:.1f} um is {displacement_um:.1f} um from the reference, "
-                    "not taken"
-                )
+                    continue
+                surface_um = self._z_um() - displacement_um
+                if not self._search_may_end_at(surface_um + target_um, lowest_um, highest_um):
+                    self._log.info(
+                        f"Z search: the spot at {position_um:.1f} um is of a surface at {surface_um:.1f} um, outside "
+                        "the limits of the search, not taken"
+                    )
+                    continue
+                if any(abs(surface_um - seen_um) <= _SEARCH_SAME_SURFACE_UM for seen_um in rejected_um):
+                    self._log.info(
+                        f"Z search: the spot at {position_um:.1f} um is of the surface at {surface_um:.1f} um, "
+                        "which failed the alignment check, not taken"
+                    )
+                    continue
 
-        self._log.warning("Spot not found during z search")
+                self._log.info(f"Z search: spot found at {position_um:.1f} um, displacement {displacement_um:.1f} um")
+                self.last_search_found_z_um = self._z_um()
+                self._move_z_and_settle(target_um - displacement_um)
+                aligned, correlation = self._alignment_of(*self._read_alignment_frame())
+                self.last_correlation = correlation
+                self.signal_cross_correlation.emit(correlation)
+                if aligned:
+                    self.last_search = "found"
+                    return displacement_um
+                self._log.warning(
+                    f"Z search: the surface at {surface_um:.1f} um failed the alignment check, searching further"
+                )
+                self.last_search = "rejected"
+                rejected_um.append(surface_um)
+
+        if rejected_um:
+            self._log.warning(f"Z search: every surface found failed the alignment check (at {rejected_um} um)")
+        else:
+            self._log.warning("Spot not found during z search")
         return float("nan")
+
+    def _search_may_end_at(self, z_um: float, lowest_um: float, highest_um: float) -> bool:
+        """Whether a search may end its move at z_um: within its limits, to the tolerance with which z reaches a
+        position, and within the travel of the piezo, which takes no move out of it."""
+        if self.piezo is not None and not 0.0 <= z_um <= self.piezo.range_um:
+            return False
+        return lowest_um - _Z_REACHED_TOLERANCE_UM <= z_um <= highest_um + _Z_REACHED_TOLERANCE_UM
 
     def move_to_target(self, target_um: float) -> bool:
         """Move the stage to reach a target displacement from reference position.
@@ -605,8 +650,14 @@ class LaserAutofocusController(QObject):
         return succeeded
 
     def _measure_and_move_to_target(self, target_um: float) -> bool:
-        current_displacement_um = self._measure_displacement(search_for_spot=self.laser_af_properties.search_for_spot)
+        search_target_um = target_um if self.laser_af_properties.search_for_spot else None
+        current_displacement_um = self._measure_displacement(search_target_um)
         self._log.info(f"Current laser AF displacement: {current_displacement_um:.1f} μm")
+
+        if self.last_search:
+            # A search ran: it has gone to the target and checked the alignment there, or it found no spot that
+            # passes the check.
+            return self.last_search == "found"
 
         if math.isnan(current_displacement_um):
             self._log.error("Cannot move to target: failed to measure current displacement")
@@ -768,21 +819,26 @@ class LaserAutofocusController(QObject):
         Returns:
             bool: True if spots are well aligned (correlation > CORRELATION_THRESHOLD), False otherwise
         """
-        failure_return_value = False, float("nan")
-
-        # Get current spot image
         try:
             with self._af_laser_on():
-                # TODO: create a function to get the current image (taking care of trigger mode checking and laser on/off switching)
-                """
-                self.camera.send_trigger()
-                current_image = self.camera.read_frame()
-                """
-                spot = self._get_laser_spot_centroid()
-                current_image = self.image
+                spot, current_image = self._read_alignment_frame()
         except _AFLaserOnTimeout:
             self._log.exception("Failed to turn on AF laser for verifying spot alignment.")
-            return failure_return_value
+            return False, float("nan")
+        return self._alignment_of(spot, current_image)
+
+    def _read_alignment_frame(self) -> Tuple[Optional[Tuple[float, float]], Optional[np.ndarray]]:
+        """A new frame for the alignment check: the spot found in it (None: no spot), and the frame. The AF laser
+        must already be on."""
+        spot = self._get_laser_spot_centroid()
+        return spot, self.image
+
+    def _alignment_of(
+        self, spot: Optional[Tuple[float, float]], current_image: Optional[np.ndarray]
+    ) -> Tuple[bool, float]:
+        """Whether the frame of _read_alignment_frame has the spot where the reference image has it, and the
+        correlation of the two (nan: none could be worked out)."""
+        failure_return_value = False, float("nan")
 
         if spot is None:
             # A blank or spotless frame cannot confirm the alignment, whatever its crop correlates to.
