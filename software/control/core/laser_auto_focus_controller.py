@@ -27,6 +27,10 @@ _SEARCH_ACCEPT_MARGIN_UM = 4
 _SEARCH_NEAR_UM = 50
 # A spot of a surface this close to one that failed the alignment check is that surface again: not gone to.
 _SEARCH_SAME_SURFACE_UM = 5
+# After a move of a search longer than this, the piezo is given this long before the next frame, when that is longer
+# than its delay after a step: the jumps between the three parts of the search, and the return from where it ended.
+_SEARCH_LONG_MOVE_UM = 30
+_SEARCH_LONG_MOVE_SETTLE_S = 0.2
 # z has reached a position when it reads this close to it. A stage that stops at the end of its travel does not.
 _Z_REACHED_TOLERANCE_UM = 1.0
 # Rows that the crop region has beyond the y window, above and below. Spot detection refuses a spot closer than
@@ -553,7 +557,7 @@ class LaserAutofocusController(QObject):
             if direction in stopped:
                 continue
             for position_um in positions_um:
-                self._move_z_to(position_um)
+                self._move_z_to(position_um, searching=True)
                 if abs(self._z_um() - position_um) > _Z_REACHED_TOLERANCE_UM:
                     self._log.warning(
                         f"Z search: z stopped at {self._z_um():.1f} um on the way to {position_um:.1f} um, "
@@ -646,7 +650,7 @@ class LaserAutofocusController(QObject):
             raise
         if not succeeded:
             # The acquisition goes on from here when autofocus fails.
-            self._move_z_to(start_z_um)
+            self._move_z_to(start_z_um, searching=bool(self.last_search))
         return succeeded
 
     def _measure_and_move_to_target(self, target_um: float) -> bool:
@@ -695,18 +699,25 @@ class LaserAutofocusController(QObject):
             return self.piezo.position
         return self.stage.get_pos().z_mm * 1000
 
-    def _move_z_to(self, z_um: float) -> None:
+    def _move_z_to(self, z_um: float, searching: bool = False) -> None:
         """Move z to a position, and wait for the piezo to settle. No move when z reads that position.
 
         This is a move to a position, not by the distance to it: a relative move of some stages counts from their
         last target, not from where they are.
+
+        With searching, the move is one of a z search, or the return of a call that searched: a long one gives the
+        piezo longer to settle. Every other move waits as it did before there was a search.
         """
-        if self._z_um() == z_um:
+        distance_um = abs(z_um - self._z_um())
+        if distance_um == 0:
             return
         if self.piezo is not None:
             self.piezo.move_to(z_um)
             self.signal_piezo_position_update.emit()
-            time.sleep(control._def.MULTIPOINT_PIEZO_DELAY_MS / 1000)
+            settle_s = control._def.MULTIPOINT_PIEZO_DELAY_MS / 1000
+            if searching and distance_um > _SEARCH_LONG_MOVE_UM:
+                settle_s = max(settle_s, _SEARCH_LONG_MOVE_SETTLE_S)
+            time.sleep(settle_s)
         else:
             self.stage.move_z_to(z_um / 1000)
 
@@ -714,7 +725,7 @@ class LaserAutofocusController(QObject):
         """Move z back to a position while an error is being raised: a failure of this move is logged, so that it
         does not replace that error."""
         try:
-            self._move_z_to(z_um)
+            self._move_z_to(z_um, searching=bool(self.last_search))
         except Exception:
             self._log.exception("Failed to return z to where it was")
 

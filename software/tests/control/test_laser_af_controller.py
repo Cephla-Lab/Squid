@@ -23,6 +23,7 @@ START_Z_UM = 150.0
 PIEZO_RANGE_UM = 300.0
 BLANK = np.zeros((256, 1536), dtype=np.uint8)
 SETTLE = ("sleep", control._def.MULTIPOINT_PIEZO_DELAY_MS / 1000)
+LONG_SETTLE = ("sleep", 0.2)  # after a move of a search longer than 30 um
 
 
 def spot_frame(x_px):
@@ -286,7 +287,7 @@ def test_the_search_of_a_stage_covers_its_limits_and_does_not_wait_for_a_piezo(m
 
     assert (min(hardware.frame_positions_um), max(hardware.frame_positions_um)) == (800.0, 1050.0)
     assert hardware.position == pytest.approx(1000.0)
-    assert SETTLE not in hardware.events
+    assert not [event for event in hardware.events if event[0] == "sleep"]
 
 
 def test_the_search_ends_at_the_end_of_the_travel_of_a_piezo_a_hair_less_than_a_step_from_it(make_controller):
@@ -542,7 +543,44 @@ def test_piezo_settles_after_every_move_of_a_search_and_after_it_returns(make_co
 
     moves = [index for index, event in enumerate(hardware.events) if event[0] == "move"]
     assert moves
-    assert all(hardware.events[index + 1] == SETTLE for index in moves)
+    waits = [hardware.events[index + 1] for index in moves]
+    assert all(event == "sleep" and seconds >= SETTLE[1] for event, seconds in waits)
+
+
+def test_the_piezo_waits_longer_after_the_long_moves_of_a_search(make_controller):
+    """The jumps between the sweeps, and the return from where the search ended: the piezo needs longer than
+    after a step."""
+    controller, hardware = make_controller(
+        [BLANK], search_for_spot=True, search_range_down_um=200.0, search_range_up_um=50.0
+    )
+
+    controller.move_to_target(0.0)
+
+    moves = [index for index, event in enumerate(hardware.events) if event[0] == "move"]
+    waits = [(hardware.events[index][1], hardware.events[index + 1]) for index in moves]
+    # near below to above, above to far below, the lower limit back to where the call started
+    assert [wait for wait in waits if abs(wait[0]) > 30] == [
+        (60.0, LONG_SETTLE),
+        (-110.0, LONG_SETTLE),
+        (150.0, LONG_SETTLE),
+    ]
+    assert all(wait == SETTLE for moved_um, wait in waits if abs(moved_um) <= 30)
+
+
+@pytest.mark.parametrize("search_for_spot", [False, True])
+def test_a_call_that_did_not_search_waits_as_before(make_controller, search_for_spot):
+    """A spot in view 40 um from the reference, and an alignment check that fails: two moves of 40 um, neither of
+    a search."""
+    forty_um_from_the_reference = spot_frame(REFERENCE_X_PX + 40 / PIXEL_TO_UM)
+    not_aligned = spot_frame(REFERENCE_X_PX + 15)
+    frames = [AT_REFERENCE, forty_um_from_the_reference, not_aligned]
+    controller, hardware = make_controller(frames, search_for_spot=search_for_spot, laser_af_range=100.0)
+    assert controller.set_reference()
+
+    assert not controller.move_to_target(0.0)
+
+    assert hardware.moves_um == [-40.0, 40.0]
+    assert [event for event in hardware.events if event[0] == "sleep"] == [SETTLE, SETTLE]
 
 
 def test_piezo_settles_between_the_move_to_the_target_and_the_frame_of_the_alignment_check(make_controller):
