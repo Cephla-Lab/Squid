@@ -515,6 +515,15 @@ class MicroscopeControlServer:
         if holder:
             raise StageMotionRefused(holder)
 
+    def _refuse_during_protocol_run(self) -> None:
+        """An acquisition command, before it replaces the GUI's regions and experiment: refused from a fluidics
+        protocol's Start to its end. run_acquisition() asks again; refused only there, the command had already
+        changed the base path and the experiment that the protocol's next round finds, and the YAML command had put
+        the tab into its running state."""
+        refusal = self.multipoint_controller.protocol_run_refusal()
+        if refusal:
+            raise RuntimeError(f"Refused: {refusal}")
+
     def _acquisition_not_started(self) -> RuntimeError:
         refusal = self.multipoint_controller.last_start_refusal
         return RuntimeError(f"Refused: {refusal}" if refusal else _ACQUISITION_NOT_STARTED)
@@ -789,6 +798,7 @@ class MicroscopeControlServer:
         # Check if acquisition already running
         if self.multipoint_controller.acquisition_in_progress():
             raise RuntimeError("Acquisition already in progress")
+        self._refuse_during_protocol_run()
         self._refuse_while_stage_held()
 
         # Parse well coordinates (raises on unknown formats)
@@ -1072,6 +1082,7 @@ class MicroscopeControlServer:
         # Check if acquisition already running
         if self.multipoint_controller.acquisition_in_progress():
             raise RuntimeError("Acquisition already in progress")
+        self._refuse_during_protocol_run()
         self._refuse_while_stage_held()
 
         # Parse YAML file

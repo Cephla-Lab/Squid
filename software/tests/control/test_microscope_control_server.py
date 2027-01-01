@@ -40,6 +40,7 @@ def create_mock_server(objective: str = "20x", channels: list = None):
 
     mock_multipoint = MagicMock()
     mock_multipoint.acquisition_in_progress.return_value = False
+    mock_multipoint.protocol_run_refusal.return_value = None  # no fluidics protocol run
     mock_multipoint.last_start_refusal = None
     mock_multipoint.experiment_ID = "test_experiment"
     # What set_selected_configurations would have resolved for these channels
@@ -678,6 +679,7 @@ def test_acquisition_status_reports_progress_while_a_run_is_in_progress():
 def test_acquisition_status_has_no_progress_when_nothing_runs():
     server, controller = _server_with_a_real_shaped_controller()
     controller.acquisition_in_progress.return_value = False
+    controller.protocol_run_refusal.return_value = None  # no fluidics protocol run
     controller.acquisition_progress.return_value = None
 
     assert server._cmd_get_acquisition_status() == {
@@ -693,6 +695,7 @@ def test_acquisition_status_is_never_idle_together_with_progress():
     server, controller = _server_with_a_real_shaped_controller()
     progress = {"current_timepoint": 1, "total_timepoints": 1, "fovs_done": 0, "total_fovs": 4, "images_acquired": 0}
     controller.acquisition_in_progress.return_value = False
+    controller.protocol_run_refusal.return_value = None  # no fluidics protocol run
     controller.acquisition_progress.return_value = progress
 
     result = server._cmd_get_acquisition_status()
