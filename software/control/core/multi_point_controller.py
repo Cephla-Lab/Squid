@@ -276,7 +276,7 @@ class MultiPointController:
         # while the lift is moving.
         self.start_blocker: Optional[Callable[[], Optional[str]]] = None
         # Why a start that is not a fluidics protocol's own imaging round must not begin (a protocol run is in
-        # progress), or None. Asked before start_blocker, so a start it refuses claims nothing there.
+        # progress), or None. Asked through protocol_run_refusal(), on the starter's thread: plain reads only.
         self.protocol_run_blocker: Optional[Callable[[], Optional[str]]] = None
         self.focus_map_storage = []
         self.already_using_fmap = False
@@ -1290,23 +1290,30 @@ class MultiPointController:
                 self._log.error("The acquisition ended without reporting its end")
                 self._release_stage_after_run(after_failed_move=True)
 
+    def protocol_run_refusal(self) -> Optional[str]:
+        """Why a start that is not a fluidics protocol's own imaging round must not begin now, or None. From a
+        protocol's Start to its end nothing else starts, also between two of its imaging rounds, when nothing holds
+        the stage. A starter that prepares its run on this controller (the control server: regions, base path,
+        experiment) asks before it changes anything; run_acquisition() asks for every start."""
+        return self.protocol_run_blocker() if self.protocol_run_blocker is not None else None
+
     def _hold_stage_for_run(self, protocol_round: bool = False) -> Optional[str]:
-        """Take the stage-motion reservation for this run, then ask the blockers. Returns why the run must not
+        """Take the stage-motion reservation for this run, then ask the start blocker. Returns why the run must not
         start (nothing held then), or None with the reservation held until _release_stage_after_run.
 
         protocol_round: this start is a fluidics protocol's own imaging round (it set protocol_info). Every other
-        start is asked of the protocol run first: from a protocol's Start to its end nothing else starts, also
-        between two of its imaging rounds, when nothing holds the stage."""
+        start is asked of the protocol run first, before the stage: refused there, it takes nothing, so the
+        protocol's own round cannot meet it on the stage."""
+        if not protocol_round:
+            refusal = self.protocol_run_refusal()
+            if refusal:
+                return refusal
         try:
             hold = self.microscope.stage_motion.take(ACQUISITION_RUNNING)
         except StageMotionRefused as e:
             return e.reason
         try:
-            refusal = None
-            if not protocol_round and self.protocol_run_blocker is not None:
-                refusal = self.protocol_run_blocker()
-            if not refusal and self.start_blocker is not None:
-                refusal = self.start_blocker()
+            refusal = self.start_blocker() if self.start_blocker is not None else None
         except BaseException:
             hold.release()
             raise

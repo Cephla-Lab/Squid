@@ -218,6 +218,22 @@ def test_live_and_snap_are_locked_while_an_acquisition_runs(qtbot, confirm_exit_
     assert live_widget.btn_snap.isEnabled()
 
 
+def test_no_acquisition_starts_from_outside_a_fluidics_protocol_run(qtbot, confirm_exit_yes):
+    """The window answers the controller's question about a protocol run: a start that is not the protocol's own
+    round is refused from the run's Start to its end, whoever makes it."""
+    scope = control.microscope.Microscope.build_from_global_config(True)
+    win = control.gui_hcs.HighContentScreeningGui(microscope=scope, is_simulation=True)
+    qtbot.add_widget(win)
+    run_active = [True]
+    win.fluidicsProtocolWidget = unittest.mock.Mock(is_run_active=lambda: run_active[0])
+
+    assert win.multipointController.run_acquisition(acquire_current_fov=True) is False
+    assert win.multipointController.last_start_refusal == "a fluidics protocol run is in progress"
+
+    run_active[0] = False
+    assert win.multipointController.protocol_run_refusal() is None
+
+
 def test_the_laser_af_panels_are_locked_while_an_acquisition_runs(qtbot, confirm_exit_yes):
     """From preparing, like Live and Snap: the run reads the laser autofocus settings and owns the focus camera."""
     scope = control.microscope.Microscope.build_from_global_config(True)

@@ -188,6 +188,33 @@ def test_a_start_from_outside_a_protocol_run_is_refused_and_claims_nothing(scope
     assert mpc.thread is None or not mpc.thread.is_alive()
 
 
+def test_a_start_from_outside_a_protocol_run_is_refused_before_it_asks_for_the_stage(scope):
+    """Asked first: a start that is refused anyway never takes the stage, so the protocol's own round cannot meet it
+    there. Seen here by the reason: the run's, also while something else holds the stage."""
+    mpc, _ = _acquisition(scope)
+    mpc.protocol_run_blocker = lambda: PROTOCOL_RUN
+    loading = scope.stage_motion.take(LOADING_MOVE)
+    try:
+        assert mpc.run_acquisition() is False
+    finally:
+        loading.release()
+
+    assert mpc.last_start_refusal == PROTOCOL_RUN
+
+
+def test_a_protocols_own_imaging_round_is_still_refused_while_the_stage_homes(scope):
+    """The round is excused from the protocol run's question only, not from the other one."""
+    mpc, _ = _acquisition(scope)
+    mpc.protocol_run_blocker = lambda: PROTOCOL_RUN
+    mpc.start_blocker = lambda: "the stage is homing"
+    mpc.protocol_info = {"protocol": "p", "run_name": "run", "round": "R01", "step": "image", "attempt": 1}
+
+    assert mpc.run_acquisition() is False
+
+    assert mpc.last_start_refusal == "the stage is homing"
+    assert scope.stage_motion.holder is None
+
+
 def test_a_protocol_runs_own_imaging_round_starts_during_the_run(scope):
     mpc, finished = _acquisition(scope)
     mpc.protocol_run_blocker = lambda: PROTOCOL_RUN
@@ -213,18 +240,46 @@ def test_the_start_after_a_protocols_round_is_asked_again(scope):
     assert mpc.last_start_refusal == PROTOCOL_RUN
 
 
-def test_a_tcp_acquisition_during_a_protocol_run_is_refused_and_says_why(scope):
-    mpc, _ = _acquisition(scope)
+def test_a_tcp_acquisition_during_a_protocol_run_is_refused_before_it_changes_anything(scope, tmp_path):
+    """The command replaces the shared controller's regions, base path and experiment for its run. Refused only at
+    the start, it left them behind: the protocol's next round then put the refused request's base path back as
+    the operator's."""
+    mpc, finished = _acquisition(scope)
     mpc.protocol_run_blocker = lambda: PROTOCOL_RUN
     server = _server(scope, multipoint_controller=mpc, scan_coordinates=mpc.scanCoordinates)
     channel = scope.live_controller.get_channels(scope.objective_store.current_objective)[0].name
 
-    reply = server._execute("run_acquisition", {"wells": "A1", "channels": [channel], "nx": 1, "ny": 1})
+    def settings():
+        return mpc.base_path, mpc.experiment_ID, sorted(mpc.scanCoordinates.region_fov_coordinates)
+
+    before = settings()
+
+    reply = server._execute(
+        "run_acquisition",
+        {"wells": "A1", "channels": [channel], "nx": 1, "ny": 1, "base_path": str(tmp_path / "outside")},
+    )
 
     assert reply["success"] is False
-    assert reply["error"] == f"Failed to start acquisition: Refused: {PROTOCOL_RUN}"
+    assert reply["error"] == f"Refused: {PROTOCOL_RUN}"
+    assert settings() == before
+    assert not finished.is_set()  # it never reached the controller: no end of a run is reported to the window
     assert scope.stage_motion.holder is None
-    assert mpc.thread is None or not mpc.thread.is_alive()
+
+
+def test_a_tcp_yaml_acquisition_during_a_protocol_run_is_refused_before_the_file_is_read(scope, tmp_path):
+    """After the file is read the command puts the tab into its running state, and a refusal then releases the
+    record tabs that the protocol run locked."""
+    mpc, finished = _acquisition(scope)
+    mpc.protocol_run_blocker = lambda: PROTOCOL_RUN
+    server = _server(scope, multipoint_controller=mpc, scan_coordinates=mpc.scanCoordinates)
+    yaml_path = tmp_path / "acquisition.yaml"
+    yaml_path.write_text("not: an acquisition file\n")
+
+    reply = server._execute("run_acquisition_from_yaml", {"yaml_path": str(yaml_path)})
+
+    assert reply["success"] is False
+    assert reply["error"] == f"Refused: {PROTOCOL_RUN}"
+    assert not finished.is_set()
 
 
 def test_a_start_that_fails_gives_the_stage_back(scope, monkeypatch):
