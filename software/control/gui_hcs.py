@@ -2907,6 +2907,14 @@ class HighContentScreeningGui(QMainWindow):
             return self._claim_lift_for_acquisition()
         return None
 
+    def _protocol_run_start_blocker(self) -> Optional[str]:
+        """MultiPointController.protocol_run_blocker: from a fluidics protocol's Start to its end (paused and held
+        included) no acquisition starts but the protocol's own imaging rounds. Handing the microscope to another
+        starter is a step of its own, not something a start does by arriving between two rounds."""
+        if self.fluidicsProtocolWidget is not None and self.fluidicsProtocolWidget.is_run_active():
+            return "a fluidics protocol run is in progress"
+        return None
+
     def _release_lift_after_acquisition(self):
         if self._acquisition_holds_lift:
             self._acquisition_holds_lift = False
@@ -3254,6 +3262,8 @@ class HighContentScreeningGui(QMainWindow):
         # No acquisition starts while the stage homes. Every start goes through run_acquisition, so the check covers
         # the GUI widgets, the workflow runner and the server.
         self.multipointController.start_blocker = self._acquisition_start_blocker
+        # Nor from outside a fluidics protocol run, from its Start to its end.
+        self.multipointController.protocol_run_blocker = self._protocol_run_start_blocker
         if self.zLiftWidget is not None:
             # Z lift system: an acquisition holds the lift (no lift move, loading toggle or swap while it images),
             # and does not start while the lift is moving or the stage is at the loading position.

@@ -31,6 +31,7 @@ MOVING_BACK = "a move back from the loading position is running"
 ACQUISITION = "an acquisition is running"
 TCP_MOVE = "a stage move from the control server is running"
 UNSETTLED = "a move failed and the stage has not reported it stopped"
+PROTOCOL_RUN = "a fluidics protocol run is in progress"
 
 
 @pytest.fixture
@@ -167,6 +168,63 @@ def test_a_start_refused_by_the_start_blocker_gives_the_stage_back(scope):
 
     assert mpc.last_start_refusal == "the Z lift is moving"
     assert scope.stage_motion.holder is None
+
+
+def test_a_start_from_outside_a_protocol_run_is_refused_and_claims_nothing(scope):
+    """From a fluidics protocol's Start to its end no other acquisition starts: between two imaging rounds nothing
+    holds the stage, and a start from a tab or the control server went ahead."""
+    mpc, finished = _acquisition(scope)
+    asked = []
+    mpc.start_blocker = lambda: asked.append("start_blocker")  # on a Z lift system this one claims the lift
+    mpc.protocol_run_blocker = lambda: PROTOCOL_RUN
+
+    assert mpc.run_acquisition() is False
+
+    assert mpc.last_start_refusal == PROTOCOL_RUN
+    assert mpc.last_end_reason == "failed_to_start"
+    assert scope.stage_motion.holder is None
+    assert asked == []  # refused before anything was claimed for it
+    assert finished.is_set()  # the starter's own button is released
+    assert mpc.thread is None or not mpc.thread.is_alive()
+
+
+def test_a_protocol_runs_own_imaging_round_starts_during_the_run(scope):
+    mpc, finished = _acquisition(scope)
+    mpc.protocol_run_blocker = lambda: PROTOCOL_RUN
+    mpc.protocol_info = {"protocol": "p", "run_name": "run", "round": "R01", "step": "image", "attempt": 1}
+
+    assert mpc.run_acquisition() is True
+
+    _wait_until_done(mpc, finished)
+    assert mpc.last_start_refusal is None
+    assert scope.stage_motion.holder is None
+
+
+def test_the_start_after_a_protocols_round_is_asked_again(scope):
+    """The round's mark is for one start: the next start, which sets none, is from outside the run."""
+    mpc, finished = _acquisition(scope)
+    mpc.protocol_run_blocker = lambda: PROTOCOL_RUN
+    mpc.protocol_info = {"protocol": "p", "run_name": "run", "round": "R01", "step": "image", "attempt": 1}
+    assert mpc.run_acquisition() is True
+    _wait_until_done(mpc, finished)
+
+    assert mpc.run_acquisition() is False
+
+    assert mpc.last_start_refusal == PROTOCOL_RUN
+
+
+def test_a_tcp_acquisition_during_a_protocol_run_is_refused_and_says_why(scope):
+    mpc, _ = _acquisition(scope)
+    mpc.protocol_run_blocker = lambda: PROTOCOL_RUN
+    server = _server(scope, multipoint_controller=mpc, scan_coordinates=mpc.scanCoordinates)
+    channel = scope.live_controller.get_channels(scope.objective_store.current_objective)[0].name
+
+    reply = server._execute("run_acquisition", {"wells": "A1", "channels": [channel], "nx": 1, "ny": 1})
+
+    assert reply["success"] is False
+    assert reply["error"] == f"Failed to start acquisition: Refused: {PROTOCOL_RUN}"
+    assert scope.stage_motion.holder is None
+    assert mpc.thread is None or not mpc.thread.is_alive()
 
 
 def test_a_start_that_fails_gives_the_stage_back(scope, monkeypatch):
