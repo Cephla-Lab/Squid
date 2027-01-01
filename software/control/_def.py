@@ -1100,6 +1100,10 @@ LASER_AF_MIN_PEAK_WIDTH = 10
 LASER_AF_MIN_PEAK_DISTANCE = 10
 LASER_AF_MIN_PEAK_PROMINENCE = 0.20
 LASER_AF_SPOT_SPACING = 100
+# The brightest pixel near a spot must stand this many times the frame's noise above its background. The spot profile
+# is normalized before its peaks are found, so without this a frame with no light in it (the reflection outside the
+# focus camera's view) still gives a spot, and a displacement, somewhere in its noise.
+LASER_AF_MIN_SPOT_SNR = 10.0
 SHOW_LEGACY_DISPLACEMENT_MEASUREMENT_WINDOWS = False
 LASER_AF_FILTER_SIGMA = None
 LASER_AF_INITIALIZE_CROP_WIDTH = 1200
