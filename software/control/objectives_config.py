@@ -11,7 +11,7 @@ import math
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, List, Literal, Optional, Set, Tuple, get_args
 
 import yaml
 from pydantic import BaseModel, ConfigDict, ValidationError, field_validator
@@ -50,6 +50,18 @@ class ObjectivesConfigError(Exception):
         )
 
 
+# What is between the objective and the sample. Chosen by name: nobody types a refractive index.
+Immersion = Literal["air", "water", "silicone oil", "oil"]
+IMMERSIONS: Tuple[str, ...] = get_args(Immersion)
+
+
+def guess_immersion(na: float) -> str:
+    """The medium of an objective whose medium was not entered. A silicone oil objective is taken for water or oil."""
+    if na <= 1.0:
+        return "air"
+    return "water" if na <= 1.3 else "oil"
+
+
 class ChangerKind(str, Enum):
     NIMOTION_TURRET = "nimotion_turret"
     XERYON = "xeryon"
@@ -77,6 +89,7 @@ class ObjectiveEntry(BaseModel):
     slot: Optional[int] = None
     model: str = ""
     serial: str = ""
+    immersion: Optional[Immersion] = None  # None: not entered (see guess_immersion)
 
     @field_validator("model", "serial", mode="before")
     @classmethod
@@ -269,7 +282,11 @@ def save_objectives_config(config: ObjectivesConfig, path=None) -> None:
             # The backup is in place; only its survival of a power cut is unconfirmed. Go on, so a
             # NotDurableError from this function always concerns objectives.yaml itself.
             _log.warning(f"kept the last good objective list, but could not confirm it on disk: {e}")
-    text = _HEADER + yaml.safe_dump(config.model_dump(mode="json"), sort_keys=False)
+    data = config.model_dump(mode="json")
+    for entry in data["objectives"]:
+        if entry["immersion"] is None:
+            del entry["immersion"]  # a Squid from before this field refuses a list that has it
+    text = _HEADER + yaml.safe_dump(data, sort_keys=False)
     write_atomically(path, text.encode("utf-8"))
 
 
@@ -341,16 +358,31 @@ class EditorRow:
     model: str = ""
     serial: str = ""
     copy_from: Optional[str] = None
+    immersion: Optional[str] = None
 
 
-def _row_from_catalog(name, slot, catalog) -> EditorRow:
+def catalog_immersion(name, catalog, immersions) -> Optional[str]:
+    """The medium that an objective taken from the catalog brings into the list: the catalog's where the guess from
+    its NA is another one, else None. A list whose media can all be guessed stays readable by an older Squid."""
+    medium = immersions.get(name)
+    return None if medium == guess_immersion(catalog[name]["NA"]) else medium
+
+
+def _row_from_catalog(name, slot, catalog, immersions) -> EditorRow:
     optics = catalog.get(name)
     if optics is None:
         return EditorRow(name, None, None, None, slot)
-    return EditorRow(name, optics["magnification"], optics["NA"], optics["tube_lens_f_mm"], slot)
+    return EditorRow(
+        name,
+        optics["magnification"],
+        optics["NA"],
+        optics["tube_lens_f_mm"],
+        slot,
+        immersion=catalog_immersion(name, catalog, immersions),
+    )
 
 
-def seed_rows(kind, *, catalog, turret_positions, xeryon_pos_1, xeryon_pos_2) -> List[EditorRow]:
+def seed_rows(kind, *, catalog, turret_positions, xeryon_pos_1, xeryon_pos_2, immersions=None) -> List[EditorRow]:
     """First-open rows when no objectives.yaml exists (spec A §5)."""
     turret_positions = _as_slot_map(turret_positions)
     xeryon_pos_1 = _as_name_list(xeryon_pos_1)
@@ -362,12 +394,13 @@ def seed_rows(kind, *, catalog, turret_positions, xeryon_pos_1, xeryon_pos_2) ->
         pairs = [(name, 1) for name in xeryon_pos_1] + [(name, 2) for name in xeryon_pos_2]
     else:
         pairs = [(name, None) for name in catalog]
-    return [_row_from_catalog(name, slot, catalog) for name, slot in pairs]
+    return [_row_from_catalog(name, slot, catalog, immersions or {}) for name, slot in pairs]
 
 
 def config_to_rows(config: ObjectivesConfig) -> List[EditorRow]:
     return [
-        EditorRow(o.name, o.magnification, o.na, o.tube_lens_f_mm, o.slot, o.model, o.serial) for o in config.objectives
+        EditorRow(o.name, o.magnification, o.na, o.tube_lens_f_mm, o.slot, o.model, o.serial, immersion=o.immersion)
+        for o in config.objectives
     ]
 
 
@@ -385,6 +418,7 @@ def rows_to_config(kind: ChangerKind, rows: List[EditorRow]) -> ObjectivesConfig
                     "slot": r.slot,
                     "model": r.model,
                     "serial": r.serial,
+                    "immersion": r.immersion,
                 }
                 for r in rows
             ],

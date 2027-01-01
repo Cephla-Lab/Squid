@@ -1497,6 +1497,20 @@ def read_objectives_csv(file_path):
     return objectives
 
 
+def read_objective_immersions_csv(file_path):
+    """{objective: medium} for the objectives whose immersion column names one. Kept out of read_objectives_csv's
+    dictionaries, which are written whole into the parameters of every acquisition."""
+    immersions = {}
+    with open(file_path, "r") as csvfile:
+        for row in csv.DictReader(csvfile):
+            medium = (row.get("immersion") or "").strip()
+            if medium in _objectives_config.IMMERSIONS:
+                immersions[row["name"]] = medium
+            elif medium:
+                log.warning(f"{file_path}: '{medium}' is not a medium ({', '.join(_objectives_config.IMMERSIONS)})")
+    return immersions
+
+
 # On-disk column order for sample_formats.csv. Single source of truth for both the
 # reader and the writer below, so the two cannot drift apart. This schema is
 # FROZEN at these 10 columns: per-axis geometry and well shape are derived
@@ -2131,6 +2145,23 @@ def get_mounting(objective_name):
     if USE_XERYON:
         return ("xeryon", xeryon_objective_position(objective_name))
     return ("none", None)
+
+
+# The media of the shipped objectives, for a machine without objectives.yaml
+CATALOG_IMMERSIONS = read_objective_immersions_csv(os.path.join("objective_and_sample_formats", "objectives.csv"))
+
+
+def get_immersion(objective_name):
+    """The medium of an objective: as entered, else guessed from its NA. Only the laser AF simulation reads it.
+
+    Raises KeyError for an objective that is not in OBJECTIVES.
+    """
+    na = OBJECTIVES[objective_name]["NA"]
+    if OBJECTIVES_CONFIG is None:
+        entered = CATALOG_IMMERSIONS.get(objective_name)
+    else:
+        entered = next(o for o in OBJECTIVES_CONFIG.objectives if o.name == objective_name).immersion
+    return entered or _objectives_config.guess_immersion(na)
 
 
 def get_declared(objective_name):

@@ -1,8 +1,8 @@
-name,magnification,NA,tube_lens_f_mm
-2x,2,0.10,180
-4x,4,0.13,180
-10x,10,0.3,180
-20x,20,0.8,180
-40x,40,0.95,180
-50x,50,0.8,180
-60x,60,1.2,180
+name,magnification,NA,tube_lens_f_mm,immersion
+2x,2,0.10,180,air
+4x,4,0.13,180,air
+10x,10,0.3,180,air
+20x,20,0.8,180,air
+40x,40,0.95,180,air
+50x,50,0.8,180,air
+60x,60,1.2,180,water

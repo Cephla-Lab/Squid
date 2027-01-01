@@ -25,8 +25,28 @@ from control.atomic_file import NotDurableError
 from control.core.config.repository import ChannelCopyError
 import squid.logging
 
-_COLUMNS = ["Name", "Magnification", "NA", "Tube lens (mm)", "Slot", "Model", "Serial", "Copy settings from"]
-_COL_NAME, _COL_MAG, _COL_NA, _COL_TUBE, _COL_SLOT, _COL_MODEL, _COL_SERIAL, _COL_COPY = range(len(_COLUMNS))
+_COLUMNS = [
+    "Name",
+    "Magnification",
+    "NA",
+    "Immersion",
+    "Tube lens (mm)",
+    "Slot",
+    "Model",
+    "Serial",
+    "Copy settings from",
+]
+(
+    _COL_NAME,
+    _COL_MAG,
+    _COL_NA,
+    _COL_IMMERSION,
+    _COL_TUBE,
+    _COL_SLOT,
+    _COL_MODEL,
+    _COL_SERIAL,
+    _COL_COPY,
+) = range(len(_COLUMNS))
 
 
 def _number_text(value: Optional[float]) -> str:
@@ -66,6 +86,7 @@ class ObjectivesEditorDialog(QDialog):
         xeryon_pos_2,
         running_config: Optional[oc.ObjectivesConfig] = None,
         on_restart: Optional[Callable[[], None]] = None,
+        catalog_immersions: Optional[Dict[str, str]] = None,
         parent=None,
     ):
         """running_config: the objectives.yaml the software started with (None if it started
@@ -77,6 +98,7 @@ class ObjectivesEditorDialog(QDialog):
         self._use_turret = use_turret
         self._kind = oc.changer_kind_for_flags(use_xeryon, use_turret)
         self._catalog = catalog
+        self._catalog_immersions = catalog_immersions or {}
         self._on_restart = on_restart
         self._copied = set()  # (source, target) pairs copied by an earlier, successful Save
         # Objective name -> profiles still holding a copy a failed save made and could not remove.
@@ -125,13 +147,15 @@ class ObjectivesEditorDialog(QDialog):
                 turret_positions=turret_positions,
                 xeryon_pos_1=xeryon_pos_1,
                 xeryon_pos_2=xeryon_pos_2,
+                immersions=self._catalog_immersions,
             )
         for row in rows:
             self.add_row(row)
 
     @classmethod
     def for_current_machine(cls, config_repo, on_restart=None, parent=None):
-        catalog = control._def.read_objectives_csv(os.path.join("objective_and_sample_formats", "objectives.csv"))
+        catalog_path = os.path.join("objective_and_sample_formats", "objectives.csv")
+        catalog = control._def.read_objectives_csv(catalog_path)
         return cls(
             config_repo,
             use_xeryon=control._def.USE_XERYON,
@@ -146,6 +170,7 @@ class ObjectivesEditorDialog(QDialog):
             xeryon_pos_2=control._def.XERYON_OBJECTIVE_SWITCHER_POS_2,
             running_config=control._def.OBJECTIVES_CONFIG,
             on_restart=on_restart,
+            catalog_immersions=control._def.read_objective_immersions_csv(catalog_path),
             parent=parent,
         )
 
@@ -163,6 +188,7 @@ class ObjectivesEditorDialog(QDialog):
         self._table = QTableWidget(0, len(_COLUMNS))
         self._table.setHorizontalHeaderLabels(_COLUMNS)
         self._table.setSelectionBehavior(QTableWidget.SelectRows)
+        self._table.setColumnWidth(_COL_IMMERSION, 150)
         self._table.setColumnHidden(_COL_SLOT, self._kind is oc.ChangerKind.NONE)
         self._table.itemChanged.connect(self._on_item_changed)
         layout.addWidget(self._table)
@@ -193,6 +219,20 @@ class ObjectivesEditorDialog(QDialog):
         combo.currentIndexChanged.connect(self._refresh_highlight)
         return combo
 
+    def _immersion_combo(self, immersion: Optional[str]) -> QComboBox:
+        combo = QComboBox()
+        combo.addItem("", None)  # not entered; _show_immersion_guess writes the text
+        for medium in oc.IMMERSIONS:
+            combo.addItem(medium, medium)
+        combo.setCurrentIndex(combo.findData(immersion) if immersion is not None else 0)
+        combo.setToolTip("Used by the laser autofocus simulation only. A guess is made from the NA and is not saved.")
+        return combo
+
+    def _show_immersion_guess(self, r: int) -> None:
+        na = _float_or_none(self._table.item(r, _COL_NA).text())
+        text = f"{oc.guess_immersion(na)} (guess)" if na is not None else "(guess)"
+        self._table.cellWidget(r, _COL_IMMERSION).setItemText(0, text)
+
     def _copy_from_combo(self, copy_from: Optional[str]) -> QComboBox:
         combo = QComboBox()
         combo.addItems(self._mounted_names)
@@ -218,6 +258,8 @@ class ObjectivesEditorDialog(QDialog):
             combo._user_picked = True
 
     def _on_item_changed(self, item: QTableWidgetItem) -> None:
+        if item.column() == _COL_NA and self._table.cellWidget(item.row(), _COL_IMMERSION) is not None:
+            self._show_immersion_guess(item.row())
         # While a new row's copy source has not been picked by hand, retarget it to the nearest
         # mounted objective whenever the row's magnification changes.
         if item.column() != _COL_MAG:
@@ -244,6 +286,8 @@ class ObjectivesEditorDialog(QDialog):
         }
         for col, text in texts.items():
             self._table.setItem(r, col, QTableWidgetItem(text))
+        self._table.setCellWidget(r, _COL_IMMERSION, self._immersion_combo(row.immersion))
+        self._show_immersion_guess(r)
         if not new:
             # No rename for a mounted row: remove it and add it again instead.
             name_item = self._table.item(r, _COL_NAME)
@@ -287,6 +331,7 @@ class ObjectivesEditorDialog(QDialog):
                     model=self._table.item(r, _COL_MODEL).text(),
                     serial=self._table.item(r, _COL_SERIAL).text(),
                     copy_from=copy_from,
+                    immersion=self._table.cellWidget(r, _COL_IMMERSION).currentData(),
                 )
             )
         return rows
@@ -303,7 +348,7 @@ class ObjectivesEditorDialog(QDialog):
 
     # --- actions ---
 
-    def _new_row(self, name, magnification, na, tube_lens_f_mm) -> oc.EditorRow:
+    def _new_row(self, name, magnification, na, tube_lens_f_mm, immersion=None) -> oc.EditorRow:
         rows = self.rows()
         used = {r.slot for r in rows}
         free = [s for s in range(1, oc.SLOT_COUNTS[self._kind] + 1) if s not in used]
@@ -316,13 +361,16 @@ class ObjectivesEditorDialog(QDialog):
             tube_lens_f_mm,
             free[0] if free else None,
             copy_from=oc.nearest_by_magnification(magnification, list(self._mounted_rows.values())),
+            immersion=immersion,
         )
 
     def _add_from_catalog(self):
         name, ok = QInputDialog.getItem(self, "Add from catalog", "Objective:", list(self._catalog), 0, False)
         if ok:
             optics = self._catalog[name]
-            self.add_row(self._new_row(name, optics["magnification"], optics["NA"], optics["tube_lens_f_mm"]), new=True)
+            immersion = oc.catalog_immersion(name, self._catalog, self._catalog_immersions)
+            row = self._new_row(name, optics["magnification"], optics["NA"], optics["tube_lens_f_mm"], immersion)
+            self.add_row(row, new=True)
 
     def _add_custom(self):
         name, ok = QInputDialog.getText(self, "Add custom objective", "Name:")

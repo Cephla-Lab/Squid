@@ -313,6 +313,7 @@ objectives:
 | `objectives[].magnification`, `.na`, `.tube_lens_f_mm` | The objective's optics |
 | `objectives[].slot` | 1..N (N from the changer kind); omitted/null when `changer.kind` is `none` |
 | `objectives[].model`, `.serial` | Optional free text |
+| `objectives[].immersion` | Optional: `air`, `water`, `silicone oil` or `oil`. Left out, it is guessed from the NA (up to 1.0 air, up to 1.3 water, above that oil); a guess is never written. Only the laser AF simulation uses it. A Squid version from before this field refuses a file that has it: take it out before going back to one |
 
 **Usage:**
 - If `objectives.yaml` doesn't exist, the objective list and changer slot maps come from
