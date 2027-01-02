@@ -1308,14 +1308,20 @@ class MultiPointWorker:
         A return that fails raises, which stops the acquisition: the next FOV would start that far from its
         focus and get the offset again. When an error already ended the FOV, that error is the one raised and
         the failed return is logged with it.
+
+        The return is to a position, so it also takes back a channel z offset that the stack left applied (its
+        reset failed). The count of the channel offset applied is therefore put back to what it was at the focus:
+        left as it was, the next FOV's channels would be placed from an offset that is no longer there.
         """
         focus = self._stack_focus_z()
+        channel_offset_at_focus_um = self._current_z_offset_um
         try:
             self._apply_stack_z_offset()
             self._acquire_stack(region_id, current_path, fov, af_succeeded)
         except Exception as original_exc:
             try:
                 self._return_to_stack_focus(focus)
+                self._current_z_offset_um = channel_offset_at_focus_um
             except Exception as return_exc:
                 self._log.error(
                     f"Failed to return z to the focus after the stack z offset: {return_exc}. "
@@ -1323,6 +1329,7 @@ class MultiPointWorker:
                 )
             raise
         self._return_to_stack_focus(focus)
+        self._current_z_offset_um = channel_offset_at_focus_um
 
     def _acquire_channel_first(self, region_id, current_path, fov, af_succeeded) -> int:
         """At each z level, acquire every selected channel before stepping to the next z level.

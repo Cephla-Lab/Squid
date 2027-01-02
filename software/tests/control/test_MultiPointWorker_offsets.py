@@ -453,7 +453,8 @@ def test_stack_offset_with_a_piezo_stack_moves_the_piezo_and_returns_it_to_the_f
     w.z_piezo_um = 42.0  # whatever the stack left in the cached position
     w._return_to_stack_focus(focus)
     assert w.z_piezo_um == 100.0 and w.piezo.move_to.call_args_list[-1].args == (100.0,)
-    w.stage.move_z.assert_not_called() and w.stage.move_z_to.assert_not_called()
+    w.stage.move_z.assert_not_called()
+    w.stage.move_z_to.assert_not_called()
 
 
 def test_stack_offset_the_piezo_cannot_reach_is_an_error_and_the_return_is_to_the_focus():

@@ -825,6 +825,27 @@ def test_stack_z_offset_keeps_a_channel_z_offset_on_top_of_it():
     assert w.piezo.position == pytest.approx(100.0)
 
 
+def test_stack_z_offset_return_also_takes_back_a_channel_offset_whose_reset_failed():
+    """The return to the focus is to a position, so it takes back a channel z offset too. The worker's count of
+    the channel offset still applied must say so: the next FOV's channels are placed from it."""
+    w = _worker("Z FIRST", nz=1, channels=("A", "B"), use_piezo=True, offsets={"B": 5.0}, stack_z_offset_um=-3.0)
+    move_to, failed = w.piezo.move_to, []
+
+    def move_to_failing_the_reset_once(position):
+        if not failed and w.piezo.position == pytest.approx(102.0) and position == pytest.approx(97.0):
+            failed.append(position)
+            raise RuntimeError("piezo fault")
+        return move_to(position)
+
+    w.piezo.move_to = move_to_failing_the_reset_once
+    w.acquire_at_position("A1", "/tmp", 0)
+    assert failed and w.piezo.position == pytest.approx(100.0)  # back at the focus all the same
+    assert w._current_z_offset_um == 0.0
+    w.frames.clear()
+    w.acquire_at_position("A1", "/tmp", 1)
+    assert {c: z for _, c, z in w.frames} == pytest.approx({"A": 97.0, "B": 102.0})
+
+
 def test_stack_z_offset_is_taken_back_when_the_run_is_aborted_in_the_stack():
     w = _worker("CHANNEL FIRST", stack_z_offset_um=-3.0)
     focus_um = w.stage.z_mm * 1000
