@@ -368,6 +368,56 @@ def test_laser_is_off_after_a_move_fails_during_the_search(make_controller):
     assert not hardware.laser_is_on
 
 
+# --- the frame of the alignment check and of the reference image ---
+
+
+@pytest.mark.parametrize("last_frame", [BLANK, spot_frame(REFERENCE_X_PX + 400)], ids=["no spot", "spot far off"])
+def test_the_alignment_check_is_of_a_frame_in_which_the_spot_was_found(make_controller, last_frame):
+    """Of the three frames of the check, the spot is found in two. The last one read has none at the reference."""
+    controller, hardware = make_controller([AT_REFERENCE] * 8 + [last_frame], laser_af_averaging_n=3)
+    assert controller.set_reference()  # frames 1 to 3; the reading of the move is 4 to 6, its check 7 to 9
+
+    assert controller.move_to_target(0.0)
+
+    assert controller.last_correlation > 0.95
+    # what the record keeps as the last frame is still the last one read
+    assert controller.last_frame is last_frame
+
+
+def test_the_alignment_check_is_of_the_last_frame_in_which_the_spot_was_found(make_controller):
+    """The spot is 30 pixels off in the first frame of the check and at the reference in the second: the check is
+    of where it is now."""
+    settling = spot_frame(REFERENCE_X_PX + 30)
+    frames = [AT_REFERENCE] * 6 + [settling, AT_REFERENCE, BLANK]
+    controller, hardware = make_controller(frames, laser_af_averaging_n=3)
+    assert controller.set_reference()
+
+    assert controller.move_to_target(0.0)
+
+    assert controller.last_correlation > 0.95
+
+
+def test_a_reference_image_with_no_spot_in_it_is_not_taken(make_controller):
+    """The spot is found 100 pixels left and right of where their average falls: nothing is there in either frame."""
+    frames = [spot_frame(REFERENCE_X_PX - 100), spot_frame(REFERENCE_X_PX + 100)]
+    controller, hardware = make_controller(frames, with_profile=True, has_reference=False, laser_af_averaging_n=2)
+
+    assert not controller.set_reference()
+
+    assert not controller.laser_af_properties.has_reference
+    assert controller.reference_crop is None
+    assert hardware.saved_profiles == []
+
+
+def test_the_reference_image_is_of_a_frame_in_which_the_spot_was_found(make_controller):
+    controller, hardware = make_controller([AT_REFERENCE, AT_REFERENCE, BLANK] + [AT_REFERENCE], laser_af_averaging_n=3)
+
+    assert controller.set_reference()
+
+    assert np.isfinite(controller.reference_crop).all()
+    assert controller.move_to_target(0.0)
+
+
 # --- the piezo settles before a frame is read ---
 
 
