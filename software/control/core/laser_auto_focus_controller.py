@@ -85,6 +85,9 @@ class LaserAutofocusController(QObject):
         # The last focus-camera frame read since the last move_to_target() began (None: that call read none), for
         # records. Only move_to_target clears it; self.image is also cleared there.
         self.last_frame = None
+        # The last frame of the last reading in which the spot was found (None: in none). The alignment check and
+        # the reference image are of this frame: the last one read may have no spot in it.
+        self._frame_with_spot = None
 
         # Load configurations if available
         self.load_cached_configuration()
@@ -124,12 +127,19 @@ class LaserAutofocusController(QObject):
             self._turn_off_af_laser()
 
     def _turn_off_af_laser(self) -> None:
-        try:
-            self.microcontroller.turn_off_AF_laser()
-            self.microcontroller.wait_till_operation_is_completed()
-        except TimeoutError:
-            # Continue: the reading (if any) is good, but the laser is in an unknown state.
-            self._log.exception("Turning off AF laser timed out, laser may still be on!")
+        """A command that gets no answer may not have arrived, so it is sent once more: turning off a laser that is
+        off changes nothing."""
+        for tries_left in (1, 0):
+            try:
+                self.microcontroller.turn_off_AF_laser()
+                self.microcontroller.wait_till_operation_is_completed()
+                return
+            except TimeoutError:
+                if tries_left:
+                    self._log.warning("Turning off AF laser timed out, sending the command once more")
+                else:
+                    # Continue: the reading (if any) is good, but the laser is in an unknown state.
+                    self._log.exception("Turning off AF laser timed out twice, laser may still be on!")
 
     def initialize_manual(self, config: LaserAFConfig) -> None:
         """Take saved settings: their crop region goes on the camera, with their calibration and their reference.
@@ -628,13 +638,13 @@ class LaserAutofocusController(QObject):
             return self.piezo.position
         return self.stage.get_pos().z_mm * 1000
 
-    def _move_z_to(self, z_um: float) -> None:
+    def _move_z_to(self, z_um: float, even_if_z_reads_there: bool = False) -> None:
         """Move z to a position, and wait for the piezo to settle. No move when z reads that position.
 
         This is a move to a position, not by the distance to it: a relative move of some stages counts from their
         last target, not from where they are.
         """
-        if self._z_um() == z_um:
+        if self._z_um() == z_um and not even_if_z_reads_there:
             return
         if self.piezo is not None:
             self.piezo.move_to(z_um)
@@ -645,9 +655,12 @@ class LaserAutofocusController(QObject):
 
     def _return_z_after_an_error(self, z_um: float) -> None:
         """Move z back to a position while an error is being raised: a failure of this move is logged, so that it
-        does not replace that error."""
+        does not replace that error.
+
+        A piezo is sent there whatever it reads: its position is the last one a command was sent for without an
+        error, and the command of a move that raised may have reached it."""
         try:
-            self._move_z_to(z_um)
+            self._move_z_to(z_um, even_if_z_reads_there=self.piezo is not None)
         except Exception:
             self._log.exception("Failed to return z to where it was")
 
@@ -693,7 +706,7 @@ class LaserAutofocusController(QObject):
             with self._af_laser_on():
                 # get laser spot location and image
                 result = self._get_laser_spot_centroid()
-                reference_image = self.image
+                reference_image = self._frame_with_spot
         except _AFLaserOnTimeout:
             self._log.exception("Failed to turn on AF laser for reference setting!")
             return False
@@ -763,7 +776,7 @@ class LaserAutofocusController(QObject):
                 current_image = self.camera.read_frame()
                 """
                 spot = self._get_laser_spot_centroid()
-                current_image = self.image
+                current_image = self._frame_with_spot
         except _AFLaserOnTimeout:
             self._log.exception("Failed to turn on AF laser for verifying spot alignment.")
             return failure_return_value
@@ -846,6 +859,7 @@ class LaserAutofocusController(QObject):
         successful_detections = 0
         tmp_x = 0
         tmp_y = 0
+        self._frame_with_spot = None
 
         image = None
         for i in range(self.laser_af_properties.laser_af_averaging_n):
@@ -906,6 +920,7 @@ class LaserAutofocusController(QObject):
                 tmp_x += x
                 tmp_y += y
                 successful_detections += 1
+                self._frame_with_spot = self.image
 
             except Exception as e:
                 self._log.error(

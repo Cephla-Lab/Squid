@@ -105,7 +105,8 @@ def test_undefined_correlation_fails_even_with_a_detected_spot():
     ctrl = make_controller([])
 
     def detection_on_a_uniform_frame(*args, **kwargs):
-        ctrl.image = np.full(FRAME_SHAPE, 7, np.uint8)
+        # the frame the check is of: the one the spot was found in
+        ctrl.image = ctrl._frame_with_spot = np.full(FRAME_SHAPE, 7, np.uint8)
         return (SPOT_X_PX, float(SPOT_Y_PX))
 
     ctrl._get_laser_spot_centroid = detection_on_a_uniform_frame
