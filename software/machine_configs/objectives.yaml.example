@@ -29,6 +29,8 @@ objectives:
   # magnification, na, tube_lens_f_mm: the objective's optics (na: 0 < na <= 1.5).
   # slot: 1..N, N from the changer kind's slot count; omit (or null) when changer.kind is none.
   # model, serial: optional free text, e.g. for bench records; "" if unknown.
+  # immersion: optional: air, water, silicone oil or oil. Left out, it is guessed from the NA. Only the laser AF
+  #   simulation uses it. A Squid from before this field refuses a file that has it.
   - name: 4x
     magnification: 4
     na: 0.13

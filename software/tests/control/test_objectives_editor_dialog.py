@@ -716,3 +716,69 @@ def test_copy_source_tracks_magnification_until_the_user_picks_one(qtbot, repo, 
     for profile in ("a", "b"):
         path = tmp_path / "user_profiles" / profile / "channel_configs" / "custom.yaml"
         assert path.read_text() == f"{profile}-10x"
+
+
+class TestImmersionColumn:
+    def _combo(self, dialog, row):
+        return dialog._table.cellWidget(row, widgets_objectives._COL_IMMERSION)
+
+    def _choose(self, dialog, row, medium):
+        combo = self._combo(dialog, row)
+        combo.setCurrentIndex(combo.findData(medium))
+
+    def test_blank_shows_the_guess_and_is_not_saved(self, qtbot, repo, no_dialogs, tmp_path):
+        dialog = _turret_dialog(qtbot, repo)
+        assert self._combo(dialog, 0).currentText() == "air (guess)"
+        assert dialog.save()
+        assert "immersion" not in (tmp_path / "machine_configs" / "objectives.yaml").read_text()
+
+    def test_the_guess_follows_the_na(self, qtbot, repo, no_dialogs):
+        dialog = _turret_dialog(qtbot, repo)
+        na = dialog._table.item(2, widgets_objectives._COL_NA)
+        na.setText("1.2")
+        assert self._combo(dialog, 2).currentText() == "water (guess)"
+        na.setText("")
+        assert self._combo(dialog, 2).currentText() == "(guess)"
+        assert dialog.rows()[2].immersion is None
+
+    def test_an_entered_medium_is_saved_and_shown_again(self, qtbot, repo, no_dialogs):
+        dialog = _turret_dialog(qtbot, repo)
+        self._choose(dialog, 2, "silicone oil")
+        assert dialog.save()
+        again = _turret_dialog(qtbot, repo)
+        assert [r.immersion for r in again.rows()] == [None, None, "silicone oil"]
+        assert self._combo(again, 2).currentText() == "silicone oil"
+
+    def test_an_entered_medium_stays_when_the_na_changes(self, qtbot, repo, no_dialogs):
+        dialog = _turret_dialog(qtbot, repo)
+        self._choose(dialog, 2, "silicone oil")
+        dialog._table.item(2, widgets_objectives._COL_NA).setText("1.4")
+        assert dialog.rows()[2].immersion == "silicone oil"
+
+    def test_opening_and_saving_a_list_without_it_leaves_the_file_as_it_was(self, qtbot, repo, no_dialogs, tmp_path):
+        """So that the machine can still go back to a Squid from before the column."""
+        assert _turret_dialog(qtbot, repo).save()
+        path = tmp_path / "machine_configs" / "objectives.yaml"
+        before = path.read_bytes()
+        assert _turret_dialog(qtbot, repo).save()
+        assert path.read_bytes() == before
+
+    @pytest.mark.parametrize("shipped, expected", [("water", None), ("silicone oil", "silicone oil")])
+    def test_an_objective_from_the_catalog_brings_its_medium_where_the_guess_is_wrong(
+        self, qtbot, repo, no_dialogs, monkeypatch, shipped, expected
+    ):
+        catalog = {**CATALOG, "60x": {"magnification": 60.0, "NA": 1.3, "tube_lens_f_mm": 180.0}}
+        monkeypatch.setattr(widgets_objectives.QInputDialog, "getItem", lambda *a, **k: ("60x", True))
+        dialog = ObjectivesEditorDialog(
+            repo,
+            use_xeryon=False,
+            use_turret=True,
+            catalog=catalog,
+            catalog_immersions={"60x": shipped},
+            turret_positions={"4x": 1, "60x": 3},
+            xeryon_pos_1=[],
+            xeryon_pos_2=[],
+        )
+        qtbot.addWidget(dialog)
+        dialog._add_from_catalog()
+        assert [r.immersion for r in dialog.rows()] == [None, expected, expected]
