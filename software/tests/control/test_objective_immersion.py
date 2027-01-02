@@ -110,6 +110,12 @@ class TestShippedList:
         path = _csv(tmp_path, "name,magnification,NA,tube_lens_f_mm,immersion", "a,60,1.4,180,oil", "a,60,1.2,180,")
         assert control._def.read_objective_immersions_csv(path) == {}
 
+    def test_the_last_row_of_a_name_counts_also_when_its_medium_is_unknown(self, tmp_path):
+        path = _csv(
+            tmp_path, "name,magnification,NA,tube_lens_f_mm,immersion", "a,60,1.4,180,oil", "a,60,1.2,180,honey"
+        )
+        assert control._def.read_objective_immersions_csv(path) == {}
+
     def test_the_column_leaves_the_three_numbers_as_they_are(self, tmp_path):
         path = _csv(tmp_path, "name,magnification,NA,tube_lens_f_mm,immersion", "60x,60,1.2,180,water")
         assert control._def.read_objectives_csv(path) == {
