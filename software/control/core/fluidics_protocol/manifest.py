@@ -16,6 +16,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import List, Optional, Union
 
+import psutil
+
 from control.models.fluidics_run import RunManifest
 
 MANIFEST_NAME = "run_manifest.json"
@@ -92,15 +94,12 @@ def sha256_of_file(path: PathLike) -> str:
 
 
 def pid_alive(pid: int) -> bool:
+    """Whether a process with this pid runs. Asked through psutil, never with os.kill(pid, 0): on Windows signal 0
+    is the console's Ctrl+C event, so that call raises OSError for a process outside Squid's console, alive or not,
+    and sends Ctrl+C to one inside it."""
     if pid <= 0:
         return False
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    return True
+    return psutil.pid_exists(pid)
 
 
 def find_unfinished_runs(base_dir: PathLike) -> List[RunManifest]:
