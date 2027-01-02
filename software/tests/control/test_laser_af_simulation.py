@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 
 import pytest
+import serial
 
 import control._def
 import control.microscope
@@ -39,13 +40,33 @@ def profile_dir(tmp_path, monkeypatch):
 @pytest.fixture
 def build(profile_dir, monkeypatch):
     scopes = []
-    # These move whatever they build: nothing real, also in a checkout set up for a microscope. A Prior stage has no
-    # simulation, and simulated=False builds what is not set to be simulated.
-    for name in ("USE_PRIOR_STAGE", "USE_PI_FOCUS_STAGE", "ENABLE_SPINNING_DISK_CONFOCAL", "RUN_FLUIDICS"):
+    # These move or light whatever they build: nothing real, also in a checkout set up for a microscope. A Prior stage
+    # and an LED array have no simulation, and simulated=False builds what is not set to be simulated: a laser engine
+    # too. A test that needs one of them turns it on itself, simulated.
+    for name in (
+        "USE_PRIOR_STAGE",
+        "USE_PI_FOCUS_STAGE",
+        "USE_Z_LIFT_STAGE",  # needs the PI focus stage
+        "ENABLE_SPINNING_DISK_CONFOCAL",
+        "USE_DRAGONFLY",
+        "ENABLE_NL5",
+        "ENABLE_CELLX",
+        "USE_XERYON",
+        "USE_OBJECTIVE_TURRET",
+        "SUPPORT_SCIMICROSCOPY_LED_ARRAY",
+        "RUN_FLUIDICS",
+    ):
         monkeypatch.setattr(control._def, name, False)
+    monkeypatch.setattr(control._def, "LASER_ENGINE", None)
     monkeypatch.setattr(control._def, "SIMULATE_FILTER_WHEEL", True)
 
+    def no_device(*args, **kwargs):
+        raise AssertionError("a test must not open a serial port")
+
     def build(simulated=True):
+        if not simulated:
+            # under the switches above: whatever else is built real does not reach a device
+            monkeypatch.setattr(serial, "Serial", no_device)
         scope = control.microscope.Microscope.build_from_global_config(simulated, skip_init=True)
         scopes.append(scope)
         scope.stage.move_z_to(START_Z_MM)
@@ -301,6 +322,8 @@ class TestSettingsAreKeptApart:
         laser_af.update_threshold_properties({"correlation_threshold": 0.9})
         assert b"correlation_threshold: 0.9" in _files(profile_dir, REAL)["20x.yaml"]
         assert not (profile_dir / SIMULATED).exists() and not (profile_dir / DARK).exists()
+        scope.config_repo = ConfigRepository(base_path=profile_dir.parent.parent)
+        assert scope.config_repo.laser_af_folder == REAL
 
 
 class TestOnlyTheFocusCameraIsSimulated:
@@ -342,6 +365,10 @@ class TestOnlyTheFocusCameraIsSimulated:
             assert not laser_af.initialize_auto()
             assert not laser_af.set_reference()
         assert moves == []
+
+    def test_dark_also_with_another_repository(self, scope, tmp_path):
+        scope.config_repo = ConfigRepository(base_path=tmp_path)
+        assert scope.config_repo.laser_af_folder == DARK
 
     def test_it_is_decided_from_how_the_microscope_was_built(self, build, monkeypatch):
         asked = []

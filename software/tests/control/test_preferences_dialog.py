@@ -1808,13 +1808,14 @@ class TestSimulatedLaserAFBeamOffset:
         assert dialog._apply_settings()
         assert sample_config.get(*self.KEY) == "2"
 
+    @pytest.mark.parametrize("by_hand_mm", [0.05, 25.0], ids=["below the box", "above the box"])
     def test_a_value_by_hand_that_the_box_cannot_show_is_not_written_over(
-        self, qtbot, sample_config, temp_config_file, monkeypatch
+        self, qtbot, sample_config, temp_config_file, monkeypatch, by_hand_mm
     ):
-        monkeypatch.setattr(control._def, "SIMULATED_LASER_AF_BEAM_OFFSET_MM", 0.05)
+        monkeypatch.setattr(control._def, "SIMULATED_LASER_AF_BEAM_OFFSET_MM", by_hand_mm)
         dialog = control.widgets.PreferencesDialog(sample_config, temp_config_file)
         qtbot.addWidget(dialog)
         assert dialog._get_changes() == []
         assert dialog._apply_settings()
         assert not sample_config.has_option(*self.KEY)
-        assert control._def.SIMULATED_LASER_AF_BEAM_OFFSET_MM == 0.05
+        assert control._def.SIMULATED_LASER_AF_BEAM_OFFSET_MM == by_hand_mm
