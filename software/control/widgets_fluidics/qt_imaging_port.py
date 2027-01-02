@@ -93,7 +93,7 @@ class QtImagingPort(QObject):
             self._restore_base_path = previous_base_path
             self.signal_acquisition_channels.emit(list(applied.channels))
             self.signal_acquisition_shape.emit(int(applied.nz), float(data.delta_z_um))
-            controller.run_acquisition()
+            controller.run_acquisition(z_offset_um=data.z_offset_um)
         except Exception as e:
             controller.set_base_path(previous_base_path)
             self._current = None

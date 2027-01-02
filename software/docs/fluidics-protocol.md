@@ -33,6 +33,25 @@ sequences:
 Models: `control/models/fluidics_protocol.py` (`ProtocolFile`, `SettingsBlock`, `CoordinatesBlock`,
 `split_into_steps`, `expand_rounds` for "Add rounds…") and `control/models/fluidics_run.py` (`RunManifest`).
 
+**An imaging step at a distance from the focus.** `z_stack.offset_um` in a settings block takes the whole
+stack of that step that far from the focus (negative: below; default 0, where the stack always was):
+
+```yaml
+    prescan: {channels: [Fluorescence 405 nm Ex], z_stack: {nz: 1, offset_um: -3.0}}   # one image, 3 µm below the focus
+```
+
+The focus is what the step's autofocus found at each FOV, or the FOV's own z when the step has none. The
+offset is moved once per FOV, before the stack is prepared, and taken back after it, so the stack itself
+(planes, spacing, From Bottom / Center / Top, piezo or stage) is unchanged and the next FOV and the next step
+start from the focus. The positions in the step's `coordinates.csv` are the real ones, and its
+`acquisition.yaml` records `z_stack.offset_um`. Range: ±25 µm. It is refused together with
+`z_stack.piezo_z_range_um` (a set piezo range already says where the stack is) and with
+`autofocus.laser_af_per_stack` (the laser AF before each stack puts z back at the focus). On a piezo stack
+the piezo moves: an offset that would leave the piezo's travel is cut at its end, and the log says so as an
+error. The TCP command that runs a saved acquisition honours the key too; the acquisition tabs have no such
+setting, and a saved acquisition that a person loads into one (a drop, or Load settings in the history) loads with
+a message that says so.
+
 ## Engine
 
 - `control/fluidics_system.py` — `FluidicsService`: the one import site of the library. Created uninitialized

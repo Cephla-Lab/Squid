@@ -1077,7 +1077,8 @@ class AcquisitionYAMLDropMixin:
                     len(yaml_paths),
                     yaml_paths[0],
                 )
-            self._load_acquisition_yaml(yaml_paths[0])
+            if self._load_acquisition_yaml(yaml_paths[0]):
+                self._tell_z_offset_not_loaded(yaml_paths[0])
         event.accept()
 
     def _get_expected_widget_type(self) -> str:
@@ -1145,6 +1146,25 @@ class AcquisitionYAMLDropMixin:
         self._apply_yaml_settings(yaml_data)
         self._log.info(f"Loaded acquisition settings from: {file_path}")
         return True
+
+    def _tell_z_offset_not_loaded(self, file_path: str) -> None:
+        """After a PERSON loaded a saved acquisition into this tab: say it when the file was taken at a distance
+        from the focus (z_stack.offset_um, set by a protocol's imaging step or the TCP command).
+
+        A tab has no such setting, and a load that kept silent would look like the same acquisition. Not part of
+        _load_acquisition_yaml: the TCP command loads the file into the tab from its own thread and waits for
+        it, and a message box there would hold the command until someone closed it.
+        """
+        from control.acquisition_yaml_loader import parse_acquisition_yaml
+
+        z_offset_um = parse_acquisition_yaml(file_path).z_offset_um
+        if z_offset_um:
+            QMessageBox.information(
+                self,
+                "Distance From the Focus Not Loaded",
+                f"This acquisition was taken {z_offset_um:+g} µm from the focus (z_stack.offset_um).\n"
+                "This tab has no such setting: a run started here is taken at the focus.",
+            )
 
     def _apply_yaml_settings(self, yaml_data):
         """Apply parsed YAML settings to widget controls. Override in subclass."""

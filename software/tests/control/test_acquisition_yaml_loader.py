@@ -754,3 +754,36 @@ class TestLaserAfPerStack:
         from control.acquisition_yaml_loader import parse_acquisition_dict
 
         assert parse_acquisition_dict({"z_stack": {"nz": 3}}).laser_af_per_stack is False
+
+
+class TestZStackOffset:
+    """z_stack.offset_um: the whole stack taken at a distance from the focus (0 when the file does not say)."""
+
+    def _parse(self, tmp_path, z_stack_lines, autofocus_lines=""):
+        f = tmp_path / "acquisition.yaml"
+        f.write_text("acquisition:\n  widget_type: wellplate\nz_stack:\n" + z_stack_lines + autofocus_lines)
+        return parse_acquisition_yaml(str(f))
+
+    def test_missing_is_zero(self, tmp_path):
+        assert self._parse(tmp_path, "  nz: 3\n").z_offset_um == 0.0
+
+    def test_read_as_written(self, tmp_path):
+        assert self._parse(tmp_path, "  nz: 1\n  offset_um: -3.0\n").z_offset_um == -3.0
+
+    @pytest.mark.parametrize(
+        "z_stack_lines, autofocus_lines, words",
+        [
+            ("  offset_um: 40\n", "", "between -25 and 25"),
+            ("  offset_um: deep\n", "", "a number"),
+            ("  offset_um: -3\n  use_piezo: true\n  piezo_z_range_um: [20, 26]\n", "", "piezo_z_range_um"),
+            (
+                "  offset_um: -3\n  order: Z FIRST\n",
+                "autofocus:\n  laser_af: true\n  laser_af_per_stack: true\n",
+                "laser_af_per_stack",
+            ),
+        ],
+    )
+    def test_refusals_say_why(self, tmp_path, z_stack_lines, autofocus_lines, words):
+        with pytest.raises(ValueError) as e:
+            self._parse(tmp_path, z_stack_lines, autofocus_lines)
+        assert "offset_um" in str(e.value) and words in str(e.value)

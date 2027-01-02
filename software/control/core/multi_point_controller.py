@@ -102,6 +102,7 @@ def _save_acquisition_yaml(
             "z_range_mm": _serialize_for_yaml(params.z_range) if params.z_range else None,
             "piezo_z_range_um": _serialize_for_yaml(params.piezo_z_range_um) if params.piezo_z_range_um else None,
             "use_piezo": params.use_piezo,
+            "offset_um": float(params.stack_z_offset_um),
         },
         "time_series": {
             "nt": params.Nt,
@@ -809,8 +810,13 @@ class MultiPointController:
 
     _MCU_IDLE_WAIT_S = 15  # a wedged MCU clears a few seconds after live triggers stop
 
-    def run_acquisition(self, acquire_current_fov=False) -> bool:
-        """Start the acquisition worker; returns True once it is running, False if the start was aborted."""
+    def run_acquisition(self, acquire_current_fov=False, z_offset_um: float = 0.0) -> bool:
+        """Start the acquisition worker; returns True once it is running, False if the start was aborted.
+
+        z_offset_um: the whole stack of every FOV of THIS run is taken this far from the focus (negative:
+        below). It is an argument and not a controller field, so a run started from somewhere that does not
+        pass it (the tabs, a snap) cannot inherit it from the run before.
+        """
         # Consume the per-region laser-AF offsets for THIS run and clear the sticky controller
         # copy up-front. Any early return below — or a prior GUI abort that pushed offsets but
         # never reached run_acquisition (e.g. aborted on the disk/RAM dialog) — then cannot leak
@@ -1041,6 +1047,7 @@ class MultiPointController:
             acquisition_params = self.build_params(
                 scan_position_information=scan_position_information,
                 region_laser_af_offsets=run_region_laser_af_offsets,
+                stack_z_offset_um=z_offset_um,
             )
 
             # Gather objective and camera info for YAML
@@ -1192,7 +1199,10 @@ class MultiPointController:
         return thread_started
 
     def build_params(
-        self, scan_position_information: ScanPositionInformation, region_laser_af_offsets: Optional[dict] = None
+        self,
+        scan_position_information: ScanPositionInformation,
+        region_laser_af_offsets: Optional[dict] = None,
+        stack_z_offset_um: float = 0.0,
     ) -> AcquisitionParameters:
         # Determine plate dimensions from wellplate format if available
         plate_num_rows = 8  # Default for 96-well
@@ -1240,6 +1250,7 @@ class MultiPointController:
             plate_num_cols=plate_num_cols,
             xy_mode=self.xy_mode,
             region_laser_af_offsets=region_laser_af_offsets if region_laser_af_offsets is not None else {},
+            stack_z_offset_um=float(stack_z_offset_um),
         )
 
     def _on_acquisition_completed(self):

@@ -48,6 +48,7 @@ def _worker(piezo_at_um, piezo_z_range_um, nz=4, z_stacking_config="FROM BOTTOM"
     # The widget holds the stepper where it is: z_range is the stepper's z, not the piezo range.
     w.z_range = (1.0, 1.0)
     w.piezo_z_range_um = piezo_z_range_um
+    w.stack_z_offset_um = 0.0  # a set piezo range and a stack z offset are refused together
     w.piezo = PiezoStage(MagicMock(), {"OBJECTIVE_PIEZO_RANGE_UM": 300})
     w.piezo.move_to(piezo_at_um)
     w.liveController = MagicMock()

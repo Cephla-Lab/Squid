@@ -207,6 +207,8 @@ class MultiPointWorker:
         self.z_stack_order = acquisition_parameters.z_stack_order  # 'CHANNEL FIRST' or 'Z FIRST'
         # Z First only: laser AF before each later channel's stack (the first channel keeps the per-FOV AF).
         self.laser_af_per_stack = acquisition_parameters.laser_af_per_stack
+        # The whole stack of every FOV is taken this far from the focus, in um (see _apply_stack_z_offset).
+        self.stack_z_offset_um = acquisition_parameters.stack_z_offset_um
         self.z_range = acquisition_parameters.z_range
         self.piezo_z_range_um = acquisition_parameters.piezo_z_range_um
 
@@ -1271,17 +1273,23 @@ class MultiPointWorker:
             # time point is imaged from this z as it is.
             self._last_time_point_z_pos[(region_id, fov)] = self.stage.get_pos().z_mm
 
-        if self.NZ > 1:
-            self.prepare_z_stack()
+        # The stack's distance from the focus: moved once here, with everything below taken from there (the stack
+        # is prepared, stepped and returned as always), and undone once whatever ends the FOV.
+        stack_offset_moved_um = self._apply_stack_z_offset()
+        try:
+            if self.NZ > 1:
+                self.prepare_z_stack()
 
-        if self.z_stack_order == "Z FIRST" and self.NZ > 1:
-            z_steps_taken = self._acquire_z_first(region_id, current_path, fov, af_succeeded)
-        else:
-            z_steps_taken = self._acquire_channel_first(region_id, current_path, fov, af_succeeded)
+            if self.z_stack_order == "Z FIRST" and self.NZ > 1:
+                z_steps_taken = self._acquire_z_first(region_id, current_path, fov, af_succeeded)
+            else:
+                z_steps_taken = self._acquire_channel_first(region_id, current_path, fov, af_succeeded)
 
-        if self.NZ > 1:
-            # Undo only the steps actually taken: an abort leaves the loop before the last plane.
-            self.move_z_back_after_stack(z_steps_taken)
+            if self.NZ > 1:
+                # Undo only the steps actually taken: an abort leaves the loop before the last plane.
+                self.move_z_back_after_stack(z_steps_taken)
+        finally:
+            self._undo_stack_z_offset(stack_offset_moved_um)
 
         # A finished FOV, for progress and the Slack notification stats. A FOV during which the run was
         # aborted is not finished: the stack loops leave before its last plane.
@@ -1645,7 +1653,40 @@ class MultiPointWorker:
             self.stage.move_z(-self.deltaZ * _z_steps_below_center(self.NZ))
             self._sleep(squid.stage.utils.z_stabilization_time_s())
 
-    def _move_z_for_offset(self, delta_um: float) -> float:
+    def _apply_stack_z_offset(self) -> float:
+        """Move z to the stack's set distance from the focus (stack_z_offset_um), for this FOV.
+
+        Called once the FOV is at its focus (after the autofocus, or where the FOV is imaged from without one).
+        It does not depend on the laser AF or on the channel offsets: it is the acquisition's own setting.
+        Returns the distance actually moved, which _undo_stack_z_offset takes back: less than asked when a
+        piezo stack reaches the end of the piezo's travel, and then the FOV's planes are not where they were
+        asked for, which is logged as an error.
+        """
+        if abs(self.stack_z_offset_um) < self._Z_OFFSET_EPS_UM:
+            return 0.0
+        moved_um = self._move_z_for_offset(self.stack_z_offset_um, what="stack z offset")
+        if abs(moved_um - self.stack_z_offset_um) > self._Z_OFFSET_EPS_UM:
+            self._log.error(
+                f"stack z offset of {self.stack_z_offset_um:+.2f} µm: only {moved_um:+.2f} µm could be moved; "
+                "this FOV's planes are not at the set distance from the focus"
+            )
+        return moved_um
+
+    def _undo_stack_z_offset(self, moved_um: float) -> None:
+        """Take back what _apply_stack_z_offset moved, so that z is at the FOV's focus again.
+
+        Runs in a finally: a failure here is logged and not raised, so it cannot hide the error that ended the FOV.
+        """
+        if abs(moved_um) < self._Z_OFFSET_EPS_UM:
+            return
+        try:
+            self._move_z_for_offset(-moved_um, what="stack z offset")
+        except Exception:
+            self._log.exception(
+                f"Failed to take back the stack z offset of {moved_um:+.2f} µm; z may be that far from the focus"
+            )
+
+    def _move_z_for_offset(self, delta_um: float, what: str = "channel z-offset") -> float:
         """Dispatch a relative z move via piezo when use_piezo, otherwise via stage.
 
         Piezo moves are clamped to [0, piezo.range_um] with a warning log if the offset
@@ -1661,7 +1702,7 @@ class MultiPointWorker:
             clamped = max(0.0, min(self.piezo.range_um, requested_piezo_um))
             if clamped != requested_piezo_um:
                 self._log.warning(
-                    f"channel z-offset {delta_um:+.2f} µm would drive piezo out of range "
+                    f"{what} {delta_um:+.2f} µm would drive piezo out of range "
                     f"({requested_piezo_um:.2f} µm vs [0, {self.piezo.range_um}]); clamping to "
                     f"{clamped:.2f} µm"
                 )

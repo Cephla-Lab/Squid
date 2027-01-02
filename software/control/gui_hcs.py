@@ -3621,6 +3621,7 @@ class HighContentScreeningGui(QMainWindow):
         loaded = widget._load_acquisition_yaml(yaml_path)
         if loaded:
             self.log.info(f"Loaded acquisition settings from {yaml_path} into {type(widget).__name__}")
+            widget._tell_z_offset_not_loaded(yaml_path)  # a person asked for this load: say what the tab cannot hold
         return loaded
 
     def _refresh_gallery_after_acquisition(self) -> None:
