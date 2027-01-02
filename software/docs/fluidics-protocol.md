@@ -64,6 +64,10 @@ Both tabs exist only when `RUN_FLUIDICS = True` (`control/widgets_fluidics/`).
   the first time a plot tab is opened); with room for both (≈1300 px) nothing scrolls. Once the divider is
   dragged the split is the operator's.
 
+- **Manual control** starts with **Flow reagent**: pick a port by name, a volume and a flow rate, and it
+  calls `operations.flow_reagent` (Flow Cell only). The pump has fixed speeds, so the note under the row
+  shows the one it will use. A volume over one syringe is drawn in several strokes, emptied to waste between
+  them. The library's Selector Valve and Syringe Pump sections are below, folded until their header is clicked.
 - **Manual control** also has an inline **Prime / Clean** row (no pop-ups), the old widget's fields:
   the ports to prime (`1-4, 25`), the wash port the final volume is drawn from, that volume, a flow
   rate, and a repeat (Clean). It calls the library operation directly (`system.run_manual` →

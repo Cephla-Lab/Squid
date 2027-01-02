@@ -208,21 +208,28 @@ def _scrolled_out(column):
     return column.instrument_scroll.verticalScrollBar().maximum()
 
 
-def _wait_for_short_window_layout(column, qtbot):
-    """Initialize's widgets arrive over a few layout passes; settled, a window too short for both
-    panes leaves the tabs exactly their minimum and scrolls the block for the rest."""
+def _make_window_too_short(tab, qtbot):
+    """Open the folded sections and give the window less height than both panes want (how much that is
+    depends on the platform's widget sizes). Settled, the tabs are left exactly their minimum and the
+    block scrolls for the rest."""
+    from control.widgets import CollapsibleGroupBox
+
+    column = tab.instrument_column
+    for section in tab.manual_widget.findChildren(CollapsibleGroupBox):
+        section.setCollapsed(False)
     tabs = column.widget(1)
+    block = column.instrument_scroll.widget()
+    qtbot.wait(50)  # the opened sections reach the size hints
+    tab.resize(1500, block.sizeHint().height() + tabs.minimumSizeHint().height() - 100)
     qtbot.waitUntil(
         lambda: column.sizes()[1] == tabs.minimumSizeHint().height() and _scrolled_out(column) > 0, timeout=2000
     )
 
 
 def test_a_short_window_scrolls_the_instrument_block_instead_of_flattening_the_plots(initialized_display_tab, qtbot):
-    # The instrument block alone wants more height than a 900 px window has, and a matplotlib
-    # canvas accepts any height down to nothing: a plain column squeezed the plots to a sliver.
+    # A matplotlib canvas accepts any height down to nothing: a plain column squeezed the plots to a sliver.
     tab = initialized_display_tab(_config_text(tec=True), shown_at=(1500, 900))
-    column = tab.instrument_column
-    _wait_for_short_window_layout(column, qtbot)
+    _make_window_too_short(tab, qtbot)
     for sensor_tab in (tab.temperature_tab, tab.flow_tab):
         tab.tabs.setCurrentWidget(sensor_tab)
         canvas = sensor_tab.plot_widgets[0].canvas
@@ -233,7 +240,7 @@ def test_a_short_window_scrolls_the_instrument_block_instead_of_flattening_the_p
 def test_the_instrument_block_is_never_clipped_sideways(initialized_display_tab, qtbot):
     tab = initialized_display_tab(_config_text(), shown_at=(1500, 900))
     scroll = tab.instrument_column.instrument_scroll
-    _wait_for_short_window_layout(tab.instrument_column, qtbot)
+    _make_window_too_short(tab, qtbot)
     assert scroll.viewport().width() >= scroll.widget().minimumSizeHint().width()
 
 
@@ -250,12 +257,102 @@ def test_a_tall_window_shows_the_whole_instrument_block(initialized_display_tab,
 def test_a_dragged_divider_is_left_to_the_operator(initialized_display_tab, qtbot):
     tab = initialized_display_tab(_config_text(), shown_at=(1500, 900))
     column = tab.instrument_column
-    _wait_for_short_window_layout(column, qtbot)
+    _make_window_too_short(tab, qtbot)
     column.moveSplitter(250, 1)  # what dragging the handle does
     assert column.sizes()[0] == 250
     height = sum(column.sizes())
-    tab.resize(1500, 1000)
+    tab.resize(1500, tab.height() + 100)
     qtbot.waitUntil(lambda: sum(column.sizes()) > height, timeout=2000)
     # the window scales both panes, as any splitter does; the rule no longer puts the block back
     block, tabs_height = column.sizes()
     assert block == round(250 * (block + tabs_height) / height)
+
+
+def _folded(tab):
+    from control.widgets import CollapsibleGroupBox
+
+    return {s._title: s._collapsed for s in tab.manual_widget.findChildren(CollapsibleGroupBox)}
+
+
+def _run_flow(tab, qtbot, monkeypatch, volume, rate, port):
+    """Press Flow and return the draws the operation was asked for."""
+    draws = []
+    monkeypatch.setattr(tab.service.system.operations, "flow_reagent", lambda *args: draws.append(args))
+    tab.reagent_combo.setCurrentIndex(tab.reagent_combo.findData(port))
+    tab.flow_volume_spin.setValue(volume)
+    tab.flow_rate_spin.setValue(rate)
+    tab.flow_button.click()
+    qtbot.waitUntil(lambda: not tab.quick_op_active(), timeout=5000)
+    return draws
+
+
+def test_single_device_sections_start_folded_and_open(initialized_display_tab, qtbot):
+    from control.widgets import CollapsibleGroupBox
+
+    tab = initialized_display_tab(_config_text(), shown_at=(1500, 900))
+    assert _folded(tab) == {"Selector Valve Control": True, "Syringe Pump Control": True}
+    qtbot.waitUntil(tab.manual_widget.isVisible, timeout=2000)  # Qt shows a newly added widget from the event loop
+    assert not tab.manual_widget.pushButton.isVisible()
+    for section in tab.manual_widget.findChildren(CollapsibleGroupBox):
+        section._header.click()
+    assert tab.manual_widget.pushButton.isVisible() and tab.manual_widget.valveCombo.isVisible()
+
+
+def test_flow_lists_the_rig_s_reagents_and_follows_a_rename(initialized_display_tab):
+    tab = initialized_display_tab(_config_text())
+    names = tab.service.system.manual.port_names()
+    combo = tab.reagent_combo
+    assert [(combo.itemData(i), combo.itemText(i)) for i in range(combo.count())] == names
+    port = names[-1][0]
+    combo.setCurrentIndex(combo.count() - 1)
+    tab.service.config.reagent_selection.selector_valves.name_mapping = {f"port_{port}": "renamed"}
+    tab._refresh_reagents()
+    assert combo.currentData() == port and "renamed" in combo.currentText()
+
+
+def test_flow_draws_the_set_volume_from_the_selected_port(initialized_display_tab, qtbot, monkeypatch):
+    tab = initialized_display_tab(_config_text())
+    port = tab.service.system.manual.port_names()[-1][0]
+    rate = tab.flow_rate_spin.maximum()
+    assert _run_flow(tab, qtbot, monkeypatch, 300, rate, port) == [(port, rate, 300, None)]
+    assert "finished" in tab.quick_status.text() and tab.flow_button.isEnabled()
+
+
+def test_flow_splits_a_volume_over_one_syringe(initialized_display_tab, qtbot, monkeypatch):
+    tab = initialized_display_tab(_config_text())
+    stroke = int(0.95 * tab.service.config.syringe_pump.volume_ul)
+    port = tab.reagent_combo.itemData(0)
+    draws = _run_flow(tab, qtbot, monkeypatch, 2 * stroke + 10, tab.flow_rate_spin.maximum(), port)
+    assert [d[2] for d in draws] == [stroke, stroke, 10]
+
+
+def test_flow_runs_the_real_operation_and_shows_the_valve_position(initialized_display_tab, qtbot):
+    tab = initialized_display_tab(_config_text())
+    drawn = []
+    pump = tab.service.system.devices.syringe_pump
+    pump.draws.subscribe(lambda *draw: drawn.append(draw))
+    port = tab.service.system.manual.port_names()[-1][0]
+    tab.reagent_combo.setCurrentIndex(tab.reagent_combo.findData(port))
+    tab.flow_volume_spin.setValue(200)
+    tab.flow_button.click()
+    assert tab.quick_op_active() and not tab.flow_button.isEnabled()
+    qtbot.waitUntil(lambda: not tab.quick_op_active(), timeout=10000)
+    assert drawn == [(tab.service.config.syringe_pump.extract_port, 200)]
+    assert tab.service.system.manual.current_port() == port == tab.manual_widget.valveCombo.currentData()
+
+
+def test_a_failed_flow_says_so_and_frees_the_row(initialized_display_tab, qtbot, monkeypatch):
+    tab = initialized_display_tab(_config_text())
+
+    def fail(*_args):
+        raise RuntimeError("valve stuck")
+
+    monkeypatch.setattr(tab.service.system.operations, "flow_reagent", fail)
+    tab.flow_button.click()
+    qtbot.waitUntil(lambda: not tab.quick_op_active(), timeout=5000)
+    assert "failed: valve stuck" in tab.quick_status.text() and tab.flow_button.isEnabled()
+
+
+def test_no_flow_row_on_an_open_chamber(initialized_display_tab):
+    tab = initialized_display_tab(_config_text(application="Open Chamber"))
+    assert tab.flow_row.isHidden() and tab.flow_note.isHidden()
