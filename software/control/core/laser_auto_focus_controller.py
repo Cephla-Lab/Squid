@@ -127,19 +127,12 @@ class LaserAutofocusController(QObject):
             self._turn_off_af_laser()
 
     def _turn_off_af_laser(self) -> None:
-        """A command that gets no answer may not have arrived, so it is sent once more: turning off a laser that is
-        off changes nothing."""
-        for tries_left in (1, 0):
-            try:
-                self.microcontroller.turn_off_AF_laser()
-                self.microcontroller.wait_till_operation_is_completed()
-                return
-            except TimeoutError:
-                if tries_left:
-                    self._log.warning("Turning off AF laser timed out, sending the command once more")
-                else:
-                    # Continue: the reading (if any) is good, but the laser is in an unknown state.
-                    self._log.exception("Turning off AF laser timed out twice, laser may still be on!")
+        try:
+            self.microcontroller.turn_off_AF_laser()
+            self.microcontroller.wait_till_operation_is_completed()
+        except TimeoutError:
+            # Continue: the reading (if any) is good, but the laser is in an unknown state.
+            self._log.exception("Turning off AF laser timed out, laser may still be on!")
 
     def initialize_manual(self, config: LaserAFConfig) -> None:
         """Take saved settings: their crop region goes on the camera, with their calibration and their reference.
@@ -638,13 +631,13 @@ class LaserAutofocusController(QObject):
             return self.piezo.position
         return self.stage.get_pos().z_mm * 1000
 
-    def _move_z_to(self, z_um: float, even_if_z_reads_there: bool = False) -> None:
+    def _move_z_to(self, z_um: float) -> None:
         """Move z to a position, and wait for the piezo to settle. No move when z reads that position.
 
         This is a move to a position, not by the distance to it: a relative move of some stages counts from their
         last target, not from where they are.
         """
-        if self._z_um() == z_um and not even_if_z_reads_there:
+        if self._z_um() == z_um:
             return
         if self.piezo is not None:
             self.piezo.move_to(z_um)
@@ -655,12 +648,9 @@ class LaserAutofocusController(QObject):
 
     def _return_z_after_an_error(self, z_um: float) -> None:
         """Move z back to a position while an error is being raised: a failure of this move is logged, so that it
-        does not replace that error.
-
-        A piezo is sent there whatever it reads: its position is the last one a command was sent for without an
-        error, and the command of a move that raised may have reached it."""
+        does not replace that error."""
         try:
-            self._move_z_to(z_um, even_if_z_reads_there=self.piezo is not None)
+            self._move_z_to(z_um)
         except Exception:
             self._log.exception("Failed to return z to where it was")
 
@@ -725,6 +715,10 @@ class LaserAutofocusController(QObject):
         y_end = min(reference_image.shape[0], center_y + self.laser_af_properties.spot_crop_size // 2)
 
         reference_crop = reference_image[y_start:y_end, x_start:x_end].astype(np.float32)
+        if np.ptp(reference_crop) == 0:
+            # Every later alignment check would fail on it, with a reference that looks set.
+            self._log.error("No laser spot in the reference image at the spot's position, reference not set")
+            return False
         self.reference_crop = (reference_crop - np.mean(reference_crop)) / np.max(reference_crop)
 
         self.signal_displacement_um.emit(0)

@@ -54,10 +54,6 @@ class Hardware:
         # the last frame repeats
         self._frames = itertools.chain(frames, itertools.repeat(frames[-1]))
         self.callbacks_enabled = True
-        # this many laser-off commands do not reach the controller: the laser stays on and no answer comes
-        self.laser_off_commands_to_lose = 0
-        self.laser_off_commands = 0
-        self._answer_is_missing = False
 
     @property
     def moves_um(self):
@@ -77,17 +73,10 @@ class Hardware:
         self.laser_is_on = True
 
     def turn_off_AF_laser(self):
-        self.laser_off_commands += 1
-        if self.laser_off_commands_to_lose:
-            self.laser_off_commands_to_lose -= 1
-            self._answer_is_missing = True
-            return
         self.laser_is_on = False
 
     def wait_till_operation_is_completed(self):
-        if self._answer_is_missing:
-            self._answer_is_missing = False
-            raise TimeoutError("no answer from the controller")
+        pass
 
     def set_piezo_um(self, position_um):
         self._move_z_to(position_um)
@@ -379,42 +368,7 @@ def test_laser_is_off_after_a_move_fails_during_the_search(make_controller):
     assert not hardware.laser_is_on
 
 
-# --- faults of the hardware that a call must not leave behind ---
-
-
-def test_a_laser_off_command_that_gets_no_answer_is_sent_once_more(make_controller):
-    controller, hardware = make_controller([AT_REFERENCE])
-    hardware.laser_off_commands_to_lose = 1
-
-    assert controller.measure_displacement() == pytest.approx(0.0, abs=0.05)
-
-    assert not hardware.laser_is_on
-    assert hardware.laser_off_commands == 2
-
-
-def test_a_reading_is_kept_when_the_laser_off_command_gets_no_answer_twice(make_controller):
-    """It is sent twice, not for ever: the log says that the laser may still be on."""
-    controller, hardware = make_controller([AT_REFERENCE])
-    hardware.laser_off_commands_to_lose = 2
-
-    assert controller.measure_displacement() == pytest.approx(0.0, abs=0.05)
-
-    assert hardware.laser_off_commands == 2
-    assert hardware.laser_is_on
-
-
-def test_a_piezo_is_sent_back_when_the_move_that_raised_had_gone_out(make_controller):
-    """The command reached the piezo and the call raised: the piezo is 5 um down and is still remembered at the
-    start. The return does not go by what is remembered."""
-    five_um_from_the_reference = spot_frame(REFERENCE_X_PX + 5 / PIXEL_TO_UM)
-    controller, hardware = make_controller([five_um_from_the_reference])
-    hardware.fail_next_move_after_um = -5.0
-
-    with pytest.raises(TimeoutError):
-        controller.move_to_target(0.0)
-
-    assert hardware.position == pytest.approx(START_Z_UM)
-    assert hardware.events[-2:] == [("move", 5.0), SETTLE]
+# --- the frame of the alignment check and of the reference image ---
 
 
 @pytest.mark.parametrize("last_frame", [BLANK, spot_frame(REFERENCE_X_PX + 400)], ids=["no spot", "spot far off"])
@@ -428,6 +382,31 @@ def test_the_alignment_check_is_of_a_frame_in_which_the_spot_was_found(make_cont
     assert controller.last_correlation > 0.95
     # what the record keeps as the last frame is still the last one read
     assert controller.last_frame is last_frame
+
+
+def test_the_alignment_check_is_of_the_last_frame_in_which_the_spot_was_found(make_controller):
+    """The spot is 30 pixels off in the first frame of the check and at the reference in the second: the check is
+    of where it is now."""
+    settling = spot_frame(REFERENCE_X_PX + 30)
+    frames = [AT_REFERENCE] * 6 + [settling, AT_REFERENCE, BLANK]
+    controller, hardware = make_controller(frames, laser_af_averaging_n=3)
+    assert controller.set_reference()
+
+    assert controller.move_to_target(0.0)
+
+    assert controller.last_correlation > 0.95
+
+
+def test_a_reference_image_with_no_spot_in_it_is_not_taken(make_controller):
+    """The spot is found 100 pixels left and right of where their average falls: nothing is there in either frame."""
+    frames = [spot_frame(REFERENCE_X_PX - 100), spot_frame(REFERENCE_X_PX + 100)]
+    controller, hardware = make_controller(frames, with_profile=True, has_reference=False, laser_af_averaging_n=2)
+
+    assert not controller.set_reference()
+
+    assert not controller.laser_af_properties.has_reference
+    assert controller.reference_crop is None
+    assert hardware.saved_profiles == []
 
 
 def test_the_reference_image_is_of_a_frame_in_which_the_spot_was_found(make_controller):
