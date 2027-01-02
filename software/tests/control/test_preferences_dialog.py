@@ -1775,3 +1775,47 @@ class TestWidefieldLimit:
         dialog = self._dialog(qtbot, sample_config, temp_config_file)
         assert dialog._apply_settings()
         assert not sample_config.has_option(*self.KEY)
+
+
+class TestSimulatedLaserAFBeamOffset:
+    KEY = ("SIMULATION", "simulated_laser_af_beam_offset_mm")
+
+    @pytest.fixture(autouse=True)
+    def _offset(self, monkeypatch):
+        monkeypatch.setattr(control._def, "SIMULATED_LASER_AF_BEAM_OFFSET_MM", 2.0)
+
+    def test_it_is_not_written_when_it_was_not_changed(self, preferences_dialog, sample_config):
+        """So that saving other settings leaves the .ini of a real machine as it was."""
+        assert preferences_dialog.sim_laser_af_beam_offset_spinbox.value() == 2.0
+        assert preferences_dialog._get_changes() == []
+        assert preferences_dialog._apply_settings()
+        assert not sample_config.has_option(*self.KEY)
+
+    def test_a_change_is_saved_and_applies_without_a_restart(self, preferences_dialog, sample_config):
+        preferences_dialog.sim_laser_af_beam_offset_spinbox.setValue(1.5)
+        assert preferences_dialog._get_changes() == [("Simulated Laser AF Beam Offset", "2 mm", "1.5 mm", False)]
+        assert preferences_dialog._apply_settings()
+        assert sample_config.get(*self.KEY) == "1.5"
+        assert control._def.SIMULATED_LASER_AF_BEAM_OFFSET_MM == 1.5
+
+    def test_back_to_the_default_is_saved_too(self, qtbot, sample_config, temp_config_file, monkeypatch):
+        monkeypatch.setattr(control._def, "SIMULATED_LASER_AF_BEAM_OFFSET_MM", 1.5)
+        sample_config.add_section("SIMULATION")
+        sample_config.set(*self.KEY, "1.5")
+        dialog = control.widgets.PreferencesDialog(sample_config, temp_config_file)
+        qtbot.addWidget(dialog)
+        dialog.sim_laser_af_beam_offset_spinbox.setValue(2.0)
+        assert dialog._apply_settings()
+        assert sample_config.get(*self.KEY) == "2"
+
+    @pytest.mark.parametrize("by_hand_mm", [0.05, 25.0], ids=["below the box", "above the box"])
+    def test_a_value_by_hand_that_the_box_cannot_show_is_not_written_over(
+        self, qtbot, sample_config, temp_config_file, monkeypatch, by_hand_mm
+    ):
+        monkeypatch.setattr(control._def, "SIMULATED_LASER_AF_BEAM_OFFSET_MM", by_hand_mm)
+        dialog = control.widgets.PreferencesDialog(sample_config, temp_config_file)
+        qtbot.addWidget(dialog)
+        assert dialog._get_changes() == []
+        assert dialog._apply_settings()
+        assert not sample_config.has_option(*self.KEY)
+        assert control._def.SIMULATED_LASER_AF_BEAM_OFFSET_MM == by_hand_mm

@@ -5,7 +5,7 @@ import struct
 import threading
 import time
 from abc import abstractmethod
-from typing import Callable, Optional, Tuple
+from typing import Callable, Dict, Optional, Tuple
 
 import numpy as np
 import serial
@@ -297,6 +297,8 @@ class SimSerial(AbstractCephlaMicroSerial):
         # Multi-port illumination state for simulation
         self.port_is_on = [False] * SimSerial.NUM_ILLUMINATION_PORTS
         self.port_intensity = [0] * SimSerial.NUM_ILLUMINATION_PORTS
+        # The last level set on each pin, as of the AF laser
+        self.pin_level: Dict[int, int] = {}
 
         # Serial watchdog (firmware v1.1+)
         self.watchdog_timeout_ms = DEFAULT_WATCHDOG_TIMEOUT_MS
@@ -404,6 +406,8 @@ class SimSerial(AbstractCephlaMicroSerial):
             self.watchdog_timeout_ms = requested_timeout
         elif command_byte == CMD_SET.HEARTBEAT:
             pass  # No-op, just triggers a response
+        elif command_byte == CMD_SET.SET_PIN_LEVEL:
+            self.pin_level[write_bytes[2]] = write_bytes[3]
         # Legacy illumination commands - sync with multi-port state
         elif command_byte == CMD_SET.SET_ILLUMINATION:
             source = write_bytes[2]

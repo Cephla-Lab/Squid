@@ -465,7 +465,7 @@ def on_the_crop_region(laser_af, recorded, monkeypatch):
     laser_af.initialize_manual(
         SETTINGS.model_copy(
             update=dict(
-                x_reference=800 + 512.0,
+                x_reference=CROP_REGION[0] + 512.0,
                 pixel_to_um=0.2,
                 has_reference=True,
                 spot_detection_mode=SpotDetectionMode.SINGLE,

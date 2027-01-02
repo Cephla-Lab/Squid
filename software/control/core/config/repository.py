@@ -129,6 +129,10 @@ class ConfigRepository:
         self.machine_configs_path = self.base_path / "machine_configs"
         self.user_profiles_path = self.base_path / "user_profiles"
 
+        # The folder of the laser AF settings in a profile. A simulated focus camera has one of its own: set it before
+        # a profile is loaded (see Microscope).
+        self.laser_af_folder = "laser_af_configs"
+
         self._current_profile: Optional[str] = None
         self._machine_cache: Dict[str, Any] = {}
         self._profile_cache: Dict[str, Any] = {}
@@ -1035,24 +1039,24 @@ class ConfigRepository:
             cache_key = f"laser_af:{objective}"
             if cache_key not in self._profile_cache:
                 profile_path = self._get_profile_path()
-                path = profile_path / "laser_af_configs" / f"{objective}.yaml"
+                path = profile_path / self.laser_af_folder / f"{objective}.yaml"
                 self._profile_cache[cache_key] = self._load_yaml(path, LaserAFConfig)
             return self._profile_cache[cache_key]
         else:
             # Explicit profile - load directly without caching
-            path = self.user_profiles_path / profile / "laser_af_configs" / f"{objective}.yaml"
+            path = self.user_profiles_path / profile / self.laser_af_folder / f"{objective}.yaml"
             return self._load_yaml(path, LaserAFConfig)
 
     def save_laser_af_config(self, profile: str, objective: str, config: LaserAFConfig) -> None:
         """Save laser AF configuration and update cache if current profile."""
         if profile == self._current_profile:
             profile_path = self._get_profile_path()
-            path = profile_path / "laser_af_configs" / f"{objective}.yaml"
+            path = profile_path / self.laser_af_folder / f"{objective}.yaml"
             self._save_yaml(path, config)
             self._profile_cache[f"laser_af:{objective}"] = config
         else:
             # Different profile - save without caching
-            path = self.user_profiles_path / profile / "laser_af_configs" / f"{objective}.yaml"
+            path = self.user_profiles_path / profile / self.laser_af_folder / f"{objective}.yaml"
             self._save_yaml(path, config)
 
     # ═══════════════════════════════════════════════════════════════════════════

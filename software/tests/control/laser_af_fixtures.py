@@ -4,6 +4,7 @@ simulated microscope with the settings panel on it."""
 import numpy as np
 import pytest
 
+import control._def
 import control.microscope
 import tests.control.test_stubs as ts
 from control.core.core import QtStreamHandler
@@ -13,8 +14,8 @@ from control.widgets import LaserAutofocusSettingWidget
 # The region that the simulated focus camera reports on its whole sensor
 WHOLE_SENSOR = (0, 0, 1920, 1080)
 # A crop region away from the corner of the sensor: as the camera reports it, and settings that have it
-CROP_REGION = (800, 900, 1536, 256)
-SETTINGS = LaserAFConfig(x_offset=800, y_offset=900, width=1536, height=256)
+CROP_REGION = (304, 700, 1536, 256)
+SETTINGS = LaserAFConfig(x_offset=304, y_offset=700, width=1536, height=256)
 
 
 def spots_image(spots, shape=(256, 1024), y_px=128):
@@ -45,7 +46,11 @@ def out_of_travel(*args):
 
 @pytest.fixture(scope="module")
 def scope():
-    microscope = control.microscope.Microscope.build_from_global_config(True, skip_init=True)
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        # a focus camera with a sensor of the size of the frames that these tests give it
+        monkeypatch.setattr(control._def, "SIMULATED_LASER_AF_SENSOR_WIDTH", WHOLE_SENSOR[2])
+        monkeypatch.setattr(control._def, "SIMULATED_LASER_AF_SENSOR_HEIGHT", WHOLE_SENSOR[3])
+        microscope = control.microscope.Microscope.build_from_global_config(True, skip_init=True)
     yield microscope
     microscope.close()
 

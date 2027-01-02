@@ -2200,6 +2200,18 @@ class PreferencesDialog(QDialog):
         self.sim_laser_af_camera_checkbox.setToolTip(sim_tooltip)
         hw_sim_layout.addRow("Simulate Laser AF Camera:", self.sim_laser_af_camera_checkbox)
 
+        self.sim_laser_af_beam_offset_spinbox = QDoubleSpinBox()
+        self.sim_laser_af_beam_offset_spinbox.setRange(0.1, 20.0)
+        self.sim_laser_af_beam_offset_spinbox.setSingleStep(0.1)
+        self.sim_laser_af_beam_offset_spinbox.setSuffix(" mm")
+        self.sim_laser_af_beam_offset_spinbox.setValue(control._def.SIMULATED_LASER_AF_BEAM_OFFSET_MM)
+        self.sim_laser_af_beam_offset_spinbox.setToolTip(
+            "How far from the axis of the objective the beam of the simulated laser autofocus runs.\n"
+            "A larger offset moves the spot further for the same z. Applies from the next image, without a restart.\n"
+            "Initialize the laser autofocus again after a change. Nothing on a real laser autofocus uses it."
+        )
+        hw_sim_layout.addRow("Simulated Laser AF Beam Offset:", self.sim_laser_af_beam_offset_spinbox)
+
         hw_sim_group.content.addLayout(hw_sim_layout)
         layout.addWidget(hw_sim_group)
 
@@ -2411,6 +2423,12 @@ class PreferencesDialog(QDialog):
         row_layout.addWidget(physical_label)
         row_layout.addStretch()
         return spinbox, physical_label, row
+
+    def _sim_laser_af_beam_offset_changed(self) -> bool:
+        """By the user, and not because the box cannot show a value written by hand."""
+        box = self.sim_laser_af_beam_offset_spinbox
+        shown_mm = min(max(control._def.SIMULATED_LASER_AF_BEAM_OFFSET_MM, box.minimum()), box.maximum())
+        return abs(box.value() - shown_mm) > 0.0051
 
     def _widefield_limit(self) -> float:
         """The widefield laser limit: the ini's own number, which the box may show rounded, until the box is changed."""
@@ -2648,6 +2666,9 @@ class PreferencesDialog(QDialog):
         self.config.set(
             "SIMULATION", "simulate_laser_af_camera", str(self.sim_laser_af_camera_checkbox.isChecked()).lower()
         )
+        if self._sim_laser_af_beam_offset_changed():
+            offset_mm = self.sim_laser_af_beam_offset_spinbox.value()
+            self.config.set("SIMULATION", "simulated_laser_af_beam_offset_mm", f"{offset_mm:g}")
 
         # Save to file
         try:
@@ -2740,6 +2761,9 @@ class PreferencesDialog(QDialog):
         control._def.SIMULATED_DISK_IO_ENABLED = self.simulated_io_checkbox.isChecked()
         control._def.SIMULATED_DISK_IO_SPEED_MB_S = self.simulated_io_speed_spinbox.value()
         control._def.SIMULATED_DISK_IO_COMPRESSION = self.simulated_io_compression_checkbox.isChecked()
+
+        if self._sim_laser_af_beam_offset_changed():
+            control._def.SIMULATED_LASER_AF_BEAM_OFFSET_MM = self.sim_laser_af_beam_offset_spinbox.value()
 
         # Acquisition throttling settings
         control._def.ACQUISITION_THROTTLING_ENABLED = self.throttling_enabled_checkbox.isChecked()
@@ -3226,6 +3250,11 @@ class PreferencesDialog(QDialog):
         new_val = self.sim_laser_af_camera_checkbox.isChecked()
         if old_val != new_val:
             changes.append(("Simulate Laser AF Camera *", str(old_val), str(new_val), True))
+
+        if self._sim_laser_af_beam_offset_changed():
+            old_val = control._def.SIMULATED_LASER_AF_BEAM_OFFSET_MM
+            new_val = self.sim_laser_af_beam_offset_spinbox.value()
+            changes.append(("Simulated Laser AF Beam Offset", f"{old_val:g} mm", f"{new_val:g} mm", False))
 
         return changes
 

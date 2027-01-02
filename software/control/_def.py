@@ -1037,6 +1037,19 @@ SIMULATE_OBJECTIVE_CHANGER = False
 SIMULATE_LASER_AF_CAMERA = False  # Laser autofocus camera
 SIMULATE_FLUIDICS = False  # Fluidics system (syringe pump, valves, TEC, flow sensors); built on Initialize
 
+# What the simulated laser autofocus camera shows (squid/laser_af_optics.py). In the [SIMULATION] section of the
+# machine .ini, in lower case. Nothing on a real system reads them: there, Initialize measures the um per pixel.
+SIMULATED_LASER_AF_BEAM_OFFSET_MM = 2.0  # of the laser beam from the axis of the objective
+SIMULATED_LASER_AF_CAMERA_LENS_MM = 50.0  # focal length of the lens in front of the focus camera
+SIMULATED_LASER_AF_BEAM_DIAMETER_MM = 0.98  # 1/e^2
+SIMULATED_LASER_AF_WAVELENGTH_NM = 850.0
+SIMULATED_LASER_AF_COVERSLIP_UM = 170.0
+SIMULATED_LASER_AF_TILT_UM_PER_MM = 0.5  # how much the sample rises along x
+SIMULATED_LASER_AF_IN_FOCUS_PERCENT = 60.0  # of full scale, at FOCUS_CAMERA_EXPOSURE_TIME_MS
+SIMULATED_LASER_AF_PIXEL_SIZE_UM = 2.4
+SIMULATED_LASER_AF_SENSOR_WIDTH = 3088
+SIMULATED_LASER_AF_SENSOR_HEIGHT = 2064
+
 # Acquisition Backpressure Settings
 # Prevents RAM exhaustion when acquisition speed exceeds disk write speed
 ACQUISITION_THROTTLING_ENABLED = True
@@ -2353,5 +2366,16 @@ if CACHED_CONFIG_FILE_PATH and os.path.exists(CACHED_CONFIG_FILE_PATH):
             if _sim_config.has_option("SIMULATION", "simulate_fluidics"):
                 SIMULATE_FLUIDICS = _parse_sim_setting(_sim_config.get("SIMULATION", "simulate_fluidics"))
                 log.info(f"Loaded SIMULATE_FLUIDICS={SIMULATE_FLUIDICS} from config")
+            for _name in [name for name in globals() if name.startswith("SIMULATED_LASER_AF_")]:
+                if _sim_config.has_option("SIMULATION", _name.lower()):
+                    _value = conf_attribute_reader(_sim_config.get("SIMULATION", _name.lower()))
+                    _is_number = isinstance(_value, (int, float)) and not isinstance(_value, bool)
+                    # the sample can be level, or fall along x; the others are sizes
+                    _lowest = float("-inf") if _name == "SIMULATED_LASER_AF_TILT_UM_PER_MM" else 0
+                    if _is_number and _lowest < _value < float("inf"):
+                        globals()[_name] = _value
+                        log.info(f"Loaded {_name}={_value} from config")
+                    else:
+                        log.warning(f"{_name.lower()} = {_value} is not a value it can have, using {globals()[_name]}")
     except Exception as e:
         log.warning(f"Failed to load SIMULATION settings from config: {e}")

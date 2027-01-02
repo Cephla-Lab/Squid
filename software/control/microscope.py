@@ -21,7 +21,7 @@ from control.lighting import (
     IlluminationController,
     external_light_source,
 )
-from control.microcontroller import Microcontroller
+from control.microcontroller import MCU_PINS, Microcontroller, SimSerial
 from control.piezo import PiezoStage
 from control.serial_peripherals import SciMicroscopyLEDArray
 from control.startup_homing import (
@@ -34,6 +34,7 @@ from control.startup_homing import (
     ObjectiveNotLoweredError,
 )
 from squid.abc import CameraAcquisitionMode, AbstractCamera, AbstractStage, AbstractFilterWheelController
+from squid.camera.simulated_focus_camera import SimulatedFocusCamera
 from squid.stage.cephla import CephlaStage
 from squid.stage.prior import PriorStage
 from squid.stage.reservation import StageMotionHold, StageMotionRefused, StageMotionReservation
@@ -48,6 +49,7 @@ import control.squid_laser_engine as squid_laser_engine
 import squid.camera.utils
 import squid.config
 import squid.filter_wheel_controller.utils
+import squid.laser_af_optics as laser_af_optics
 import squid.logging
 import squid.stage.cephla
 import squid.stage.lift
@@ -221,6 +223,16 @@ def _home_filter_wheels(wheel, index):
         )
 
 
+def _z_is_simulated(simulated: bool) -> bool:
+    """Whether nothing that laser autofocus can move is real. The controller drives the objective piezo, and the
+    stage's z unless another stage has it."""
+    if not _should_simulate(simulated, control._def.SIMULATE_MICROCONTROLLER):
+        return False
+    if control._def.USE_PI_FOCUS_STAGE:
+        return _should_simulate(simulated, control._def.SIMULATE_PI_FOCUS_STAGE)
+    return not control._def.USE_PRIOR_STAGE  # there is no simulated one
+
+
 class MicroscopeAddons:
     @staticmethod
     def build_from_global_config(
@@ -300,9 +312,13 @@ class MicroscopeAddons:
 
         camera_focus = None
         if control._def.SUPPORT_LASER_AUTOFOCUS:
-            camera_focus = squid.camera.utils.get_camera(
-                squid.config.get_autofocus_camera_config(), simulated=laser_af_camera_simulated
-            )
+            if laser_af_camera_simulated:
+                # dark until the microscope connects it (Microscope._connect_simulated_focus_camera)
+                camera_focus = SimulatedFocusCamera(squid.config.get_autofocus_camera_config())
+            else:
+                camera_focus = squid.camera.utils.get_camera(
+                    squid.config.get_autofocus_camera_config(), simulated=False
+                )
 
         fluidics = None
         if control._def.RUN_FLUIDICS:
@@ -445,10 +461,11 @@ class LowLevelDrivers:
             reset_and_initialize=not skip_init,
         )
 
-        return LowLevelDrivers(microcontroller=micro)
+        return LowLevelDrivers(microcontroller=micro, sim_serial=micro_serial_device if mcu_simulated else None)
 
-    def __init__(self, microcontroller: Optional[Microcontroller] = None):
+    def __init__(self, microcontroller: Optional[Microcontroller] = None, sim_serial: Optional[SimSerial] = None):
         self.microcontroller: Optional[Microcontroller] = microcontroller
+        self.sim_serial: Optional[SimSerial] = sim_serial  # what a simulated microcontroller talks to, else None
 
     def prepare_for_use(self, skip_init: bool = False):
         # Note: Currently no homing operations here, but accepting skip_init for API consistency
@@ -722,7 +739,10 @@ class Microscope:
 
         # Centralized config management (assigning through the property below also
         # hands the same repository to the illumination controller).
+        self._config_repo: Optional[ConfigRepository] = None
         self.config_repo = ConfigRepository()
+        if isinstance(self.addons.camera_focus, SimulatedFocusCamera):
+            self._connect_simulated_focus_camera(self.addons.camera_focus)
 
         # Note: Migration from acquisition_configurations to user_profiles is handled
         # by run_auto_migration() in main_hcs.py before Microscope is created
@@ -770,6 +790,9 @@ class Microscope:
     def config_repo(self, repo: ConfigRepository) -> None:
         # One shared cache: keep the illumination controller reading the same
         # repository so GUI-saved config edits take effect without a restart.
+        if self._config_repo is not None:
+            # A simulation keeps its laser AF settings apart from the real ones, also in another repository
+            repo.laser_af_folder = self._config_repo.laser_af_folder
         self._config_repo = repo
         self.illumination_controller.config_repo = repo
 
@@ -1116,6 +1139,58 @@ class Microscope:
         share the same instance.
         """
         return self._laser_af_controller
+
+    def _connect_simulated_focus_camera(self, camera: SimulatedFocusCamera) -> None:
+        """Let the simulated focus camera show what laser autofocus would see, from where z is, the objective in use
+        and the AF laser.
+
+        The laser AF settings of a simulation are kept apart from the real ones of the profile. When z is real the
+        camera stays dark and has a third place for them, where there is never a reference: a made-up spot, or a
+        reference made on one, must not move a real stage.
+        """
+        if not _z_is_simulated(self._simulated):
+            self._log.warning("The laser AF camera is simulated but z is not: its image stays dark")
+            self.config_repo.laser_af_folder = "laser_af_configs_simulated_dark"
+            return
+        self.config_repo.laser_af_folder = "laser_af_configs_simulated"
+
+        def z_um() -> float:
+            z_um = self.stage.get_pos().z_mm * 1000
+            if self.addons.piezo_stage is not None:
+                z_um += self.addons.piezo_stage.position
+            if control._def.USE_XERYON and self.addons.objective_changer.retracted:
+                # It moved the stage down for a longer objective, which is in focus there
+                z_um += self.addons.objective_changer.position2_offset * 1000
+            return z_um
+
+        def objective() -> laser_af_optics.Objective:
+            name = self.objective_store.current_objective
+            info = self.objective_store.objectives_dict[name]
+            return laser_af_optics.Objective(
+                magnification=info["magnification"],
+                na=info["NA"],
+                tube_lens_f_mm=info["tube_lens_f_mm"],
+                immersion=control._def.get_immersion(name),
+            )
+
+        def optics() -> laser_af_optics.LaserAFOptics:
+            return laser_af_optics.LaserAFOptics(
+                beam_offset_mm=control._def.SIMULATED_LASER_AF_BEAM_OFFSET_MM,
+                camera_lens_mm=control._def.SIMULATED_LASER_AF_CAMERA_LENS_MM,
+                beam_diameter_mm=control._def.SIMULATED_LASER_AF_BEAM_DIAMETER_MM,
+                wavelength_nm=control._def.SIMULATED_LASER_AF_WAVELENGTH_NM,
+                coverslip_um=control._def.SIMULATED_LASER_AF_COVERSLIP_UM,
+            )
+
+        scene = laser_af_optics.LaserAFScene(
+            z_um=z_um,
+            x_mm=lambda: self.stage.get_pos().x_mm,
+            laser_is_on=lambda: bool(self.low_level_drivers.sim_serial.pin_level.get(MCU_PINS.AF_LASER)),
+            objective=objective,
+            optics=optics,
+            tilt_um_per_mm=lambda: control._def.SIMULATED_LASER_AF_TILT_UM_PER_MM,
+        )
+        camera.connect(scene.reflections)
 
     def _ensure_laser_af_controller(self):
         if self._laser_af_controller is None:

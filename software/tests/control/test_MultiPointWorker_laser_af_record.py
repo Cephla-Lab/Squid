@@ -181,7 +181,7 @@ def test_simulated_acquisition_writes_the_record_and_its_summary(monkeypatch, sa
     else:
         rows = _rows(experiment_path)
         assert len(rows) == n_fovs > 1
-        # The simulated focus camera shows no spot this detector finds: every AF fails, imaged where it is.
+        # The reference has an image but no position: every AF fails, imaged where it is.
         assert {r["ok"] for r in rows} == {"False"}
         with open(os.path.join(experiment_path, "laser_af_summary.json")) as f:
             (tp,) = json.load(f)["time_points"]
