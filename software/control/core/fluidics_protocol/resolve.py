@@ -81,6 +81,7 @@ def settings_block_from_acquisition(data: AcquisitionYAMLData, source_path: str)
             "use_piezo": data.use_piezo,
             "z_range_mm": list(data.z_range_mm) if data.z_range_mm else None,
             "piezo_z_range_um": list(data.piezo_z_range_um) if data.piezo_z_range_um else None,
+            "offset_um": data.z_offset_um,
         },
         autofocus={
             "contrast_af": data.contrast_af,

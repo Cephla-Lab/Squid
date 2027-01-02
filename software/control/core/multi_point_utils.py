@@ -68,6 +68,8 @@ class AcquisitionParameters:
     z_stack_order: str = "CHANNEL FIRST"
     # Z First only: run laser AF before each later channel's stack (opt-in; the first channel keeps the per-FOV AF).
     laser_af_per_stack: bool = False
+    # The whole stack of every FOV is taken this far from the focus, in um (negative: below). 0: where it always was.
+    stack_z_offset_um: float = 0.0
 
     # Plate dimensions (only used when xy_mode is plate-based, e.g. "Select Wells").
     plate_num_rows: int = 8  # For 96-well plate

@@ -416,3 +416,63 @@ def test_perform_autofocus_exception_marks_af_failed(tmp_path):
     assert w.perform_autofocus("region", 0) is False
     assert w._laser_af_failures == 1
     assert w._laser_af_successes == 0
+
+
+# ---------------------------------------------------------------------------
+# The stack z offset: a whole FOV's stack taken at a distance from the focus
+# ---------------------------------------------------------------------------
+
+
+def _stack_stub(offset_um, *, use_piezo=False):
+    w = _Stub(use_piezo=use_piezo, do_reflection_af=False, apply_channel_offset=False)
+    w.stack_z_offset_um = offset_um
+    w._apply_stack_z_offset = lambda: MultiPointWorker._apply_stack_z_offset(w)
+    w._stack_focus_z = lambda: MultiPointWorker._stack_focus_z(w)
+    w._return_to_stack_focus = lambda focus: MultiPointWorker._return_to_stack_focus(w, focus)
+    return w
+
+
+def test_stack_offset_moves_the_stage_once_and_returns_to_the_focus_it_read():
+    """No laser AF and no channel offsets are needed for it: it is the step's own distance from the focus."""
+    w = _stack_stub(-3.0)
+    w.stage.get_pos.return_value.z_mm = 1.25
+    focus = w._stack_focus_z()
+    w._apply_stack_z_offset()
+    w.stage.move_z.assert_called_once_with(-3.0 / 1000)
+    w._return_to_stack_focus(focus)
+    w.stage.move_z_to.assert_called_once_with(1.25)  # to the focus itself, not back by the distance
+    w.piezo.move_to.assert_not_called()
+
+
+def test_stack_offset_with_a_piezo_stack_moves_the_piezo_and_returns_it_to_the_focus():
+    w = _stack_stub(-3.0, use_piezo=True)  # piezo at 100 of 400 um
+    focus = w._stack_focus_z()
+    w._apply_stack_z_offset()
+    assert focus == 100.0 and w.z_piezo_um == 97.0
+    w.piezo.move_to.assert_called_once_with(97.0)
+    w.z_piezo_um = 42.0  # whatever the stack left in the cached position
+    w._return_to_stack_focus(focus)
+    assert w.z_piezo_um == 100.0 and w.piezo.move_to.call_args_list[-1].args == (100.0,)
+    w.stage.move_z.assert_not_called()
+    w.stage.move_z_to.assert_not_called()
+
+
+def test_stack_offset_the_piezo_cannot_reach_is_an_error_and_the_return_is_to_the_focus():
+    w = _stack_stub(-3.0, use_piezo=True)
+    w.z_piezo_um = 1.0  # 1 um above the end of the piezo's travel
+    focus = w._stack_focus_z()
+    w._apply_stack_z_offset()
+    assert w.z_piezo_um == 0.0
+    assert w._log.error.called and "not at the set distance" in w._log.error.call_args.args[0]
+    w._return_to_stack_focus(focus)
+    assert w.z_piezo_um == 1.0  # back where the focus was, not 3 um above the end
+
+
+def test_stack_offset_return_that_fails_raises():
+    """The caller decides what that means (it stops the acquisition, or logs it next to the error that ended the FOV)."""
+    w = _stack_stub(-3.0)
+    focus = w._stack_focus_z()
+    w._apply_stack_z_offset()
+    w.stage.move_z_to.side_effect = RuntimeError("stage fault")
+    with pytest.raises(RuntimeError, match="stage fault"):
+        w._return_to_stack_focus(focus)

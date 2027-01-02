@@ -326,3 +326,58 @@ def test_dropping_a_yaml_refuses_piezo_settings_this_microscope_cannot_run(
     # Refused before any control changes, with the mismatch dialog
     assert host._apply_yaml_settings.called is loads
     assert mismatch_dialog.called is not loads
+
+
+def _dropped(path):
+    url = MagicMock()
+    url.toLocalFile.return_value = path
+    event = MagicMock()
+    event.mimeData.return_value.urls.return_value = [url]
+    return event
+
+
+@pytest.mark.parametrize("offset_um, said", [(-3.0, True), (0.0, False)])
+def test_dropping_a_yaml_taken_at_a_distance_from_the_focus_loads_and_says_the_tab_has_no_such_setting(
+    monkeypatch, offset_um, said
+):
+    """z_stack.offset_um belongs to a protocol's imaging step (and the TCP command): a tab cannot run it, and a
+    drop that kept silent would look like the same acquisition."""
+    from control.acquisition_yaml_loader import AcquisitionYAMLData
+
+    box = MagicMock()
+    monkeypatch.setattr(control.widgets, "QMessageBox", box)
+    monkeypatch.setattr(control.widgets.theme, "set_drop_target_feedback", lambda widget, on: None)  # needs an app
+    yaml_data = AcquisitionYAMLData(widget_type="wellplate", z_offset_um=offset_um)
+    monkeypatch.setattr(control.acquisition_yaml_loader, "parse_acquisition_yaml", lambda path: yaml_data)
+    mixin = control.widgets.AcquisitionYAMLDropMixin
+    host = MagicMock(multipointController=_Controller(None))
+    host.objectiveStore.current_objective = "20x"
+    host._get_expected_widget_type.return_value = "wellplate"
+    host._resolve_yaml_path.side_effect = lambda p: p
+    host._load_acquisition_yaml.side_effect = lambda p: mixin._load_acquisition_yaml(host, p)
+    host._tell_z_offset_not_loaded.side_effect = lambda p: mixin._tell_z_offset_not_loaded(host, p)
+
+    mixin.dropEvent(host, _dropped("acquisition.yaml"))
+
+    assert host._apply_yaml_settings.called  # loaded either way
+    assert box.information.called is said
+    if said:
+        text = box.information.call_args.args[2]
+        assert "-3 µm" in text and "at the focus" in text
+
+
+def test_a_yaml_loaded_by_the_control_server_never_opens_a_message(monkeypatch):
+    """The TCP command loads the file into the tab from its own thread and waits for it: a message box there
+    would hold the command until a person closed it (and the command runs the acquisition at its distance)."""
+    from control.acquisition_yaml_loader import AcquisitionYAMLData
+
+    box = MagicMock()
+    monkeypatch.setattr(control.widgets, "QMessageBox", box)
+    yaml_data = AcquisitionYAMLData(widget_type="wellplate", z_offset_um=-3.0)
+    monkeypatch.setattr(control.acquisition_yaml_loader, "parse_acquisition_yaml", lambda path: yaml_data)
+    host = MagicMock(multipointController=_Controller(None))
+    host.objectiveStore.current_objective = "20x"
+    host._get_expected_widget_type.return_value = "wellplate"
+
+    assert control.widgets.AcquisitionYAMLDropMixin._load_acquisition_yaml(host, "acquisition.yaml") is True
+    assert not box.method_calls

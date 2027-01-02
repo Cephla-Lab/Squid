@@ -1143,7 +1143,7 @@ class MicroscopeControlServer:
             self._set_gui_acquisition_state(yaml_data, is_running=True)
 
             # Run the acquisition (non-blocking - runs in worker thread)
-            if not self.multipoint_controller.run_acquisition():
+            if not self.multipoint_controller.run_acquisition(z_offset_um=yaml_data.z_offset_um):
                 self._set_gui_acquisition_state(yaml_data, is_running=False)
                 raise self._acquisition_not_started()
 

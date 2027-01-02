@@ -282,3 +282,58 @@ def test_resolve_carries_laser_af_per_stack_into_the_settings_block():
         {"z_stack": {"nz": 3, "order": "Z FIRST"}, "autofocus": {"laser_af": True, "laser_af_per_stack": True}}
     )
     assert settings_block_from_acquisition(data, "acquisition.yaml").autofocus.laser_af_per_stack is True
+
+
+# ---- z_stack.offset_um: the whole stack of an imaging step taken at a distance from the focus ----
+
+
+def test_z_stack_offset_defaults_to_zero_and_reaches_the_acquisition_data():
+    from control.core.acquisition_settings import acquisition_data_from_blocks
+
+    plain = SettingsBlock.model_validate(SETTINGS)
+    assert plain.z_stack.offset_um == 0.0
+    assert acquisition_data_from_blocks(plain.model_dump(), COORDS).z_offset_um == 0.0
+
+    block = SettingsBlock.model_validate({**SETTINGS, "z_stack": {**SETTINGS["z_stack"], "offset_um": -3.0}})
+    assert block.z_stack.offset_um == -3.0
+    assert acquisition_data_from_blocks(block.model_dump(), COORDS).z_offset_um == -3.0
+    # ... and a settings block read from a saved acquisition keeps it
+    from control.core.fluidics_protocol.resolve import settings_block_from_acquisition
+
+    data = acquisition_data_from_blocks(block.model_dump(), COORDS)
+    assert settings_block_from_acquisition(data, "acquisition.yaml").z_stack.offset_um == -3.0
+
+
+@pytest.mark.parametrize(
+    "z_stack, autofocus, words",
+    [
+        ({"offset_um": 25.5}, {}, "between -25 and 25"),
+        ({"offset_um": -26}, {}, "between -25 and 25"),
+        ({"offset_um": float("nan")}, {}, "a number"),
+        ({"offset_um": "low"}, {}, "a number"),
+        ({"offset_um": -3.0, "use_piezo": True, "piezo_z_range_um": [20.0, 26.0]}, {}, "piezo_z_range_um"),
+        ({"offset_um": -3.0, "order": "Z FIRST"}, {"laser_af": True, "laser_af_per_stack": True}, "laser_af_per_stack"),
+    ],
+)
+def test_z_stack_offset_refusals_say_why(z_stack, autofocus, words):
+    with pytest.raises(ValueError) as e:
+        SettingsBlock.model_validate(
+            {**SETTINGS, "z_stack": {**SETTINGS["z_stack"], **z_stack}, "autofocus": autofocus}
+        )
+    assert "offset_um" in str(e.value) and words in str(e.value)
+
+
+def test_z_stack_offset_of_zero_is_allowed_with_a_piezo_range_and_with_af_per_stack():
+    SettingsBlock.model_validate(
+        {
+            **SETTINGS,
+            "z_stack": {
+                **SETTINGS["z_stack"],
+                "offset_um": 0,
+                "order": "Z FIRST",
+                "use_piezo": True,
+                "piezo_z_range_um": [20.0, 26.0],
+            },
+            "autofocus": {"laser_af": True, "laser_af_per_stack": True},
+        }
+    )

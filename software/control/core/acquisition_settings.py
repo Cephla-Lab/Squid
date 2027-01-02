@@ -16,6 +16,7 @@ from control.acquisition_yaml_loader import (
     AcquisitionYAMLData,
     parse_laser_af_per_stack,
     parse_range,
+    parse_z_stack_offset,
     parse_z_stack_order,
 )
 from control.utils import serialize_for_yaml
@@ -275,6 +276,12 @@ def acquisition_data_from_blocks(settings: dict, coordinates: dict) -> Acquisiti
     widget_type = settings.get("widget_type", "wellplate")
     regions = [dict(r) for r in (coordinates.get("regions") or [])]
     z_stack_order = parse_z_stack_order(z_stack.get("order"))
+    laser_af_per_stack = parse_laser_af_per_stack(
+        autofocus.get("laser_af_per_stack"),
+        laser_af=bool(autofocus.get("laser_af", False)),
+        z_stack_order=z_stack_order,
+    )
+    piezo_z_range_um = parse_range(z_stack.get("piezo_z_range_um"))
     return AcquisitionYAMLData(
         widget_type=widget_type,
         xy_mode=settings.get("xy_mode", "Load Coordinates"),
@@ -292,11 +299,7 @@ def acquisition_data_from_blocks(settings: dict, coordinates: dict) -> Acquisiti
         channel_names=list(settings.get("channels") or []),
         contrast_af=bool(autofocus.get("contrast_af", False)),
         laser_af=bool(autofocus.get("laser_af", False)),
-        laser_af_per_stack=parse_laser_af_per_stack(
-            autofocus.get("laser_af_per_stack"),
-            laser_af=bool(autofocus.get("laser_af", False)),
-            z_stack_order=z_stack_order,
-        ),
+        laser_af_per_stack=laser_af_per_stack,
         scan_size_mm=settings.get("scan_size_mm"),
         overlap_percent=float(settings.get("overlap_percent", 10.0)),
         scan_shape=None,
@@ -304,6 +307,7 @@ def acquisition_data_from_blocks(settings: dict, coordinates: dict) -> Acquisiti
         flexible_positions=regions if widget_type != "wellplate" else None,
         wellplate_format=coordinates.get("wellplate_format"),
         z_range_mm=parse_range(z_stack.get("z_range_mm")),
-        piezo_z_range_um=parse_range(z_stack.get("piezo_z_range_um")),
+        piezo_z_range_um=piezo_z_range_um,
+        z_offset_um=parse_z_stack_offset(z_stack.get("offset_um"), piezo_z_range_um, laser_af_per_stack),
         skip_saving=bool(settings.get("skip_saving", False)),
     )

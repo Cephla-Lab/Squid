@@ -42,6 +42,8 @@ class ZStackSettings(BaseModel):
     use_piezo: bool = False
     z_range_mm: Optional[List[float]] = None
     piezo_z_range_um: Optional[List[float]] = None
+    # The whole stack of this step is taken this far from the focus (negative: below). 0: where it always was.
+    offset_um: float = 0.0
 
     @field_validator("order", mode="before")
     @classmethod
@@ -49,6 +51,14 @@ class ZStackSettings(BaseModel):
         from control.acquisition_yaml_loader import parse_z_stack_order
 
         return parse_z_stack_order(value)
+
+    @field_validator("offset_um", mode="before")
+    @classmethod
+    def _valid_offset(cls, value):
+        # A number within the range; what it cannot be combined with is checked on the whole block below.
+        from control.acquisition_yaml_loader import parse_z_stack_offset
+
+        return parse_z_stack_offset(value, piezo_z_range_um=None, laser_af_per_stack=False)
 
 
 class AutofocusSettings(BaseModel):
@@ -80,6 +90,18 @@ class SettingsBlock(BaseModel):
 
         parse_laser_af_per_stack(
             self.autofocus.laser_af_per_stack, laser_af=self.autofocus.laser_af, z_stack_order=self.z_stack.order
+        )
+        return self
+
+    @model_validator(mode="after")
+    def _z_offset_combinations(self):
+        # Same rule and message as the acquisition YAML loader: not with a set piezo range or a laser AF per stack.
+        from control.acquisition_yaml_loader import parse_z_stack_offset
+
+        parse_z_stack_offset(
+            self.z_stack.offset_um,
+            piezo_z_range_um=self.z_stack.piezo_z_range_um,
+            laser_af_per_stack=self.autofocus.laser_af_per_stack,
         )
         return self
 

@@ -100,10 +100,12 @@ def _worker(
     region_offsets=None,
     laser_af=None,
     tmp_path=None,
+    stack_z_offset_um=0.0,
 ):
     w = MultiPointWorker.__new__(MultiPointWorker)
     offsets = offsets or {}
     w.laser_af_per_stack = laser_af_per_stack
+    w.stack_z_offset_um = stack_z_offset_um
     w._laser_af_successes = w._laser_af_failures = 0
     w._laser_af_per_stack_successes = w._laser_af_per_stack_failures = 0
     w.region_laser_af_offsets = region_offsets or {}
@@ -760,3 +762,170 @@ def test_a_failed_af_without_a_piezo_logs_the_stage_z_as_before(tmp_path):
         "Autofocus failed in acquire_at_position.  Continuing to acquire anyway using the current z position "
         "(z=1.0 [mm])"
     )
+
+
+# ---------------------------------------------------------------------------
+# The stack z offset: the whole stack of a FOV taken at a distance from the focus
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("order", ["CHANNEL FIRST", "Z FIRST"])
+@pytest.mark.parametrize(
+    "config, planes_um",
+    [("FROM BOTTOM", [-3.0, -1.0, 1.0]), ("FROM CENTER", [-5.0, -3.0, -1.0])],
+)
+def test_stack_z_offset_moves_the_whole_stage_stack_and_z_comes_back_to_the_focus(order, config, planes_um):
+    w = _worker(order, z_stacking_config=config, stack_z_offset_um=-3.0)
+    focus_um = w.stage.z_mm * 1000
+    w.acquire_at_position("A1", "/tmp", 0)
+    for channel in ("A", "B"):  # every channel's stack is the same planes, 3 um lower than without the offset
+        taken = [z - focus_um for _, c, z in w.frames if c == channel]
+        assert taken == pytest.approx(planes_um, abs=1e-6)
+    assert w.stage.z_mm * 1000 == pytest.approx(focus_um, abs=1e-6)
+
+
+@pytest.mark.parametrize("order", ["CHANNEL FIRST", "Z FIRST"])
+def test_stack_z_offset_on_a_piezo_stack_moves_the_piezo_and_not_the_stage(order):
+    w = _worker(order, use_piezo=True, z_stacking_config="FROM CENTER", stack_z_offset_um=2.0)
+    stage_mm = w.stage.z_mm
+    w.acquire_at_position("A1", "/tmp", 0)
+    assert [z for _, c, z in w.frames if c == "A"] == pytest.approx(
+        [100.0, 102.0, 104.0]
+    )  # piezo at 100: -2, 0, +2, then +2
+    assert w.piezo.position == pytest.approx(100.0) and w.z_piezo_um == pytest.approx(100.0)
+    assert w.stage.z_mm == stage_mm
+
+
+def test_stack_z_offset_of_one_plane_is_one_picture_at_that_distance():
+    w = _worker("CHANNEL FIRST", nz=1, channels=("A",), stack_z_offset_um=-3.0)
+    focus_um = w.stage.z_mm * 1000
+    w.acquire_at_position("A1", "/tmp", 0)
+    assert [(lvl, c) for lvl, c, _ in w.frames] == [(0, "A")]
+    assert w.frames[0][2] - focus_um == pytest.approx(-3.0, abs=1e-6)
+    assert w.stage.z_mm * 1000 == pytest.approx(focus_um, abs=1e-6)
+
+
+def test_stack_z_offset_is_counted_from_where_the_laser_af_put_the_focus(tmp_path):
+    """The per-FOV laser AF runs first and moves the piezo to the focus (50 um here); the stack is taken from there."""
+    piezo = _FakePiezo(position=100.0)
+    w = _worker("CHANNEL FIRST", nz=1, channels=("A",), use_piezo=True, stack_z_offset_um=-3.0, tmp_path=tmp_path)
+    w.piezo = piezo
+    w.laser_auto_focus_controller = _FakeLaserAF(piezo, references=[50.0])
+    w.do_reflection_af = True
+    del w.perform_autofocus
+    w.acquire_at_position("A1", "/tmp", 0)
+    assert [z for _, _, z in w.frames] == pytest.approx([47.0])
+    assert piezo.position == pytest.approx(50.0)  # back at the focus the laser AF found
+
+
+def test_stack_z_offset_keeps_a_channel_z_offset_on_top_of_it():
+    w = _worker("Z FIRST", nz=1, channels=("A", "B"), use_piezo=True, offsets={"B": 5.0}, stack_z_offset_um=-3.0)
+    w.acquire_at_position("A1", "/tmp", 0)
+    assert {c: z for _, c, z in w.frames} == pytest.approx({"A": 97.0, "B": 102.0})
+    assert w.piezo.position == pytest.approx(100.0)
+
+
+def test_stack_z_offset_return_also_takes_back_a_channel_offset_whose_reset_failed():
+    """The return to the focus is to a position, so it takes back a channel z offset too. The worker's count of
+    the channel offset still applied must say so: the next FOV's channels are placed from it."""
+    w = _worker("Z FIRST", nz=1, channels=("A", "B"), use_piezo=True, offsets={"B": 5.0}, stack_z_offset_um=-3.0)
+    move_to, failed = w.piezo.move_to, []
+
+    def move_to_failing_the_reset_once(position):
+        if not failed and w.piezo.position == pytest.approx(102.0) and position == pytest.approx(97.0):
+            failed.append(position)
+            raise RuntimeError("piezo fault")
+        return move_to(position)
+
+    w.piezo.move_to = move_to_failing_the_reset_once
+    w.acquire_at_position("A1", "/tmp", 0)
+    assert failed and w.piezo.position == pytest.approx(100.0)  # back at the focus all the same
+    assert w._current_z_offset_um == 0.0
+    w.frames.clear()
+    w.acquire_at_position("A1", "/tmp", 1)
+    assert {c: z for _, c, z in w.frames} == pytest.approx({"A": 97.0, "B": 102.0})
+
+
+def test_stack_z_offset_is_taken_back_when_the_run_is_aborted_in_the_stack():
+    w = _worker("CHANNEL FIRST", stack_z_offset_um=-3.0)
+    focus_um = w.stage.z_mm * 1000
+    w.abort_requested_fn = lambda: len(w.frames) >= 2  # after the first plane's two channels
+    w.acquire_at_position("A1", "/tmp", 0)
+    assert len(w.frames) < 6
+    assert w.stage.z_mm * 1000 == pytest.approx(focus_um, abs=1e-6)
+
+
+def test_stack_z_offset_returns_to_the_focus_when_the_offset_move_itself_times_out():
+    """The move was sent and its wait timed out: z is put back at the focus read before it, not left where it is."""
+    w = _worker("CHANNEL FIRST", nz=1, channels=("A",), stack_z_offset_um=-3.0)
+    focus_um = w.stage.z_mm * 1000
+    w.wait_till_operation_is_completed = MagicMock(side_effect=[TimeoutError("z move not acknowledged"), None])
+    with pytest.raises(TimeoutError, match="not acknowledged"):
+        w.acquire_at_position("A1", "/tmp", 0)
+    assert w.frames == []
+    assert w.stage.z_mm * 1000 == pytest.approx(focus_um, abs=1e-6)
+
+
+def test_stack_z_offset_returns_the_piezo_to_the_focus_when_preparing_the_stack_fails():
+    """From Center, 0.5 um above the end of the piezo's travel: the half-stack move down is refused after the
+    worker's cached position was changed for it. The piezo goes back to the focus, not to a position counted
+    back from that cached value."""
+    w = _worker("CHANNEL FIRST", use_piezo=True, z_stacking_config="FROM CENTER", stack_z_offset_um=1.0)
+    w.piezo = _FakePiezo(position=0.5)
+    with pytest.raises(ValueError, match="outside valid range"):
+        w.acquire_at_position("A1", "/tmp", 0)
+    assert w.piezo.position == pytest.approx(0.5) and w.z_piezo_um == pytest.approx(0.5)
+
+
+def test_a_failed_return_to_the_focus_stops_the_acquisition():
+    """Logged and passed over, the next FOV would start that far from its focus and get the offset again."""
+    w = _worker("CHANNEL FIRST", nz=1, channels=("A",), stack_z_offset_um=-3.0)
+    w.stage.move_z_to = MagicMock(side_effect=RuntimeError("stage fault"))
+    with pytest.raises(RuntimeError, match="stage fault"):
+        w.acquire_at_position("A1", "/tmp", 0)
+    assert len(w.frames) == 1  # the FOV's picture was taken; it is the return that failed
+
+
+def test_a_failed_return_does_not_hide_the_error_that_ended_the_fov():
+    w = _worker("CHANNEL FIRST", nz=1, channels=("A",), stack_z_offset_um=-3.0)
+    w.acquire_camera_image = MagicMock(side_effect=RuntimeError("camera fault"))
+    w.stage.move_z_to = MagicMock(side_effect=RuntimeError("stage fault"))
+    with pytest.raises(RuntimeError, match="camera fault"):
+        w.acquire_at_position("A1", "/tmp", 0)
+    assert "stage fault" in w._log.error.call_args.args[0] and "camera fault" in w._log.error.call_args.args[0]
+
+
+def test_no_stack_z_offset_reads_and_moves_nothing_more_than_before():
+    """The setting is opt-in: at 0 the FOV is taken exactly as without it (no focus read, no return move)."""
+    w = _worker("CHANNEL FIRST", nz=1, channels=("A",))
+    w.stage.get_pos = MagicMock(wraps=w.stage.get_pos)
+    w.stage.move_z_to = MagicMock(wraps=w.stage.move_z_to)
+    reads_without = _reads_of_a_fov_without_the_offset_code(w)
+    w.stage.get_pos.reset_mock()
+    w.acquire_at_position("A1", "/tmp", 0)
+    assert w.stage.get_pos.call_count == reads_without and not w.stage.move_z_to.called
+
+
+def _reads_of_a_fov_without_the_offset_code(w):
+    """How often one FOV reads the stage when the stack is taken directly (the code path from before the offset)."""
+    w.stage.get_pos.reset_mock()
+    w._acquire_stack("A1", "/tmp", 0, True)
+    n = w.stage.get_pos.call_count
+    w.frames.clear()
+    return n
+
+
+def test_stack_z_offset_is_taken_back_when_a_picture_fails():
+    w = _worker("CHANNEL FIRST", nz=1, channels=("A",), stack_z_offset_um=-3.0)
+    focus_um = w.stage.z_mm * 1000
+    w.acquire_camera_image = MagicMock(side_effect=RuntimeError("camera fault"))
+    with pytest.raises(RuntimeError, match="camera fault"):
+        w.acquire_at_position("A1", "/tmp", 0)
+    assert w.stage.z_mm * 1000 == pytest.approx(focus_um, abs=1e-6)
+
+
+def test_no_stack_z_offset_moves_nothing_more_than_before():
+    w = _worker("CHANNEL FIRST", nz=1, channels=("A",))
+    w.stage.move_z = MagicMock(side_effect=AssertionError("no z move is expected for one plane with no offset"))
+    w.acquire_at_position("A1", "/tmp", 0)
+    assert len(w.frames) == 1

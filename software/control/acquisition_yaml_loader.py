@@ -63,6 +63,8 @@ class AcquisitionYAMLData:
     z_range_mm: Optional[Tuple[float, float]] = None
     # Set Z-range on a piezo z-stack, in piezo µm; files written before it existed have none.
     piezo_z_range_um: Optional[Tuple[float, float]] = None
+    # The whole stack is taken this far from the focus (negative: below); see parse_z_stack_offset.
+    z_offset_um: float = 0.0
     skip_saving: bool = False
 
 
@@ -153,6 +155,45 @@ def parse_laser_af_per_stack(value, laser_af: bool, z_stack_order: str) -> bool:
     return on
 
 
+# The furthest a stack is taken from the focus: half of a 50 um stack, which covers a single plane placed
+# anywhere inside the stacks Squid's users take; a larger value is more likely a typing mistake than a wish.
+Z_STACK_OFFSET_MAX_UM = 25.0
+
+
+def parse_z_stack_offset(value, piezo_z_range_um, laser_af_per_stack: bool) -> float:
+    """Normalize a saved z_stack.offset_um (missing or null means 0: the stack is taken where it always was).
+
+    The whole stack of every FOV is taken this far from the focus - the plane the autofocus found, or the z the
+    FOV is imaged from when there is none; negative is below. Every loader (TCP, fluidics protocol, GUI drop)
+    raises ValueError for a value it cannot honour: not a number, out of range, or together with a setting that
+    places the stack by itself (a set piezo range, a laser AF before each stack).
+    """
+    if value is None:
+        return 0.0
+    try:
+        offset = float(value)
+    except (TypeError, ValueError):
+        offset = math.nan
+    if isinstance(value, bool) or not math.isfinite(offset):
+        raise ValueError(f"Invalid z_stack.offset_um '{value}'. Must be a number of um")
+    if abs(offset) > Z_STACK_OFFSET_MAX_UM:
+        raise ValueError(
+            f"z_stack.offset_um {offset:g} is out of range: it must be between "
+            f"-{Z_STACK_OFFSET_MAX_UM:g} and {Z_STACK_OFFSET_MAX_UM:g} um"
+        )
+    if offset != 0.0 and piezo_z_range_um:
+        raise ValueError(
+            "z_stack.offset_um cannot be combined with z_stack.piezo_z_range_um: a set piezo range already "
+            "says where the stack is taken"
+        )
+    if offset != 0.0 and laser_af_per_stack:
+        raise ValueError(
+            "z_stack.offset_um cannot be combined with autofocus.laser_af_per_stack: true: the laser AF "
+            "before each stack puts z back at the focus"
+        )
+    return offset
+
+
 def parse_acquisition_dict(data: dict, source: str = "<dict>") -> AcquisitionYAMLData:
     """Parse an already-loaded acquisition.yaml mapping (the file body, or a protocol header block)."""
     if not isinstance(data, dict):
@@ -197,6 +238,12 @@ def parse_acquisition_dict(data: dict, source: str = "<dict>") -> AcquisitionYAM
         scan_shape = wellplate_regions[0].get("shape")
 
     z_stack_order = parse_z_stack_order(z_stack.get("order"))
+    laser_af_per_stack = parse_laser_af_per_stack(
+        autofocus.get("laser_af_per_stack"),
+        laser_af=bool(autofocus.get("laser_af", False)),
+        z_stack_order=z_stack_order,
+    )
+    piezo_z_range_um = parse_range(z_stack.get("piezo_z_range_um"))
     return AcquisitionYAMLData(
         widget_type=widget_type,
         xy_mode=acq.get("xy_mode", "Select Wells"),
@@ -219,11 +266,7 @@ def parse_acquisition_dict(data: dict, source: str = "<dict>") -> AcquisitionYAM
         # Autofocus
         contrast_af=autofocus.get("contrast_af", False),
         laser_af=autofocus.get("laser_af", False),
-        laser_af_per_stack=parse_laser_af_per_stack(
-            autofocus.get("laser_af_per_stack"),
-            laser_af=bool(autofocus.get("laser_af", False)),
-            z_stack_order=z_stack_order,
-        ),
+        laser_af_per_stack=laser_af_per_stack,
         # Wellplate-specific
         scan_size_mm=wellplate_scan.get("scan_size_mm"),
         overlap_percent=overlap,
@@ -239,7 +282,8 @@ def parse_acquisition_dict(data: dict, source: str = "<dict>") -> AcquisitionYAM
         experiment_id=acq.get("experiment_id"),
         wellplate_format=sample.get("wellplate_format"),
         z_range_mm=parse_range(z_stack.get("z_range_mm")),
-        piezo_z_range_um=parse_range(z_stack.get("piezo_z_range_um")),
+        piezo_z_range_um=piezo_z_range_um,
+        z_offset_um=parse_z_stack_offset(z_stack.get("offset_um"), piezo_z_range_um, laser_af_per_stack),
         skip_saving=bool(acq.get("skip_saving", False)),
     )
 
