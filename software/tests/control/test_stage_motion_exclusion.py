@@ -290,6 +290,22 @@ def test_an_acquisition_whose_move_back_fails_keeps_the_stage_until_it_reports_s
         assert _until_released(scope)
 
 
+def test_an_acquisition_whose_sequence_the_controller_never_reported_over_restores_no_hardware(scope):
+    """A hardware-sequenced run ended on ControllerDidNotStop: the controller may still be running the burst, so
+    the completion restores neither the microscope mode and live nor the stage's start position (each is a command
+    the controller would have to execute). The stage, which the sequencer never moves, is given back as usual."""
+    from control.core.multi_point_controller import MultiPointWorker
+
+    mpc, finished = _acquisition(scope)
+    with patch.object(MultiPointWorker, "hardware_sequence_unresolved", return_value=True):
+        with patch.object(mpc, "_restore_hardware_after_acquisition") as restore:
+            assert mpc.run_acquisition() is True
+            _wait_until_done(mpc, finished)
+
+    restore.assert_not_called()
+    assert _until_released(scope)
+
+
 @pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
 def test_an_acquisition_whose_teardown_raises_gives_the_stage_back_once_it_reports_stopped(scope):
     """The worker's teardown raised (a job runner's output queue broke while it drained the results): the run never
