@@ -93,7 +93,12 @@ class QtImagingPort(QObject):
             self._restore_base_path = previous_base_path
             self.signal_acquisition_channels.emit(list(applied.channels))
             self.signal_acquisition_shape.emit(int(applied.nz), float(data.delta_z_um))
-            controller.run_acquisition()
+            started = controller.run_acquisition()
+            if not started and not self._current._finished.is_set():
+                # A start that failed reports its own end (handled above, in _on_acquisition_finished), except
+                # when another start holds the stage: then the end that will be reported is that run's. Nothing
+                # of this request runs, so nothing may wait for an end and take the other run's result for it.
+                raise ImagingStartError(controller.last_start_refusal or "the acquisition did not start")
         except Exception as e:
             controller.set_base_path(previous_base_path)
             self._current = None

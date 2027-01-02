@@ -3,6 +3,7 @@ import threading
 import pytest
 
 from control.core.fluidics_protocol.ports import ImagingRequest, ImagingStartError
+from control.core.multi_point_controller import ACQUISITION_RUNNING
 from control.models.fluidics_protocol import CoordinatesBlock, SettingsBlock
 from control.widgets_fluidics.qt_imaging_port import QtImagingPort
 
@@ -105,3 +106,43 @@ def test_start_refusals_raise_imaging_start_error(qtbot, qt_controller, tmp_path
     with pytest.raises(ImagingStartError, match="Invalid channels"):
         port.start(bad)
     assert not (tmp_path / "R05_image").exists()
+
+
+def test_a_start_refused_under_another_start_is_an_error_and_not_a_wait(qtbot, qt_controller, tmp_path):
+    # Another start (the control server's, on its own thread) holds the stage and has not started its thread yet:
+    # acquisition_in_progress() is still False, and run_acquisition() refuses without reporting an end, because
+    # the end that will be reported is the other run's. Waiting for that end took the other run's outcome and
+    # image count for this round's: a round recorded as completed with no picture in its folder.
+    scope, controller = qt_controller
+    port = QtImagingPort(controller, controller.scanCoordinates, scope)
+    controller.set_base_path(str(tmp_path / "manual"))
+    other_start = scope.stage_motion.take(ACQUISITION_RUNNING)
+    try:
+        assert not controller.acquisition_in_progress()
+        with pytest.raises(ImagingStartError, match=ACQUISITION_RUNNING):
+            port.start(_request(scope, controller, tmp_path, folder="R06_image"))
+        assert controller.base_path == str(tmp_path / "manual")  # restored on the failure path
+
+        # The other run's end, when it comes, is nobody's result here, and moves nothing of this port's.
+        controller.set_base_path(str(tmp_path / "the other run"))
+        controller.last_end_reason, controller.last_image_count = "completed", 7
+        controller.acquisition_finished.emit()
+        assert controller.base_path == str(tmp_path / "the other run")
+    finally:
+        other_start.release()
+
+    # With the stage free again, the round starts and reports its own acquisition.
+    result = _wait_result(qtbot, port.start(_request(scope, controller, tmp_path, folder="R06_image_attempt2")))
+    assert result.end_reason == "completed" and result.folder == "R06_image_attempt2" and result.image_count > 0
+
+
+def test_a_start_that_failed_by_itself_still_reports_its_own_end(qtbot, qt_controller, tmp_path, monkeypatch):
+    # The other kind of refused start (nothing else holds the stage) reports its end itself, and the round gets
+    # that as its result, as before.
+    scope, controller = qt_controller
+    port = QtImagingPort(controller, controller.scanCoordinates, scope)
+    monkeypatch.setattr(controller, "validate_acquisition_settings", lambda: False)
+
+    result = _wait_result(qtbot, port.start(_request(scope, controller, tmp_path, folder="R07_image")))
+
+    assert result.end_reason == "failed_to_start" and result.image_count == 0
