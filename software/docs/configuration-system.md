@@ -516,6 +516,7 @@ laser_af_averaging_n: 3
 spot_detection_mode: multi_right
 displacement_success_window_pixels: 300.0
 search_for_spot: false
+search_step_um: 10.0
 search_range_down_um: 200.0
 search_range_up_um: 50.0
 
@@ -557,13 +558,28 @@ treats a profile saved with it as missing, so laser autofocus has to be initiali
 used to have `displacement_success_window_um`, which was never applied. A profile with it still loads, and is saved
 without it.
 
-`search_for_spot` (off by default; "Search in Z when Spot Not Found" in the panel) lets an autofocus move that finds no
-spot look for it in z:
+`search_for_spot` ("Search in Z when Spot Not Found" in the panel) lets an autofocus move that finds no spot look for
+it in z. A saved profile keeps the setting it has. An objective with nothing saved starts with it on when its NA is
+above 1.0 (an immersion objective), and from `LASER_AF_SEARCH_FOR_SPOT` (off) otherwise.
 
-- It steps z by 10 µm: down to `search_range_down_um` below where the move started first, then up to
-  `search_range_up_um` above it. Up is toward the sample. With a piezo, the limits end at the piezo's travel.
-- It stops at the first position where a spot is within 14 µm of the reference, and the move goes on from there.
-- If no position has one, z returns to where the move started and the move fails.
+- It steps z by `search_step_um` (10 µm; 1 to 50 µm, to 0.1 µm, in the panel and in a profile), nearest first on
+  both sides: down to 50 µm below where the move started, then up to `search_range_up_um` above it, then the rest of
+  the way down to `search_range_down_um` below it. Up is toward the sample. With a piezo, the limits end at the
+  piezo's travel. The 50 µm is where the positions are: from the last of them a spot is taken up to a step and 4 µm
+  further down, before the search looks above.
+- The positions are counted from where the move started, and none is past a limit. A surface between two positions
+  is at most half a step from one, so the spot must still be detected half a step from focus. When a range is not a
+  whole number of steps, the last position is short of the limit by what is left, and a surface at the limit is that
+  far from it. A range shorter than the step has no position.
+- At a position where a spot is within a step and 4 µm of the reference (14 µm with the 10 µm step), and within
+  `laser_af_range`, it finishes the move and runs the alignment check there. If the check passes, the move has
+  succeeded.
+- If the check fails, that surface is not the one the reference was set on: the search goes on, and does not go to
+  that surface again.
+- It does not go to a spot whose surface is outside its limits, so z does not end above the upper limit (a surface
+  read within 1 µm of a limit counts as at it).
+- A surface that a stage stops short of, at the end of its travel, is not the end of the search either.
+- If no surface passes the check, z returns to where the move started and the move fails.
 
 Reading the displacement (Measure Displacement, and the capture of a channel or region offset) never searches. A release
 from before these settings treats a profile saved with them as missing, like one saved with `multi_left`.
