@@ -834,6 +834,66 @@ def test_stack_z_offset_is_taken_back_when_the_run_is_aborted_in_the_stack():
     assert w.stage.z_mm * 1000 == pytest.approx(focus_um, abs=1e-6)
 
 
+def test_stack_z_offset_returns_to_the_focus_when_the_offset_move_itself_times_out():
+    """The move was sent and its wait timed out: z is put back at the focus read before it, not left where it is."""
+    w = _worker("CHANNEL FIRST", nz=1, channels=("A",), stack_z_offset_um=-3.0)
+    focus_um = w.stage.z_mm * 1000
+    w.wait_till_operation_is_completed = MagicMock(side_effect=[TimeoutError("z move not acknowledged"), None])
+    with pytest.raises(TimeoutError, match="not acknowledged"):
+        w.acquire_at_position("A1", "/tmp", 0)
+    assert w.frames == []
+    assert w.stage.z_mm * 1000 == pytest.approx(focus_um, abs=1e-6)
+
+
+def test_stack_z_offset_returns_the_piezo_to_the_focus_when_preparing_the_stack_fails():
+    """From Center, 0.5 um above the end of the piezo's travel: the half-stack move down is refused after the
+    worker's cached position was changed for it. The piezo goes back to the focus, not to a position counted
+    back from that cached value."""
+    w = _worker("CHANNEL FIRST", use_piezo=True, z_stacking_config="FROM CENTER", stack_z_offset_um=1.0)
+    w.piezo = _FakePiezo(position=0.5)
+    with pytest.raises(ValueError, match="outside valid range"):
+        w.acquire_at_position("A1", "/tmp", 0)
+    assert w.piezo.position == pytest.approx(0.5) and w.z_piezo_um == pytest.approx(0.5)
+
+
+def test_a_failed_return_to_the_focus_stops_the_acquisition():
+    """Logged and passed over, the next FOV would start that far from its focus and get the offset again."""
+    w = _worker("CHANNEL FIRST", nz=1, channels=("A",), stack_z_offset_um=-3.0)
+    w.stage.move_z_to = MagicMock(side_effect=RuntimeError("stage fault"))
+    with pytest.raises(RuntimeError, match="stage fault"):
+        w.acquire_at_position("A1", "/tmp", 0)
+    assert len(w.frames) == 1  # the FOV's picture was taken; it is the return that failed
+
+
+def test_a_failed_return_does_not_hide_the_error_that_ended_the_fov():
+    w = _worker("CHANNEL FIRST", nz=1, channels=("A",), stack_z_offset_um=-3.0)
+    w.acquire_camera_image = MagicMock(side_effect=RuntimeError("camera fault"))
+    w.stage.move_z_to = MagicMock(side_effect=RuntimeError("stage fault"))
+    with pytest.raises(RuntimeError, match="camera fault"):
+        w.acquire_at_position("A1", "/tmp", 0)
+    assert "stage fault" in w._log.error.call_args.args[0] and "camera fault" in w._log.error.call_args.args[0]
+
+
+def test_no_stack_z_offset_reads_and_moves_nothing_more_than_before():
+    """The setting is opt-in: at 0 the FOV is taken exactly as without it (no focus read, no return move)."""
+    w = _worker("CHANNEL FIRST", nz=1, channels=("A",))
+    w.stage.get_pos = MagicMock(wraps=w.stage.get_pos)
+    w.stage.move_z_to = MagicMock(wraps=w.stage.move_z_to)
+    reads_without = _reads_of_a_fov_without_the_offset_code(w)
+    w.stage.get_pos.reset_mock()
+    w.acquire_at_position("A1", "/tmp", 0)
+    assert w.stage.get_pos.call_count == reads_without and not w.stage.move_z_to.called
+
+
+def _reads_of_a_fov_without_the_offset_code(w):
+    """How often one FOV reads the stage when the stack is taken directly (the code path from before the offset)."""
+    w.stage.get_pos.reset_mock()
+    w._acquire_stack("A1", "/tmp", 0, True)
+    n = w.stage.get_pos.call_count
+    w.frames.clear()
+    return n
+
+
 def test_stack_z_offset_is_taken_back_when_a_picture_fails():
     w = _worker("CHANNEL FIRST", nz=1, channels=("A",), stack_z_offset_um=-3.0)
     focus_um = w.stage.z_mm * 1000
