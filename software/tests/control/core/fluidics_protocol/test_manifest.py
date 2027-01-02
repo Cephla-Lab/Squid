@@ -2,6 +2,7 @@ import json
 import os
 from datetime import datetime
 
+import psutil
 import pytest
 
 from control.core.fluidics_protocol import manifest as m
@@ -67,6 +68,20 @@ def test_find_unfinished_runs_reports_dead_non_terminal_runs_newest_first(tmp_pa
 
     assert [os.path.basename(x.run_dir) for x in found] == ["c", "a"]
     assert m.pid_alive(os.getpid()) is True and m.pid_alive(dead_pid) is False
+
+
+def test_pid_alive_asks_psutil_and_sends_no_signal_itself(monkeypatch):
+    """On Windows os.kill(pid, 0) is no question: signal 0 is the console's Ctrl+C event there, so the call raises
+    an OSError that is no ProcessLookupError for a process outside the console, alive or not, and sends Ctrl+C to
+    one inside it. psutil asks each system in its own way."""
+    asked, sent = [], []
+    monkeypatch.setattr(psutil, "pid_exists", lambda pid: asked.append(pid) or True)
+    monkeypatch.setattr(os, "kill", lambda pid, sig: sent.append((pid, sig)))
+
+    assert m.pid_alive(4242) is True
+    assert m.pid_alive(0) is False
+    assert asked == [4242]
+    assert sent == []
 
 
 def test_run_names_must_be_a_single_filesystem_safe_component(tmp_path):
